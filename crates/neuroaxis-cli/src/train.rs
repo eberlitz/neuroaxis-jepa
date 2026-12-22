@@ -52,7 +52,7 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
     let cache_dir = data_root.join("cache");
     let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     println!("=== Preparing Real Datasets (WordNet 3.0 + CIFAR-100) ===");
@@ -382,7 +382,7 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
@@ -750,7 +750,7 @@ pub(crate) fn run_train_rim(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
@@ -870,7 +870,7 @@ pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
     let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let policy_ckpt_path = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let mem = if grounding_ckpt.is_file() {
@@ -1139,7 +1139,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let mut grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
@@ -1669,7 +1669,7 @@ pub(crate) fn run_train_router(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (mem, _cache_hit) = load_or_hydrate_cached_memory(&cache_dir, &ground_ckpt, max_concepts, &gpu_device)
         .map_err(|e| format!("failed hydrating memory: {e}"))?;
@@ -2234,7 +2234,7 @@ pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
         cfg.jepa_epochs = cfg.jepa_epochs.max(8);
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
@@ -2354,7 +2354,7 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let live_session_dir = data_root.join("sessions").join("live");
@@ -2442,7 +2442,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
         .map_or_else(|| data_root.join("checkpoints_m118"), PathBuf::from);
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     println!("=== M118: training {SENSE_HEAD_CKPT} ({} synsets, include_pt={}) ===", wn.synsets.len(), cfg.include_pt);
     let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &data_root.join("checkpoints"), &out_dir, &cfg, &device)
@@ -2466,7 +2466,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
 pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::TextVocoderTrainConfig::default();
     let mut data_root = default_data_root();
-    let mut use_bf16 = false;
+    let mut explicit_batch_size = false;
     let mut m111_frame_calibrate = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2481,6 +2481,7 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                    explicit_batch_size = true;
                 }
             }
             "--lr" => {
@@ -2553,13 +2554,6 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                     data_root = PathBuf::from(v);
                 }
             }
-            "--bf16" => use_bf16 = true,
-            "--optim" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
-                }
-            }
             "--childhood-corpus" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2627,12 +2621,11 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let mut device = Device::default();
-    let dtype_label = configure_training_dtype(
-        &mut device,
-        if use_bf16 { Some(true) } else { None },
-        false,
-    )?;
+    let (device, dtype_label, adapter_desc) = init_training_gpu()?;
+    if !explicit_batch_size {
+        cfg.batch_size = recommended_vocoder_batch_size(&device);
+    }
+    print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -2745,7 +2738,7 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
 pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::vocoder_train::VocoderAdapterTrainConfig::default();
     let mut data_root = default_data_root();
-    let mut use_bf16 = false;
+    let mut explicit_batch_size = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2759,6 +2752,7 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                    explicit_batch_size = true;
                 }
             }
             "--lr" => {
@@ -2817,18 +2811,16 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
                     data_root = PathBuf::from(v);
                 }
             }
-            "--bf16" => use_bf16 = true,
             other => return Err(format!("unknown option for train vocoder-adapters: '{other}'")),
         }
         i += 1;
     }
 
-    let mut device = Device::default();
-    let dtype_label = configure_training_dtype(
-        &mut device,
-        if use_bf16 { Some(true) } else { None },
-        false,
-    )?;
+    let (device, dtype_label, adapter_desc) = init_training_gpu()?;
+    if !explicit_batch_size {
+        cfg.batch_size = recommended_vocoder_batch_size(&device);
+    }
+    print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -2880,7 +2872,7 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
 pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::CodeVocoderTrainConfig::default();
     let mut data_root = default_data_root();
-    let mut use_bf16 = false;
+    let mut explicit_batch_size = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2894,6 +2886,7 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
+                    explicit_batch_size = true;
                 }
             }
             "--lr" => {
@@ -2908,14 +2901,7 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                     data_root = PathBuf::from(v);
                 }
             }
-            "--bf16" => use_bf16 = true,
             "--warm-start" => cfg.warm_start = true,
-            "--optim" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
-                }
-            }
             "--polyglot" => cfg.polyglot = true,
             "--out-dir" => {
                 i += 1;
@@ -3008,12 +2994,11 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let mut device = Device::default();
-    let dtype_label = configure_training_dtype(
-        &mut device,
-        if use_bf16 { Some(true) } else { None },
-        false,
-    )?;
+    let (device, dtype_label, adapter_desc) = init_training_gpu()?;
+    if !explicit_batch_size {
+        cfg.batch_size = recommended_vocoder_batch_size(&device);
+    }
+    print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -3079,7 +3064,7 @@ pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
     let robotics_root = data_root.join("cache").join("robotics");
     let session_dir = data_root.join("sessions").join("live");
 
-    let (device, desc) = init_strix_halo_gpu()?;
+    let (device, desc) = init_gpu_device()?;
     let infer_device = device.clone().without_autodiff();
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
@@ -3147,7 +3132,7 @@ pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
     let max_flickr = parse_usize_flag(args, "--max-flickr", 5000)?;
     let seed = parse_usize_flag(args, "--seed", 60)? as u64;
 
-    let (device, desc) = init_strix_halo_gpu()?;
+    let (device, desc) = init_gpu_device()?;
     println!("=== M60 Active Foveated Vision + MotionGatedCanvas + SlotAttention Training (train-vision-bind) ===");
     println!("Active Device:   {desc}");
     println!(
@@ -3182,7 +3167,6 @@ pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
 pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::SpeechStreamTrainConfig::default();
     let mut data_root = default_data_root();
-    let mut use_bf16 = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -3204,13 +3188,6 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
                     cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
                 }
             }
-            "--bf16" => use_bf16 = true,
-            "--optim" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.optimizer = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
-                }
-            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -3221,12 +3198,8 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
         }
         i += 1;
     }
-    let mut device = Device::default();
-    let dtype_label = configure_training_dtype(
-        &mut device,
-        if use_bf16 { Some(true) } else { None },
-        false,
-    )?;
+    let (device, dtype_label, adapter_desc) = init_training_gpu()?;
+    print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -3281,7 +3254,6 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
     let mut speaker = false;
     let mut out_dir: Option<PathBuf> = None;
     let mut data_root = default_data_root();
-    let mut use_bf16 = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -3358,16 +3330,6 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
                     spk_cfg.lr = lr;
                 }
             }
-            "--bf16" => use_bf16 = true,
-            "--optim" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    let opt = neuroaxis_grounding::VocoderOptimizerKind::parse_name(v)?;
-                    cfg.optimizer = opt;
-                    exp_cfg.optimizer = opt;
-                    spk_cfg.optimizer = opt;
-                }
-            }
             "--data-root" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -3378,12 +3340,8 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
         }
         i += 1;
     }
-    let mut device = Device::default();
-    let dtype_label = configure_training_dtype(
-        &mut device,
-        if use_bf16 { Some(true) } else { None },
-        false,
-    )?;
+    let (device, dtype_label, adapter_desc) = init_training_gpu()?;
+    print_hardware_report(&adapter_desc);
     let ckpt_dir = data_root.join("checkpoints");
     if speaker {
         let target_out = out_dir.unwrap_or_else(|| ckpt_dir.clone());
@@ -3477,7 +3435,7 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
 /// `vision_encoder_512d.bpk` (`0` frozen `.bpk` writes, `0` COCO/`data/eval/` reads).
 pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     use std::io::Write;
-    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::optim::GradientsParams;
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
         Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, RefGuidedImaginationRenderer,
@@ -3572,7 +3530,7 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     });
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     // 1. Load frozen vision encoder on non-autodiff device and snapshot bytes to guarantee 0 writes.
@@ -3638,12 +3596,8 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let mut optim_base = AdamWConfig::new()
-        .with_weight_decay(weight_decay)
-        .init();
-    let mut optim_ref = AdamWConfig::new()
-        .with_weight_decay(weight_decay)
-        .init();
+    let mut optim_base = neuroaxis_grounding::init_fp32_master_adamw(weight_decay, None);
+    let mut optim_ref = neuroaxis_grounding::init_fp32_master_adamw(weight_decay, None);
     if let Some(m) = &model_ref {
         println!(
             "=== M92: Training ref_guided (total={} params, ref_encoder={} params, init_arm_b={init_from_arm_b}, p_drop={ref_dropout:.2}, p_mismatch={ref_mismatch:.2}, {epochs} epochs, bs={batch_size}) -> {} ===",
@@ -3841,7 +3795,7 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
 /// (`400` clips) internal validation for best-checkpoint selection. ESC-50 Fold 5 is strictly
 /// never loaded or touched. Frozen `audio_encoder_512d.bpk` is verified unchanged.
 pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
-    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::optim::GradientsParams;
     use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
     use neuroaxis_workspace::neural_voice::{VOICE_HOP_SIZE, VOICE_MEL_BANDS};
     use neuroaxis_workspace::perceptual::read_wav_mono;
@@ -3857,7 +3811,6 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
     let lr = parse_f32_flag(args, "--lr", 3e-4)? as f64;
     let seed = parse_usize_flag(args, "--seed", 93)? as u64;
-    let _bf16 = args.iter().any(|a| a == "--bf16");
     let out_ckpt = parse_optional_path_flag(args, "--out")?
         .unwrap_or_else(|| PathBuf::from("data/checkpoints_research/m93_sound_imagination_512d.bpk"));
     let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
@@ -3870,11 +3823,13 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     }
     let audio_bytes_before = fs::read(&audio_ckpt).map_err(|e| format!("read audio ckpt: {e}"))?;
     let t_total = Instant::now();
-    let device = Device::default().autodiff();
-    let infer_dev = device.clone().without_autodiff();
+    let (base_dev, dtype_label, adapter_desc) = init_training_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let device = base_dev.clone().autodiff();
+    let infer_dev = base_dev.without_autodiff();
 
     println!(
-        "=== M93 SoundImaginationRenderer Training | epochs={epochs} bs={batch_size} lr={lr:.2e} seed={seed} ==="
+        "=== M93 SoundImaginationRenderer Training | dtype={dtype_label} epochs={epochs} bs={batch_size} lr={lr:.2e} seed={seed} ==="
     );
     let train_root = esc_train_dir.parent().unwrap_or(esc_train_dir.as_path());
     let ds = Esc50Dataset::load_train_val(train_root)
@@ -4023,7 +3978,7 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
 
     let cfg = SoundImaginationConfig::default();
     let mut model = SoundImaginationRenderer::new(&cfg, &device);
-    let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
+    let mut optim = neuroaxis_grounding::init_fp32_master_adamw(1e-2, None);
     let mut best_val = f32::INFINITY;
     let mut best_epoch = 0usize;
     let mut rng = seed ^ 0x51A0_9300;
@@ -4060,7 +4015,7 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
             lr * (0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * c).cos()))
         };
 
-        let mut train_loss_sum = 0.0f32;
+        let mut train_loss_acc = Tensor::<1>::zeros([1], &device).cast(burn::tensor::FloatDType::F32);
         let mut n_batches = 0usize;
         for start in (0..order.len()).step_by(batch_size) {
             let end = (start + batch_size).min(order.len());
@@ -4104,16 +4059,7 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
                 seed.wrapping_add((ep as u64) * 10_000 + start as u64),
                 &device,
             );
-            let l_val = loss
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .map_err(|e| format!("loss scalar: {e}"))?[0];
-            if !l_val.is_finite() {
-                return Err(format!("non-finite loss at epoch {} batch {}", ep + 1, n_batches));
-            }
-            train_loss_sum += l_val;
+            train_loss_acc = train_loss_acc + loss.clone().detach();
             n_batches += 1;
 
             let grads = loss.backward();
@@ -4121,11 +4067,21 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
             model = optim.step(cur_lr, model, grads_params);
         }
 
+        let train_loss_sum = train_loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("loss scalar: {e}"))?[0];
+        if !train_loss_sum.is_finite() {
+            return Err(format!("non-finite loss at epoch {}", ep + 1));
+        }
+
         // Fold 4 internal validation (every 5 epochs + first/last epoch).
         let should_val = ep == 0 || (ep + 1) % 5 == 0 || ep + 1 == epochs;
         let train_mean = train_loss_sum / n_batches.max(1) as f32;
         if should_val {
-            let mut val_sum = 0.0f32;
+            let eval_model = model.valid().to_device(&infer_dev);
+            let mut val_acc = Tensor::<1>::zeros([1], &infer_dev).cast(burn::tensor::FloatDType::F32);
             let mut val_n = 0usize;
             for start in (0..val_items.len()).step_by(batch_size) {
                 let end = (start + batch_size).min(val_items.len());
@@ -4152,7 +4108,7 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
                     }
                     ck_b.push(1.0f32);
                 }
-                let loss = model.cfm_batch_loss(
+                let loss = eval_model.cfm_batch_loss(
                     &mel_b,
                     &pmel_b,
                     &pmask_b,
@@ -4163,16 +4119,16 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
                     bn,
                     SOUND_IMAG_MEL_FRAMES,
                     0x4444_0000 + start as u64,
-                    &device,
+                    &infer_dev,
                 );
-                let v_val = loss
-                    .into_data()
-                    .convert::<f32>()
-                    .try_to_vec::<f32>()
-                    .map_err(|e| format!("val loss scalar: {e}"))?[0];
-                val_sum += v_val;
+                val_acc = val_acc + loss;
                 val_n += 1;
             }
+            let val_sum = val_acc
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("val loss scalar: {e}"))?[0];
             let val_mean = val_sum / val_n.max(1) as f32;
             let saved_tag = if val_mean < best_val {
                 best_val = val_mean;
@@ -4219,7 +4175,7 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
 /// Both `vision_encoder_512d.bpk` and `imagination_arm_c_ref_512d.bpk` remain strictly frozen.
 pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> {
     use std::io::Write;
-    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::optim::GradientsParams;
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
         MOTION_LORA_CKPT_BASENAME, MOTION_LORA_MAX_BYTES, MotionRegimeLoraBank,
@@ -4256,7 +4212,7 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
     let arm_c_bytes_before = fs::read(&arm_c_ckpt).map_err(|e| format!("read arm_c ckpt: {e}"))?;
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let train_device = gpu_device.clone().autodiff();
@@ -4413,7 +4369,7 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
         (lora.num_params() * 4) as f32 / 1024.0
     );
 
-    let mut optim = AdamWConfig::new().with_weight_decay(1e-4_f32).init();
+    let mut optim = neuroaxis_grounding::init_fp32_master_adamw(1e-4_f32, None);
     let steps_per_epoch = train_pairs.len().div_ceil(batch_size).max(1);
     let total_steps = (epochs * steps_per_epoch).max(1);
     let mut global_step = 0usize;
@@ -4710,7 +4666,7 @@ pub fn run_train_discourse_director_cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let data_root = default_data_root();
     let report = neuroaxis_workspace::train_discourse_director(
@@ -4989,7 +4945,7 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
         max_clips
     );
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let train_device = gpu_device.clone().autodiff();

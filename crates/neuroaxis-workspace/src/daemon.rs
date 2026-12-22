@@ -4176,8 +4176,3 @@ mod tests {
         );
     }
 }
-
-#[cfg(test)]
-mod wiring_tests {
-    use super::*;
-}

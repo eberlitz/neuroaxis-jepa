@@ -44,7 +44,7 @@ pub(crate) fn run_bench_vram(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let read_proc_rss_mib = || -> f64 {
@@ -652,7 +652,7 @@ pub(crate) fn run_rim_ablation(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
 
@@ -1176,7 +1176,7 @@ pub(crate) fn run_core_v3_bench(_args: &[String]) -> Result<(), String> {
         evaluate_multitopic_slot_retention, evaluate_robotics_models_ab, run_d003_rim_write_ablation,
     };
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
     let dim = DEFAULT_CONCEPT_DIM;
@@ -1207,19 +1207,19 @@ pub(crate) fn run_core_v3_bench(_args: &[String]) -> Result<(), String> {
     };
 
     println!("=== Milestone 55: Honest A/B Benchmark (Core v2 Compact vs JEPA-2 Core v3) ===");
-    let vram_before_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+    let vram_before_mib = read_drm_sysfs_gib("mem_info_vram_used")
         .map(|g| g * 1024.0)
         .unwrap_or(0.0);
     let v2_model = WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
         .load_checkpoint(&v2_path)
         .map_err(|e| format!("failed loading Core v2: {e}"))?;
-    let vram_after_v2_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+    let vram_after_v2_mib = read_drm_sysfs_gib("mem_info_vram_used")
         .map(|g| g * 1024.0)
         .unwrap_or(0.0);
     let v3_model = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
         .load_checkpoint(&v3_path)
         .map_err(|e| format!("failed loading Core v3: {e}"))?;
-    let vram_after_v3_mib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used")
+    let vram_after_v3_mib = read_drm_sysfs_gib("mem_info_vram_used")
         .map(|g| g * 1024.0)
         .unwrap_or(0.0);
     let extra_vram_mib = (vram_after_v3_mib - vram_after_v2_mib).max(0.0);
@@ -1396,14 +1396,15 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
     let mut batch_size = 64usize;
     let mut seq_len = 64usize;
     let mut profile_stages = false;
-    let mut masked_only_lm = false;
+    let mut masked_only_lm = true;
     let mut forward_only = false;
     let mut parity_bf16 = false;
     let mut live_inference = false;
     let mut optim_ab = false;
-    let mut dtype_str = "f32".to_string();
+    let mut dtype_str = "auto".to_string();
     let mut clip_str = "norm".to_string();
     let mut optim_str = "normuon".to_string();
+    let mut profile_str = "compact".to_string();
     let mut lr: f64 = 6.0e-4;
     let mut data_root = default_data_root();
     let mut save_ckpt: Option<PathBuf> = None;
@@ -1449,6 +1450,13 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
             }
             "--profile-stages" => profile_stages = true,
             "--masked-only-lm" => masked_only_lm = true,
+            "--full-lm" => masked_only_lm = false,
+            "--profile" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    profile_str = v.to_ascii_lowercase();
+                }
+            }
             "--forward-only" => forward_only = true,
             "--parity-bf16" => parity_bf16 = true,
             "--live-inference" => live_inference = true,
@@ -1493,19 +1501,29 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
     let dim = DEFAULT_CONCEPT_DIM;
 
     let mut base_dev = Device::default();
-    let float_dtype = match dtype_str.as_str() {
-        "f32" => burn::tensor::FloatDType::F32,
-        "bf16" => burn::tensor::FloatDType::BF16,
-        "f16" => burn::tensor::FloatDType::F16,
-        "flex32" => burn::tensor::FloatDType::Flex32,
-        other => return Err(format!("invalid --dtype '{other}' (use f32|bf16|f16|flex32)")),
-    };
     let sup_f32 = base_dev.supports_dtype(burn::tensor::FloatDType::F32);
     let sup_bf16 = base_dev.supports_dtype(burn::tensor::FloatDType::BF16);
     let sup_f16 = base_dev.supports_dtype(burn::tensor::FloatDType::F16);
     let sup_flex32 = base_dev.supports_dtype(burn::tensor::FloatDType::Flex32);
+    let (float_dtype, resolved_dtype) = match dtype_str.as_str() {
+        "auto" => {
+            if sup_bf16 {
+                (burn::tensor::FloatDType::BF16, "bf16")
+            } else if sup_f16 {
+                (burn::tensor::FloatDType::F16, "f16")
+            } else {
+                (burn::tensor::FloatDType::F32, "f32")
+            }
+        }
+        "f32" => (burn::tensor::FloatDType::F32, "f32"),
+        "bf16" => (burn::tensor::FloatDType::BF16, "bf16"),
+        "f16" => (burn::tensor::FloatDType::F16, "f16"),
+        "flex32" => (burn::tensor::FloatDType::Flex32, "flex32"),
+        other => return Err(format!("invalid --dtype '{other}' (use auto|f32|bf16|f16|flex32)")),
+    };
+    let dtype_str = resolved_dtype.to_string();
     println!(
-        "  DType support: f32={sup_f32}, bf16={sup_bf16}, f16={sup_f16}, flex32={sup_flex32} | requested={dtype_str}"
+        "  DType support: f32={sup_f32}, bf16={sup_bf16}, f16={sup_f16}, flex32={sup_flex32} | active={dtype_str}"
     );
     if float_dtype != burn::tensor::FloatDType::F32 {
         base_dev
@@ -1521,7 +1539,8 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
     if optim_ab {
         return run_bench_optim_ab(&base_dev, &dtype_str, &optim_str, lr, steps);
     }
-    let voc_cfg = neuroaxis_grounding::TextVocoderConfig::for_dim(dim);
+    let profile = neuroaxis_grounding::TextVocoderProfile::parse_name(&profile_str)?;
+    let voc_cfg = profile.config_for_dim(dim);
     let v_size = voc_cfg.vocab_size;
     let d_model = voc_cfg.d_model;
 
@@ -1720,7 +1739,7 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
             }
         }
         let (gm, gmin, gp50, gp95, gmax) = summarize(&g_times);
-        let vram_gib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+        let vram_gib = read_drm_sysfs_gib("mem_info_vram_used").unwrap_or(0.0);
         println!(
             "  DecodeB1(8-step):  warmup={g_warm_ms:.1}ms | mean={gm:.2}ms/blk | min={gmin:.2} | p50={gp50:.2} | p95={gp95:.2} | max={gmax:.2} | finite={all_finite} | vram={vram_gib:.2}GiB"
         );
@@ -1774,7 +1793,9 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
     };
 
     println!(
-        "=== Backend Training Micro-Benchmark (TextVocoder 19.5M, optim={optim_str}, lr={lr:.1e}, dtype={dtype_str}, clip={clip_str}, bs={batch_size}, seq={seq_len}, warmup={warmup}, steps={steps}, profile_stages={profile_stages}, masked_only_lm={masked_only_lm}) ==="
+        "=== Backend Training Micro-Benchmark (TextVocoder {} ({:.1}M), optim={optim_str}, lr={lr:.1e}, dtype={dtype_str}, clip={clip_str}, bs={batch_size}, seq={seq_len}, warmup={warmup}, steps={steps}, profile_stages={profile_stages}, masked_only_lm={masked_only_lm}) ===",
+        profile.as_str(),
+        (param_count as f64) / 1.0e6
     );
     println!("  Device: {base_dev:?} | Params: {param_count} | n_tok={n_tok} (n_masked={n_masked})");
 
@@ -1953,7 +1974,7 @@ pub(crate) fn run_bench_backend(args: &[String]) -> Result<(), String> {
 
     let (mean_ms, min_ms, p50_ms, p95_ms, max_ms) = summarize(&step_times_ms);
     let steps_per_sec = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
-    let vram_gib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    let vram_gib = read_drm_sysfs_gib("mem_info_vram_used").unwrap_or(0.0);
 
     println!(
         "  Result: warmup={warmup_ms:.1}ms | mean={mean_ms:.2}ms/step (min={min_ms:.2}, p50={p50_ms:.2}, p95={p95_ms:.2}, max={max_ms:.2}) | throughput={steps_per_sec:.2} steps/s | loss={first_loss:.4}->{final_loss:.4} | all_finite={all_finite} | vram={vram_gib:.2}GiB"
@@ -2372,7 +2393,7 @@ fn run_bench_live_inference(
     println!(
         "=== Live Awake-Runtime B=1 Inference Benchmark (dev={gpu:?} | dtype={dtype_str} | warmup={n_warm} | iters={n_it}) ==="
     );
-    let vram_start = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    let vram_start = read_drm_sysfs_gib("mem_info_vram_used").unwrap_or(0.0);
 
     // 1. WorkspaceModel Core v3 (`B=1`, T=1, T=4, T=6 adaptive think steps)
     {
@@ -2639,7 +2660,7 @@ fn run_bench_live_inference(
         );
     }
 
-    let vram_end = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    let vram_end = read_drm_sysfs_gib("mem_info_vram_used").unwrap_or(0.0);
     println!("  VRAM: start={vram_start:.2}GiB -> peak/end={vram_end:.2}GiB (delta={:+.2}GiB)", vram_end - vram_start);
     Ok(())
 }
@@ -2776,12 +2797,12 @@ fn run_bench_optim_ab(
     let mut vocoder = neuroaxis_grounding::TextVocoder::new(&voc_cfg, &train_dev);
     let clip_cfg = Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0));
     let mut opt = match optim_str {
-        "adamw" => neuroaxis_grounding::init_fp32_master_adamw(1.0e-2, clip_cfg),
-        "adamw-cwd" => neuroaxis_grounding::init_fp32_master_adamw_with_cwd(1.0e-2, true, clip_cfg),
-        "muon" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, false, false, clip_cfg),
-        "muon-cwd" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, false, true, clip_cfg),
-        "normuon" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, true, false, clip_cfg),
-        "normuon-cwd" => neuroaxis_grounding::init_hybrid_normuon(1.0e-2, true, true, clip_cfg),
+        "adamw" => neuroaxis_grounding::BatchedHybridOptimizer::new_adamw(1.0e-2, false, clip_cfg),
+        "adamw-cwd" => neuroaxis_grounding::BatchedHybridOptimizer::new_adamw(1.0e-2, true, clip_cfg),
+        "muon" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(1.0e-2, false, false, clip_cfg),
+        "muon-cwd" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(1.0e-2, false, true, clip_cfg),
+        "normuon" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(1.0e-2, true, false, clip_cfg),
+        "normuon-cwd" => neuroaxis_grounding::BatchedHybridOptimizer::new_hybrid_normuon(1.0e-2, true, true, clip_cfg),
         other => return Err(format!("invalid --optim '{other}'")),
     };
 
@@ -2892,7 +2913,7 @@ fn run_bench_optim_ab(
     } else {
         step_ms_list.iter().sum::<f64>() / (step_ms_list.len() as f64)
     };
-    let vram_gib = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_used").unwrap_or(0.0);
+    let vram_gib = read_drm_sysfs_gib("mem_info_vram_used").unwrap_or(0.0);
     println!(
         "  Summary [{optim_str}]: warmup={warmup_ms:.0}ms | mean={mean_ms:.2}ms/step ({:.2} steps/s) | total={:.1}s | finite={all_finite} | vram={vram_gib:.2}GiB",
         if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 },
@@ -2909,7 +2930,7 @@ pub(crate) fn run_jepa_geom_bench_cli(args: &[String]) -> Result<(), String> {
     let ckpt_dir = data_root.join("checkpoints");
     let robotics_root = data_root.join("cache").join("robotics");
 
-    let (device, desc) = init_strix_halo_gpu()?;
+    let (device, desc) = init_gpu_device()?;
     println!("=== M59 Causal-Geometric JEPA Benchmark (jepa-geom-bench) ===");
     println!("Active Device:   {desc}");
     println!("Data Root:       {}", data_root.display());
@@ -2953,7 +2974,7 @@ pub(crate) fn run_vision_bind_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;
 
-    let (device, desc) = init_strix_halo_gpu()?;
+    let (device, desc) = init_gpu_device()?;
     println!("=== M60 Active Foveated Vision & Object-Binding Benchmark (vision-bind-bench) ===");
     println!("Active Device:   {desc}");
     println!("Data Root:       {}", data_root.display());
@@ -3125,7 +3146,7 @@ pub(crate) fn run_m64_bench_cli(args: &[String]) -> Result<(), String> {
     let baseline_mode = args.iter().any(|a| a == "--baseline");
     let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let ckpt_dir = data_root.join("checkpoints");
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
@@ -3280,7 +3301,7 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
@@ -3594,7 +3615,7 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
@@ -3984,7 +4005,7 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
 
@@ -6245,7 +6266,7 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     };
     let ckpt_bytes_before = read_ckpts()?;
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let encoders = NeuralPerceptualEncoders::load_from_checkpoint_dir(&ckpt_dir, dim, &gpu_device);
     if !encoders.has_vision() {
@@ -6510,7 +6531,7 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
         let sdir = session_dir
             .clone()
             .unwrap_or_else(|| data_root.join("sessions/live"));
-        let (device, adapter_desc) = init_strix_halo_gpu()?;
+        let (device, adapter_desc) = init_gpu_device()?;
         print_hardware_report(&adapter_desc);
         let report = neuroaxis_workspace::dialogue_bench::run_teach_soak_bench(
             &sdir,
@@ -6548,7 +6569,7 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
 
     if thought_to_speech {
         let data_root = default_data_root();
-        let (device, adapter_desc) = init_strix_halo_gpu()?;
+        let (device, adapter_desc) = init_gpu_device()?;
         print_hardware_report(&adapter_desc);
         let report = neuroaxis_workspace::dialogue_bench::evaluate_thought_to_speech_bench(
             &data_root,
@@ -6588,7 +6609,7 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
 
     if director {
         let data_root = default_data_root();
-        let (device, adapter_desc) = init_strix_halo_gpu()?;
+        let (device, adapter_desc) = init_gpu_device()?;
         print_hardware_report(&adapter_desc);
         let default_ckpt = data_root.join("checkpoints/discourse_director_512d.bpk");
         let chosen_ckpt = if baseline {
@@ -6985,7 +7006,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_dev = gpu_device.clone().without_autodiff();
 

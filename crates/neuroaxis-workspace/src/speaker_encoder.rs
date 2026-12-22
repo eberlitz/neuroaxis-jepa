@@ -980,7 +980,7 @@ pub fn train_speaker_encoder(
             let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
             order.swap(i, j);
         }
-        let mut loss_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
         let mut n_steps = 0usize;
         for chunk in order.chunks_exact(bs) {
             global_step += 1;
@@ -1002,20 +1002,19 @@ pub fn train_speaker_encoder(
             )
             .cast(FloatDType::F32);
             let loss = model.aam_softmax_loss(mel_t, &tgts, cur_scale, cur_margin);
-            let loss_val = loss
-                .clone()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
+            loss_acc = loss_acc + loss.clone().detach().cast(FloatDType::F32);
             let grads = loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(lr, model, grads);
-            loss_sum += loss_val;
             n_steps += 1;
         }
+        let loss_sum = loss_acc
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0.0);
         final_loss = loss_sum / n_steps.max(1) as f32;
 
         // Validate speaker-disjoint EER on internal val speakers (never touches eval split).

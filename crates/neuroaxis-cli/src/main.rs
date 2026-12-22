@@ -248,11 +248,11 @@ fn print_train_usage() {
     println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
     println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  imagination-lora M94 <1 MiB motion-regime LoRA expert bank on frozen M92 renderer (--epochs, --lr, --sim-episodes, --push-episodes, --horizon, --out)");
-    println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer (--epochs, --batch-size, --lr, --seed, --bf16, --out)");
+    println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer (--epochs, --batch-size, --lr, --seed, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
-    println!("  text-vocoder      M57/M64/M99 non-AR BD3-LM TextVocoder (--block-size 16|32, --out-ckpt, --bf16, --optim adamw|muon|normuon)");
+    println!("  text-vocoder      M57/M64/M99 non-AR BD3-LM TextVocoder (--block-size 16|32, --out-ckpt, --batch-size; auto BF16/F16 + NorMuon)");
     println!("  vocoder-adapters  M99 per-language tiny residual adapters (en/pt/es/de, <=20MB/lang) on frozen TextVocoder");
     println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
