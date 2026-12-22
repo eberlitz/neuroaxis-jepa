@@ -126,6 +126,7 @@ pub struct EngineEvalSnapshot {
     last_retention_report: Option<SleepRetentionReport>,
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
+    last_thought_episode: Option<u64>,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -1743,6 +1744,7 @@ impl CognitiveEngine {
             last_retention_report: self.last_retention_report.clone(),
             rim_activation_counts: self.rim_activation_counts,
             online_immersion_buffer: self.online_immersion_buffer.clone(),
+            last_thought_episode: self.last_thought_episode,
         }
     }
 
@@ -1939,6 +1941,7 @@ impl CognitiveEngine {
         self.last_retention_report = snap.last_retention_report;
         self.rim_activation_counts = snap.rim_activation_counts;
         self.online_immersion_buffer = snap.online_immersion_buffer;
+        self.last_thought_episode = snap.last_thought_episode;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -1951,6 +1954,7 @@ impl CognitiveEngine {
             VramMemoryIndex::new_from_memory(&self.memory, max_eps, self.device.clone());
         self.working_activations.clear();
         self.uncertain_encounters.clear();
+        self.last_thought_episode = None;
         self.last_question_epoch.clear();
         self.discourse_memory.clear();
         self.last_stimulus_source = None;
@@ -5792,13 +5796,50 @@ impl CognitiveEngine {
         }
     }
 
+    /// Primes persisted open epistemic gaps immediately on startup so the very first mention
+    /// after a restart can trigger a question without waiting for an idle sleep cycle (`M114`).
+    /// Returns any gap IDs that are already answered or forgotten.
+    pub fn prime_epistemic_gaps(&mut self, open_gaps: &[ConceptId]) -> Vec<ConceptId> {
+        let mut closed = Vec::new();
+        for &raw in open_gaps {
+            let cid = self.memory.canonical_id(raw);
+            if self.is_open_gap(cid) {
+                self.expect_question_about(cid);
+            } else {
+                closed.push(raw);
+            }
+        }
+        closed
+    }
+
+    /// Feeds recalled concept hits from a read-only `M113` mental sketch into `M114`
+    /// source-monitored thought learning (`0` raw sensory episodes/concepts/synapses).
+    pub fn learn_from_mental_sketch(
+        &mut self,
+        outcome: &crate::multimodal_monitor::MentalSketchOutcome,
+    ) -> ThoughtLearningReport {
+        match outcome {
+            crate::multimodal_monitor::MentalSketchOutcome::Recalled { hits, .. } => {
+                let seeds: Vec<ConceptId> = hits.iter().map(|(cid, _, _)| *cid).collect();
+                self.learn_from_thought(&seeds)
+            }
+            _ => ThoughtLearningReport::default(),
+        }
+    }
+
     /// Thinks up to 3 latent hops from each seed (`M114`) and keeps the conclusions as
     /// [`RelationSource::ThoughtHypothesis`]. Deductively valid ones graduate at once; the rest
     /// wait for an oracle. Never writes episodes, concepts, embeddings or synapses.
     pub fn learn_from_thought(&mut self, seeds: &[ConceptId]) -> ThoughtLearningReport {
         let lang = self.preferred_lang.clone();
         let mut report = ThoughtLearningReport::default();
-        for &seed in seeds {
+        let mut seen_seeds = Vec::with_capacity(seeds.len());
+        for &raw_seed in seeds {
+            let seed = self.memory.canonical_id(raw_seed);
+            if seen_seeds.contains(&seed) {
+                continue;
+            }
+            seen_seeds.push(seed);
             if self.is_open_gap(seed) {
                 self.expect_question_about(seed);
                 report.gaps.push((seed, self.memory.label_for(seed, &lang)));
@@ -5887,6 +5928,7 @@ impl CognitiveEngine {
 
     /// Makes the next mention of an ungrounded concept count as a repeat, so it triggers a question.
     fn expect_question_about(&mut self, cid: ConceptId) {
+        let cid = self.memory.canonical_id(cid);
         let seen = self.uncertain_encounters.entry(cid).or_insert(0);
         *seen = (*seen).max(1);
     }

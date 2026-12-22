@@ -1130,7 +1130,13 @@ fn sync_daemon_system1_and_nmis(
         let reason_label = format!("resolve S1 NMI: {:?}", nmi.reason);
         let _ = handle.handle_s1_nmi(nmi);
         if let Ok(mut g) = shared.lock() {
-            if g.goal_stack.active_goals().len() < 8
+            let non_gap_active = g
+                .goal_stack
+                .active_goals()
+                .iter()
+                .filter(|goal| !matches!(goal.kind, crate::reasoning::GoalKind::EpistemicGap { .. }))
+                .count();
+            if non_gap_active < 8
                 && !g
                     .goal_stack
                     .active_goals()
@@ -1384,6 +1390,8 @@ impl NeuroaxisDaemon {
         engine
             .self_model_mut()
             .set_capability("tactile", true, ep, "tactile perceptual pipeline");
+        let gap_ids: Vec<ConceptId> = queue.epistemic_gaps.iter().map(|(c, _)| *c).collect();
+        let closed_on_start = engine.prime_epistemic_gaps(&gap_ids);
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
@@ -1447,7 +1455,9 @@ impl NeuroaxisDaemon {
         let mut goal_stack = S2GoalStack::new();
         goal_stack.push_goal("continuous autonomous learning & reasoning", None);
         for (target, surface) in &queue.epistemic_gaps {
-            goal_stack.note_epistemic_gap(*target, surface);
+            if !closed_on_start.contains(target) {
+                goal_stack.note_epistemic_gap(*target, surface);
+            }
         }
 
         let shared = Arc::new(Mutex::new(DaemonSharedState {

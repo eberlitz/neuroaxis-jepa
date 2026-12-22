@@ -703,6 +703,32 @@ impl ProceduralSkillLibrary {
             });
             self.skills.truncate(cap);
         }
+        // Preserve the R-075 real-data floor: rehearsed skills never exceed real skills after pruning.
+        let real_count = self.skills.iter().filter(|s| !s.rehearsed).count();
+        loop {
+            let rehearsed_count = self.skills.iter().filter(|s| s.rehearsed).count();
+            if rehearsed_count <= real_count {
+                break;
+            }
+            let drop_pos = self
+                .skills
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.rehearsed)
+                .min_by(|(_, a), (_, b)| {
+                    a.stats
+                        .net_utility_score()
+                        .total_cmp(&b.stats.net_utility_score())
+                        .then_with(|| a.created_epoch.cmp(&b.created_epoch))
+                        .then_with(|| b.id.cmp(&a.id))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = drop_pos {
+                self.skills.remove(idx);
+            } else {
+                break;
+            }
+        }
         before.saturating_sub(self.skills.len())
     }
 
@@ -1023,5 +1049,34 @@ mod tests {
 
         lib.compile_trace_to_skill("done for real", &trace(11), 5);
         assert!(!lib.skills[1].rehearsed);
+    }
+
+    #[test]
+    fn sleep_pruning_preserves_rehearsed_real_skill_floor() {
+        let fact = |p, x| GroundedAtom { predicate: ConceptId(p), args: vec![ConceptId(x)] };
+        let trace = |k: u32| -> Vec<GroundedActionStep> {
+            (k..k + 2)
+                .map(|p| GroundedActionStep {
+                    action_kind: ConceptId(100 + p),
+                    args: vec![ConceptId(9)],
+                    pre: vec![fact(p, 9)],
+                    add: vec![fact(p + 1, 9)],
+                    del: vec![],
+                })
+                .collect()
+        };
+        let mut lib = ProceduralSkillLibrary::default();
+        let r1 = lib.compile_trace_to_skill("real_bad", &trace(1), 1).expect("r1");
+        let _r2 = lib.compile_trace_to_skill("real_good", &trace(10), 1).expect("r2");
+        let _d1 = lib.compile_rehearsed_skill("dream_1", &trace(20), 2).expect("d1");
+        let _d2 = lib.compile_rehearsed_skill("dream_2", &trace(30), 3).expect("d2");
+        // Make r1 fail so pruning drops it; one rehearsed skill must also be trimmed.
+        lib.record_skill_outcome(r1, false, 0, 4);
+        lib.record_skill_outcome(r1, false, 0, 5);
+        let pruned = lib.prune_low_utility_in_sleep(6, 100);
+        assert_eq!(pruned, 2);
+        let real = lib.skills.iter().filter(|s| !s.rehearsed).count();
+        let rehearsed = lib.skills.iter().filter(|s| s.rehearsed).count();
+        assert_eq!((real, rehearsed), (1, 1));
     }
 }

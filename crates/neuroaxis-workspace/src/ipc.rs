@@ -476,14 +476,27 @@ fn serve_client_connection(
     };
     let mut reader = BufReader::new(stream);
     let mut writer = write_stream;
-    let mut line = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
 
     while !local_stop.load(Ordering::Relaxed) && !daemon_shutdown.load(Ordering::Relaxed) {
-        // After a read timeout `line` holds the start of a request, which the next read completes.
-        match reader.read_line(&mut line) {
+        // After a read timeout `line_buf` holds raw bytes of a partial request (safe even if a
+        // multi-byte UTF-8 sequence is split across the timeout boundary).
+        match reader.read_until(b'\n', &mut line_buf) {
             Ok(0) => break,
             Ok(_) => {
-                let line = std::mem::take(&mut line);
+                let raw = std::mem::take(&mut line_buf);
+                let line = match std::str::from_utf8(&raw) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = write_json_line(
+                            &mut writer,
+                            &IpcResponse::Error {
+                                message: format!("invalid UTF-8 IPC request: {e}"),
+                            },
+                        );
+                        continue;
+                    }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1592,6 +1605,18 @@ mod tests {
             let mut slow = BufReader::new(slow);
             slow.read_line(&mut reply).expect("reply to slow client");
             assert!(reply.contains("Pong"), "{reply}");
+
+            // Split multi-byte UTF-8 across the server's read timeout must still decode cleanly.
+            let msg = "\"Ping\"\n";
+            let _ = msg;
+            let utf8_req = "{\"InspectWord\":{\"word\":\"café\"}}\n".as_bytes();
+            let split_at = utf8_req.iter().position(|&b| b == 0xC3).expect("é lead byte") + 1;
+            slow.get_mut().write_all(&utf8_req[..split_at]).expect("utf8 first half");
+            std::thread::sleep(Duration::from_millis(250));
+            slow.get_mut().write_all(&utf8_req[split_at..]).expect("utf8 second half");
+            reply.clear();
+            slow.read_line(&mut reply).expect("utf8 reply");
+            assert!(reply.ends_with('\n') && !reply.contains("invalid UTF-8"), "{reply}");
 
             // The error for an unknown request quotes it, which makes a reply of over 200 KB.
             let unknown = format!("\"{}\"\n", "x".repeat(200_000));

@@ -407,7 +407,7 @@ fn probe_false_memory(r: &mut ThoughtBenchReport) -> Result<(), WorkspaceError> 
     r.leaked_concepts = after.1.abs_diff(before.1);
     r.leaked_synapses = after.2.saturating_sub(before.2);
     let mem = eng.memory();
-    for h in mem.thought_hypotheses() {
+    for h in mem.relations().iter().filter(|r| r.is_unverified_thought()) {
         let seen = mem.all_relations_for(h.subject).contains(&h)
             || mem.incoming_relations_for(h.target).contains(&h)
             || confirmed(mem, (h.subject, h.relation, h.target));
@@ -444,7 +444,7 @@ pub fn run_thought_bench() -> Result<ThoughtBenchReport, WorkspaceError> {
 mod tests {
     use super::*;
 
-    /// The gate pre-registered in `docs/JOURNAL.md` (`D-107`).
+    /// The gate pre-registered in `docs/JOURNAL.md` (`D-113`).
     #[test]
     fn idle_thinking_runs_once_per_new_experience() {
         let cfg = WorkspaceConfig::default();
@@ -485,5 +485,95 @@ mod tests {
         assert_eq!(r.false_gaps, 0);
         assert_eq!((r.leaked_episodes, r.leaked_concepts, r.leaked_synapses), (0, 0, 0));
         assert_eq!((r.visible_unverified, r.thoughts_on_thoughts, r.late_hypotheses), (0, 0, 0));
+        if std::process::Command::new("python3").arg("--version").output().is_ok() {
+            assert_eq!(r.code_verdicts, 6, "expected python3 code oracle to settle all 6 claims");
+        }
+    }
+
+    #[test]
+    fn m114_mental_sketch_seeds_thought_hypotheses_without_sensory_leaks() {
+        use SemanticRelationKind::LocatedIn;
+        use crate::multimodal_monitor::{MultimodalMonitorDecision, SketchModality};
+
+        let mut mem = AssociativeMemory::new(DIM);
+        let a = concept(&mut mem, "sketch_a").expect("a");
+        let b = concept(&mut mem, "sketch_b").expect("b");
+        let c = concept(&mut mem, "sketch_c").expect("c");
+        teach(&mut mem, a, LocatedIn, b);
+        teach(&mut mem, b, LocatedIn, c);
+        let query = mem.concept_embedding(a).expect("emb").to_vec();
+        let mut eng = engine(mem, WorkspaceConfig::compact(DIM), 114);
+        let before = (
+            eng.memory().episode_count(),
+            eng.memory().concept_count(),
+            eng.memory().total_synapse_count(),
+        );
+        let outcome = eng.trigger_read_only_mental_sketch(
+            1,
+            SketchModality::Visual,
+            0.90,
+            false,
+            &query,
+            || {
+                let score = crate::multimodal_monitor::MultimodalCandidateScore {
+                    index: 0,
+                    seed: 0,
+                    cycle_cosine: 0.90,
+                    signal_quality_ok: true,
+                    rejected_reason: None,
+                };
+                MultimodalMonitorDecision {
+                    winner: Some(((vec![0.0; 3 * 16 * 16], query.clone()), score.clone())),
+                    scores: vec![score],
+                    candidates_evaluated: 1,
+                    rejected: false,
+                    elapsed_ms: 0.1,
+                }
+            },
+        );
+        let report = eng.learn_from_mental_sketch(&outcome);
+        assert!(report.staged >= 1 && report.graduated >= 1, "{report:?}");
+        assert!(confirmed(eng.memory(), (a, LocatedIn, c)));
+        assert_eq!(
+            (
+                eng.memory().episode_count(),
+                eng.memory().concept_count(),
+                eng.memory().total_synapse_count(),
+            ),
+            before,
+            "sketch-seeded thought learning must leave sensory episodes, concepts, and synapses unchanged"
+        );
+    }
+
+    #[test]
+    fn m114_epistemic_gaps_do_not_starve_nmi_goals() {
+        let mut stack = S2GoalStack::new();
+        stack.push_goal("root goal", None);
+        for i in 0..32 {
+            stack.note_epistemic_gap(ConceptId(100 + i), &format!("gap{i}"));
+        }
+        let non_gap = stack
+            .active_goals()
+            .iter()
+            .filter(|g| !matches!(g.kind, crate::reasoning::GoalKind::EpistemicGap { .. }))
+            .count();
+        assert_eq!(non_gap, 1);
+        assert!(non_gap < 8, "epistemic gaps must never consume the NMI goal cap");
+    }
+
+    #[test]
+    fn m114_prime_epistemic_gaps_triggers_question_immediately_after_restart() {
+        let cfg = WorkspaceConfig::default();
+        let mut eng = engine(seed_english_lexicon(cfg.dim), cfg.clone(), 41);
+        mention(&mut eng, NONCE[0]).expect("first mention");
+        let gaps = eng.think_silently(&[]).gaps;
+        assert_eq!(gaps.len(), 1);
+        let gap_ids: Vec<ConceptId> = gaps.iter().map(|(c, _)| *c).collect();
+
+        // Simulate restart: prime gaps directly without waiting for an idle sleep cycle.
+        let mut restarted = engine(eng.memory().clone(), cfg, 41);
+        let closed = restarted.prime_epistemic_gaps(&gap_ids);
+        assert!(closed.is_empty());
+        assert!(mention(&mut restarted, NONCE[0]).expect("mention after restart"));
     }
 }

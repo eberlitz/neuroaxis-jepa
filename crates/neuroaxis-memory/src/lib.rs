@@ -266,6 +266,20 @@ impl ConceptRelation {
         self.source == RelationSource::ThoughtHypothesis && !self.is_confirmed()
     }
 
+    /// `true` for a live pending thought awaiting verification (excludes refuted tombstones).
+    pub fn is_pending_thought(&self) -> bool {
+        self.source == RelationSource::ThoughtHypothesis
+            && self.contradictions == 0
+            && !self.is_confirmed()
+    }
+
+    /// `true` for a refuted thought retained as a tombstone to block re-derivation (`M114`).
+    pub fn is_refuted_thought(&self) -> bool {
+        self.source == RelationSource::ThoughtHypothesis
+            && self.contradictions > 0
+            && !self.is_confirmed()
+    }
+
     /// Returns this relation's epistemic entrenchment score (`R-049`, Gärdenfors & Makinson 1988).
     pub fn epistemic_entrenchment(&self) -> f32 {
         let src_base = match self.source {
@@ -300,8 +314,10 @@ impl ConceptRelation {
     }
 }
 
-/// Bound on unverified thoughts, so silent thinking cannot flood memory.
+/// Bound on live pending thoughts, so silent thinking cannot flood memory.
 const MAX_THOUGHT_HYPOTHESES: usize = 512;
+/// Bound on refuted thought tombstones retained to block re-derivation (`M114`).
+const MAX_THOUGHT_TOMBSTONES: usize = 2048;
 /// Epochs an untested thought survives before sleep forgets it.
 const THOUGHT_HYPOTHESIS_TTL_EPOCHS: u64 = 4096;
 
@@ -6622,8 +6638,19 @@ impl AssociativeMemory {
         });
         let confirmed = if let Some(existing) = existing_pos.and_then(|idx| self.relations.get_mut(idx)) {
             if existing.source == RelationSource::ThoughtHypothesis {
-                // Only a verified thought counts as prior evidence for this first real sighting.
-                existing.evidence_count = u32::from(existing.is_confirmed());
+                if existing.contradictions > 0 && source == RelationSource::Corpus {
+                    // Noisy corpus text must not erase an explicit refutation tombstone.
+                    return RelationLearnStatus::Rejected;
+                }
+                if existing.is_confirmed() && source == RelationSource::Corpus {
+                    // Keep TMS premise provenance intact until a second real sighting or stronger source.
+                    existing.last_seen_epoch = existing.last_seen_epoch.max(epoch);
+                    self.change_tracker.relations_override_needed = true;
+                    return RelationLearnStatus::Staged;
+                }
+                // Live pending thought (or HumanDirect/Dictionary overriding a tombstone/deduction):
+                // reset so a single Corpus sighting becomes a 1-sighting staged candidate.
+                existing.evidence_count = 0;
                 existing.contradictions = 0;
                 existing.weight = 0.0;
                 existing.premises.clear();
@@ -6996,6 +7023,34 @@ impl AssociativeMemory {
         if removed {
             self.rebuild_relations_index();
         }
+        let tombstone_count = self
+            .relations
+            .iter()
+            .filter(|r| r.is_refuted_thought())
+            .count();
+        if tombstone_count > MAX_THOUGHT_TOMBSTONES {
+            let mut to_evict = tombstone_count - MAX_THOUGHT_TOMBSTONES;
+            let mut tombstones: Vec<(u64, usize)> = self
+                .relations
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.is_refuted_thought())
+                .map(|(i, r)| (r.last_seen_epoch, i))
+                .collect();
+            tombstones.sort_unstable();
+            let mut drop_indices: Vec<usize> = tombstones
+                .into_iter()
+                .take(to_evict)
+                .map(|(_, i)| i)
+                .collect();
+            drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in drop_indices {
+                self.relations.remove(idx);
+                to_evict = to_evict.saturating_sub(1);
+            }
+            let _ = to_evict;
+            self.rebuild_relations_index();
+        }
         self.retract_unsupported_thoughts();
         self.change_tracker.relations_override_needed = true;
         self.change_tracker.dirty_concepts.insert(subj);
@@ -7036,9 +7091,10 @@ impl AssociativeMemory {
         true
     }
 
-    /// Live and refuted thoughts awaiting verification (`M114`), hidden from every other reader.
+    /// Live pending thoughts awaiting verification (`M114`), hidden from every other reader.
+    /// Excludes refuted tombstones so dead claims never consume the `MAX_THOUGHT_HYPOTHESES` cap.
     pub fn thought_hypotheses(&self) -> impl Iterator<Item = &ConceptRelation> {
-        self.relations.iter().filter(|r| r.is_unverified_thought())
+        self.relations.iter().filter(|r| r.is_pending_thought())
     }
 
     fn relation_position(&self, (s, relation, t): RelationTriple) -> Option<usize> {
@@ -7129,10 +7185,13 @@ impl AssociativeMemory {
         true
     }
 
-    /// Drops every live thought with a premise that real evidence no longer supports.
+    /// Drops every thought (including refuted tombstones) with a premise that real evidence no
+    /// longer supports.
     fn retract_unsupported_thoughts(&mut self) {
         let supported = |r: &ConceptRelation| {
-            r.contradictions > 0 || r.premises.iter().all(|&p| self.is_witnessed(p))
+            r.source != RelationSource::ThoughtHypothesis
+                || r.premises.is_empty()
+                || r.premises.iter().all(|&p| self.is_witnessed(p))
         };
         let keep: Vec<bool> = self.relations.iter().map(supported).collect();
         if keep.contains(&false) {
@@ -7925,6 +7984,7 @@ impl AssociativeMemory {
         if self.relations.len() != rel_before {
             self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
+            self.retract_unsupported_thoughts();
         }
         self.saved_frames.retain(|sf| sf.concept_id != cid);
 
@@ -14084,5 +14144,84 @@ mod m97_priming_tests {
         };
         assert_eq!(sighting(&mut mem, 4), RelationLearnStatus::Staged);
         assert!(matches!(sighting(&mut mem, 5), RelationLearnStatus::Confirmed { .. }));
+    }
+
+    #[test]
+    fn tombstones_do_not_consume_pending_cap_and_corpus_cannot_override_refutation_or_tms() {
+        use SemanticRelationKind::LocatedIn;
+        let mut mem = AssociativeMemory::new(16);
+        let mut add = |i: u64| {
+            let emb = deterministic_unit_vec(i, 16);
+            mem.insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, emb, None, 1)
+                .expect("concept")
+        };
+        let [a, b, c, d] = [add(1), add(2), add(3), add(4)];
+        let human = RelationSource::HumanDirect;
+        for (s, t) in [(a, b), (b, c), (c, d)] {
+            mem.learn_relation_with_source(s, LocatedIn, t, 0.9, 1, human);
+        }
+        let ab = (a, LocatedIn, b);
+        let bc = (b, LocatedIn, c);
+        let cd = (c, LocatedIn, d);
+
+        // Refuted tombstone is excluded from `thought_hypotheses()` and `all_relations_for()`,
+        // cannot be erased by a noisy Corpus sighting, and falls when a premise is retracted.
+        assert!(mem.stage_thought_hypothesis(a, LocatedIn, c, &[ab, bc], 2));
+        assert!(mem.contradict_relation(a, Some(LocatedIn), c, 3));
+        assert_eq!(mem.thought_hypotheses().count(), 0);
+        assert_eq!(mem.all_relations_for(a).len(), 1);
+        assert_eq!(
+            mem.learn_relation_with_source_status(a, LocatedIn, c, 0.9, 4, RelationSource::Corpus),
+            RelationLearnStatus::Rejected
+        );
+        assert!(!mem.stage_thought_hypothesis(a, LocatedIn, c, &[ab, bc], 5));
+        mem.contradict_relation(b, Some(LocatedIn), c, 6);
+        assert!(
+            !mem.relations()
+                .iter()
+                .any(|r| r.subject == a && r.relation == LocatedIn && r.target == c),
+            "tombstone must drop once its premise is retracted"
+        );
+
+        // Single Corpus sighting cannot sever TMS premises on a confirmed Deduction.
+        mem.learn_relation_with_source(b, LocatedIn, c, 0.9, 7, human);
+        assert!(mem.stage_thought_hypothesis(b, LocatedIn, d, &[bc, cd], 8));
+        assert!(mem.confirm_thought_hypothesis(b, LocatedIn, d, ThoughtOracle::Deduction, 9));
+        assert_eq!(
+            mem.learn_relation_with_source_status(b, LocatedIn, d, 0.9, 10, RelationSource::Corpus),
+            RelationLearnStatus::Staged
+        );
+        assert!(
+            mem.relations()
+                .iter()
+                .any(|r| r.subject == b && r.target == d && !r.premises.is_empty()),
+            "Corpus must not clear TMS premises on a Deduction"
+        );
+        mem.contradict_relation(c, Some(LocatedIn), d, 11);
+        assert!(!mem.relations_for(b).iter().any(|r| r.1 == d));
+    }
+
+    #[test]
+    fn expiring_intermediate_concept_retracts_dependent_deduction() {
+        use SemanticRelationKind::LocatedIn;
+        let mut mem = AssociativeMemory::new(16);
+        let mut add = |i: u64| {
+            let emb = deterministic_unit_vec(i, 16);
+            mem.insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, emb, None, 1)
+                .expect("concept")
+        };
+        let [a, b, c] = [add(10), add(20), add(30)];
+        let human = RelationSource::HumanDirect;
+        mem.learn_relation_with_source(a, LocatedIn, b, 0.9, 1, human);
+        mem.learn_relation_with_source(b, LocatedIn, c, 0.9, 1, human);
+        assert!(mem.stage_thought_hypothesis(a, LocatedIn, c, &[(a, LocatedIn, b), (b, LocatedIn, c)], 2));
+        assert!(mem.confirm_thought_hypothesis(a, LocatedIn, c, ThoughtOracle::Deduction, 3));
+        assert!(mem.relations_for(a).iter().any(|r| r.1 == c));
+
+        mem.expire_quarantined_concept(b);
+        assert!(
+            !mem.relations_for(a).iter().any(|r| r.1 == c),
+            "2-hop deduction must retract when its intermediate concept expires"
+        );
     }
 }
