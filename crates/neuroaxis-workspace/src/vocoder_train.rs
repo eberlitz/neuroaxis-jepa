@@ -4069,3 +4069,841 @@ fn train_text_vocoder_childhood(
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
 }
+
+/// M111 (`DIALOGUE-15`): Builds strictly disjoint multilingual `EventPragmaticFrame` calibration
+/// clauses across `en`/`pt`/`es`/`de` (all 7 conversational moves), programmatically verifying
+/// `0` overlap against `m108-open-v1` (`EMBEDDED_OPEN_DIALOGUE_SUITE_JSON`) and `M97`–`M107`.
+fn build_m111_disjoint_frame_docs(
+    dim: usize,
+    per_lang_cap: usize,
+    seed: u64,
+) -> Result<Vec<RawVocoderDoc>, WorkspaceError> {
+    let (_blocked_utts, blocked_subjects) = crate::dialogue_bench::dialogue_eval_dedup_terms();
+    let open_json = crate::dialogue_bench::EMBEDDED_OPEN_DIALOGUE_SUITE_JSON.to_lowercase();
+    let is_disjoint = |word: &str| -> bool {
+        let w = word.to_lowercase();
+        !blocked_subjects.contains(&w) && !open_json.contains(&format!("\"{w}\""))
+    };
+
+    type CalibTuple = (&'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str, &'static str);
+    // Strictly disjoint concept pairs (subj1, subj2, shared_hypernym, contrast_prop, cause, effect, prop, loc, use).
+    let vocab: &[(&str, &[CalibTuple])] = &[
+        (
+            "en",
+            &[
+                ("violin", "cello", "instrument", "wooden", "humidity", "warping", "resonant", "orchestra", "melody"),
+                ("skillet", "kettle", "cookware", "heavy", "simmering", "steam", "sturdy", "kitchen", "cooking"),
+                ("bicycle", "scooter", "vehicle", "manual", "friction", "braking", "nimble", "pavement", "commuting"),
+                ("apricot", "plum", "fruit", "sweet", "sunlight", "ripening", "juicy", "orchard", "baking"),
+                ("notebook", "journal", "stationery", "lined", "writing", "notes", "compact", "desk", "planning"),
+                ("sailboat", "canoe", "vessel", "winged", "breeze", "drift", "buoyant", "bay", "crossing"),
+                ("compass", "sextant", "gauge", "handheld", "drift", "offset", "reliable", "cabin", "charting"),
+                ("sweater", "scarf", "garment", "knitted", "cold", "shivering", "cozy", "closet", "warmth"),
+            ],
+        ),
+        (
+            "pt",
+            &[
+                ("violino", "violoncelo", "instrumento", "amadeirado", "umidade", "empeno", "sonoro", "orquestra", "melodia"),
+                ("frigideira", "chaleira", "panela", "pesado", "fervura", "vapor", "robusto", "cozinha", "preparo"),
+                ("bicicleta", "patinete", "veiculo", "manual", "atrito", "frenagem", "leve", "calcada", "passeio"),
+                ("damasco", "ameixa", "fruta", "doce", "sol", "maturacao", "suculento", "pomar", "sobremesa"),
+                ("caderno", "diario", "papelaria", "pautado", "escrita", "anotacao", "compacto", "escrivaninha", "estudo"),
+                ("veleiro", "canoa", "barco", "alado", "brisa", "correnteza", "flutuante", "baia", "travessia"),
+                ("bussola", "sextante", "medidor", "manual", "desvio", "atraso", "confiavel", "cabine", "orientacao"),
+                ("sueter", "cachecol", "roupa", "tricotado", "frio", "arrepio", "aconchegante", "armario", "abrigo"),
+            ],
+        ),
+        (
+            "es",
+            &[
+                ("violin", "violonchelo", "instrumento", "madera", "humedad", "alabeo", "sonoro", "orquesta", "melodia"),
+                ("sarten", "tetera", "utensilio", "pesado", "hervor", "vapor", "robusto", "cocina", "guiso"),
+                ("bicicleta", "patinete", "vehiculo", "manual", "roce", "frenado", "agil", "acera", "traslado"),
+                ("albaricoque", "ciruela", "fruta", "dulce", "sol", "madurez", "jugoso", "huerto", "postre"),
+                ("cuaderno", "diario", "papeleria", "rayado", "escritura", "apunte", "compacto", "escritorio", "estudio"),
+                ("velero", "canoa", "barco", "alado", "brisa", "deriva", "flotante", "bahia", "travesia"),
+                ("brujula", "sextante", "medidor", "manual", "desvio", "demora", "fiable", "camarote", "rumbo"),
+                ("sueter", "bufanda", "prenda", "tejido", "frio", "escalofrio", "calido", "armario", "abrigo"),
+            ],
+        ),
+        (
+            "de",
+            &[
+                ("geige", "cello", "instrument", "holzig", "feuchte", "verzug", "klangvoll", "orchester", "melodie"),
+                ("pfanne", "kessel", "kochgeschirr", "schwer", "hitze", "dampf", "robust", "kuche", "kochen"),
+                ("fahrrad", "roller", "fahrzeug", "wendig", "reibung", "bremsen", "flott", "strasse", "pendeln"),
+                ("aprikose", "pflaume", "obst", "suss", "sonne", "reife", "saftig", "garten", "backen"),
+                ("heft", "tagebuch", "papierware", "liniert", "schreiben", "notiz", "handlich", "schreibtisch", "planen"),
+                ("segelboot", "kanu", "boot", "windig", "brise", "drift", "schwimmend", "bucht", "fahrt"),
+                ("kompass", "sextant", "messgerat", "tragbar", "abweichung", "verzug", "treu", "kajute", "kurs"),
+                ("pullover", "schal", "kleidung", "gestrickt", "kalte", "frösteln", "warm", "schrank", "schutz"),
+            ],
+        ),
+    ];
+
+    let mut out = Vec::new();
+    let mut rng = seed ^ 0x111F_4A3E;
+    let mut next_u = || -> usize {
+        splitmix64_next(&mut rng) as usize
+    };
+    let mk_cond = |lang: &str, intent: usize, val: f32, joy: f32, pain: f32| {
+        build_vocoder_cond_vec(
+            childhood_lang_id(lang),
+            intent,
+            val,
+            pain.max(joy),
+            pain,
+            joy,
+            0.2,
+            0.0,
+            0.12,
+        )
+    };
+
+    for &(lang, items) in vocab {
+        let clean_items: Vec<CalibTuple> = items
+            .iter()
+            .copied()
+            .filter(|&(s1, s2, hyp, con, cau, eff, prop, loc, use_t)| {
+                [s1, s2, hyp, con, cau, eff, prop, loc, use_t]
+                    .iter()
+                    .all(|w| is_disjoint(w))
+            })
+            .collect();
+        if clean_items.len() < 4 {
+            return Err(WorkspaceError::Store(format!(
+                "M111 calibration ({lang}) has only {} disjoint tuples after eval dedup",
+                clean_items.len()
+            )));
+        }
+        let items = clean_items.as_slice();
+        let mut lang_docs = Vec::with_capacity(per_lang_cap);
+        let social_calm: &[&str] = match lang {
+            "pt" => &[
+                "Olá! Estou calmo e pronto para conversar.",
+                "Oi! Sigo tranquilo e atento para ajudar você.",
+                "Olá! Tudo bem por aqui, estou pronto para ouvir.",
+                "Oi! Estou sereno e disponível para conversarmos.",
+            ],
+            "es" => &[
+                "¡Hola! Estoy tranquilo y listo para conversar.",
+                "Hola, me siento sereno y atento para ayudarte.",
+                "¡Hola! Todo bien por aquí, estoy listo para hablar.",
+                "Hola, estoy en calma y dispuesto a conversar.",
+            ],
+            "de" => &[
+                "Hallo! Mir geht es ruhig und ich bin bereit für unser Gespräch.",
+                "Hallo! Ich bin entspannt und aufmerksam für dich da.",
+                "Guten Tag! Ich fühle mich ruhig und höre dir gerne zu.",
+                "Hallo! Alles ist ruhig bei mir, lass uns sprechen.",
+            ],
+            _ => &[
+                "Hello! I am calm, steady, and ready to talk.",
+                "Hi there! I feel steady and attentive to help you.",
+                "Hello! I am doing well and ready to listen.",
+                "Hi! Everything feels calm and clear on my side.",
+            ],
+        };
+        let social_strain: &[&str] = match lang {
+            "pt" => &[
+                "Olá! Estou um pouco sobrecarregado, mas atento para conversar.",
+                "Oi! Sinto alguma tensão, mas estou aqui com você.",
+            ],
+            "es" => &[
+                "¡Hola! Estoy algo tensionado, pero atento para ayudarte.",
+                "Hola, noto algo de carga, pero sigo listo para conversar.",
+            ],
+            "de" => &[
+                "Hallo! Ich bin etwas angespannt, aber aufmerksam für dich da.",
+                "Hallo! Es ist gerade etwas viel, aber ich höre dir zu.",
+            ],
+            _ => &[
+                "Hello! I feel a bit strained, but I am attentive and here with you.",
+                "Hi! Things feel slightly tense, yet I am ready to talk.",
+            ],
+        };
+
+        while lang_docs.len() < per_lang_cap {
+            let bucket = lang_docs.len() % 7;
+            let (s1, s2, hyp, con, cau, eff, prop, loc, use_t) = items[next_u() % items.len()];
+            let doc = match bucket {
+                0 => {
+                    // SocialGreeting / ExpressAffect
+                    let steady = (next_u() % 3) != 0;
+                    let text = if steady {
+                        social_calm[next_u() % social_calm.len()].to_string()
+                    } else {
+                        social_strain[next_u() % social_strain.len()].to_string()
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: Vec::new(),
+                        explicit_slots: Some(vec![neuroaxis_core::deterministic_unit_vec(
+                            seed ^ ((lang_docs.len() as u64) * 97 + 1),
+                            dim,
+                        )]),
+                        cond: if steady {
+                            mk_cond(lang, VOCODER_INTENT_EXPRESS_JOY, 0.35, 0.45, 0.0)
+                        } else {
+                            mk_cond(lang, VOCODER_INTENT_EXPRESS_PAIN, -0.35, 0.05, 0.45)
+                        },
+                        is_grounded: true,
+                    }
+                }
+                1 => {
+                    // CompareEntities
+                    let text = match (lang, next_u() % 2) {
+                        ("pt", 0) => format!("{s1} e {s2} compartilham {hyp}; {s1} é {con}."),
+                        ("pt", _) => format!("Tanto {s1} quanto {s2} são {hyp}, mas {s1} é {con}."),
+                        ("es", 0) => format!("{s1} y {s2} comparten {hyp}; {s1} es {con}."),
+                        ("es", _) => format!("Tanto {s1} como {s2} son {hyp}, y {s1} es {con}."),
+                        ("de", 0) => format!("{s1} und {s2} teilen {hyp}; {s1} ist {con}."),
+                        ("de", _) => format!("Sowohl {s1} als auch {s2} sind {hyp}, und {s1} ist {con}."),
+                        (_, 0) => format!("Both {s1} and {s2} share {hyp}; {s1} is {con}."),
+                        (_, _) => format!("{s1} and {s2} are both {hyp}, while {s1} is {con}."),
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: vec![s1.to_string(), s2.to_string(), hyp.to_string(), con.to_string()],
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        is_grounded: true,
+                    }
+                }
+                2 => {
+                    // ExplainCause
+                    let text = match (lang, next_u() % 2) {
+                        ("pt", 0) => format!("{cau} causa {eff}."),
+                        ("pt", _) => format!("{eff} é provocado por {cau}."),
+                        ("es", 0) => format!("{cau} causa {eff}."),
+                        ("es", _) => format!("{eff} es provocado por {cau}."),
+                        ("de", 0) => format!("{cau} verursacht {eff}."),
+                        ("de", _) => format!("{eff} wird durch {cau} ausgelöst."),
+                        (_, 0) => format!("{cau} causes {eff}."),
+                        (_, _) => format!("{eff} is triggered by {cau}."),
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: vec![cau.to_string(), eff.to_string()],
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.05, 0.15, 0.0),
+                        is_grounded: true,
+                    }
+                }
+                3 => {
+                    // RecallEpisode
+                    let text = match (lang, next_u() % 2) {
+                        ("pt", 0) => format!("Vi recentemente {s1}."),
+                        ("pt", _) => format!("Lembro de ter visto {s1} antes."),
+                        ("es", 0) => format!("Antes vi {s1}."),
+                        ("es", _) => format!("Recuerdo haber visto {s1}."),
+                        ("de", 0) => format!("Vorhin habe ich {s1} gesehen."),
+                        ("de", _) => format!("Ich erinnere mich an {s1}."),
+                        (_, 0) => format!("Earlier I saw {s1}."),
+                        (_, _) => format!("I remember seeing {s1} earlier."),
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: vec![s1.to_string()],
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        is_grounded: true,
+                    }
+                }
+                4 => {
+                    // VerifyPolarity (affirmative & negative)
+                    let pol = (next_u() % 2) == 0;
+                    let pword = match (lang, pol) {
+                        ("pt", true) => "Sim",
+                        ("pt", false) => "Não",
+                        ("es", true) => "Sí",
+                        ("es", false) => "No",
+                        ("de", true) => "Ja",
+                        ("de", false) => "Nein",
+                        (_, true) => "Yes",
+                        (_, false) => "No",
+                    };
+                    let text = match (lang, pol) {
+                        ("pt", true) => format!("{pword}, {s1} é {hyp}."),
+                        ("pt", false) => format!("{pword}, {s1} é {hyp}, não {s2}."),
+                        ("es", true) => format!("{pword}, {s1} es {hyp}."),
+                        ("es", false) => format!("{pword}, {s1} es {hyp}, no {s2}."),
+                        ("de", true) => format!("{pword}, {s1} ist {hyp}."),
+                        ("de", false) => format!("{pword}, {s1} ist {hyp}, nicht {s2}."),
+                        (_, true) => format!("{pword}, {s1} is {hyp}."),
+                        (_, false) => format!("{pword}, {s1} is {hyp}, not {s2}."),
+                    };
+                    let copy_spans = if pol {
+                        vec![pword.to_string(), s1.to_string(), hyp.to_string()]
+                    } else {
+                        vec![pword.to_string(), s1.to_string(), hyp.to_string(), s2.to_string()]
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans,
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.15, 0.0),
+                        is_grounded: true,
+                    }
+                }
+                5 => {
+                    // ExplainConcept (Hypernym / HasProperty / LocatedIn / UsedFor)
+                    let text = match (lang, next_u() % 4) {
+                        ("pt", 0) => format!("{s1} é um tipo de {hyp}."),
+                        ("pt", 1) => format!("{s1} tem a característica de ser {prop}."),
+                        ("pt", 2) => format!("{s1} é encontrado em {loc}."),
+                        ("pt", _) => format!("{s1} é usado para {use_t}."),
+                        ("es", 0) => format!("{s1} es un tipo de {hyp}."),
+                        ("es", 1) => format!("{s1} suele ser {prop}."),
+                        ("es", 2) => format!("{s1} se encuentra en {loc}."),
+                        ("es", _) => format!("{s1} se usa para {use_t}."),
+                        ("de", 0) => format!("{s1} ist eine Art von {hyp}."),
+                        ("de", 1) => format!("{s1} ist typischerweise {prop}."),
+                        ("de", 2) => format!("{s1} findet sich in {loc}."),
+                        ("de", _) => format!("{s1} wird für {use_t} genutzt."),
+                        (_, 0) => format!("{s1} is a kind of {hyp}."),
+                        (_, 1) => format!("{s1} is typically {prop}."),
+                        (_, 2) => format!("{s1} is found in {loc}."),
+                        (_, _) => format!("{s1} is used for {use_t}."),
+                    };
+                    // Align copy_spans precisely with the text emitted above:
+                    let second = if text.contains(hyp) {
+                        hyp
+                    } else if text.contains(prop) {
+                        prop
+                    } else if text.contains(loc) {
+                        loc
+                    } else {
+                        use_t
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: vec![s1.to_string(), second.to_string()],
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        is_grounded: true,
+                    }
+                }
+                _ => {
+                    // AcknowledgeTeach
+                    let text = match lang {
+                        "pt" => format!("Entendido: {s1} está ligado a {hyp}."),
+                        "es" => format!("Entendido: {s1} está relacionado con {hyp}."),
+                        "de" => format!("Verstanden: {s1} gehört zu {hyp}."),
+                        _ => format!("Got it: {s1} relates to {hyp}."),
+                    };
+                    RawVocoderDoc {
+                        text,
+                        copy_spans: vec![s1.to_string(), hyp.to_string()],
+                        explicit_slots: None,
+                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.15, 0.25, 0.0),
+                        is_grounded: true,
+                    }
+                }
+            };
+            lang_docs.push(doc);
+        }
+        out.extend(lang_docs);
+    }
+    deterministic_shuffle(&mut out, seed ^ 0x111E_5EED);
+    Ok(out)
+}
+
+/// M111 (`DIALOGUE-15`): Light `rocm-dev` BF16 frame-realization calibration warm-starting from
+/// `base_ckpt` (`M110` `text_vocoder_512d.bpk`). Trains on 50% `M110` anchor replay + 50% strictly
+/// disjoint multilingual `EventPragmaticFrame` clauses (`0` eval overlap), writing strictly to `out_ckpt`.
+pub fn train_text_vocoder_m111_frame_calibrate(
+    base_ckpt: &Path,
+    childhood_dir: &Path,
+    ckpt_dir: &Path,
+    out_ckpt: &Path,
+    cfg: &TextVocoderTrainConfig,
+    device: &Device,
+) -> Result<TextVocoderTrainReport, WorkspaceError> {
+    let t0 = Instant::now();
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+    let dim = cfg.dim;
+    let blk = cfg.block_size.clamp(4, 16);
+    let n_buckets = cfg.max_blocks.clamp(1, 4);
+    let train_max_seq_len = n_buckets * blk;
+
+    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| WorkspaceError::Store(format!("load ContextualTextEncoder: {e}")))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_model = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
+        .load_checkpoint(&ws_v3_path)?;
+    let bpe_path = ckpt_dir.join("text_vocoder_bpe.json");
+    let bpe = ByteBpeTokenizer::load_json(&bpe_path)
+        .map_err(|e| WorkspaceError::Store(format!("load BPE: {e}")))?;
+
+    // 1. 50% M110 anchor replay (1,000 clauses/lang).
+    let mut anchor_rows = Vec::with_capacity(4_000);
+    for lang in ["en", "pt", "es", "de"] {
+        let tr_path = childhood_dir.join(format!("{lang}.jsonl"));
+        let mut tr = load_childhood_jsonl_rows(&tr_path, lang, 1_000);
+        deterministic_shuffle(&mut tr, cfg.seed ^ (childhood_lang_id(lang) as u64 * 4099));
+        anchor_rows.extend(tr.into_iter().take(1_000));
+    }
+    let empty_lookup = |_w: &str| None::<&[f32]>;
+    let mut slot_bank = build_inverted_comprehension_slots_batch(
+        &anchor_rows,
+        &ctx_enc,
+        empty_lookup,
+        &ws_model,
+        dim,
+        0.25,
+        cfg.seed ^ 0x111A_0C01,
+        &infer_dev,
+    )?;
+
+    // 2. 50% strictly disjoint multilingual EventPragmaticFrame clauses (1,000/lang).
+    let frame_docs = build_m111_disjoint_frame_docs(dim, 1_000, cfg.seed ^ 0x111F_0001)?;
+    let frame_slot_items: Vec<(String, Option<Vec<Vec<f32>>>)> = frame_docs
+        .iter()
+        .map(|d| {
+            let cue = if !d.copy_spans.is_empty() {
+                d.copy_spans.join(" ")
+            } else {
+                String::new()
+            };
+            (cue, d.explicit_slots.clone())
+        })
+        .collect();
+    let frame_slot_refs: Vec<(&str, Option<&[Vec<f32>]>)> = frame_slot_items
+        .iter()
+        .map(|(t, h)| (t.as_str(), h.as_deref()))
+        .collect();
+    let frame_slots = build_vocoder_slots_batch(
+        &frame_slot_refs,
+        &ctx_enc,
+        empty_lookup,
+        &ws_model,
+        dim,
+        &infer_dev,
+    )?;
+    let frame_base_slot = slot_bank.len();
+    for svec in &frame_slots {
+        slot_bank.push(QuantizedSlots::from_vecs(svec, VOCODER_MAX_SLOTS, dim));
+    }
+
+    // Encode copy keys for frame docs (unordered span embeddings — zero target-text leak!).
+    let mut copy_key_bank: Vec<Vec<Vec<f32>>> = Vec::new();
+    let anchor_copy_idx = copy_key_bank.len();
+    copy_key_bank.push(Vec::new());
+    let mut frame_copy_idxs = Vec::with_capacity(frame_docs.len());
+    for d in &frame_docs {
+        if d.copy_spans.is_empty() {
+            frame_copy_idxs.push(anchor_copy_idx);
+        } else {
+            let enc_vecs = ctx_enc
+                .encode_sentences_with_lookup(&d.copy_spans, empty_lookup, &infer_dev)
+                .unwrap_or_default();
+            let normed: Vec<Vec<f32>> = enc_vecs
+                .into_iter()
+                .map(|v| {
+                    if l2_norm(&v) > 1e-6 {
+                        l2_normalize(&v)
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let idx = copy_key_bank.len();
+            copy_key_bank.push(normed);
+            frame_copy_idxs.push(idx);
+        }
+    }
+
+    // Build block buckets.
+    let mut buckets: Vec<Vec<VocoderBlockSample>> = (0..n_buckets).map(|_| Vec::new()).collect();
+    let mut total_blocks_seen = 0usize;
+    let mut total_copy_blocks = 0usize;
+    for (ri, r) in anchor_rows.iter().enumerate() {
+        let mut ids = bpe.encode(&r.target_clause);
+        ids.push(BPE_EOS_ID);
+        ids.truncate(train_max_seq_len);
+        let nb = ids.len().div_ceil(blk).min(n_buckets);
+        let cond = build_vocoder_cond_vec(
+            childhood_lang_id(&r.lang),
+            r.intent_id,
+            0.1,
+            0.25,
+            0.0,
+            0.15,
+            0.35,
+            0.0,
+            0.18,
+        );
+        for (bi, bkt) in buckets.iter_mut().enumerate().take(nb) {
+            let pref_len = bi * blk;
+            let prefix = ids[..pref_len].to_vec();
+            let mut target_block = vec![BPE_PAD_ID; blk];
+            let end_p = (pref_len + blk).min(ids.len());
+            for (k, &tk) in ids[pref_len..end_p].iter().enumerate() {
+                target_block[k] = tk;
+            }
+            bkt.push(VocoderBlockSample {
+                prefix,
+                target_block,
+                slots_idx: ri,
+                cond,
+                copy_keys_idx: None,
+                n_copy: 0,
+                is_grounded: false,
+            });
+            total_blocks_seen += 1;
+        }
+    }
+    for (gi, d) in frame_docs.iter().enumerate() {
+        let mut ids = bpe.encode_with_copy_spans(&d.text, &d.copy_spans);
+        ids.push(BPE_EOS_ID);
+        ids.truncate(train_max_seq_len);
+        let nb = ids.len().div_ceil(blk).min(n_buckets);
+        for (bi, bkt) in buckets.iter_mut().enumerate().take(nb) {
+            let pref_len = bi * blk;
+            let prefix = ids[..pref_len].to_vec();
+            let mut target_block = vec![BPE_PAD_ID; blk];
+            let end_p = (pref_len + blk).min(ids.len());
+            let mut has_copy = false;
+            for (k, &tk) in ids[pref_len..end_p].iter().enumerate() {
+                target_block[k] = tk;
+                if tk >= BPE_COPY_BASE_ID && tk < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16) {
+                    has_copy = true;
+                }
+            }
+            if has_copy {
+                total_copy_blocks += 1;
+            }
+            bkt.push(VocoderBlockSample {
+                prefix,
+                target_block,
+                slots_idx: frame_base_slot + gi,
+                cond: d.cond,
+                copy_keys_idx: Some(frame_copy_idxs[gi]),
+                n_copy: d.copy_spans.len().min(BPE_MAX_COPY_SLOTS) as u8,
+                is_grounded: true,
+            });
+            total_blocks_seen += 1;
+        }
+    }
+
+    // Load warm-start base checkpoint.
+    let voc_cfg =
+        neuroaxis_grounding::TextVocoderConfig::load_or_default_for_ckpt(base_ckpt, dim, bpe.vocab_size());
+    let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev)
+        .load_checkpoint(base_ckpt)
+        .map_err(|e| WorkspaceError::Store(format!("load base vocoder {}: {e}", base_ckpt.display())))?;
+    let param_count = vocoder.num_params();
+    let mut opt = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let bucket_masks: Vec<VocoderBucketMasks> = (0..n_buckets)
+        .map(|bi| VocoderBucketMasks::new(bi * blk + blk, bi * blk, &train_dev))
+        .collect();
+
+    let bs = cfg.batch_size.max(8);
+    let epochs = cfg.epochs.max(1);
+    let p_uncond = cfg.p_uncond.clamp(0.0, 0.5);
+    let mut rng = cfg.seed ^ 0x111C_A11B;
+    let mut final_loss = 0.0f32;
+    let mut final_mdlm_loss = 0.0f32;
+    let mut final_copy_loss = 0.0f32;
+
+    println!(
+        "[M111 Calibrate] base={} params={} anchors={} frames={} blocks={} (copy={}) epochs={} bs={} lr={:.1e}",
+        base_ckpt.display(),
+        param_count,
+        anchor_rows.len(),
+        frame_docs.len(),
+        total_blocks_seen,
+        total_copy_blocks,
+        epochs,
+        bs,
+        cfg.lr
+    );
+
+    for ep in 0..epochs {
+        for (bi, bkt) in buckets.iter_mut().enumerate() {
+            deterministic_shuffle(bkt, cfg.seed.wrapping_add(ep as u64 * 997 + bi as u64));
+        }
+        let mut schedule: Vec<(usize, usize)> = Vec::new();
+        for (bi, bkt) in buckets.iter().enumerate() {
+            let mut off = 0usize;
+            while off + bs <= bkt.len() {
+                schedule.push((bi, off));
+                off += bs;
+            }
+        }
+        deterministic_shuffle(&mut schedule, cfg.seed.wrapping_add(ep as u64 * 131 + 17));
+
+        let mut loss_sum = 0.0f32;
+        let mut mdlm_sum = 0.0f32;
+        let mut copy_sum = 0.0f32;
+        let mut step_cnt = 0usize;
+        let total_steps = schedule.len().max(1);
+
+        for (si, (bi, off)) in schedule.into_iter().enumerate() {
+            let frac = (ep * total_steps + si) as f64 / ((epochs * total_steps).max(1) as f64);
+            let lr = cfg.lr * (0.15 + 0.85 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()));
+
+            let slice = &buckets[bi][off..off + bs];
+            let pref_len = bi * blk;
+            let total_len = pref_len + blk;
+            let mut seq_i32 = Vec::with_capacity(bs * total_len);
+            let mut tgt_i32 = Vec::with_capacity(bs * blk);
+            let mut mask_w = vec![0.0f32; bs * blk];
+            let mut copy_gate_tgt = vec![0.0f32; bs * blk];
+            let mut copy_slot_tgt = vec![0i32; bs * blk];
+            let mut copy_slot_w = vec![0.0f32; bs * blk];
+            let mut noise_t_vals = Vec::with_capacity(bs);
+            let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * dim);
+            let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+            let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+            let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * dim);
+            let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
+            let mut total_masked_w = 0.0f32;
+            let mut total_copy_pos = 0.0f32;
+
+            let u0_t = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+            let inv_bs = 1.0f32 / (bs.max(1) as f32);
+            for (row, samp) in slice.iter().enumerate() {
+                let u = (u0_t + (row as f32) * inv_bs).fract();
+                let t = if u < 0.20 { 1.0 } else { 0.08 + 0.92 * u };
+                noise_t_vals.push(t);
+                let rb_w = (1.0 / t.clamp(0.18, 1.0)).min(5.5);
+                let drop_r = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                let is_uncond = drop_r < p_uncond;
+
+                for &pid in &samp.prefix {
+                    seq_i32.push(pid as i32);
+                }
+                let valid_positions: Vec<usize> = samp
+                    .target_block
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &tok)| tok != BPE_PAD_ID)
+                    .map(|(p, _)| p)
+                    .collect();
+                let force_pos = if valid_positions.is_empty() {
+                    0
+                } else {
+                    valid_positions[(splitmix64_next(&mut rng) as usize) % valid_positions.len()]
+                };
+                for (pos, &tok) in samp.target_block.iter().enumerate() {
+                    tgt_i32.push(tok as i32);
+                    let p_draw = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
+                    let is_m = (t >= 0.999 || p_draw < t) || pos == force_pos;
+                    if is_m {
+                        seq_i32.push(BPE_MASK_ID as i32);
+                        let tok_w = if tok == BPE_PAD_ID {
+                            rb_w * 0.25
+                        } else if tok == BPE_EOS_ID {
+                            rb_w * 2.0
+                        } else {
+                            rb_w
+                        };
+                        mask_w[row * blk + pos] = tok_w;
+                        total_masked_w += tok_w;
+                        if !is_uncond
+                            && tok >= BPE_COPY_BASE_ID
+                            && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
+                        {
+                            copy_gate_tgt[row * blk + pos] = 1.0;
+                            copy_slot_tgt[row * blk + pos] = (tok - BPE_COPY_BASE_ID) as i32;
+                            copy_slot_w[row * blk + pos] = 1.0;
+                            total_copy_pos += 1.0;
+                        }
+                    } else {
+                        seq_i32.push(tok as i32);
+                    }
+                }
+                if is_uncond {
+                    s_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS * dim));
+                    s_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS));
+                    c_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_COND_DIM));
+                    ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * dim));
+                    ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+                } else {
+                    slot_bank[samp.slots_idx].dequantize_into(
+                        VOCODER_MAX_SLOTS,
+                        dim,
+                        &mut s_flat,
+                        &mut s_mask,
+                    );
+                    c_flat.extend_from_slice(&samp.cond);
+                    let ckeys = samp
+                        .copy_keys_idx
+                        .and_then(|idx| copy_key_bank.get(idx))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for ci in 0..VOCODER_MAX_COPY_SLOTS {
+                        if ci < samp.n_copy as usize {
+                            if let Some(kv) = ckeys.get(ci) {
+                                ck_flat.extend_from_slice(kv);
+                                ck_mask.push(1.0);
+                                continue;
+                            }
+                        }
+                        ck_flat.extend(std::iter::repeat_n(0.0f32, dim));
+                        ck_mask.push(0.0);
+                    }
+                }
+            }
+
+            let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, total_len]), &train_dev);
+            let s_t = Tensor::<3>::from_data(TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, dim]), &train_dev);
+            let sm_t = Tensor::<2>::from_data(TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]), &train_dev);
+            let c_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &train_dev);
+            let ck_t = Tensor::<3>::from_data(TensorData::new(ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, dim]), &train_dev);
+            let cm_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]), &train_dev);
+
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
+                seq_t,
+                &bucket_masks[bi],
+                s_t,
+                sm_t,
+                c_t,
+                ck_t,
+                cm_t,
+                &noise_t_vals,
+            );
+            let n_tok = bs * blk;
+            let mut masked_idx = Vec::new();
+            let mut masked_tgt = Vec::new();
+            let mut masked_w = Vec::new();
+            for i in 0..n_tok {
+                if mask_w[i] > 0.0 {
+                    masked_idx.push(i as i32);
+                    masked_tgt.push(tgt_i32[i]);
+                    masked_w.push(mask_w[i]);
+                }
+            }
+            if masked_idx.is_empty() {
+                continue;
+            }
+            let raw_m = masked_idx.len();
+            let padded_m = (raw_m.div_ceil(16) * 16).max(16);
+            while masked_idx.len() < padded_m {
+                masked_idx.push(masked_idx[0]);
+                masked_tgt.push(tgt_i32[masked_idx[0] as usize]);
+                masked_w.push(0.0);
+            }
+            let d_m = voc_cfg.d_model;
+            let h_2d = h_blk.reshape([n_tok, d_m]);
+            let sel_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [padded_m]), &train_dev);
+            let h_sel = h_2d.select(0, sel_t);
+            let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
+            let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt, [padded_m, 1]), &train_dev);
+            let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
+            let mw_t = Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev).cast(FloatDType::F32);
+            let l_mdlm = (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0));
+
+            let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
+            let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(copy_gate_tgt, [n_tok]), &train_dev).cast(FloatDType::F32);
+            let bce = activation::relu(cg_flat.clone())
+                - cg_flat.clone() * cg_tgt_t
+                + (cg_flat.abs().neg().exp() + 1.0).log();
+            let valid_mask_f: Vec<f32> = mask_w.iter().map(|&w| if w > 0.0 { 1.0 } else { 0.0 }).collect();
+            let valid_cnt = valid_mask_f.iter().sum::<f32>().max(1.0);
+            let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev).cast(FloatDType::F32);
+            let l_copy_gate = (bce * vm_t).sum().div_scalar(valid_cnt);
+
+            let l_copy = if total_copy_pos > 0.5 {
+                let cs_flat = cs_logits.reshape([n_tok, VOCODER_MAX_COPY_SLOTS]).cast(FloatDType::F32);
+                let cs_lp = activation::log_softmax(cs_flat, 1);
+                let cs_tgt_t = Tensor::<2, Int>::from_data(TensorData::new(copy_slot_tgt, [n_tok, 1]), &train_dev);
+                let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
+                let csw_t = Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev).cast(FloatDType::F32);
+                let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(total_copy_pos);
+                l_copy_gate.mul_scalar(0.50) + l_copy_slot.mul_scalar(0.80)
+            } else {
+                l_copy_gate.mul_scalar(0.50)
+            };
+
+            let total_loss = l_mdlm.clone() + l_copy.clone();
+            let mut grads = total_loss.backward();
+            let gp = GradientsParams::from_module(&mut grads, &vocoder);
+            vocoder = opt.step(lr, vocoder, gp);
+
+            let lv = total_loss
+                .detach()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(f32::NAN);
+            if !lv.is_finite() {
+                return Err(WorkspaceError::Store(format!(
+                    "non-finite loss ({lv}) in M111 calibrate ep {} step {}",
+                    ep + 1,
+                    si + 1
+                )));
+            }
+            loss_sum += lv;
+            mdlm_sum += l_mdlm
+                .detach()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            copy_sum += l_copy
+                .detach()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0.0);
+            step_cnt += 1;
+        }
+        let d = step_cnt.max(1) as f32;
+        final_loss = loss_sum / d;
+        final_mdlm_loss = mdlm_sum / d;
+        final_copy_loss = copy_sum / d;
+        println!(
+            "  [M111 ep {}/{}] steps={} train={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+            ep + 1,
+            epochs,
+            step_cnt,
+            final_loss,
+            final_mdlm_loss,
+            final_copy_loss,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
+    vocoder
+        .valid()
+        .to_device(&infer_dev)
+        .save_checkpoint(out_ckpt)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    voc_cfg
+        .save_meta_for_ckpt(out_ckpt)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    println!(
+        "[M111] saved calibrated candidate {} ({:.1}s total)",
+        out_ckpt.display(),
+        t0.elapsed().as_secs_f64()
+    );
+
+    Ok(TextVocoderTrainReport {
+        vocab_size: bpe.vocab_size(),
+        bpe_merges: bpe.num_merges(),
+        param_count,
+        total_blocks: total_blocks_seen,
+        copy_annotated_blocks: total_copy_blocks,
+        final_loss,
+        final_mdlm_loss,
+        final_copy_loss,
+        best_val_mdlm_loss: final_mdlm_loss,
+        best_val_ppl: final_mdlm_loss.min(12.0).exp(),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}

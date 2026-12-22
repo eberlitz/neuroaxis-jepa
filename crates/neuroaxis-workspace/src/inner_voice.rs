@@ -8,7 +8,9 @@
 //! self-chatter during `Idle` or `ConsolidateSleep`.
 
 use std::collections::VecDeque;
+use std::path::Path;
 
+use burn::prelude::Device;
 use neuroaxis_core::{
     CognitiveAction, DecoderChannelKind, DecoderId, EpochTelemetry, LanguageTag, ModalityId,
     RoutedOutputPacket, SensoryFrame, SensoryInput, TalkerSource, ThoughtState, cosine_similarity,
@@ -16,10 +18,14 @@ use neuroaxis_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig};
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{OutputPipeline, RoutedDecoder};
+use crate::vocoder_pipeline::{TextVocoderPipeline, TextVocoderPipelineConfig};
+
+fn default_max_deliberative_chain() -> u32 {
+    3
+}
 
 /// Guardrails & trigger thresholds for [`InnerVoiceOutputPipeline`] and [`InnerVoiceLoop`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +49,9 @@ pub struct InnerVoiceConfig {
     pub echo_history_len: usize,
     /// Salience scale applied to re-injected inner-voice concepts inside `CognitiveEngine`.
     pub salience_scale: f32,
+    /// M111 (`R-272`): Maximum bounded deliberative inner-voice chain length (`K <= 3`).
+    #[serde(default = "default_max_deliberative_chain")]
+    pub max_deliberative_chain: u32,
 }
 
 impl Default for InnerVoiceConfig {
@@ -52,12 +61,13 @@ impl Default for InnerVoiceConfig {
             min_router_gate: 0.18,
             min_epistemic_dispersion: 0.08,
             cooldown_epochs: 3,
-            max_consecutive: 2,
+            max_consecutive: 3,
             max_chars: 160,
             max_tokens: 24,
             echo_cosine_threshold: 0.92,
             echo_history_len: 6,
             salience_scale: 0.45,
+            max_deliberative_chain: default_max_deliberative_chain(),
         }
     }
 }
@@ -126,10 +136,11 @@ fn router_gate_for_inner_voice(thought: &ThoughtState) -> f32 {
 }
 
 /// Guarded output pipeline that decides whether a [`ThoughtState`] should trigger a brief
-/// inner-voice verbalization via [`LlmTalkerBridge`] (with automatic Broca v2 failover).
+/// 100% LLM-free inner-voice verbalization via native [`TextVocoderPipeline`] (`BD3-LM` `B=8`
+/// with automatic Broca v2 failover).
 pub struct InnerVoiceOutputPipeline {
     config: InnerVoiceConfig,
-    talker: LlmTalkerBridge,
+    vocoder: TextVocoderPipeline,
     last_emit_epoch: Option<u64>,
     consecutive_emits: u32,
     recent_signatures: VecDeque<Vec<f32>>,
@@ -138,11 +149,11 @@ pub struct InnerVoiceOutputPipeline {
 }
 
 impl InnerVoiceOutputPipeline {
-    pub fn new(config: InnerVoiceConfig, talker: LlmTalkerBridge) -> Self {
+    pub fn new(config: InnerVoiceConfig, vocoder: TextVocoderPipeline) -> Self {
         let cap = config.echo_history_len.max(1);
         Self {
             config,
-            talker,
+            vocoder,
             last_emit_epoch: None,
             consecutive_emits: 0,
             recent_signatures: VecDeque::with_capacity(cap),
@@ -151,8 +162,30 @@ impl InnerVoiceOutputPipeline {
         }
     }
 
-    pub fn with_disconnected_talker(config: InnerVoiceConfig) -> Self {
-        Self::new(config, LlmTalkerBridge::new(LlmTalkerConfig::default()))
+    /// Loads the native `TextVocoder` from `ckpt_dir`, falling back cleanly to disconnected
+    /// native Broca v2 failover if the checkpoint files are absent.
+    pub fn from_ckpt_dir(
+        config: InnerVoiceConfig,
+        ckpt_dir: &Path,
+        dim: usize,
+        device: Device,
+    ) -> Self {
+        let voc_cfg = TextVocoderPipelineConfig {
+            decoder_id: config.decoder_id.clone(),
+            ..TextVocoderPipelineConfig::default()
+        };
+        let vocoder = TextVocoderPipeline::load_from_dir(voc_cfg.clone(), ckpt_dir, dim, device.clone())
+            .unwrap_or_else(|_| TextVocoderPipeline::disconnected(voc_cfg, device));
+        Self::new(config, vocoder)
+    }
+
+    /// Creates a pipeline backed by native Broca v2 failover (100% LLM-free, no `.bpk` required).
+    pub fn with_native_fallback(config: InnerVoiceConfig) -> Self {
+        let voc_cfg = TextVocoderPipelineConfig {
+            decoder_id: config.decoder_id.clone(),
+            ..TextVocoderPipelineConfig::default()
+        };
+        Self::new(config, TextVocoderPipeline::disconnected(voc_cfg, Device::flex()))
     }
 
     pub fn config(&self) -> &InnerVoiceConfig {
@@ -163,12 +196,12 @@ impl InnerVoiceOutputPipeline {
         self.stats
     }
 
-    pub fn talker(&self) -> &LlmTalkerBridge {
-        &self.talker
+    pub fn vocoder(&self) -> &TextVocoderPipeline {
+        &self.vocoder
     }
 
-    pub fn talker_mut(&mut self) -> &mut LlmTalkerBridge {
-        &mut self.talker
+    pub fn vocoder_mut(&mut self) -> &mut TextVocoderPipeline {
+        &mut self.vocoder
     }
 
     pub fn last_utterance(&self) -> Option<&InnerVoiceUtterance> {
@@ -186,15 +219,47 @@ impl InnerVoiceOutputPipeline {
         thought: &ThoughtState,
         latent_signature: &[f32],
     ) -> Option<InnerVoiceUtterance> {
+        self.evaluate_thought_inner(thought, latent_signature, None)
+    }
+
+    /// Engine-aware variant enabling full `M111` re-entrant `BD3-LM` clause generation.
+    pub fn evaluate_thought_with_engine(
+        &mut self,
+        thought: &ThoughtState,
+        latent_signature: &[f32],
+        engine: &CognitiveEngine,
+    ) -> Option<InnerVoiceUtterance> {
+        self.evaluate_thought_inner(thought, latent_signature, Some(engine))
+    }
+
+    fn evaluate_thought_inner(
+        &mut self,
+        thought: &ThoughtState,
+        latent_signature: &[f32],
+        engine_opt: Option<&CognitiveEngine>,
+    ) -> Option<InnerVoiceUtterance> {
         if is_idle_or_sleep(thought) {
             self.stats.inhibited_idle_or_sleep =
                 self.stats.inhibited_idle_or_sleep.saturating_add(1);
             return None;
         }
-        if thought.telemetry.is_inner_voice || thought.telemetry.is_imagination {
+        // Background DMN imagination remains hard-inhibited from autonomous inner-voice emission.
+        if thought.telemetry.is_imagination {
             self.stats.inhibited_recursive_inner_voice =
                 self.stats.inhibited_recursive_inner_voice.saturating_add(1);
             return None;
+        }
+        // M111 (`R-272`): Relax hard 1-step inner-voice wall to bounded `K <= 3` deliberative chain.
+        if thought.telemetry.is_inner_voice {
+            let chain_limit = self
+                .config
+                .max_deliberative_chain
+                .min(self.config.max_consecutive);
+            if chain_limit == 0 || self.consecutive_emits >= chain_limit {
+                self.stats.inhibited_recursive_inner_voice =
+                    self.stats.inhibited_recursive_inner_voice.saturating_add(1);
+                return None;
+            }
         }
         if self.consecutive_emits >= self.config.max_consecutive {
             self.stats.inhibited_max_consecutive =
@@ -230,10 +295,10 @@ impl InnerVoiceOutputPipeline {
             }
         }
 
-        let Some(talker_out) = self
-            .talker
-            .verbalize_thought_with_latent(thought, latent_signature)
-        else {
+        let Some(talker_out) = (match engine_opt {
+            Some(eng) => self.vocoder.synthesize_thought_with_engine(thought, eng),
+            None => self.vocoder.process_thought(thought),
+        }) else {
             self.stats.inhibited_empty = self.stats.inhibited_empty.saturating_add(1);
             return None;
         };
@@ -321,6 +386,26 @@ impl InnerVoiceInputPipeline {
             is_imagination: false,
         })
     }
+
+    /// M111 (`R-272`): Encodes an emitted spoken clause as quarantined inner speech
+    /// (`is_imagination = true`) for safe re-ingestion into `Core v3` working memory.
+    pub fn encode_clause_imagination(
+        &self,
+        lang: LanguageTag,
+        text: String,
+        dim: usize,
+    ) -> SensoryInput {
+        let preview: String = text.chars().take(48).collect();
+        SensoryInput::PerceptualFrame(SensoryFrame {
+            modality: ModalityId::inner_voice(),
+            embedding: vec![0.0; dim],
+            raw_features: None,
+            text: Some((lang, text)),
+            salience: 0.40,
+            source_summary: Some(preview),
+            is_imagination: true,
+        })
+    }
 }
 
 /// Closed-loop orchestrator pairing [`InnerVoiceOutputPipeline`] with [`InnerVoiceInputPipeline`].
@@ -330,9 +415,28 @@ pub struct InnerVoiceLoop {
 }
 
 impl InnerVoiceLoop {
-    pub fn new(config: InnerVoiceConfig, talker: LlmTalkerBridge) -> Self {
+    pub fn new(config: InnerVoiceConfig, vocoder: TextVocoderPipeline) -> Self {
         Self {
-            output: InnerVoiceOutputPipeline::new(config, talker),
+            output: InnerVoiceOutputPipeline::new(config, vocoder),
+            input: InnerVoiceInputPipeline::new(),
+        }
+    }
+
+    pub fn from_ckpt_dir(
+        config: InnerVoiceConfig,
+        ckpt_dir: &Path,
+        dim: usize,
+        device: Device,
+    ) -> Self {
+        Self {
+            output: InnerVoiceOutputPipeline::from_ckpt_dir(config, ckpt_dir, dim, device),
+            input: InnerVoiceInputPipeline::new(),
+        }
+    }
+
+    pub fn with_native_fallback(config: InnerVoiceConfig) -> Self {
+        Self {
+            output: InnerVoiceOutputPipeline::with_native_fallback(config),
             input: InnerVoiceInputPipeline::new(),
         }
     }
@@ -362,13 +466,38 @@ impl InnerVoiceLoop {
         } else {
             thought.context_state.clone()
         };
-        let Some(utt) = self.output.evaluate_thought(thought, &sig) else {
+        let Some(utt) = self.output.evaluate_thought_with_engine(thought, &sig, engine) else {
             return Ok(None);
         };
         let dim = engine.memory().dim();
         let sensory = self.input.encode_utterance(&utt, dim);
         let inner_tel = engine.step(sensory)?;
         Ok(Some((utt, inner_tel)))
+    }
+
+    /// M111 (`R-272`): Runs a bounded `K <= 3` deliberative inner-voice chain guarded by
+    /// echo suppression, cooldown, and `max_consecutive`.
+    pub fn maybe_reflect_chain(
+        &mut self,
+        engine: &mut CognitiveEngine,
+        thought: &ThoughtState,
+        max_steps: usize,
+    ) -> Result<Vec<(InnerVoiceUtterance, EpochTelemetry)>, WorkspaceError> {
+        let limit = max_steps
+            .min(self.output.config.max_deliberative_chain as usize)
+            .min(3);
+        let mut chain = Vec::with_capacity(limit);
+        let mut curr = thought.clone();
+        for _ in 0..limit {
+            let Some((utt, tel)) = self.maybe_reflect(engine, &curr)? else {
+                break;
+            };
+            curr.epoch = tel.epoch;
+            curr.context_state = engine.context_state().to_vec();
+            curr.telemetry = tel.clone();
+            chain.push((utt, tel));
+        }
+        Ok(chain)
     }
 }
 
@@ -533,6 +662,27 @@ impl LeveltSelfMonitor {
         if trimmed.len() < 3 {
             return true;
         }
+        // M111: Reject UTF-8 replacement chars, control bytes, and stray ordinal/garbled markers.
+        if trimmed
+            .chars()
+            .any(|c| c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace()) || c == 'º')
+        {
+            return true;
+        }
+        // Reject internal glued sentence punctuation inside a word token (e.g. "obsidiana.es").
+        for tok in trimmed.split_whitespace() {
+            let inner = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.');
+            if let Some(dot) = inner.find('.') {
+                let left = &inner[..dot];
+                let right = &inner[dot + 1..];
+                if left.chars().any(|c| c.is_alphabetic())
+                    && right.chars().any(|c| c.is_alphabetic())
+                    && !right.contains('.')
+                {
+                    return true;
+                }
+            }
+        }
         if Self::has_broken_infill(trimmed) {
             return true;
         }
@@ -616,6 +766,104 @@ impl LeveltSelfMonitor {
         })
     }
 
+    /// M111 (`R-249`/`R-266`): Checks polarity faithfulness against an expected `yes`/`no` answer.
+    pub fn check_polarity_faithfulness(
+        text: &str,
+        expected_polarity: Option<bool>,
+        lang: &str,
+    ) -> bool {
+        let Some(expected) = expected_polarity else {
+            return true;
+        };
+        let toks: Vec<String> = text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        if toks.is_empty() {
+            return false;
+        }
+        let has_yes = match lang {
+            "pt" => toks.iter().any(|t| t == "sim"),
+            "es" => toks.iter().any(|t| t == "sí" || t == "si"),
+            "de" => toks.iter().any(|t| t == "ja"),
+            _ => toks.iter().any(|t| t == "yes"),
+        };
+        let has_no = match lang {
+            "pt" => toks.iter().any(|t| t == "não" || t == "nao"),
+            "es" => toks.iter().any(|t| t == "no"),
+            "de" => toks.iter().any(|t| t == "nein" || t == "nicht"),
+            _ => toks.iter().any(|t| t == "no" || t == "not"),
+        };
+        let first_tok = toks[0].as_str();
+        let starts_no = matches!(first_tok, "no" | "não" | "nao" | "nein");
+        let starts_yes = matches!(first_tok, "yes" | "sim" | "sí" | "si" | "ja");
+        if expected {
+            !starts_no && !has_no && has_yes
+        } else {
+            !starts_yes && has_no
+        }
+    }
+
+    /// M111 (`R-249`/`R-266`): Detects cross-clause repetition via shared 3-grams (for clauses
+    /// with `>= 4` words) or content-word Jaccard similarity `>= 0.60`.
+    pub fn has_cross_clause_repetition(draft: &str, prior_clauses: &[String]) -> bool {
+        if prior_clauses.is_empty() {
+            return false;
+        }
+        let norm_tokens = |s: &str| -> Vec<String> {
+            s.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let content_set = |toks: &[String]| -> std::collections::HashSet<String> {
+            toks.iter()
+                .filter(|t| t.len() >= 3)
+                .cloned()
+                .collect()
+        };
+        let d_toks = norm_tokens(draft);
+        if d_toks.is_empty() {
+            return false;
+        }
+        let d_trigrams: std::collections::HashSet<(&str, &str, &str)> = if d_toks.len() >= 4 {
+            d_toks
+                .windows(3)
+                .map(|w| (w[0].as_str(), w[1].as_str(), w[2].as_str()))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let d_content = content_set(&d_toks);
+
+        for prev in prior_clauses {
+            let p_toks = norm_tokens(prev);
+            if p_toks.is_empty() {
+                continue;
+            }
+            if !d_trigrams.is_empty()
+                && p_toks.len() >= 4
+                && p_toks
+                    .windows(3)
+                    .any(|w| d_trigrams.contains(&(w[0].as_str(), w[1].as_str(), w[2].as_str())))
+            {
+                return true;
+            }
+            let p_content = content_set(&p_toks);
+            if !d_content.is_empty() && !p_content.is_empty() {
+                let inter = d_content.intersection(&p_content).count() as f32;
+                let union = d_content.union(&p_content).count() as f32;
+                if union > 0.0 && inter / union >= 0.60 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any `forbidden_terms` appear as a word/substring in `text`.
     pub fn has_ungrounded_hallucination(text: &str, forbidden_terms: &[String]) -> bool {
         if forbidden_terms.is_empty() {
@@ -680,6 +928,38 @@ impl LeveltSelfMonitor {
     where
         F: Fn(&str) -> Option<&'a [f32]>,
     {
+        self.select_best_clause_draft_with_lookup(
+            candidates,
+            copy_spans,
+            forbidden_terms,
+            None,
+            "en",
+            &[],
+            preverbal_plan,
+            ctx_enc,
+            lookup,
+            device,
+        )
+    }
+
+    /// M111 clause-level covert monitor adding polarity faithfulness and cross-clause repetition guards.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_best_clause_draft_with_lookup<'a, F>(
+        &self,
+        candidates: &[String],
+        copy_spans: &[String],
+        forbidden_terms: &[String],
+        expected_polarity: Option<bool>,
+        lang: &str,
+        prior_clauses: &[String],
+        preverbal_plan: Option<&[f32]>,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+        lookup: F,
+        device: &burn::prelude::Device,
+    ) -> LeveltMonitorDecision
+    where
+        F: Fn(&str) -> Option<&'a [f32]>,
+    {
         // Batch-encode candidates once when ContextualTextEncoder is available.
         let encoded: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
             (Some(enc), Some(plan)) if !candidates.is_empty() && l2_norm(plan) > 1e-6 => enc
@@ -701,8 +981,16 @@ impl LeveltSelfMonitor {
             };
             let rejected_reason = if Self::is_degenerate(text) {
                 Some("degenerate")
-            } else if Self::has_unrequested_negation(text, copy_spans) {
+            } else if expected_polarity.is_some()
+                && !Self::check_polarity_faithfulness(text, expected_polarity, lang)
+            {
+                Some("polarity_mismatch")
+            } else if expected_polarity.is_none()
+                && Self::has_unrequested_negation(text, copy_spans)
+            {
                 Some("polarity_inversion")
+            } else if Self::has_cross_clause_repetition(text, prior_clauses) {
+                Some("cross_clause_repetition")
             } else if Self::has_ungrounded_hallucination(text, forbidden_terms) {
                 Some("ungrounded_hallucination")
             } else if fidelity < self.config.min_plane3_fidelity {
@@ -747,7 +1035,6 @@ impl LeveltSelfMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::prelude::*;
     use neuroaxis_core::{
         ConceptId, PolicyActionKind, RuntimeMemoryStats, SemanticCategory, SemanticRelationKind,
         PartOfSpeech, deterministic_unit_vec, stable_hash,
@@ -935,7 +1222,7 @@ mod tests {
             echo_cosine_threshold: 0.90,
             ..InnerVoiceConfig::default()
         };
-        let mut pipe = InnerVoiceOutputPipeline::with_disconnected_talker(cfg);
+        let mut pipe = InnerVoiceOutputPipeline::with_native_fallback(cfg);
 
         let v1 = deterministic_unit_vec(101, 64);
         let v2 = deterministic_unit_vec(202, 64);
@@ -946,9 +1233,10 @@ mod tests {
         assert!(pipe.evaluate_thought(&t_idle, &v1).is_none());
         assert_eq!(pipe.stats().inhibited_idle_or_sleep, 1);
 
-        // 2. Recursive inner-voice tick must be hard-inhibited.
-        let t_rec = make_thought(2, false, true, 0.5, 0.8, v1.clone(), "recursive");
-        assert!(pipe.evaluate_thought(&t_rec, &v1).is_none());
+        // 2. Background imagination must remain hard-inhibited.
+        let mut t_img = make_thought(2, false, false, 0.5, 0.8, v1.clone(), "imagination");
+        t_img.telemetry.is_imagination = true;
+        assert!(pipe.evaluate_thought(&t_img, &v1).is_none());
         assert_eq!(pipe.stats().inhibited_recursive_inner_voice, 1);
 
         // 3. Valid trigger emits & enforces token/char cap.
@@ -1121,5 +1409,72 @@ mod tests {
                 "expected is_degenerate({good:?}) == false"
             );
         }
+    }
+
+    #[test]
+    fn m111_inner_voice_deliberative_chain_bounded_to_k3_and_echo_guarded() {
+        let cfg = InnerVoiceConfig {
+            cooldown_epochs: 1,
+            max_consecutive: 4,
+            max_deliberative_chain: 3,
+            echo_cosine_threshold: 0.90,
+            ..InnerVoiceConfig::default()
+        };
+        let mut pipe = InnerVoiceOutputPipeline::with_native_fallback(cfg);
+        let v1 = deterministic_unit_vec(11, 64);
+        let v2 = deterministic_unit_vec(22, 64);
+        let v3 = deterministic_unit_vec(33, 64);
+        let v4 = deterministic_unit_vec(44, 64);
+
+        // Step 0 (external thought) emits.
+        let t0 = make_thought(1, false, false, 0.4, 0.5, v1.clone(), "first thought about river");
+        assert!(pipe.evaluate_thought(&t0, &v1).is_some());
+        // Steps 1 & 2 (inner voice) emit within bounded K<=3 deliberative chain.
+        let t1 = make_thought(2, false, true, 0.4, 0.5, v2.clone(), "second thought about flow");
+        assert!(pipe.evaluate_thought(&t1, &v2).is_some());
+        let t2 = make_thought(3, false, true, 0.4, 0.5, v3.clone(), "third thought about ocean");
+        assert!(pipe.evaluate_thought(&t2, &v3).is_some());
+        // Step 3 (inner voice) is capped at max_deliberative_chain = 3.
+        let t3 = make_thought(4, false, true, 0.4, 0.5, v4.clone(), "fourth thought blocked");
+        assert!(pipe.evaluate_thought(&t3, &v4).is_none());
+        assert_eq!(pipe.stats().inhibited_recursive_inner_voice, 1);
+
+        // Echo suppression still blocks repeated latent signature after external reset.
+        pipe.observe_external_stimulus();
+        let t_echo = make_thought(10, false, true, 0.4, 0.5, v1.clone(), "echo thought");
+        assert!(pipe.evaluate_thought(&t_echo, &v1).is_none());
+        assert_eq!(pipe.stats().inhibited_echo, 1);
+    }
+
+    #[test]
+    fn m111_levelt_monitor_polarity_faithfulness_and_cross_clause_repetition() {
+        assert!(LeveltSelfMonitor::check_polarity_faithfulness(
+            "Yes, lichen is an organism.",
+            Some(true),
+            "en"
+        ));
+        assert!(!LeveltSelfMonitor::check_polarity_faithfulness(
+            "No, lichen is not a mineral.",
+            Some(true),
+            "en"
+        ));
+        assert!(LeveltSelfMonitor::check_polarity_faithfulness(
+            "Não, liquen não é mineral.",
+            Some(false),
+            "pt"
+        ));
+        assert!(!LeveltSelfMonitor::check_polarity_faithfulness(
+            "Sim, liquen é mineral.",
+            Some(false),
+            "pt"
+        ));
+        assert!(LeveltSelfMonitor::has_cross_clause_repetition(
+            "Obsidian is dark volcanic glass formed fast.",
+            &["Obsidian is dark volcanic glass.".to_string()]
+        ));
+        assert!(!LeveltSelfMonitor::has_cross_clause_repetition(
+            "Pumice is light and floats on water.",
+            &["Obsidian is dark volcanic glass.".to_string()]
+        ));
     }
 }

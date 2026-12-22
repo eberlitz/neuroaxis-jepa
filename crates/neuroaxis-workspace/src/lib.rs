@@ -338,7 +338,10 @@ pub use vocoder_pipeline::{
     TextVocoderPipeline, TextVocoderPipelineConfig, TextVocoderPipelineStats,
     build_vocoder_slots_batch, build_vocoder_slots_for_text,
 };
-pub use vocoder_train::{TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder};
+pub use vocoder_train::{
+    TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder,
+    train_text_vocoder_m111_frame_calibrate,
+};
 pub use code_vocoder_pipeline::{
     CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,
     CodeVocoderPipelineStats, PendingCodeTask, SandboxedCodeVerifier, SandboxedVerifyResult,

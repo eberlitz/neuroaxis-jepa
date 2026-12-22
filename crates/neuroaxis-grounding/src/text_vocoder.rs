@@ -313,6 +313,14 @@ fn default_remask_conf_threshold() -> f32 {
     0.30
 }
 
+fn default_cfg_early_horizon_t() -> f32 {
+    0.40
+}
+
+fn default_cfg_low_conf_threshold() -> f32 {
+    0.65
+}
+
 /// Inference decoding configuration for parallel block unmasking (`BD3-LM` + `Fast-dLLM` + `ReMDM`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VocoderDecodeConfig {
@@ -345,6 +353,27 @@ pub struct VocoderDecodeConfig {
     /// after initial block unmasking (`0` disables proposal-guided remasking).
     #[serde(default)]
     pub proposal_remask_rounds: usize,
+    /// M111 (`R-267`/`R-268`): Classifier-free guidance scale (`0.0` disables CFG).
+    #[serde(default)]
+    pub cfg_scale: f32,
+    /// M111 (`R-267`): Early-horizon threshold; CFG is active when `noise_t >= cfg_early_horizon_t`.
+    #[serde(default = "default_cfg_early_horizon_t")]
+    pub cfg_early_horizon_t: f32,
+    /// M111 (`R-268`): Dynamic low-confidence gating threshold for adaptive CFG.
+    #[serde(default = "default_cfg_low_conf_threshold")]
+    pub cfg_low_conf_threshold: f32,
+    /// M111: Deterministic seeded Gumbel sampling temperature (`0.0` = greedy).
+    #[serde(default)]
+    pub temperature: f32,
+    /// M111: Seed for deterministic Gumbel sampling across `K=3` free drafts.
+    #[serde(default)]
+    pub sample_seed: u64,
+    /// M111: Optional prior clause token IDs prepended as causal prefix (stripped from output).
+    #[serde(default)]
+    pub prefix_tokens: Vec<u16>,
+    /// M111 (`R-254`): When `true`, `ReMDM` remasking allows unemitted active `Plane-3` `[COPY_k]` tokens.
+    #[serde(default)]
+    pub remask_allow_unemitted_copy: bool,
 }
 
 impl Default for VocoderDecodeConfig {
@@ -360,6 +389,13 @@ impl Default for VocoderDecodeConfig {
             remask_passes: default_remask_passes(),
             remask_conf_threshold: default_remask_conf_threshold(),
             proposal_remask_rounds: 0,
+            cfg_scale: 0.0,
+            cfg_early_horizon_t: default_cfg_early_horizon_t(),
+            cfg_low_conf_threshold: default_cfg_low_conf_threshold(),
+            temperature: 0.0,
+            sample_seed: 0,
+            prefix_tokens: Vec::new(),
+            remask_allow_unemitted_copy: false,
         }
     }
 }
@@ -856,6 +892,7 @@ impl TextVocoder {
         (memory, c_mem, cp_mem, mem_bias_4d, copy_bias)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_block_to_prefix_kvs(
         &self,
         block_ids: &[u16],
@@ -863,6 +900,7 @@ impl TextVocoder {
         prev_kvs: Option<&[CachedPrefixKv]>,
         layer_kvs: &[PreparedLayerCrossKv],
         mem_bias_4d: &Tensor<4>,
+        adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Vec<CachedPrefixKv> {
         let p = block_ids.len();
@@ -871,6 +909,9 @@ impl TextVocoder {
         let pos_idx: Vec<i32> = (pos_start as i32..(pos_start + p) as i32).collect();
         let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, p]), device);
         let mut h = self.token_embed.forward(blk_t) + self.pos_embed.forward(pos_t);
+        if let Some(adp) = adapter {
+            h = h.clone() + adp.emb_residual(h);
+        }
         let causal_bias = build_bd3_self_attn_bias(p, p, device);
 
         let mut next_kvs = Vec::with_capacity(self.layers.len());
@@ -925,7 +966,11 @@ impl TextVocoder {
             } else {
                 layer.forward_prefix_and_cache(h, &causal_bias, ckv, mem_bias_4d)
             };
-            h = next_h;
+            h = if let Some(la) = adapter.and_then(|a| a.layers.get(li)) {
+                la.apply_residual(next_h)
+            } else {
+                next_h
+            };
             next_kvs.push(new_kv);
         }
         next_kvs
@@ -936,6 +981,7 @@ impl TextVocoder {
         prefix_ids: &[u16],
         layer_kvs: &[PreparedLayerCrossKv],
         mem_bias_4d: &Tensor<4>,
+        adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Vec<CachedPrefixKv> {
         let p = prefix_ids.len();
@@ -944,12 +990,19 @@ impl TextVocoder {
         let pos_idx: Vec<i32> = (0..p as i32).collect();
         let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, p]), device);
         let mut h = self.token_embed.forward(pref_t) + self.pos_embed.forward(pos_t);
+        if let Some(adp) = adapter {
+            h = h.clone() + adp.emb_residual(h);
+        }
         let causal_bias = build_bd3_self_attn_bias(p, p, device);
 
         let mut cached = Vec::with_capacity(self.layers.len());
-        for (layer, ckv) in self.layers.iter().zip(layer_kvs.iter()) {
+        for (li, (layer, ckv)) in self.layers.iter().zip(layer_kvs.iter()).enumerate() {
             let (next_h, pkv) = layer.forward_prefix_and_cache(h, &causal_bias, ckv, mem_bias_4d);
-            h = next_h;
+            h = if let Some(la) = adapter.and_then(|a| a.layers.get(li)) {
+                la.apply_residual(next_h)
+            } else {
+                next_h
+            };
             cached.push(pkv);
         }
         cached
@@ -967,26 +1020,34 @@ impl TextVocoder {
         mem_bias_4d: &Tensor<4>,
         copy_bias: Option<&Tensor<3>>,
         noise_t_vals: &[f32],
+        adapter: Option<&TextVocoderLangAdapter>,
     ) -> (Tensor<3>, Option<(Tensor<3>, Tensor<3>)>) {
         let b = active_ids.dims()[0];
         let device = active_ids.device();
 
         let tok_e = self.token_embed.forward(active_ids);
+        let mut base_h = tok_e + pos_blk.clone();
+        if let Some(adp) = adapter {
+            base_h = base_h.clone() + adp.emb_residual(base_h);
+        }
         let t_sin = sinusoidal_time_embedding(noise_t_vals, 64);
         let t_in = Tensor::<2>::from_data(TensorData::new(t_sin, [b, 64]), &device);
         let t_emb = self
             .time_fc2
             .forward(activation::gelu(self.time_fc1.forward(t_in)))
             .reshape([b, 1, self.d_model]);
-        let mut h = tok_e + pos_blk.clone() + t_emb + c_mem.clone();
+        let mut h = base_h + t_emb + c_mem.clone();
 
         for (li, (layer, ckv)) in self.layers.iter().zip(layer_kvs.iter()).enumerate() {
             let pkv = prefix_kvs.and_then(|v| v.get(li));
             h = layer.forward_active_with_prefix_kv(h, pkv, ckv, mem_bias_4d);
+            if let Some(la) = adapter.and_then(|a| a.layers.get(li)) {
+                h = la.apply_residual(h);
+            }
         }
         let h_blk = self.final_norm.forward(h);
 
-        let vocab_logits = self.lm_head.forward(h_blk.clone());
+        let vocab_logits = self.forward_lm_head_with_adapter(h_blk.clone(), adapter);
         let copy_out = if let (Some(cp_t), Some(cb)) = (cp_mem_t, copy_bias) {
             let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
             let q_copy = self.copy_q.forward(h_blk);
@@ -1193,6 +1254,21 @@ impl TextVocoder {
         cfg: &VocoderDecodeConfig,
         device: &Device,
     ) -> Result<VocoderDecodeResult, GroundingError> {
+        self.generate_blocks_impl(bpe, slots, cond, copy_keys, copy_spans, cfg, None, device)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_blocks_impl(
+        &self,
+        bpe: &ByteBpeTokenizer,
+        slots: &[Vec<f32>],
+        cond: &[f32; VOCODER_COND_DIM],
+        copy_keys: &[Vec<f32>],
+        copy_spans: &[String],
+        cfg: &VocoderDecodeConfig,
+        adapter: Option<&TextVocoderLangAdapter>,
+        device: &Device,
+    ) -> Result<VocoderDecodeResult, GroundingError> {
         let t_total = Instant::now();
         let infer_dev = device.clone().without_autodiff();
         let k_slots = self.max_slots;
@@ -1264,7 +1340,38 @@ impl TextVocoder {
         let max_steps = cfg.denoise_steps.max(1);
         let max_prefix = self.max_seq_len.saturating_sub(blk);
 
-        let mut all_tokens: Vec<u16> = Vec::with_capacity(max_blocks * blk);
+        // M111 (`R-267`/`R-268`): Precompute unconditional CFG memory once when `cfg_scale > 0.0`.
+        // Set `uncond_slot_mask[0] = 1.0` with zeroed slots so cross-attention softmax stays finite.
+        let use_cfg = cfg.cfg_scale > 1e-4;
+        let uncond_ctx = if use_cfg {
+            let u_slots =
+                Tensor::<3>::zeros([1, k_slots, self.slot_dim], &infer_dev);
+            let mut u_sm = vec![0.0f32; k_slots];
+            u_sm[0] = 1.0;
+            let u_slot_mask =
+                Tensor::<2>::from_data(TensorData::new(u_sm, [1, k_slots]), &infer_dev);
+            let u_cond = Tensor::<2>::zeros([1, VOCODER_COND_DIM], &infer_dev);
+            let u_ck = Tensor::<3>::zeros([1, c_slots, self.slot_dim], &infer_dev);
+            let u_cm = Tensor::<2>::zeros([1, c_slots], &infer_dev);
+            let (u_mem, u_c_mem, _u_cp, u_mem_bias, _u_cb) =
+                self.prepare_memory(u_slots, u_slot_mask, u_cond, u_ck, u_cm);
+            let u_layer_kvs: Vec<PreparedLayerCrossKv> = self
+                .layers
+                .iter()
+                .map(|l| l.prepare_cross_kv(&u_mem))
+                .collect();
+            Some((u_c_mem, u_layer_kvs, u_mem_bias))
+        } else {
+            None
+        };
+
+        let mut all_tokens: Vec<u16> = Vec::with_capacity(cfg.prefix_tokens.len() + max_blocks * blk);
+        if !cfg.prefix_tokens.is_empty() {
+            let p_keep = cfg.prefix_tokens.len().min(max_prefix);
+            let p_start = cfg.prefix_tokens.len() - p_keep;
+            all_tokens.extend_from_slice(&cfg.prefix_tokens[p_start..]);
+        }
+        let initial_prefix_len = all_tokens.len();
         let mut blocks_generated = 0usize;
         let mut total_denoise_steps = 0usize;
         let mut block_ms_sum = 0.0f32;
@@ -1272,11 +1379,21 @@ impl TextVocoder {
         let mut conf_cnt = 0usize;
         let mut all_finite = true;
         let mut cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
+        let mut uncond_cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
         let mut cached_prefix_len = 0usize;
         let mut used_copy_slots = [false; VOCODER_MAX_COPY_SLOTS];
         let mut remask_revisions = 0usize;
 
         let is_dup_exempt = |tid: u16| -> bool { tid < BPE_COPY_BASE_ID };
+        let mut sample_rng = cfg.sample_seed ^ 0xA5A5_5A5A_1234_5678u64;
+        let next_uniform = |st: &mut u64| -> f32 {
+            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z = z ^ (z >> 31);
+            (((z >> 40) as f32) / ((1u32 << 24) as f32)).clamp(1e-6, 1.0 - 1e-6)
+        };
 
         for blk_idx in 0..max_blocks {
             let blk_t0 = Instant::now();
@@ -1296,6 +1413,7 @@ impl TextVocoder {
             // Incrementally append ONLY the newly finalized block to `cached_prefix_kvs` (`BD3-LM` `R-091`).
             if prefix_len == 0 {
                 cached_prefix_kvs = None;
+                uncond_cached_prefix_kvs = None;
                 cached_prefix_len = 0;
             } else if pref_start == 0 && prefix_len > cached_prefix_len {
                 let delta = &prefix_slice[cached_prefix_len..prefix_len];
@@ -1305,16 +1423,38 @@ impl TextVocoder {
                     cached_prefix_kvs.as_deref(),
                     &layer_kvs,
                     &mem_bias_4d,
+                    adapter,
                     &infer_dev,
                 ));
+                if let Some((ref _uc, ref u_lkvs, ref u_mb)) = uncond_ctx {
+                    uncond_cached_prefix_kvs = Some(self.append_block_to_prefix_kvs(
+                        delta,
+                        cached_prefix_len,
+                        uncond_cached_prefix_kvs.as_deref(),
+                        u_lkvs,
+                        u_mb,
+                        adapter,
+                        &infer_dev,
+                    ));
+                }
                 cached_prefix_len = prefix_len;
             } else if prefix_len != cached_prefix_len || pref_start > 0 {
                 cached_prefix_kvs = Some(self.cache_prefix_kvs(
                     prefix_slice,
                     &layer_kvs,
                     &mem_bias_4d,
+                    adapter,
                     &infer_dev,
                 ));
+                if let Some((ref _uc, ref u_lkvs, ref u_mb)) = uncond_ctx {
+                    uncond_cached_prefix_kvs = Some(self.cache_prefix_kvs(
+                        prefix_slice,
+                        u_lkvs,
+                        u_mb,
+                        adapter,
+                        &infer_dev,
+                    ));
+                }
                 cached_prefix_len = prefix_len;
             }
             let pos_blk_idx: Vec<i32> = (prefix_len as i32..total_len as i32).collect();
@@ -1335,6 +1475,13 @@ impl TextVocoder {
             base_bias[BPE_BOS_ID as usize] = -1.0e4;
             for slot in &mut base_bias[5..=7] {
                 *slot = -1.0e4;
+            }
+            // M111: Ban orphan non-ASCII raw byte tokens (128..256) in BPE mode so free generation
+            // never emits standalone invalid UTF-8 bytes (`\u{FFFD}`).
+            if v_size > 300 {
+                for slot in &mut base_bias[128..256] {
+                    *slot = -1.0e4;
+                }
             }
             let copy_repeat_penalty = if max_blocks == 1 { -14.0f32 } else { -4.0f32 };
             for (slot, &active_f) in cm_vec.iter().enumerate() {
@@ -1374,8 +1521,8 @@ impl TextVocoder {
                 let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
                 let act_t =
                     Tensor::<2, Int>::from_data(TensorData::new(act_i32, [1, blk]), &infer_dev);
-                let (v_logits_t, copy_out) = self.forward_active_block_cached(
-                    act_t,
+                let (v_logits_cond, copy_out) = self.forward_active_block_cached(
+                    act_t.clone(),
                     &pos_blk,
                     &c_mem,
                     cached_prefix_kvs.as_deref(),
@@ -1384,7 +1531,42 @@ impl TextVocoder {
                     &mem_bias_4d,
                     has_copy.then_some(&copy_bias),
                     &[noise_t],
+                    adapter,
                 );
+                // M111 (`R-267`/`R-268`): Normalized early-horizon + dynamic low-confidence adaptive CFG.
+                let v_logits_t = if let Some((ref u_c_mem, ref u_lkvs, ref u_mb)) = uncond_ctx {
+                    if noise_t >= cfg.cfg_early_horizon_t {
+                        let (v_logits_uncond, _) = self.forward_active_block_cached(
+                            act_t,
+                            &pos_blk,
+                            u_c_mem,
+                            uncond_cached_prefix_kvs.as_deref(),
+                            u_lkvs,
+                            None,
+                            u_mb,
+                            None,
+                            &[noise_t],
+                            adapter,
+                        );
+                        let log_p_c = activation::log_softmax(v_logits_cond.clone(), 2);
+                        let log_p_u = activation::log_softmax(v_logits_uncond, 2);
+                        let p_c_max = activation::softmax(v_logits_cond, 2).max_dim(2);
+                        let horizon_w = ((noise_t - cfg.cfg_early_horizon_t)
+                            / (1.0 - cfg.cfg_early_horizon_t).max(0.05))
+                        .clamp(0.0, 1.0);
+                        let lc_denom = cfg.cfg_low_conf_threshold.max(0.05);
+                        let low_conf_w = ((p_c_max.mul_scalar(-1.0)
+                            + cfg.cfg_low_conf_threshold)
+                            .div_scalar(lc_denom))
+                        .clamp(0.0, 1.0);
+                        let delta = (log_p_c.clone() - log_p_u).clamp(-2.5, 2.5);
+                        log_p_c + delta * low_conf_w.mul_scalar(cfg.cfg_scale * horizon_w)
+                    } else {
+                        v_logits_cond
+                    }
+                } else {
+                    v_logits_cond
+                };
 
                 // Reuse base_bias_t on step 0; apply dynamic copy-once & repetition damping on subsequent steps.
                 let bias_t = if step == 0 {
@@ -1437,6 +1619,26 @@ impl TextVocoder {
                     v_logits_t + bias_t + copy_boost_full
                 } else {
                     v_logits_t + bias_t
+                };
+                let adj_logits = if cfg.temperature > 1e-3 {
+                    let mut n_buf = vec![0.0f32; blk * v_size];
+                    let temp = cfg.temperature.clamp(0.05, 0.35);
+                    for (p, &masked) in is_masked.iter().enumerate().take(blk) {
+                        if masked {
+                            let row = p * v_size;
+                            for v in 0..v_size {
+                                let u = next_uniform(&mut sample_rng);
+                                n_buf[row + v] = (u - 0.5) * 2.0 * temp;
+                            }
+                        }
+                    }
+                    let n_t = Tensor::<3>::from_data(
+                        TensorData::new(n_buf, [1, blk, v_size]),
+                        &infer_dev,
+                    );
+                    adj_logits + n_t
+                } else {
+                    adj_logits
                 };
                 let probs = activation::softmax(adj_logits, 2);
                 let (max_probs_t, best_ids_t) = probs.clone().max_dim_with_indices(2);
@@ -1739,30 +1941,81 @@ impl TextVocoder {
                         &infer_dev,
                     );
                     total_denoise_steps += 1;
-                    let (v_logits_t, _) = self.forward_active_block_cached(
-                        act_t,
+                    let (v_logits_r_cond, r_copy_out) = self.forward_active_block_cached(
+                        act_t.clone(),
                         &pos_blk,
                         &c_mem,
                         cached_prefix_kvs.as_deref(),
                         &layer_kvs,
-                        cp_mem_t.as_ref(),
+                        if cfg.remask_allow_unemitted_copy && has_copy {
+                            cp_mem_t.as_ref()
+                        } else {
+                            None
+                        },
                         &mem_bias_4d,
-                        None,
+                        if cfg.remask_allow_unemitted_copy && has_copy {
+                            Some(&copy_bias)
+                        } else {
+                            None
+                        },
                         &[remask_t],
+                        adapter,
                     );
+                    let v_logits_t = if let Some((ref u_c_mem, ref u_lkvs, ref u_mb)) = uncond_ctx {
+                        let (v_logits_r_uncond, _) = self.forward_active_block_cached(
+                            act_t,
+                            &pos_blk,
+                            u_c_mem,
+                            uncond_cached_prefix_kvs.as_deref(),
+                            u_lkvs,
+                            None,
+                            u_mb,
+                            None,
+                            &[remask_t],
+                            adapter,
+                        );
+                        let log_p_c = activation::log_softmax(v_logits_r_cond, 2);
+                        let log_p_u = activation::log_softmax(v_logits_r_uncond, 2);
+                        let delta = (log_p_c.clone() - log_p_u).clamp(-2.5, 2.5);
+                        log_p_c + delta.mul_scalar(cfg.cfg_scale * 0.75)
+                    } else {
+                        v_logits_r_cond
+                    };
                     let mut r_bias = base_bias.clone();
-                    // Keep EOS/PAD/COPY out of interior remask revisions to preserve length & copy precision.
+                    // Keep EOS/PAD out of interior remask revisions to preserve length.
                     r_bias[BPE_PAD_ID as usize] = -1.0e4;
                     r_bias[BPE_EOS_ID as usize] = -1.0e4;
                     r_bias[BPE_EOB_ID as usize] = -1.0e4;
-                    for s in 0..c_slots {
-                        r_bias[BPE_COPY_BASE_ID as usize + s] = -1.0e4;
+                    if cfg.remask_allow_unemitted_copy && has_copy {
+                        for (s, &active_f) in cm_vec.iter().enumerate() {
+                            if active_f < 0.5 || used_copy_slots[s] {
+                                r_bias[BPE_COPY_BASE_ID as usize + s] = -1.0e4;
+                            }
+                        }
+                    } else {
+                        for s in 0..c_slots {
+                            r_bias[BPE_COPY_BASE_ID as usize + s] = -1.0e4;
+                        }
                     }
                     let r_bias_t = Tensor::<3>::from_data(
                         TensorData::new(r_bias, [1, 1, v_size]),
                         &infer_dev,
                     );
-                    let probs = activation::softmax(v_logits_t + r_bias_t, 2);
+                    let r_adj_logits = if let (
+                        Some((cg_logits_t, cs_logits_t)),
+                        Some(z_pre),
+                        Some(z_post),
+                    ) = (r_copy_out, zeros_pre_copy.as_ref(), zeros_post_copy.as_ref())
+                    {
+                        let copy_boost = activation::sigmoid(cg_logits_t)
+                            * activation::softmax(cs_logits_t, 2).mul_scalar(cfg.copy_gate_boost);
+                        let copy_boost_full =
+                            Tensor::cat(vec![z_pre.clone(), copy_boost, z_post.clone()], 2);
+                        v_logits_t + r_bias_t + copy_boost_full
+                    } else {
+                        v_logits_t + r_bias_t
+                    };
+                    let probs = activation::softmax(r_adj_logits, 2);
                     let (max_p_t, best_id_t) = probs.max_dim_with_indices(2);
                     let Some(max_p_vec) = max_p_t
                         .try_into_data()
@@ -1844,13 +2097,14 @@ impl TextVocoder {
             }
         }
 
-        let copy_hits = all_tokens
+        let out_tokens = all_tokens[initial_prefix_len..].to_vec();
+        let copy_hits = out_tokens
             .iter()
             .filter(|&&id| {
                 id >= BPE_COPY_BASE_ID && id < BPE_COPY_BASE_ID + (c_slots as u16)
             })
             .count();
-        let text = bpe.decode_with_copy_spans(&all_tokens, copy_spans);
+        let text = bpe.decode_with_copy_spans(&out_tokens, copy_spans);
         let mean_block_ms = if blocks_generated > 0 {
             block_ms_sum / (blocks_generated as f32)
         } else {
@@ -1864,7 +2118,7 @@ impl TextVocoder {
 
         Ok(VocoderDecodeResult {
             text,
-            token_ids: all_tokens,
+            token_ids: out_tokens,
             blocks_generated,
             total_denoise_steps,
             mean_block_ms,
@@ -2061,7 +2315,7 @@ impl TextVocoder {
         let prefix_len = prefix_slice.len();
         let total_len = prefix_len + blk;
         let cached_prefix_kvs = if prefix_len > 0 {
-            Some(self.cache_prefix_kvs(prefix_slice, &layer_kvs, &mem_bias_4d, &infer_dev))
+            Some(self.cache_prefix_kvs(prefix_slice, &layer_kvs, &mem_bias_4d, None, &infer_dev))
         } else {
             None
         };
@@ -2136,6 +2390,7 @@ impl TextVocoder {
                 &mem_bias_4d,
                 has_copy.then_some(&copy_bias),
                 &[noise_t],
+                None,
             );
 
             // Apply per-position grammar mask + banned-tuple avoidance for Active Inference repair.
@@ -2446,6 +2701,7 @@ impl TextVocoder {
                             &mem_bias_4d,
                             has_copy.then_some(&copy_bias),
                             &[noise_t],
+                            None,
                         );
 
                         let mut step_bias = gram_bias.clone();
@@ -2766,8 +3022,7 @@ impl TextVocoder {
         (logits, cg, cs)
     }
 
-    /// Adapter-aware multi-block generation (`M107`: `ReMDM` + `PUNT`). When `adapter` is `None`,
-    /// delegates directly to [`Self::generate_blocks`].
+    /// Adapter-aware multi-block generation (`M107`/`M111`: `ReMDM` + adaptive CFG + `PUNT`).
     #[allow(clippy::too_many_arguments)]
     pub fn generate_blocks_with_adapter(
         &self,
@@ -2780,80 +3035,7 @@ impl TextVocoder {
         adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Result<VocoderDecodeResult, GroundingError> {
-        let Some(adp) = adapter else {
-            return self.generate_blocks(bpe, slots, cond, copy_keys, copy_spans, cfg, device);
-        };
-        let t0 = Instant::now();
-        let blk = self.block_size;
-        let max_blocks = cfg.max_blocks.max(1);
-        let min_blocks = cfg.min_blocks.min(max_blocks);
-        let max_pref = self.max_seq_len.saturating_sub(blk);
-        let mut all_tokens: Vec<u16> = Vec::with_capacity(blk * max_blocks);
-        let mut total_steps = 0usize;
-        let mut total_copy_hits = 0usize;
-        let mut conf_sum = 0.0f32;
-        let mut blocks_done = 0usize;
-        let mut remask_revisions = 0usize;
-        let mut all_finite = true;
-        for bi in 0..max_blocks {
-            let pref_start = all_tokens.len().saturating_sub(max_pref);
-            let template = vec![BPE_MASK_ID; blk];
-            let hole_mask = vec![true; blk];
-            let res = self.inpaint_canvas_with_adapter(
-                bpe,
-                &all_tokens[pref_start..],
-                &template,
-                &hole_mask,
-                slots,
-                cond,
-                copy_keys,
-                copy_spans,
-                cfg.denoise_steps.max(4),
-                0.0,
-                0xB0CA_0099 ^ (bi as u64 * 131),
-                Some(adp),
-                device,
-            )?;
-            all_finite &= res.all_finite;
-            total_steps += res.total_denoise_steps;
-            total_copy_hits += res.copy_hits;
-            conf_sum += res.mean_confidence;
-            remask_revisions += res.remask_revisions;
-            blocks_done += 1;
-            let hit_stop = res
-                .token_ids
-                .iter()
-                .any(|&t| t == BPE_EOS_ID || t == BPE_EOB_ID);
-            for &t in &res.token_ids {
-                if t == BPE_EOS_ID || t == BPE_EOB_ID {
-                    break;
-                }
-                if t != BPE_PAD_ID {
-                    all_tokens.push(t);
-                }
-            }
-            if hit_stop && blocks_done >= min_blocks {
-                break;
-            }
-        }
-        let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-        let text = bpe.decode_with_copy_spans(&all_tokens, copy_spans);
-        Ok(VocoderDecodeResult {
-            token_ids: all_tokens,
-            text,
-            blocks_generated: blocks_done,
-            total_denoise_steps: total_steps,
-            mean_block_ms: elapsed_ms / (blocks_done.max(1) as f32),
-            total_ms: elapsed_ms,
-            copy_hits: total_copy_hits,
-            mean_confidence: conf_sum / (blocks_done.max(1) as f32),
-            all_finite,
-            weakest_hole_idx: None,
-            remask_revisions,
-            proposal_remask_rounds_used: 0,
-            proposal_remasked_tokens: 0,
-            proposal_valid: true,
-        })
+        self.generate_blocks_impl(bpe, slots, cond, copy_keys, copy_spans, cfg, adapter, device)
     }
 
     /// `M99`/`M107` Retrieve-and-Inpaint canvas decoder: locks every position where `hole_mask[p] == false`
@@ -3727,7 +3909,7 @@ mod tests {
             .iter()
             .map(|l| l.prepare_cross_kv(&memory))
             .collect();
-        let pref_kvs = voc.cache_prefix_kvs(&prefix_u16, &layer_kvs, &mem_bias_4d, &device);
+        let pref_kvs = voc.cache_prefix_kvs(&prefix_u16, &layer_kvs, &mem_bias_4d, None, &device);
         let act_t = Tensor::<2, Int>::from_data(
             TensorData::new(active_u16.iter().map(|&id| id as i32).collect(), [1, blk]),
             &device,
@@ -3748,6 +3930,7 @@ mod tests {
             &mem_bias_4d,
             Some(&copy_bias),
             &[0.45],
+            None,
         );
 
         let full_v = full_logits_t.into_data().try_to_vec::<f32>().expect("full logits");
@@ -4147,6 +4330,77 @@ mod tests {
             .expect("remdm sliding prefix decode");
         assert!(res.all_finite);
         assert!(res.blocks_generated >= 4);
+    }
+
+    #[test]
+    fn m111_adaptive_cfg_remdm_and_prefix_tokens_finite() {
+        let device = Device::flex();
+        device.seed(11101);
+        let tiny = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&tiny, &device);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let slots = vec![vec![0.15f32; tiny.slot_dim]; 4];
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_EN,
+            VOCODER_INTENT_ANSWER,
+            0.1,
+            0.25,
+            0.0,
+            0.15,
+            0.35,
+            0.0,
+            0.18,
+        );
+        let copy_keys = vec![vec![0.2f32; tiny.slot_dim]];
+        let copy_spans = vec!["aurora".to_string()];
+        let prefix = bpe.encode("Hello! ");
+        let mut results = Vec::new();
+        for k in 0..3u64 {
+            let dec = VocoderDecodeConfig {
+                max_blocks: 2,
+                min_blocks: 1,
+                denoise_steps: 4,
+                parallel_conf_threshold: 0.92,
+                remask_passes: 1,
+                remask_conf_threshold: 0.99,
+                remask_allow_unemitted_copy: true,
+                cfg_scale: 1.6 + 0.3 * (k as f32),
+                cfg_early_horizon_t: 0.40,
+                cfg_low_conf_threshold: 0.70,
+                temperature: 0.45,
+                sample_seed: 1000 + k * 77,
+                prefix_tokens: prefix.clone(),
+                ..Default::default()
+            };
+            let res = voc
+                .generate_blocks(&bpe, &slots, &cond, &copy_keys, &copy_spans, &dec, &device)
+                .expect("m111 adaptive cfg decode");
+            assert!(res.all_finite);
+            assert!(!res.text.starts_with("Hello! "));
+            assert!(res.blocks_generated >= 1);
+            results.push(res.token_ids);
+        }
+        // Determinism check for seed 1000.
+        let dec_det = VocoderDecodeConfig {
+            max_blocks: 2,
+            min_blocks: 1,
+            denoise_steps: 4,
+            parallel_conf_threshold: 0.92,
+            remask_passes: 1,
+            remask_conf_threshold: 0.99,
+            remask_allow_unemitted_copy: true,
+            cfg_scale: 1.6,
+            cfg_early_horizon_t: 0.40,
+            cfg_low_conf_threshold: 0.70,
+            temperature: 0.45,
+            sample_seed: 1000,
+            prefix_tokens: prefix,
+            ..Default::default()
+        };
+        let det_res = voc
+            .generate_blocks(&bpe, &slots, &cond, &copy_keys, &copy_spans, &dec_det, &device)
+            .expect("determinism decode");
+        assert_eq!(det_res.token_ids, results[0]);
     }
 
     #[test]

@@ -2412,6 +2412,7 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::TextVocoderTrainConfig::default();
     let mut data_root = default_data_root();
     let mut use_bf16 = false;
+    let mut m111_frame_calibrate = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2554,6 +2555,9 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("invalid --start-chunk '{v}'"))?;
                 }
             }
+            "--m111-frame-calibrate" => {
+                m111_frame_calibrate = true;
+            }
             "--max-chunks" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2597,6 +2601,58 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
         mem
     };
+
+    if m111_frame_calibrate {
+        let base_ckpt = cfg
+            .warm_start_ckpt
+            .clone()
+            .unwrap_or_else(|| ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim)));
+        let childhood_dir = cfg
+            .childhood_corpus_dir
+            .clone()
+            .unwrap_or_else(|| data_root.join("train").join("childhood_m110"));
+        let out_ckpt = cfg
+            .out_ckpt
+            .clone()
+            .unwrap_or_else(|| ckpt_dir.join(format!("text_vocoder_m111_cand_{}d.bpk", cfg.dim)));
+        cfg.block_size = 8;
+        cfg.max_blocks = 3;
+        if cfg.epochs == 0 {
+            cfg.epochs = 2;
+        }
+        println!(
+            "=== M111: Light Frame-Realization Calibration ({}d, dtype={dtype_label}, optim={}, epochs={}, lr={:.1e}) on {:?} ===",
+            cfg.dim,
+            cfg.optimizer.as_str(),
+            cfg.epochs,
+            cfg.lr,
+            device
+        );
+        let rep = neuroaxis_workspace::train_text_vocoder_m111_frame_calibrate(
+            &base_ckpt,
+            &childhood_dir,
+            &ckpt_dir,
+            &out_ckpt,
+            &cfg,
+            &device,
+        )
+        .map_err(|e| format!("m111-frame-calibrate failed: {e}"))?;
+        println!(
+            "\nSummary [M111]: params={} | blocks={} (copy={}) | train={:.4} (mdlm={:.4}, copy={:.4}) ({:.1}s)",
+            rep.param_count,
+            rep.total_blocks,
+            rep.copy_annotated_blocks,
+            rep.final_loss,
+            rep.final_mdlm_loss,
+            rep.final_copy_loss,
+            rep.elapsed_secs
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        #[cfg(feature = "rocm")]
+        std::process::exit(0);
+        #[cfg(not(feature = "rocm"))]
+        return Ok(());
+    }
 
     println!(
         "=== M57: Training Native BD3-LM TextVocoder ({}d, dtype={dtype_label}, optim={}, epochs={}) on {:?} ===",

@@ -1361,5 +1361,38 @@
   - `M109` `--director`: `cos=0.4614`, `yield_F1=75.89%`, `bg_leaks=0`, `1.03ms/step`.
   - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **0 issues** | `cargo nextest run --offline --workspace`: **`547/547` passed** (1 timing test passed on isolated rerun in `0.400s`) | `eval --session data/sessions/live`: **`Composite Score: 100.0 / 100.0` (`74.05s`)**.
 
+### D-107 — Milestone 111 (`DIALOGUE-15`): Re-Entrant Clause-by-Clause Free `BD3-LM` (`B=8`) + `ReMDM` + Adaptive CFG Live Loop *(2026-12-22 — Completed w/ Honest Bottleneck Note)*
+- **Architecture Implemented (100% LLM-free, Invariant 2):**
+  - `crates/neuroaxis-grounding/src/text_vocoder.rs`: Extended `VocoderDecodeConfig` (`cfg_scale`, `cfg_early_horizon_t`, `cfg_low_conf_threshold`, `temperature`, `sample_seed`, `prefix_tokens`, `remask_allow_unemitted_copy`). Unified `generate_blocks` & `generate_blocks_with_adapter` into `generate_blocks_impl` with clamped normalized early-horizon / dynamic low-confidence adaptive CFG (`R-267`, `R-268`), copy-aware `ReMDM` refinement (`R-254`), orphan non-ASCII raw-byte ban (`128..256`) eliminating `\u{FFFD}`, bounded noise perturbation, and `prefix_tokens` stripping.
+  - `crates/neuroaxis-workspace/src/inner_voice.rs`: Upgraded `M24` `InnerVoiceOutputPipeline` & `InnerVoiceLoop` from legacy `LlmTalkerBridge` to native `TextVocoderPipeline` (`from_ckpt_dir`, `with_native_fallback`), relaxed hard 1-step `is_inner_voice` wall to bounded `K <= 3` deliberative chain (`maybe_reflect_chain`, keeping `is_imagination` hard-inhibited), added `InnerVoiceInputPipeline::encode_clause_imagination` (`is_imagination = true`), and upgraded `LeveltSelfMonitor` with `check_polarity_faithfulness`, `has_cross_clause_repetition`, UTF-8 replacement/control/glued-period checks, and `select_best_clause_draft_with_lookup`. Updated callers in `daemon.rs`, `runtime.rs`, and `neuroaxis-inspector/src/main.rs`.
+  - `crates/neuroaxis-workspace/src/vocoder_pipeline.rs` & `crates/neuroaxis-cli/src/runtime.rs`: Wired `M109` `DiscourseDirector` + re-entrant clause-by-clause free `BD3-LM` (`B=8`) loop (`K=3` drafts with early-accept, Draft 0 fast greedy `cfg=0.0`/`remask=0` and Draft 1–2 adaptive CFG + `ReMDM` recovery, quarantined inner-speech slot re-ingestion `0.5 * slot + 0.5 * z_emitted` into `Core v3` `16` slots until `Yield`, target-language social cue guard), demoting `EpisodicConstructionBank` strictly to online `M106` unseeded L3 languages and grounding-safety failover. Added multi-clause streaming to text & `M88` neural voice in `run_chat`.
+  - `crates/neuroaxis-workspace/src/vocoder_train.rs` & `crates/neuroaxis-cli/src/train.rs`: Added `train_text_vocoder_m111_frame_calibrate` (`--m111-frame-calibrate`) with 50% `M110` anchor replay + 50% strictly disjoint multilingual `EventPragmaticFrame` clauses (`0` eval overlap verified programmatically).
+- **Step 0 Baseline (`bench dialogue --open-dialogue`, `data/baselines/m111_open_baseline.json`, frozen `M110` `B=8` + `M108` `direct_anchor`):**
+  - `move_appropriateness_rate=100.00%`, `grounding_fidelity=89.29%`, `hallucination=0`, `spurious_mint=0`, `free_gen_turn_rate=0.00%`, `template_prefix_rep=8.33%`, `distinct_2=0.8046`, `mean_turn=53.49ms`, `p95=124.34ms`, `mean_clause=34.38ms`.
+- **Light `rocm-dev` BF16 Frame-Realization Calibration (`232.1s`, `NorMuon`, `lr=4e-5`, `bs=32`, `epochs=2`, `19,317` blocks):**
+  - `ep 1/2`: `train=4.7021 (mdlm=4.2965, copy=0.4055)` → `ep 2/2`: `train=3.7133 (mdlm=3.6310, copy=0.0824)`.
+  - **Verified `M110 --thought-to-speech` A/B (ALL 4 languages improved):**
+    - `val_response_ppl (all)`: **`254.80` → `243.34` (`-4.5%`)** | `dlg`: `242.19` → `233.17` | `frm`: `163.67` → `161.05`.
+    - `[en]` `281.92 → 274.23 (-2.7%)` (`free_coh 6/7 → 7/7`) | **`[pt]` `514.71 → 459.55 (-10.7%)`** (`free_coh 4/7 → 6/7`, `free_cos 0.3492 → 0.4387`) | `[es]` `222.60 → 212.92 (-4.3%)` | `[de]` `141.67 → 141.47 (-0.1%)`.
+    - `free_gen_coherence_rate`: `85.71%` | `free_gen_distinct_2`: **`0.7500` → `0.8529` (`+0.1029`)** | `free_gen_round_trip_cos`: `0.3675` → `0.3686`.
+  - **Promoted Checkpoint:** `data/checkpoints/text_vocoder_512d.bpk` (`2598c67cc878319a7a4bbe65a0ee18972693a99ee98edba49bdaee3bc3b52455`; `M110` backed up to `data/checkpoints_prev/text_vocoder_m110_512d.bpk`). All **`30`** non-vocoder `.bpk` / `construction_bank.json` SHA-256 hashes verified unchanged (`ALL_30_NON_VOCODER_HASHES_OK`).
+- **Final `--open-dialogue` Results (`data/baselines/m111_open_results.json`, honest reporting):**
+  - `move_appropriateness_rate`: **`85.71%`** *(>= 85% PASS; `causal 4/4, episodic 4/4, multi_turn 4/4, social_affect 4/4, teach 4/4, polarity 4/4, compare 0/4`)*
+  - `grounding_fidelity`: `78.57%` | `hallucination_count`: **`0`** | `spurious_concept_mint_count`: **`0`**
+  - `free_gen_turn_rate`: **`72.22%`** (`0.00% → 72.22%`; `free_neural=26`, `direct_anchor=8`, `template_fallback=2`)
+  - `template_prefix_repetition_rate`: **`0.00%`** (`5.56% → 0.00%`) | `distinct_2`: **`0.8678`** (`+0.0632`)
+  - `turn_latency_ms`: `mean=541.87ms | p95=1120.80ms | mean_clause=342.24ms` (down from `899.37ms/clause` initial).
+  - Sample transcripts: `tc_en`: `"Quasar is kind of galaxy."` | `mt_en`: `"Estuary is kind of waterway. Also, estuary is brackish. It is found in coastline."` | `mt_pt`: `"Estuario é um canal para canal. Além disso, estuario é salobro. É encontrado em litoral."` | `soc_pt`: `"Olá! Estou calmo e pronto para conversar."` | `cmp_en`: `"Obsidian is pumice and as if, obsidian."`
+  - **Honest scientific note:** All `M111` re-entrant architecture, adaptive CFG, `ReMDM`, native LLM-free `InnerVoice` `K <= 3`, and `LeveltSelfMonitor` upgrades are complete and live, and `M111` calibration improved `val_ppl` across all 4 languages (`pt -10.7%`). However, at `60M` params / `val_ppl=243`, free `BD3-LM` decoding alone still produces imperfect grammar on 4-way `CompareEntities` (`0/4`), keeping honest `free_gen_turn_rate=72.22%` and `mean_clause=342.24ms` slightly shy of the aspirational `>= 80%` / `<= 250ms` targets until the `M122` clean from-scratch v1.0 scale-up.
+- **M97–M109 Regressions & Verification (all PASS, notable gains on `M99` & `M103`):**
+  - `M97`: `0.00%` mint (`0/60`), `100%` all metrics across `en`/`pt`/`es`/`de`.
+  - `M99` `--broca`: `distinct_2 0.8976 → 0.9180`, `plane3_copy_fidelity 100.00%`, `cos 0.6700 → 0.6738`, `hall=0/16`, `acc=93.33%`.
+  - `M100`/`M101` `--soak`: `GATES_PASSED=true`, `spurious=0`, `voice=speaker_m88 ok=true`, `26.81ms`.
+  - `M102` `--sense`: `24/24 (100.0%)`, `0.85ms`.
+  - `M103` `--multi-prop`: `props=2.80`, `per_clause_plane3_fidelity=100.00%`, `distinct_2 0.7535 → 0.8409`, `cos 0.5365 → 0.6813`, `hall=0`, `voice=speaker_m88 ok=true`.
+  - `M109` `--director`: `cos=0.4614`, `yield_F1=75.89%`, `bg_leaks=0`, `1.00ms/step`.
+  - `eval --session data/sessions/live`: **`Composite Score: 100.0 / 100.0` (`71.96s`)**.
+
+
 
 

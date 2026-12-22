@@ -988,14 +988,55 @@ pub struct VerifiedReplyMeta {
     pub plane3_fidelity: f32,
 }
 
+/// Returns `true` for the four seeded `M110` Broca languages (`en`/`pt`/`es`/`de`).
+/// Unseeded L3 languages (e.g. `fr`, `ja` taught online in `M106`) route directly through
+/// `EpisodicConstructionBank`.
+#[inline]
+fn is_seeded_broca_lang(lang: &str) -> bool {
+    matches!(lang, "en" | "pt" | "es" | "de")
+}
+
+/// M111: Grounded preverbal clause specification fed to the re-entrant `BD3-LM` (`B=8`) loop.
+struct ClauseSpec {
+    copy_spans: Vec<String>,
+    copy_keys: Vec<Vec<f32>>,
+    required_spans: Vec<String>,
+    expected_polarity: Option<bool>,
+    anchor_vec: Option<Vec<f32>>,
+    fallback_text: Option<String>,
+    intent_id: usize,
+    is_social: bool,
+}
+
+fn format_clause_sentence(raw: &str) -> String {
+    let mut s = clean_rendered_whitespace(raw);
+    if s.is_empty() {
+        return s;
+    }
+    if let Some(first_alpha) = s.chars().position(|c| c.is_alphabetic()) {
+        let chars: Vec<char> = s.chars().collect();
+        let up = chars[first_alpha].to_uppercase().to_string();
+        let prefix: String = chars[..first_alpha].iter().collect();
+        let suffix: String = chars[first_alpha + 1..].iter().collect();
+        s = format!("{prefix}{up}{suffix}");
+    }
+    s = s.trim().to_string();
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
 /// Native Block-Masked-Diffusion `TextVocoder` output pipeline with strict `Idle`/`Sleep`
-/// silence, `M99` Episodic Construction Bank + lazy per-language adapters + Levelt covert
-/// self-monitor (`K = 3`), and automatic failover to native Broca v2 (`M57`/`M99`).
+/// silence, `M109` `DiscourseDirector` + `M110`/`M111` re-entrant clause-by-clause free `BD3-LM`
+/// (`B=8`) + `ReMDM` + adaptive CFG loop, `LeveltSelfMonitor` gating, and `EpisodicConstructionBank`
+/// demoted strictly to unseeded L3 languages (`M106`) and grounding-safety failover.
 pub struct TextVocoderPipeline {
     config: TextVocoderPipelineConfig,
     vocoder: Option<TextVocoder>,
     bpe: Option<ByteBpeTokenizer>,
     adapter_cache: Option<LazyLangAdapterCache>,
+    director: Option<crate::discourse_director::DiscourseDirector>,
     construction_bank: EpisodicConstructionBank,
     self_monitor: LeveltSelfMonitor,
     device: Device,
@@ -1003,6 +1044,7 @@ pub struct TextVocoderPipeline {
     last_output: Option<TalkerOutput>,
     last_verified_reply: Option<VerifiedReplyMeta>,
     last_generation_mode: Option<ReplyGenerationMode>,
+    last_clauses: Vec<String>,
     recent_construction_ids: Vec<String>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
     latest_slot: Option<Arc<Mutex<Option<TalkerOutput>>>>,
@@ -1017,6 +1059,7 @@ impl TextVocoderPipeline {
             vocoder: None,
             bpe: None,
             adapter_cache: None,
+            director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
             device: device.without_autodiff(),
@@ -1024,6 +1067,7 @@ impl TextVocoderPipeline {
             last_output: None,
             last_verified_reply: None,
             last_generation_mode: None,
+            last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
@@ -1043,6 +1087,7 @@ impl TextVocoderPipeline {
             vocoder: Some(vocoder),
             bpe: Some(bpe),
             adapter_cache: None,
+            director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
             device: device.without_autodiff(),
@@ -1050,6 +1095,7 @@ impl TextVocoderPipeline {
             last_output: None,
             last_verified_reply: None,
             last_generation_mode: None,
+            last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
             latest_slot: None,
@@ -1080,15 +1126,21 @@ impl TextVocoderPipeline {
         } else {
             EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
         };
-        let mut pipe = Self::new(config, vocoder, bpe, infer_dev);
+        let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
         pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
         pipe.construction_bank = construction_bank;
+        let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
+        if dir_path.is_file() {
+            pipe.director =
+                crate::discourse_director::load_discourse_director_from_path(&dir_path, &infer_dev)
+                    .ok();
+        }
         Ok(pipe)
     }
 
     /// Loads `text_vocoder_bpe.json`, `text_vocoder_{dim}d.bpk` (auto-detecting profile via
-    /// `text_vocoder_{dim}d.meta.json`), optional `construction_bank.json`, and attaches a lazy
-    /// per-language adapter cache (`<= 20 MB`/lang active).
+    /// `text_vocoder_{dim}d.meta.json`), optional `construction_bank.json`, optional
+    /// `discourse_director_{dim}d.bpk`, and attaches a lazy per-language adapter cache (`<= 20 MB`/lang active).
     pub fn load_from_dir(
         config: TextVocoderPipelineConfig,
         ckpt_dir: &Path,
@@ -1110,9 +1162,15 @@ impl TextVocoderPipeline {
         } else {
             EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
         };
-        let mut pipe = Self::new(config, vocoder, bpe, infer_dev);
+        let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
         pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
         pipe.construction_bank = construction_bank;
+        let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
+        if dir_path.is_file() {
+            pipe.director =
+                crate::discourse_director::load_discourse_director_from_path(&dir_path, &infer_dev)
+                    .ok();
+        }
         Ok(pipe)
     }
 
@@ -1194,6 +1252,11 @@ impl TextVocoderPipeline {
 
     pub fn last_generation_mode(&self) -> Option<ReplyGenerationMode> {
         self.last_generation_mode
+    }
+
+    /// Clauses emitted in the most recent turn (used for streaming text and `M88` prosody).
+    pub fn last_clauses(&self) -> &[String] {
+        &self.last_clauses
     }
 
     fn record_generation_mode(&mut self, mode: ReplyGenerationMode) {
@@ -1361,11 +1424,15 @@ impl TextVocoderPipeline {
             }
         }
 
-        // M108 (`R-264`): Realize specialized structured `EventPragmaticFrame` moves
-        // (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`, `acknowledge_teach`)
-        // directly from grounded state without canned infobox prefixes. `ExplainConcept` and
-        // `FollowUpElaborate` return `None` and continue untouched through M103 + Broca.
-        if let Some(engine) = engine_opt {
+        self.last_clauses.clear();
+        // M108 (`R-264`) / M111 (`R-241`/`R-272`):
+        // Plan the turn's `EventPragmaticFrame`. For seeded languages (`en`/`pt`/`es`/`de`) with
+        // a loaded `TextVocoder`, run the **re-entrant clause-by-clause free `BD3-LM` (`B=8`) +
+        // `ReMDM` + adaptive CFG + `DiscourseDirector`** loop, demoting `EpisodicConstructionBank`
+        // and `realize_event_pragmatic_frame` strictly to grounding-safety failover when all
+        // `K = 3` free drafts are rejected by `LeveltSelfMonitor`.
+        // Unseeded L3 languages (`M106`, e.g. `fr`/`ja`) continue directly to `EpisodicConstructionBank`.
+        let frame_opt = engine_opt.map(|engine| {
             let frame_act = act_opt.unwrap_or_else(|| {
                 if thought_is_question_or_explanation(thought) {
                     DialogueAct::Query
@@ -1373,51 +1440,14 @@ impl TextVocoderPipeline {
                     DialogueAct::Assert
                 }
             });
-            let frame = crate::discourse_planner::plan_event_pragmatic_frame(
+            crate::discourse_planner::plan_event_pragmatic_frame(
                 engine,
                 thought,
                 frame_act,
                 raw_user_text,
                 self.config.max_discourse_blocks,
-            );
-            if frame.is_specialized_move() {
-                if let Some(text) = realize_event_pragmatic_frame(&frame) {
-                    if !LeveltSelfMonitor::is_degenerate(&text) {
-                        self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
-                        self.record_generation_mode(ReplyGenerationMode::DirectAnchor);
-                        let aff = &thought.telemetry.affect;
-                        let affect_b =
-                            AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
-                        let conf_b = ConfidenceBucket::from_confidence(
-                            1.0 - thought.telemetry.epistemic_dispersion,
-                        );
-                        if !frame.copy_spans.is_empty() {
-                            self.record_verified_reply(VerifiedReplyMeta {
-                                epoch: thought.epoch,
-                                raw_user_text: raw_user_text.to_string(),
-                                rendered_reply: text.clone(),
-                                copy_spans: frame.copy_spans,
-                                act: frame_act,
-                                affect: affect_b,
-                                confidence: conf_b,
-                                lang: lang_str.to_string(),
-                                round_trip_cosine: 0.90,
-                                plane3_fidelity: 1.0,
-                            });
-                        }
-                        let out = TalkerOutput {
-                            epoch: thought.epoch,
-                            language: thought.preferred_lang.clone(),
-                            text,
-                            source: TalkerSource::NativeVocoder,
-                            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
-                            fallback_reason: None,
-                        };
-                        return self.record_output(out);
-                    }
-                }
-            }
-        }
+            )
+        });
 
         let (Some(voc), Some(bpe)) = (&self.vocoder, &self.bpe) else {
             return self.emit_broca_failover(thought, "vocoder_unloaded".to_string(), t0);
@@ -1444,6 +1474,583 @@ impl TextVocoderPipeline {
         let aff = &thought.telemetry.affect;
         let affect_b = AffectBucket::from_valence_pain_joy(aff.valence, aff.pain, aff.joy);
         let conf_b = ConfidenceBucket::from_confidence(1.0 - thought.telemetry.epistemic_dispersion);
+
+        if is_seeded_broca_lang(lang_str) {
+            if let Some(engine) = engine_opt {
+                let lang_tag = &thought.preferred_lang;
+                let lookup_fn = |w: &str| -> Option<&[f32]> {
+                    engine
+                        .memory()
+                        .resolve_lexeme(lang_tag, w)
+                        .first()
+                        .and_then(|&(c, _)| {
+                            engine
+                                .memory()
+                                .concept_embedding(engine.memory().canonical_id(c))
+                        })
+                };
+                let span_key = |sp: &str| -> Vec<f32> {
+                    if let Some(v) = lookup_fn(sp) {
+                        return l2_normalize(v);
+                    }
+                    if let Some(enc) = ctx_enc {
+                        if let Ok(mut vs) =
+                            enc.encode_sentences_with_lookup(&[sp.to_string()], lookup_fn, &self.device)
+                        {
+                            if let Some(v) = vs.pop() {
+                                if l2_norm(&v) > 1e-6 {
+                                    return l2_normalize(&v);
+                                }
+                            }
+                        }
+                    }
+                    slots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| vec![0.0f32; voc.d_model().max(512)])
+                };
+
+                let mut clause_specs: Vec<ClauseSpec> = Vec::new();
+                if let Some(ref frame) = frame_opt {
+                    if frame.is_specialized_move() {
+                        use crate::discourse_planner::CommunicativeMove;
+                        let is_social = matches!(
+                            frame.move_kind,
+                            CommunicativeMove::SocialGreeting | CommunicativeMove::ExpressAffect
+                        );
+                        let mut c_spans: Vec<String> = Vec::new();
+                        if matches!(frame.move_kind, CommunicativeMove::VerifyPolarity) {
+                            if let Some(pol) = frame.polarity {
+                                let pword = match (lang_str, pol) {
+                                    ("pt", true) => "Sim",
+                                    ("pt", false) => "Não",
+                                    ("es", true) => "Sí",
+                                    ("es", false) => "No",
+                                    ("de", true) => "Ja",
+                                    ("de", false) => "Nein",
+                                    (_, true) => "Yes",
+                                    (_, false) => "No",
+                                };
+                                c_spans.push(pword.to_string());
+                            }
+                        }
+                        if !is_social {
+                            for sp in frame.copy_spans.iter().take(4) {
+                                if !c_spans.iter().any(|e| e.eq_ignore_ascii_case(sp)) {
+                                    c_spans.push(sp.clone());
+                                }
+                            }
+                            if matches!(frame.move_kind, CommunicativeMove::CompareEntities) {
+                                for feat in frame
+                                    .shared_features
+                                    .iter()
+                                    .chain(frame.contrasting_features.iter())
+                                {
+                                    if c_spans.len() >= 4 {
+                                        break;
+                                    }
+                                    if !c_spans.iter().any(|e| e.eq_ignore_ascii_case(feat)) {
+                                        c_spans.push(feat.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let c_keys: Vec<Vec<f32>> = c_spans.iter().map(|s| span_key(s)).collect();
+                        let req_spans = if is_social {
+                            Vec::new()
+                        } else if matches!(frame.move_kind, CommunicativeMove::CompareEntities) {
+                            c_spans.iter().take(4).cloned().collect()
+                        } else {
+                            frame.copy_spans.iter().take(3).cloned().collect()
+                        };
+                        let anchor_vec = ctx_enc.and_then(|enc| {
+                            let q = if !frame.copy_spans.is_empty() {
+                                frame.copy_spans.join(" ")
+                            } else {
+                                raw_user_text.to_string()
+                            };
+                            enc.encode_sentences_with_lookup(&[q], lookup_fn, &self.device)
+                                .ok()
+                                .and_then(|mut v| v.pop())
+                                .filter(|v| l2_norm(v) > 1e-6)
+                                .map(|v| l2_normalize(&v))
+                        });
+                        let intent_id = if is_social {
+                            if aff.joy >= aff.pain {
+                                VOCODER_INTENT_EXPRESS_JOY
+                            } else {
+                                VOCODER_INTENT_EXPRESS_PAIN
+                            }
+                        } else {
+                            VOCODER_INTENT_ANSWER
+                        };
+                        clause_specs.push(ClauseSpec {
+                            copy_spans: c_spans,
+                            copy_keys: c_keys,
+                            required_spans: req_spans,
+                            expected_polarity: if matches!(
+                                frame.move_kind,
+                                CommunicativeMove::VerifyPolarity
+                            ) {
+                                frame.polarity
+                            } else {
+                                None
+                            },
+                            anchor_vec,
+                            fallback_text: realize_event_pragmatic_frame(frame),
+                            intent_id,
+                            is_social,
+                        });
+                    }
+                }
+
+                // Multi-proposition (`M103`) or single-fact `ExplainConcept` / `FollowUpElaborate`.
+                if clause_specs.is_empty() && self.config.max_discourse_blocks >= 2 {
+                    let plan = crate::discourse_planner::plan_preverbal_propositions(
+                        engine,
+                        thought,
+                        act,
+                        raw_user_text,
+                        self.config.max_discourse_blocks,
+                    );
+                    if plan.propositions.len() >= 2 {
+                        let bank = bank_override.unwrap_or(&self.construction_bank);
+                        let recent_ids = self.recent_construction_ids.clone();
+                        for prop in &plan.propositions {
+                            let entries = bank.retrieve_for_clause_role_readonly(
+                                act,
+                                prop.role,
+                                prop.relation,
+                                affect_b,
+                                conf_b,
+                                lang_str,
+                                prop.copy_keys.get(1).map(Vec::as_slice),
+                                1,
+                                &recent_ids,
+                            );
+                            let fb = entries.first().map(|e| {
+                                EpisodicConstructionBank::realize_grounded_fallback(
+                                    e,
+                                    &prop.copy_spans,
+                                )
+                            });
+                            let anchor_vec = ctx_enc.and_then(|enc| {
+                                let q = prop.copy_spans.join(" ");
+                                enc.encode_sentences_with_lookup(&[q], lookup_fn, &self.device)
+                                    .ok()
+                                    .and_then(|mut v| v.pop())
+                                    .filter(|v| l2_norm(v) > 1e-6)
+                                    .map(|v| l2_normalize(&v))
+                            });
+                            clause_specs.push(ClauseSpec {
+                                copy_spans: prop.copy_spans.clone(),
+                                copy_keys: prop.copy_keys.clone(),
+                                required_spans: prop.copy_spans.clone(),
+                                expected_polarity: None,
+                                anchor_vec,
+                                fallback_text: fb,
+                                intent_id: VOCODER_INTENT_ANSWER,
+                                is_social: false,
+                            });
+                        }
+                    }
+                }
+
+                if clause_specs.is_empty() && !copy_spans.is_empty() {
+                    let focused_n = copy_spans.len().min(2);
+                    let focused_spans = copy_spans[..focused_n].to_vec();
+                    let focused_keys = copy_keys[..copy_keys.len().min(focused_n)].to_vec();
+                    let bank = bank_override.unwrap_or(&self.construction_bank);
+                    let entries = bank.retrieve_top_k_readonly(
+                        act,
+                        affect_b,
+                        conf_b,
+                        lang_str,
+                        slots.first().map(Vec::as_slice),
+                        1,
+                        &self.recent_construction_ids,
+                    );
+                    let fb = entries.first().map(|e| {
+                        EpisodicConstructionBank::realize_grounded_fallback(e, &focused_spans)
+                    });
+                    let anchor_vec = ctx_enc.and_then(|enc| {
+                        let q = focused_spans.join(" ");
+                        enc.encode_sentences_with_lookup(&[q], lookup_fn, &self.device)
+                            .ok()
+                            .and_then(|mut v| v.pop())
+                            .filter(|v| l2_norm(v) > 1e-6)
+                            .map(|v| l2_normalize(&v))
+                    });
+                    clause_specs.push(ClauseSpec {
+                        copy_spans: focused_spans.clone(),
+                        copy_keys: focused_keys,
+                        required_spans: focused_spans,
+                        expected_polarity: None,
+                        anchor_vec,
+                        fallback_text: fb,
+                        intent_id: VOCODER_INTENT_ANSWER,
+                        is_social: false,
+                    });
+                }
+
+                if !clause_specs.is_empty() {
+                    let slot_dim = slots.first().map(Vec::len).unwrap_or(512).max(1);
+                    let mut live_slots: Vec<Vec<f32>> = (0..VOCODER_MAX_SLOTS)
+                        .map(|i| {
+                            slots
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_else(|| vec![0.0f32; slot_dim])
+                        })
+                        .collect();
+                    let z_anchor = clause_specs[0]
+                        .anchor_vec
+                        .clone()
+                        .or_else(|| slots.first().cloned())
+                        .unwrap_or_else(|| vec![0.0f32; slot_dim]);
+                    let mut z_curr = l2_normalize(&z_anchor);
+                    let mut emitted_clauses: Vec<String> = Vec::with_capacity(clause_specs.len());
+                    let mut emitted_tids: Vec<u16> = Vec::new();
+                    let mut all_copy_spans: Vec<String> = Vec::new();
+                    let mut total_copy_hits = 0usize;
+                    let mut cos_sum = 0.0f32;
+                    let mut fid_sum = 0.0f32;
+                    let mut any_free_neural = false;
+                    let mut clause_idx = 0usize;
+                    let mut consecutive_think = 0usize;
+                    let max_prefix_toks = 32usize;
+
+                    for step in 0..crate::discourse_director::DISCOURSE_DIRECTOR_MAX_HORIZON {
+                        if clause_idx >= clause_specs.len() {
+                            break;
+                        }
+                        let (z_pred, mut action) = if let Some(ref dir) = self.director {
+                            let dir_slots = dir.num_slots();
+                            let dir_dim = dir.dim();
+                            let mut flat = vec![0.0f32; dir_slots * dir_dim];
+                            for s in 0..dir_slots.min(live_slots.len()) {
+                                let n = dir_dim.min(live_slots[s].len());
+                                flat[s * dir_dim..s * dir_dim + n]
+                                    .copy_from_slice(&live_slots[s][..n]);
+                            }
+                            let zc = if z_curr.len() == dir_dim {
+                                z_curr.clone()
+                            } else {
+                                vec![0.0f32; dir_dim]
+                            };
+                            let za = if z_anchor.len() == dir_dim {
+                                z_anchor.clone()
+                            } else {
+                                vec![0.0f32; dir_dim]
+                            };
+                            dir.predict_step(&flat, &zc, &za, step, &self.device)
+                                .map(|(zp, act_d, _)| (zp, act_d))
+                                .unwrap_or((z_curr.clone(), crate::discourse_director::DirectorAction::SpeakClause))
+                        } else {
+                            (
+                                z_curr.clone(),
+                                crate::discourse_director::DirectorAction::SpeakClause,
+                            )
+                        };
+
+                        if action == crate::discourse_director::DirectorAction::ThinkMore
+                            && consecutive_think
+                                >= crate::discourse_director::DISCOURSE_DIRECTOR_MAX_THINK_CONSECUTIVE
+                        {
+                            action = crate::discourse_director::DirectorAction::SpeakClause;
+                        }
+                        if action == crate::discourse_director::DirectorAction::Yield
+                            && (emitted_clauses.is_empty() || clause_idx < clause_specs.len())
+                        {
+                            action = crate::discourse_director::DirectorAction::SpeakClause;
+                        }
+
+                        match action {
+                            crate::discourse_director::DirectorAction::ThinkMore => {
+                                consecutive_think += 1;
+                                for s in live_slots.iter_mut().take(4) {
+                                    for (d, x) in s.iter_mut().enumerate() {
+                                        if let Some(&zp) = z_pred.get(d) {
+                                            *x = 0.85 * *x + 0.15 * zp;
+                                        }
+                                    }
+                                }
+                                z_curr = l2_normalize(&z_pred);
+                            }
+                            crate::discourse_director::DirectorAction::Yield => break,
+                            crate::discourse_director::DirectorAction::SpeakClause => {
+                                consecutive_think = 0;
+                                let spec = &clause_specs[clause_idx];
+                                let mut clause_slots = live_slots.clone();
+                                if let Some(ref av) = spec.anchor_vec {
+                                    clause_slots[0] = av.clone();
+                                }
+                                if !emitted_clauses.is_empty() {
+                                    clause_slots[1] = z_curr.clone();
+                                }
+                                let clause_cond = build_vocoder_cond_vec(
+                                    lang_tag_to_vocoder_id(&thought.preferred_lang),
+                                    spec.intent_id,
+                                    aff.valence,
+                                    aff.arousal_load,
+                                    aff.pain,
+                                    aff.joy,
+                                    aff.learning_progress,
+                                    aff.overload_pain,
+                                    thought.telemetry.epistemic_dispersion,
+                                );
+                                let p_start = emitted_tids.len().saturating_sub(max_prefix_toks);
+                                let pref_slice = emitted_tids[p_start..].to_vec();
+
+                                let cfg_scales = [0.0f32, 0.5, 0.8];
+                                let copy_boosts = [2.2f32, 3.0, 3.8];
+                                let temps = [0.0f32, 0.12, 0.22];
+                                let clause_max_blocks = 2usize;
+                                let mut drafts: Vec<String> = Vec::with_capacity(3);
+                                let mut draft_tids: Vec<Vec<u16>> = Vec::with_capacity(3);
+                                let mut draft_hits: Vec<usize> = Vec::with_capacity(3);
+                                let monitor_plan = spec
+                                    .anchor_vec
+                                    .as_deref()
+                                    .or_else(|| clause_slots.first().map(Vec::as_slice))
+                                    .or(preverbal_plan);
+                                let mut early_winner: Option<(
+                                    String,
+                                    Vec<u16>,
+                                    usize,
+                                    f32,
+                                    f32,
+                                )> = None;
+
+                                for k in 0..3usize {
+                                    let dec_cfg = VocoderDecodeConfig {
+                                        max_blocks: clause_max_blocks,
+                                        min_blocks: 1,
+                                        denoise_steps: 4,
+                                        parallel_conf_threshold: 0.90,
+                                        remask_passes: if k == 0 { 0 } else { 1 },
+                                        remask_conf_threshold: 0.50,
+                                        remask_allow_unemitted_copy: true,
+                                        cfg_scale: cfg_scales[k],
+                                        cfg_early_horizon_t: 0.80,
+                                        cfg_low_conf_threshold: 0.65,
+                                        copy_gate_boost: copy_boosts[k],
+                                        temperature: temps[k],
+                                        sample_seed: thought
+                                            .epoch
+                                            .wrapping_mul(0x9E37_79B9)
+                                            ^ ((clause_idx as u64 + 1) * 1009 + k as u64 * 131),
+                                        prefix_tokens: pref_slice.clone(),
+                                        ..self.config.decode.clone()
+                                    };
+                                    // M111: Pass `None` adapter for free generation so stale M107
+                                    // inpaint adapters do not corrupt M110 free `BD3-LM` logits.
+                                    if let Ok(res) = voc.generate_blocks_with_adapter(
+                                        bpe,
+                                        &clause_slots,
+                                        &clause_cond,
+                                        &spec.copy_keys,
+                                        &spec.copy_spans,
+                                        &dec_cfg,
+                                        None,
+                                        &self.device,
+                                    ) {
+                                        let txt = format_clause_sentence(&res.text);
+                                        if res.all_finite && !txt.is_empty() {
+                                            let cand_dec =
+                                                self.self_monitor.select_best_clause_draft_with_lookup(
+                                                    std::slice::from_ref(&txt),
+                                                    &spec.required_spans,
+                                                    &[],
+                                                    spec.expected_polarity,
+                                                    lang_str,
+                                                    &emitted_clauses,
+                                                    monitor_plan,
+                                                    ctx_enc,
+                                                    lookup_fn,
+                                                    &self.device,
+                                                );
+                                            if let Some(w) = cand_dec.winner {
+                                                let social_ok = if spec.is_social {
+                                                    let wl = w.text.to_lowercase();
+                                                    let cues: &[&str] = match lang_str {
+                                                        "pt" => &["olá", "ola", "oi", "calmo", "tranquilo", "sereno", "bem"],
+                                                        "es" => &["hola", "tranquilo", "sereno", "calma", "bien"],
+                                                        "de" => &["hallo", "ruhig", "gut", "entspannt", "guten"],
+                                                        _ => &["hello", "hi", "calm", "steady", "glad", "well"],
+                                                    };
+                                                    w.text.split_whitespace().count() >= 3
+                                                        && cues.iter().any(|c| wl.contains(c))
+                                                } else {
+                                                    true
+                                                };
+                                                if social_ok {
+                                                    early_winner = Some((
+                                                        w.text,
+                                                        res.token_ids,
+                                                        res.copy_hits,
+                                                        w.round_trip_cosine,
+                                                        w.plane3_fidelity,
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                            drafts.push(txt);
+                                            draft_tids.push(res.token_ids);
+                                            draft_hits.push(res.copy_hits);
+                                        }
+                                    }
+                                }
+
+                                let (win_text, win_tids, win_hits, win_cos, win_fid, was_free) =
+                                    if let Some((wt, wtids, whits, wcos, wfid)) = early_winner {
+                                        (wt, wtids, whits, wcos, wfid, true)
+                                    } else {
+                                        let _ = (&drafts, &draft_tids, &draft_hits);
+                                        let fb = spec
+                                            .fallback_text
+                                            .clone()
+                                            .map(|t| format_clause_sentence(&t))
+                                            .unwrap_or_default();
+                                        if fb.is_empty() {
+                                            clause_idx += 1;
+                                            continue;
+                                        }
+                                        let fid = LeveltSelfMonitor::plane3_fidelity(
+                                            &fb,
+                                            &spec.required_spans,
+                                        );
+                                        let fb_ids = bpe.encode(&fb);
+                                        (fb, fb_ids, spec.copy_spans.len(), 0.55, fid, false)
+                                    };
+
+                                if was_free {
+                                    any_free_neural = true;
+                                }
+                                total_copy_hits += win_hits;
+                                cos_sum += win_cos;
+                                fid_sum += win_fid;
+                                for sp in &spec.copy_spans {
+                                    if !all_copy_spans.contains(sp) {
+                                        all_copy_spans.push(sp.clone());
+                                    }
+                                }
+                                emitted_tids.extend(
+                                    win_tids
+                                        .into_iter()
+                                        .filter(|&t| t != neuroaxis_grounding::BPE_PAD_ID),
+                                );
+                                // Quarantined inner-speech re-ingestion (`R-272`): encode emitted
+                                // clause and blend into fast slots `0..8` to steer `thought_{k+1}`.
+                                if let Some(enc) = ctx_enc {
+                                    if let Ok(mut vs) = enc.encode_sentences_with_lookup(
+                                        std::slice::from_ref(&win_text),
+                                        lookup_fn,
+                                        &self.device,
+                                    ) {
+                                        if let Some(ze) = vs.pop().filter(|v| l2_norm(v) > 1e-6) {
+                                            let zen = l2_normalize(&ze);
+                                            for s in live_slots.iter_mut().take(8) {
+                                                for (d, x) in s.iter_mut().enumerate() {
+                                                    if let Some(&zv) = zen.get(d) {
+                                                        *x = 0.5 * *x + 0.5 * zv;
+                                                    }
+                                                }
+                                            }
+                                            z_curr = zen;
+                                        }
+                                    }
+                                }
+                                emitted_clauses.push(win_text);
+                                clause_idx += 1;
+                            }
+                        }
+                    }
+
+                    if !emitted_clauses.is_empty() {
+                        let n = emitted_clauses.len() as f32;
+                        let mean_cos = cos_sum / n;
+                        let mean_fid = fid_sum / n;
+                        let full_text = emitted_clauses.join(" ");
+                        self.last_clauses = emitted_clauses;
+                        self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                        let win_mode = if any_free_neural {
+                            ReplyGenerationMode::FreeNeural
+                        } else if frame_opt
+                            .as_ref()
+                            .is_some_and(|f| f.is_specialized_move())
+                        {
+                            ReplyGenerationMode::DirectAnchor
+                        } else {
+                            ReplyGenerationMode::TemplateFallback
+                        };
+                        self.record_generation_mode(win_mode);
+                        self.stats.total_copy_hits = self
+                            .stats
+                            .total_copy_hits
+                            .saturating_add(total_copy_hits as u64);
+                        if !all_copy_spans.is_empty() && mean_fid >= 1.0 {
+                            self.record_verified_reply(VerifiedReplyMeta {
+                                epoch: thought.epoch,
+                                raw_user_text: raw_user_text.to_string(),
+                                rendered_reply: full_text.clone(),
+                                copy_spans: all_copy_spans,
+                                act,
+                                affect: affect_b,
+                                confidence: conf_b,
+                                lang: lang_str.to_string(),
+                                round_trip_cosine: mean_cos,
+                                plane3_fidelity: mean_fid,
+                            });
+                        }
+                        let out = TalkerOutput {
+                            epoch: thought.epoch,
+                            language: thought.preferred_lang.clone(),
+                            text: full_text,
+                            source: TalkerSource::NativeVocoder,
+                            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            fallback_reason: None,
+                        };
+                        return self.record_output(out);
+                    }
+                }
+            }
+        }
+
+        // Unseeded L3 languages (`M106`) or non-engine calls retain DirectAnchor / ConstructionBank.
+        if let Some(ref frame) = frame_opt {
+            if frame.is_specialized_move() {
+                if let Some(text) = realize_event_pragmatic_frame(frame) {
+                    if !LeveltSelfMonitor::is_degenerate(&text) {
+                        self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
+                        self.record_generation_mode(ReplyGenerationMode::DirectAnchor);
+                        if !frame.copy_spans.is_empty() {
+                            self.record_verified_reply(VerifiedReplyMeta {
+                                epoch: thought.epoch,
+                                raw_user_text: raw_user_text.to_string(),
+                                rendered_reply: text.clone(),
+                                copy_spans: frame.copy_spans.clone(),
+                                act,
+                                affect: affect_b,
+                                confidence: conf_b,
+                                lang: lang_str.to_string(),
+                                round_trip_cosine: 0.90,
+                                plane3_fidelity: 1.0,
+                            });
+                        }
+                        let out = TalkerOutput {
+                            epoch: thought.epoch,
+                            language: thought.preferred_lang.clone(),
+                            text,
+                            source: TalkerSource::NativeVocoder,
+                            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                            fallback_reason: None,
+                        };
+                        return self.record_output(out);
+                    }
+                }
+            }
+        }
 
         // M103: Multi-proposition chained `B=16` block planning & per-clause Levelt monitoring.
         // Falls through cleanly to the single-block M102 path when fewer than 2 distinct grounded

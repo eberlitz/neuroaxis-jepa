@@ -37,7 +37,7 @@ use crate::camera::{
     PoseQueriedCanvas, encode_rgb_frame_png_base64,
 };
 use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
-use crate::decoders::{LlmTalkerBridge, LlmTalkerConfig, LlmTalkerEndpoint};
+use crate::decoders::LlmTalkerEndpoint;
 use crate::discourse::{normalize_discourse_text_with_grammar, segment_clauses_with_grammar};
 use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
 use crate::engine::CognitiveEngine;
@@ -689,17 +689,21 @@ impl OutputSubscriber for DaemonInnerVoiceSubscriber {
 pub fn spawn_async_inner_voice_worker(
     handle: RuntimeHandle,
     concept_dim: usize,
-    talker_endpoint: Option<LlmTalkerEndpoint>,
+    ckpt_dir: Option<PathBuf>,
     inner_voice_config: InnerVoiceConfig,
     shutdown_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, WorkspaceError> {
     let (tx, rx) = mpsc::sync_channel::<(ThoughtState, Vec<f32>)>(4);
     handle.attach_subscriber(Box::new(DaemonInnerVoiceSubscriber { tx }))?;
-    let talker_cfg = LlmTalkerConfig {
-        endpoint: talker_endpoint.unwrap_or(LlmTalkerEndpoint::Disconnected),
-        ..LlmTalkerConfig::default()
+    let mut output = match ckpt_dir {
+        Some(dir) => InnerVoiceOutputPipeline::from_ckpt_dir(
+            inner_voice_config,
+            &dir,
+            concept_dim,
+            burn::prelude::Device::flex(),
+        ),
+        None => InnerVoiceOutputPipeline::with_native_fallback(inner_voice_config),
     };
-    let mut output = InnerVoiceOutputPipeline::new(inner_voice_config, LlmTalkerBridge::new(talker_cfg));
     let input = InnerVoiceInputPipeline::new();
 
     std::thread::Builder::new()
@@ -1437,7 +1441,7 @@ impl NeuroaxisDaemon {
             Some(spawn_async_inner_voice_worker(
                 handle.clone(),
                 concept_dim,
-                cfg.talker_endpoint.clone(),
+                cfg.checkpoint_dir.clone(),
                 cfg.inner_voice_config.clone(),
                 Arc::clone(&shutdown_flag),
             )?)

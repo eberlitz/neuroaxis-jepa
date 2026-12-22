@@ -426,7 +426,7 @@ impl InspectorApp {
             let jh = neuroaxis_workspace::spawn_async_inner_voice_worker(
                 h.clone(),
                 self.concept_dim.max(1),
-                talker_endpoint,
+                None,
                 neuroaxis_workspace::InnerVoiceConfig::default(),
                 std::sync::Arc::clone(&stop),
             )

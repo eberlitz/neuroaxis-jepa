@@ -4123,7 +4123,7 @@ mod m103_multiprop_tests {
 // M108: Honest Open-Dialogue Benchmark (`bench dialogue --open-dialogue`)
 // ---------------------------------------------------------------------------
 
-const EMBEDDED_OPEN_DIALOGUE_SUITE_JSON: &str = include_str!("dialogue_open_suite.json");
+pub(crate) const EMBEDDED_OPEN_DIALOGUE_SUITE_JSON: &str = include_str!("dialogue_open_suite.json");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDialogueSeedFact {
@@ -4220,6 +4220,10 @@ pub struct OpenDialogueBenchReport {
     pub mode_counts: BTreeMap<String, usize>,
     pub mean_turn_latency_ms: f32,
     pub p95_turn_latency_ms: f32,
+    #[serde(default)]
+    pub mean_clause_latency_ms: f32,
+    #[serde(default)]
+    pub distinct_2: f32,
     pub disjoint_from_wic_dev: bool,
     pub disjoint_from_prior_suites: bool,
     pub by_category: BTreeMap<String, OpenDialogueCategoryStats>,
@@ -4526,6 +4530,7 @@ pub fn run_open_dialogue_bench(
     let mut free_gen_turns = 0usize;
     let mut mode_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut latencies_ms: Vec<f32> = Vec::new();
+    let mut clause_count_total: usize = 0;
     let mut reply_openings: BTreeMap<String, usize> = BTreeMap::new();
     let mut all_final_replies_lc: Vec<String> = Vec::new();
     let mut by_category: BTreeMap<String, OpenDialogueCategoryStats> = BTreeMap::new();
@@ -4575,6 +4580,12 @@ pub fn run_open_dialogue_bench(
                 .unwrap_or_default();
             let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
             latencies_ms.push(elapsed_ms);
+            let n_clauses = reply
+                .split(['.', '!', '?'])
+                .filter(|s| !s.trim().is_empty())
+                .count()
+                .max(1);
+            clause_count_total += n_clauses;
 
             let mode_str = pipeline
                 .last_generation_mode()
@@ -4719,11 +4730,37 @@ pub fn run_open_dialogue_bench(
         latencies_ms[p95_idx]
     };
 
+    let total_lat_ms: f32 = latencies_ms.iter().sum();
+    let mean_clause_latency_ms = if clause_count_total == 0 {
+        0.0
+    } else {
+        total_lat_ms / clause_count_total as f32
+    };
+    let mut d2_bigrams: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut d2_total: usize = 0;
+    for r in &all_final_replies_lc {
+        let toks: Vec<String> = r
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .collect();
+        for w in toks.windows(2) {
+            d2_bigrams.insert((w[0].clone(), w[1].clone()));
+            d2_total += 1;
+        }
+    }
+    let distinct_2 = if d2_total == 0 {
+        0.0
+    } else {
+        d2_bigrams.len() as f32 / d2_total as f32
+    };
+
     Ok(OpenDialogueBenchReport {
         mode: if baseline {
             "m107_open_baseline".to_string()
         } else {
-            "m108_event_pragmatic_frames".to_string()
+            "m111_reentrant_free_loop".to_string()
         },
         suite_version: suite.version,
         case_count: suite.cases.len(),
@@ -4737,6 +4774,8 @@ pub fn run_open_dialogue_bench(
         mode_counts,
         mean_turn_latency_ms,
         p95_turn_latency_ms,
+        mean_clause_latency_ms,
+        distinct_2,
         disjoint_from_wic_dev: disj_wic,
         disjoint_from_prior_suites: disj_prior,
         by_category,
@@ -4778,10 +4817,14 @@ pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
         "  template_prefix_repetition_rate: {:.2}%",
         r.template_prefix_repetition_rate * 100.0
     );
+    println!(
+        "  distinct_2:                      {:.4}",
+        r.distinct_2
+    );
     println!("  mode_counts:                     {:?}", r.mode_counts);
     println!(
-        "  turn_latency_ms:                 mean={:.2}ms | p95={:.2}ms",
-        r.mean_turn_latency_ms, r.p95_turn_latency_ms
+        "  turn_latency_ms:                 mean={:.2}ms | p95={:.2}ms | mean_clause={:.2}ms",
+        r.mean_turn_latency_ms, r.p95_turn_latency_ms, r.mean_clause_latency_ms
     );
     println!(
         "  disjoint:                        wic_dev={} prior_suites={}",
@@ -4850,8 +4893,17 @@ pub fn print_open_dialogue_bench_comparison(
         (cur.template_prefix_repetition_rate - base.template_prefix_repetition_rate) * 100.0
     );
     println!(
-        "  mean_turn_latency_ms:            {:.2}ms -> {:.2}ms",
-        base.mean_turn_latency_ms, cur.mean_turn_latency_ms
+        "  distinct_2:                      {:.4} -> {:.4} ({:+.4})",
+        base.distinct_2,
+        cur.distinct_2,
+        cur.distinct_2 - base.distinct_2
+    );
+    println!(
+        "  mean_turn_latency_ms:            {:.2}ms -> {:.2}ms (clause: {:.2}ms -> {:.2}ms)",
+        base.mean_turn_latency_ms,
+        cur.mean_turn_latency_ms,
+        base.mean_clause_latency_ms,
+        cur.mean_clause_latency_ms
     );
 }
 

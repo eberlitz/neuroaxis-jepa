@@ -1103,15 +1103,11 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         None
     };
     let mut inner_voice_loop = if enable_inner_voice {
-        let iv_talker = neuroaxis_workspace::LlmTalkerBridge::new(neuroaxis_workspace::LlmTalkerConfig {
-            endpoint: talker_endpoint
-                .clone()
-                .unwrap_or(neuroaxis_workspace::LlmTalkerEndpoint::Disconnected),
-            ..neuroaxis_workspace::LlmTalkerConfig::default()
-        });
-        Some(neuroaxis_workspace::InnerVoiceLoop::new(
+        Some(neuroaxis_workspace::InnerVoiceLoop::from_ckpt_dir(
             neuroaxis_workspace::InnerVoiceConfig::default(),
-            iv_talker,
+            &ckpt_dir,
+            dim,
+            engine.device().clone(),
         ))
     } else {
         None
@@ -1777,6 +1773,20 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     );
                     if !out.text.trim().is_empty() {
                         spoken_reply = Some(out.text.clone());
+                        let clauses = voc.last_clauses().to_vec();
+                        if clauses.len() > 1 {
+                            for cl in &clauses {
+                                speak_chat_reply(
+                                    voice_synth.as_ref(),
+                                    &engine,
+                                    &session_dir,
+                                    &thought,
+                                    cl,
+                                    enable_voice && !disable_voice,
+                                );
+                            }
+                            spoken_reply = None;
+                        }
                     }
                 }
             }
