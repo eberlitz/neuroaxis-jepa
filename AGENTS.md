@@ -14,7 +14,7 @@
 
 - **Host & GPU:** Immutable Linux (Bazzite / Fedora Kinoite, no `/opt/rocm`); `AMD Radeon 8060S (RADV STRIX_HALO)` via Vulkan + `burn` (`wgpu` backend; CPU tests use `flex`).
 - **Unified Memory Topology (CRITICAL):** **32 GiB VRAM** (+ 15.5 GiB GTT) and **30 GiB CPU RAM** (zram swap).
-  - **Keep `[build] jobs = 4`** in `.cargo/config.toml`; **never** enable global `[profile.dev.package."*"] opt-level = 2` (only targeted hot CPU math crates in `Cargo.toml`, with `debug = 0` on deps).
+  - **Never** enable global `[profile.dev.package."*"] opt-level = 2` (only targeted hot CPU math crates in `Cargo.toml`, with `debug = 0` on deps). Keep machine-specific `jobs` and `rustc-wrapper` (`sccache`) in user-local `~/.cargo/config.toml` rather than a repo-wide cap (on Strix Halo's 30 GiB RAM / 32 threads, `jobs = 8`–`12` avoids OOM/zram thrashing on cold `burn` builds). Use `--profile gpu-dev` for fast incremental GPU training/bench iteration.
   - Always pass `--offline` (no unapproved new deps), use `cargo nextest run --offline --workspace` for fast parallel tests (falling back to `cargo test --offline --workspace` if needed), and **never run concurrent Cargo builds**.
   - Store heavy tensors/matrices in `burn` GPU VRAM rather than duplicating large `Vec<f32>` buffers on CPU heap.
 - **`rocm-dev` GPU Jobs & Orphan Cleanup (`PidMode: host`):** `distrobox enter rocm-dev` shares the host PID namespace, so cancelling an agent command can leave the inner `neuroaxis-cli` process alive hogging 100% GPU. Before launching any `rocm-dev` GPU training/eval job (and immediately after any cancelled/timed-out run), check and terminate any stray job from the host:
