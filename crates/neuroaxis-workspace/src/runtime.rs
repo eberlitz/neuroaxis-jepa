@@ -23,7 +23,7 @@ use crate::code_vocoder_pipeline::{
 };
 use crate::encoder_alignment::AnchorPair;
 use neuroaxis_grounding::CodeLang;
-use crate::engine::CognitiveEngine;
+use crate::engine::{CognitiveEngine, ThoughtLearningReport};
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
     ChannelOutputSubscriber, EegOutputSubscriber, OutputPipeline, OutputSubscriber,
@@ -192,6 +192,10 @@ pub enum RuntimeCommand {
     TriggerSleep {
         ticks: usize,
         reply: mpsc::Sender<Result<ThoughtState, WorkspaceError>>,
+    },
+    ThinkSilently {
+        open_gaps: Vec<ConceptId>,
+        reply: mpsc::Sender<ThoughtLearningReport>,
     },
     SetPreferredLang(LanguageTag),
     BindTranslation {
@@ -442,6 +446,16 @@ impl RuntimeHandle {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::TriggerSleep { ticks, reply })?;
         rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Runs one idle pass of silent thinking on the live mind (`M114`).
+    pub fn think_silently(
+        &self,
+        open_gaps: Vec<ConceptId>,
+    ) -> Result<ThoughtLearningReport, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::ThinkSilently { open_gaps, reply })?;
+        rx.recv().map_err(|_| stopped_err())
     }
 
     /// Online bilingual lexical binding without duplicates (`bind_translation_online`).
@@ -1464,6 +1478,9 @@ impl RuntimeWorkerState {
             RuntimeCommand::SetTickHz(hz) => {
                 self.tick_hz = hz;
                 self.next_tick_at = Instant::now() + self.tick_period();
+            }
+            RuntimeCommand::ThinkSilently { open_gaps, reply } => {
+                let _ = reply.send(engine.think_silently(&open_gaps));
             }
             RuntimeCommand::SetHostFastPath(enabled) => {
                 engine.set_host_fast_path(enabled);

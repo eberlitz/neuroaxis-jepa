@@ -399,6 +399,32 @@ pub fn plan_symbolic_task(
     }
 }
 
+/// Solves an imagined goal offline from known primitives and keeps the plan as a rehearsed skill
+/// (`M114`). Thinking can afford a far larger `max_nodes` than acting.
+pub fn rehearse_skill_in_imagination(
+    library: &mut ProceduralSkillLibrary,
+    imagined_state: &BTreeSet<GroundedAtom>,
+    goal_atoms: &[GroundedAtom],
+    primitive_ops: &[PrimitiveOp],
+    max_nodes: usize,
+    epoch: u64,
+) -> Option<u64> {
+    let eta = library.deliberation_cost_eta;
+    let plan = plan_symbolic_task(
+        imagined_state,
+        goal_atoms,
+        primitive_ops,
+        None,
+        max_nodes,
+        eta,
+        epoch,
+    );
+    if !plan.solved {
+        return None;
+    }
+    library.compile_rehearsed_skill(format!("rehearsed_{epoch}"), &plan.actions, epoch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

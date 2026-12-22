@@ -467,6 +467,8 @@ fn serve_client_connection(
     local_stop: Arc<AtomicBool>,
     daemon_shutdown: Arc<AtomicBool>,
 ) {
+    // macOS hands the listener's non-blocking mode to accepted sockets, which cuts long replies.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(write_stream) = stream.try_clone() else {
@@ -477,10 +479,11 @@ fn serve_client_connection(
     let mut line = String::new();
 
     while !local_stop.load(Ordering::Relaxed) && !daemon_shutdown.load(Ordering::Relaxed) {
-        line.clear();
+        // After a read timeout `line` holds the start of a request, which the next read completes.
         match reader.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
+                let line = std::mem::take(&mut line);
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -1578,6 +1581,25 @@ mod tests {
         {
             let c1 = IpcClient::connect(&sock_path).expect("connect client 1");
             c1.ping().expect("ping 1");
+
+            // A request that stalls past the server's read timeout is still answered.
+            let mut slow = UnixStream::connect(&sock_path).expect("connect slow client");
+            slow.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            slow.write_all(b"\"Pi").expect("first half");
+            std::thread::sleep(Duration::from_millis(400));
+            slow.write_all(b"ng\"\n").expect("second half");
+            let mut reply = String::new();
+            let mut slow = BufReader::new(slow);
+            slow.read_line(&mut reply).expect("reply to slow client");
+            assert!(reply.contains("Pong"), "{reply}");
+
+            // The error for an unknown request quotes it, which makes a reply of over 200 KB.
+            let unknown = format!("\"{}\"\n", "x".repeat(200_000));
+            slow.get_mut().write_all(unknown.as_bytes()).expect("long request");
+            reply.clear();
+            slow.read_line(&mut reply).expect("long reply");
+            assert!(reply.len() > 200_000 && reply.ends_with('\n'), "cut at {}", reply.len());
+
             let sub1 = c1.subscribe(true, true, true).expect("subscribe 1");
             let thought = c1
                 .step_and_wait(SensoryInput::Utterance {

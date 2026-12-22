@@ -13,7 +13,9 @@ use neuroaxis_core::{
     l2_normalize, tokenize_words,
 };
 use neuroaxis_grounding::{ContextualTextEncoder, PlausibilityScorer, SenseHead};
-use neuroaxis_memory::{AssociativeMemory, RelationSource, SleepConfig};
+use neuroaxis_memory::{
+    AssociativeMemory, RelationSource, RelationTriple, SleepConfig, ThoughtOracle,
+};
 
 use crate::audio_spatial::{
     AcousticDetailBank, AcousticDetailEntry, DEFAULT_ACOUSTIC_DETAIL_CAPACITY,
@@ -51,6 +53,7 @@ use crate::policy::{
     ranked_policy_probs,
 };
 use crate::qa::{MemoryQaResult, try_answer_memory_query_with_grammar};
+use crate::reasoning::{AbstractReasoner, HypothesisVerdict, is_ungrounded};
 use crate::retention_gate::{SleepRetentionConfig, SleepRetentionGate, SleepRetentionReport};
 use crate::rim::{
     NUM_SPECIALISTS, RIM_GATE_DIM, RimConfig, RimCueFeatures, RimSpecialistBank,
@@ -71,6 +74,9 @@ use crate::text_planes::{
     detect_verbatim_query_kind, maybe_run_text_focus, try_parse_clarification_reply,
 };
 use crate::vram_memory::VramMemoryIndex;
+
+/// Seeds per idle thinking pass (`M114`), at up to 3 latent steps each.
+const MAX_THOUGHT_SEEDS: usize = 24;
 
 type MicroAdaptSample = (ConceptId, Vec<f32>, Vec<f32>);
 
@@ -132,6 +138,19 @@ pub struct LatentReasoningTrace {
     pub halted_early: bool,
 }
 
+/// What one pass of silent thinking changed (`M114`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThoughtLearningReport {
+    /// New hypotheses, including the graduated ones.
+    pub staged: usize,
+    /// Hypotheses their premises entail, confirmed on the spot.
+    pub graduated: usize,
+    /// Dead ends: concepts nothing is known about.
+    pub gaps: Vec<(ConceptId, String)>,
+    /// Previously open gaps that are now answered or forgotten.
+    pub closed_gaps: Vec<ConceptId>,
+}
+
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
 /// with competitive RIM specialists (base + sleep-spawned dynamic pool) and a live Hebbian
 /// + Modern Hopfield memory in VRAM.
@@ -166,6 +185,8 @@ pub struct CognitiveEngine {
     slots: Tensor<2>,
     working_activations: HashMap<ConceptId, f32>,
     uncertain_encounters: HashMap<ConceptId, u32>,
+    /// Epoch of the newest episode already thought about, so idling does not repeat the work.
+    last_thought_episode: Option<u64>,
     last_question_epoch: HashMap<ConceptId, u64>,
     discourse_memory: DiscourseMemory,
     dialogue_m97_enabled: bool,
@@ -518,6 +539,7 @@ impl CognitiveEngine {
             slots,
             working_activations: HashMap::new(),
             uncertain_encounters: HashMap::new(),
+            last_thought_episode: None,
             last_question_epoch: HashMap::new(),
             discourse_memory: DiscourseMemory::default(),
             dialogue_m97_enabled: true,
@@ -5176,7 +5198,10 @@ impl CognitiveEngine {
                         return None;
                     }
                     let node = self.memory.concept(canon)?;
-                    ((node.nameless || node.provisional) && w >= 0.45)
+                    // A guessed category hides a word that thinking found nothing about (`M114`).
+                    let known_gap =
+                        self.uncertain_encounters.contains_key(&canon) && self.is_open_gap(canon);
+                    ((node.nameless || node.provisional || known_gap) && w >= 0.45)
                         .then_some((canon, w, node.nameless))
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
@@ -5559,6 +5584,19 @@ impl CognitiveEngine {
     /// over typed semantic relations without mutating live workspace state, halting early if
     /// consecutive latent predictions stabilize (`cos >= 0.96`).
     pub fn reason_multi_hop(&self, seed: ConceptId, max_hops: usize) -> LatentReasoningTrace {
+        self.walk_relations(seed, max_hops, true, |_| true)
+    }
+
+    /// [`Self::reason_multi_hop`] restricted to hops for which `accept` keeps the chain so far,
+    /// given in cause-to-effect order. `settle` stops once latent predictions stabilize, which
+    /// suits answering but would cut a thought short of its conclusion.
+    fn walk_relations(
+        &self,
+        seed: ConceptId,
+        max_hops: usize,
+        settle: bool,
+        accept: impl Fn(&[RelationTriple]) -> bool,
+    ) -> LatentReasoningTrace {
         let dim = self.config.dim;
         let canon_seed = self.memory.canonical_id(seed);
         if max_hops == 0 {
@@ -5626,6 +5664,19 @@ impl CognitiveEngine {
                     .filter(|(_, nid, _)| !visited_concepts.contains(nid))
                     .collect()
             };
+            let candidates: Vec<(SemanticRelationKind, ConceptId, f32)> = candidates
+                .into_iter()
+                .filter(|&(rel, nid, _)| {
+                    let mut chain = reasoning_chain.clone();
+                    if use_backward {
+                        chain.push((nid, rel, cur_cid));
+                        chain.reverse();
+                    } else {
+                        chain.push((cur_cid, rel, nid));
+                    }
+                    accept(&chain)
+                })
+                .collect();
 
             let mut mem_parts: Vec<(&[f32], f32)> = Vec::new();
             for &(_, nid, w) in candidates.iter().take(4) {
@@ -5665,7 +5716,7 @@ impl CognitiveEngine {
             if let Some(ref prev) = prev_pred {
                 let step_cos = cosine_similarity(prev, &pred_vec).clamp(-1.0, 1.0);
                 hop_cosines.push(step_cos);
-                if step_cos >= 0.96 && (hop >= 2 || candidates.is_empty()) {
+                if step_cos >= 0.96 && (settle && hop >= 2 || candidates.is_empty()) {
                     halted_early = true;
                     break;
                 }
@@ -5711,6 +5762,133 @@ impl CognitiveEngine {
             hop_cosines,
             halted_early,
         }
+    }
+
+    /// One idle pass of silent thinking (`M114`): settles `open_gaps`, then thinks about what was
+    /// just answered and about recent lived episodes.
+    pub fn think_silently(&mut self, open_gaps: &[ConceptId]) -> ThoughtLearningReport {
+        let (still_open, closed_gaps): (Vec<ConceptId>, Vec<ConceptId>) =
+            open_gaps.iter().copied().partition(|&g| self.is_open_gap(g));
+        for gap in still_open {
+            self.expect_question_about(gap);
+        }
+        let newest = self.memory.episodes().back().map(|ep| ep.origin_epoch);
+        if closed_gaps.is_empty() && newest == self.last_thought_episode {
+            return ThoughtLearningReport::default();
+        }
+        self.last_thought_episode = newest;
+        let mut seeds: Vec<ConceptId> = Vec::new();
+        let recent = self.memory.episodes().iter().rev().take(MAX_THOUGHT_SEEDS);
+        let lived = recent.flat_map(|ep| ep.active_concepts.iter().map(|&(c, _)| c));
+        for cid in closed_gaps.iter().copied().chain(lived) {
+            let cid = self.memory.canonical_id(cid);
+            if seeds.len() < MAX_THOUGHT_SEEDS && !seeds.contains(&cid) {
+                seeds.push(cid);
+            }
+        }
+        ThoughtLearningReport {
+            closed_gaps,
+            ..self.learn_from_thought(&seeds)
+        }
+    }
+
+    /// Thinks up to 3 latent hops from each seed (`M114`) and keeps the conclusions as
+    /// [`RelationSource::ThoughtHypothesis`]. Deductively valid ones graduate at once; the rest
+    /// wait for an oracle. Never writes episodes, concepts, embeddings or synapses.
+    pub fn learn_from_thought(&mut self, seeds: &[ConceptId]) -> ThoughtLearningReport {
+        let lang = self.preferred_lang.clone();
+        let mut report = ThoughtLearningReport::default();
+        for &seed in seeds {
+            if self.is_open_gap(seed) {
+                self.expect_question_about(seed);
+                report.gaps.push((seed, self.memory.label_for(seed, &lang)));
+                continue;
+            }
+            let chain = self
+                .walk_relations(seed, 3, false, AbstractReasoner::can_conclude)
+                .reasoning_chain;
+            for (relation, hops, valid) in AbstractReasoner::conclusions_of_chain(&chain) {
+                let premises = &chain[..hops];
+                let (subject, target) = (premises[0].0, premises[hops - 1].2);
+                let from_dictionary = premises.iter().filter(|&&p| self.is_dictionary(p)).count();
+                // Dictionary places are typical, not actual: my keys are in a drawer, and drawers
+                // are found in kitchens, but my keys need not be in one.
+                let valid = valid
+                    && (relation == SemanticRelationKind::Hypernym || from_dictionary == 0);
+                // Zero hops: look only for a contradiction, not for supporting paths.
+                let verdict = AbstractReasoner::test_hypothesis(
+                    &self.memory,
+                    subject,
+                    relation,
+                    target,
+                    0,
+                    &lang,
+                );
+                // Dictionary-only premises restate the ontology, which hypernym walks already cover.
+                if from_dictionary == hops
+                    || matches!(verdict, HypothesisVerdict::Refuted { .. })
+                    || !self.memory.stage_thought_hypothesis(
+                        subject, relation, target, premises, self.epoch,
+                    )
+                {
+                    continue;
+                }
+                report.staged += 1;
+                if valid
+                    && self.memory.confirm_thought_hypothesis(
+                        subject,
+                        relation,
+                        target,
+                        ThoughtOracle::Deduction,
+                        self.epoch,
+                    )
+                {
+                    report.graduated += 1;
+                }
+            }
+        }
+        report
+    }
+
+    /// Settles a staged thought with a sandboxed test run (`M70`, `M114`): `Some(true)` graduates
+    /// it, `Some(false)` refutes it, and code that did not compile proves nothing.
+    pub fn verify_thought_with_code(
+        &mut self,
+        (subject, relation, target): RelationTriple,
+        result: &crate::code_vocoder_pipeline::SandboxedVerifyResult,
+    ) -> Option<bool> {
+        if !result.compiled {
+            return None;
+        }
+        let epoch = self.epoch;
+        if result.tests_passed {
+            let oracle = ThoughtOracle::External;
+            self.memory
+                .confirm_thought_hypothesis(subject, relation, target, oracle, epoch)
+                .then_some(true)
+        } else {
+            self.memory
+                .contradict_relation(subject, Some(relation), target, epoch)
+                .then_some(false)
+        }
+    }
+
+    fn is_open_gap(&self, cid: ConceptId) -> bool {
+        is_ungrounded(&self.memory, cid) && self.memory.relations_for(cid).is_empty()
+    }
+
+    fn is_dictionary(&self, (s, relation, t): RelationTriple) -> bool {
+        self.memory.all_relations_for(s).iter().any(|r| {
+            r.source == RelationSource::Dictionary
+                && r.relation == relation
+                && self.memory.canonical_id(r.target) == t
+        })
+    }
+
+    /// Makes the next mention of an ungrounded concept count as a repeat, so it triggers a question.
+    fn expect_question_about(&mut self, cid: ConceptId) {
+        let seen = self.uncertain_encounters.entry(cid).or_insert(0);
+        *seen = (*seen).max(1);
     }
 
     /// Returns how many buffered utterances/clauses await automatic sleep immersion for `lang` (`M65b`).
@@ -7769,6 +7947,33 @@ mod tests {
         let iso = engine.reason_multi_hop(island, 4);
         assert!(iso.reasoning_chain.is_empty());
         assert!(!iso.hop_cosines.is_empty());
+    }
+
+    #[test]
+    fn typical_dictionary_places_do_not_prove_where_a_taught_thing_is() {
+        use SemanticRelationKind::{Hypernym, LocatedIn};
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(16);
+        let mut mem = AssociativeMemory::new(16);
+        let mut add = |i: u64| {
+            let (cat, pos) = (neuroaxis_core::SemanticCategory::Abstract, PartOfSpeech::Noun);
+            mem.insert_concept(cat, pos, None, deterministic_unit_vec(i, 16), None, 1).expect("concept")
+        };
+        let [keys, drawer, kitchen, rex, dog, animal] = [1, 2, 3, 4, 5, 6].map(&mut add);
+        mem.seed_dictionary_relations_bulk(&[
+            (drawer, LocatedIn, kitchen, 0.9),
+            (dog, Hypernym, animal, 0.9),
+        ]);
+        mem.learn_definitional_relation(keys, LocatedIn, drawer, 0.5, 2);
+        mem.learn_definitional_relation(rex, Hypernym, dog, 0.5, 2);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let report = engine.learn_from_thought(&[keys, rex, drawer]);
+        assert_eq!((report.staged, report.graduated), (2, 1));
+        let knows = |s, t| engine.memory().relations_for(s).iter().any(|r| r.1 == t);
+        assert!(knows(rex, animal), "a taught dog is an animal");
+        assert!(!knows(keys, kitchen), "only a hypothesis");
     }
 
     #[test]

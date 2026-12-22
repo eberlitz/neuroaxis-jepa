@@ -162,6 +162,7 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 | `M63` | Active causal scientist, skill library | `scientist-bench 33.3% -> 98.6%` |
 | `M64` | Natural multimodal interface, `60M` `TextVocoder` | `m64-bench 42.9% -> 73.1%` |
 | `M65`/`M65b` | Unsupervised L3 immersion, physical train/eval split | `l3-immersion-bench 23.1% -> 95.0%` |
+| `M114` | Learning from thought, verified before use | `bench thought`: derivation `0% -> 85%`, gap recall `0% -> 100%`, `0` false memories |
 
 <details>
 <summary>Full system-health metrics</summary>

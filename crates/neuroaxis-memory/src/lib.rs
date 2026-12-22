@@ -188,15 +188,31 @@ pub enum RelationSource {
     Corpus,
     /// Guarded inner-voice phonological feedback (`M24`) — never writes permanent relations.
     InnerVoice,
+    /// Derived in silent thought (`M114`) — hidden from recall and reasoning until an oracle
+    /// verifies it, and never usable as a premise for another thought.
+    ThoughtHypothesis,
 }
+
+/// What verified a [`RelationSource::ThoughtHypothesis`] (`M114`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThoughtOracle {
+    /// The premises entail it, so it is retracted as soon as one of them is.
+    Deduction,
+    /// Evidence independent of the premises (experiment, sandboxed test run).
+    External,
+}
+
+/// One `(subject, relation, target)` edge a thought was derived from.
+pub type RelationTriple = (ConceptId, SemanticRelationKind, ConceptId);
 
 impl RelationSource {
     const fn trust_rank(self) -> u8 {
         match self {
             Self::InnerVoice => 0,
-            Self::Corpus => 1,
-            Self::HumanDirect => 2,
-            Self::Dictionary => 3,
+            Self::ThoughtHypothesis => 1,
+            Self::Corpus => 2,
+            Self::HumanDirect => 3,
+            Self::Dictionary => 4,
         }
     }
 }
@@ -239,15 +255,24 @@ pub struct ConceptRelation {
     /// Long-term memory stability grown by spaced reactivation across epochs (`R-051`).
     #[serde(default = "default_relation_stability")]
     pub stability: f32,
+    /// Edges a [`RelationSource::ThoughtHypothesis`] was derived from; empty for real evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub premises: Vec<RelationTriple>,
 }
 
 impl ConceptRelation {
+    /// `true` for a thought no oracle has verified (including refuted ones kept as tombstones).
+    pub fn is_unverified_thought(&self) -> bool {
+        self.source == RelationSource::ThoughtHypothesis && !self.is_confirmed()
+    }
+
     /// Returns this relation's epistemic entrenchment score (`R-049`, Gärdenfors & Makinson 1988).
     pub fn epistemic_entrenchment(&self) -> f32 {
         let src_base = match self.source {
             RelationSource::Dictionary => 5.0,
             RelationSource::HumanDirect => 2.2,
             RelationSource::Corpus => 0.8,
+            RelationSource::ThoughtHypothesis => 0.4,
             RelationSource::InnerVoice => 0.0,
         };
         src_base
@@ -267,11 +292,18 @@ impl ConceptRelation {
         match self.source {
             RelationSource::Dictionary => self.weight >= 0.20 && self.contradictions < 3,
             RelationSource::HumanDirect => self.weight >= 0.20,
-            RelationSource::Corpus => self.evidence_count >= 2 && self.weight >= 0.55,
+            RelationSource::Corpus | RelationSource::ThoughtHypothesis => {
+                self.evidence_count >= 2 && self.weight >= 0.55
+            }
             RelationSource::InnerVoice => false,
         }
     }
 }
+
+/// Bound on unverified thoughts, so silent thinking cannot flood memory.
+const MAX_THOUGHT_HYPOTHESES: usize = 512;
+/// Epochs an untested thought survives before sleep forgets it.
+const THOUGHT_HYPOTHESIS_TTL_EPOCHS: u64 = 4096;
 
 const GENERIC_CORPUS_RELATION_TARGETS: &[&str] = &[
     "case", "thing", "way", "time", "day", "part", "place", "kind", "type", "lot", "bit", "one",
@@ -1563,7 +1595,11 @@ impl AssociativeMemory {
         source: RelationSource,
         epoch: u64,
     ) -> Option<(SemanticCategory, SemanticCategory)> {
-        if source == RelationSource::InnerVoice || observed_cat == SemanticCategory::Unknown {
+        if matches!(
+            source,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+        ) || observed_cat == SemanticCategory::Unknown
+        {
             return None;
         }
         let cid = self.canonical_id(id);
@@ -1585,7 +1621,7 @@ impl AssociativeMemory {
             RelationSource::Dictionary => 2.0,
             RelationSource::HumanDirect => 1.25,
             RelationSource::Corpus => 0.70,
-            RelationSource::InnerVoice => 0.0,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis => 0.0,
         };
         let base_w = src_w * confidence.clamp(0.3, 1.0);
         let entry = self
@@ -5486,7 +5522,10 @@ impl AssociativeMemory {
             let mut newly_added: Vec<ConceptId> = Vec::new();
             for rel in &self.relations {
                 if rel.relation == SemanticRelationKind::Hypernym
-                    && rel.source != RelationSource::Dictionary
+                    && !matches!(
+                        rel.source,
+                        RelationSource::Dictionary | RelationSource::ThoughtHypothesis
+                    )
                     && rel.is_confirmed()
                     && rel.target == anchor_cid
                     && !self.emergent_categories[ec_idx]
@@ -5544,7 +5583,10 @@ impl AssociativeMemory {
             std::collections::BTreeMap::new();
         for rel in &self.relations {
             if rel.relation != SemanticRelationKind::Hypernym
-                || rel.source == RelationSource::Dictionary
+                || matches!(
+                    rel.source,
+                    RelationSource::Dictionary | RelationSource::ThoughtHypothesis
+                )
                 || !rel.is_confirmed()
             {
                 continue;
@@ -5829,6 +5871,7 @@ impl AssociativeMemory {
         let mut seen: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = self
             .relations
             .iter()
+            .filter(|r| r.source != RelationSource::ThoughtHypothesis)
             .map(|r| {
                 (
                     self.canonical_id(r.subject),
@@ -5859,11 +5902,17 @@ impl AssociativeMemory {
                     contradictions: 0,
                     last_seen_epoch: 0,
                     stability: 2.0,
+                    premises: Vec::new(),
                 });
                 inserted += 1;
             }
         }
         if inserted > 0 {
+            // A dictionary edge supersedes the same claim held as a thought.
+            self.relations.retain(|r| {
+                r.source != RelationSource::ThoughtHypothesis
+                    || !seen.contains(&(r.subject, r.relation, r.target))
+            });
             self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
         }
@@ -5875,7 +5924,8 @@ impl AssociativeMemory {
         &self.relations
     }
 
-    /// All outgoing typed semantic relationships (including staged candidates) for diagnostics.
+    /// All outgoing typed semantic relationships, including staged corpus candidates but not
+    /// unverified thoughts, which only [`Self::thought_hypotheses`] exposes.
     pub fn all_relations_for(&self, cid: ConceptId) -> Vec<&ConceptRelation> {
         let canon = self.canonical_id(cid);
         let Some(indices) = self.relations_by_subject.get(&canon) else {
@@ -5884,6 +5934,7 @@ impl AssociativeMemory {
         indices
             .iter()
             .filter_map(|&idx| self.relations.get(idx))
+            .filter(|r| !r.is_unverified_thought())
             .collect()
     }
 
@@ -6439,6 +6490,7 @@ impl AssociativeMemory {
             contradictions: 0,
             last_seen_epoch: epoch,
             stability: 1.0,
+            premises: Vec::new(),
         });
         let pushed_idx = self.relations.len().saturating_sub(1);
         self.index_pushed_relation(pushed_idx);
@@ -6544,7 +6596,10 @@ impl AssociativeMemory {
         epoch: u64,
         source: RelationSource,
     ) -> RelationLearnStatus {
-        if source == RelationSource::InnerVoice {
+        if matches!(
+            source,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+        ) {
             return RelationLearnStatus::Rejected;
         }
         let subject = self.canonical_id(subject);
@@ -6566,6 +6621,13 @@ impl AssociativeMemory {
                 && self.canonical_id(r.target) == target
         });
         let confirmed = if let Some(existing) = existing_pos.and_then(|idx| self.relations.get_mut(idx)) {
+            if existing.source == RelationSource::ThoughtHypothesis {
+                // Only a verified thought counts as prior evidence for this first real sighting.
+                existing.evidence_count = u32::from(existing.is_confirmed());
+                existing.contradictions = 0;
+                existing.weight = 0.0;
+                existing.premises.clear();
+            }
             let prev_seen = existing.last_seen_epoch.max(existing.origin_epoch);
             if epoch >= prev_seen.saturating_add(2) {
                 let gap = (epoch - prev_seen) as f32;
@@ -6592,7 +6654,7 @@ impl AssociativeMemory {
                         existing.weight.max(0.42)
                     }
                 }
-                RelationSource::InnerVoice => 0.0,
+                RelationSource::InnerVoice | RelationSource::ThoughtHypothesis => 0.0,
             };
             let ok = existing.is_confirmed();
             self.change_tracker.relations_override_needed = true;
@@ -6614,6 +6676,7 @@ impl AssociativeMemory {
                 contradictions: 0,
                 last_seen_epoch: epoch,
                 stability: 1.0,
+                premises: Vec::new(),
             };
             let ok = rel.is_confirmed();
             self.relations.push(rel);
@@ -6694,6 +6757,7 @@ impl AssociativeMemory {
                 }
             }
             if weakened {
+                self.retract_unsupported_thoughts();
                 self.change_tracker.relations_override_needed = true;
             }
         }
@@ -6858,7 +6922,10 @@ impl AssociativeMemory {
         epoch: u64,
         source: RelationSource,
     ) -> bool {
-        if source == RelationSource::InnerVoice {
+        if matches!(
+            source,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+        ) {
             return false;
         }
         let subj = self.canonical_id(subject);
@@ -6885,7 +6952,10 @@ impl AssociativeMemory {
                 let entrenched =
                     r.source == RelationSource::Dictionary || r.epistemic_entrenchment() >= 4.0;
                 r.contradictions = r.contradictions.saturating_add(1);
-                if source == RelationSource::Corpus && entrenched {
+                if r.source == RelationSource::ThoughtHypothesis {
+                    // Tombstone: keeps later thinking from deriving the refuted claim again.
+                    r.weight = 0.0;
+                } else if source == RelationSource::Corpus && entrenched {
                     // Protect foundational / well-exercised knowledge from single-shot noisy corpus contradiction.
                     r.weight *= 0.85;
                 } else {
@@ -6911,7 +6981,10 @@ impl AssociativeMemory {
                 self.canonical_id(r.subject) == subj
                     && self.canonical_id(r.target) == tgt
                     && relation.is_none_or(|k| r.relation == k)
-                    && r.source != RelationSource::Dictionary
+                    && !matches!(
+                        r.source,
+                        RelationSource::Dictionary | RelationSource::ThoughtHypothesis
+                    )
                     && !(source == RelationSource::Corpus && entrenched)
                     && (r.weight < 0.20 || r.contradictions >= r.evidence_count)
             });
@@ -6923,6 +6996,7 @@ impl AssociativeMemory {
         if removed {
             self.rebuild_relations_index();
         }
+        self.retract_unsupported_thoughts();
         self.change_tracker.relations_override_needed = true;
         self.change_tracker.dirty_concepts.insert(subj);
 
@@ -6960,6 +7034,113 @@ impl AssociativeMemory {
         }
 
         true
+    }
+
+    /// Live and refuted thoughts awaiting verification (`M114`), hidden from every other reader.
+    pub fn thought_hypotheses(&self) -> impl Iterator<Item = &ConceptRelation> {
+        self.relations.iter().filter(|r| r.is_unverified_thought())
+    }
+
+    fn relation_position(&self, (s, relation, t): RelationTriple) -> Option<usize> {
+        let (s, t) = (self.canonical_id(s), self.canonical_id(t));
+        self.relations_by_subject
+            .get(&s)?
+            .iter()
+            .copied()
+            .find(|&i| {
+                self.relations
+                    .get(i)
+                    .is_some_and(|r| r.relation == relation && self.canonical_id(r.target) == t)
+            })
+    }
+
+    /// `true` when `triple` is confirmed by real evidence, i.e. may serve as a thought's premise.
+    fn is_witnessed(&self, triple: RelationTriple) -> bool {
+        self.relation_position(triple)
+            .and_then(|i| self.relations.get(i))
+            .is_some_and(|r| r.is_confirmed() && r.source != RelationSource::ThoughtHypothesis)
+    }
+
+    /// Stages a relation derived in silent thought (`M114`), returning `true` when it is new.
+    ///
+    /// Every premise must rest on real evidence, so thoughts never build on thoughts (`R-075`).
+    /// An existing edge, including a refuted thought, is left untouched: rethinking is not evidence.
+    pub fn stage_thought_hypothesis(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        premises: &[RelationTriple],
+        epoch: u64,
+    ) -> bool {
+        let (subject, target) = (self.canonical_id(subject), self.canonical_id(target));
+        if subject == target
+            || premises.is_empty()
+            || !premises.iter().all(|&p| self.is_witnessed(p))
+            || self.relation_position((subject, relation, target)).is_some()
+            || self.thought_hypotheses().count() >= MAX_THOUGHT_HYPOTHESES
+        {
+            return false;
+        }
+        self.relations.push(ConceptRelation {
+            subject,
+            relation,
+            target,
+            weight: 0.15,
+            origin_epoch: epoch,
+            source: RelationSource::ThoughtHypothesis,
+            evidence_count: 1,
+            contradictions: 0,
+            last_seen_epoch: epoch,
+            stability: 1.0,
+            premises: premises.to_vec(),
+        });
+        self.index_pushed_relation(self.relations.len() - 1);
+        true
+    }
+
+    /// Graduates a staged thought after `oracle` verified it (`M114`). It keeps its thought
+    /// provenance and moves no embedding or synapse, so retracting it later leaves no trace.
+    pub fn confirm_thought_hypothesis(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        target: ConceptId,
+        oracle: ThoughtOracle,
+        epoch: u64,
+    ) -> bool {
+        let Some(idx) = self.relation_position((subject, relation, target)) else {
+            return false;
+        };
+        let already_saved = idx < self.change_tracker.relations_cursor;
+        let Some(r) = self.relations.get_mut(idx) else {
+            return false;
+        };
+        if r.source != RelationSource::ThoughtHypothesis || r.contradictions > 0 {
+            return false;
+        }
+        r.evidence_count = 2;
+        r.weight = 0.68;
+        r.last_seen_epoch = epoch;
+        if oracle == ThoughtOracle::External {
+            r.premises.clear();
+        }
+        self.change_tracker.relations_override_needed |= already_saved;
+        true
+    }
+
+    /// Drops every live thought with a premise that real evidence no longer supports.
+    fn retract_unsupported_thoughts(&mut self) {
+        let supported = |r: &ConceptRelation| {
+            r.contradictions > 0 || r.premises.iter().all(|&p| self.is_witnessed(p))
+        };
+        let keep: Vec<bool> = self.relations.iter().map(supported).collect();
+        if keep.contains(&false) {
+            let mut keep = keep.into_iter();
+            self.relations.retain(|_| keep.next().unwrap_or(true));
+            self.rebuild_relations_index();
+            self.change_tracker.relations_override_needed = true;
+        }
     }
 
     fn remove_synapse_pair(&mut self, a: ConceptId, b: ConceptId) {
@@ -7007,6 +7188,18 @@ impl AssociativeMemory {
             id
         };
         for mut r in std::mem::take(&mut self.relations) {
+            if r.source == RelationSource::ThoughtHypothesis {
+                // Refuted thoughts stay as tombstones; untested ones are forgotten.
+                let untested = r.contradictions == 0 && !r.is_confirmed();
+                if untested
+                    && effective_epoch.saturating_sub(r.origin_epoch) >= THOUGHT_HYPOTHESIS_TTL_EPOCHS
+                {
+                    modified = true;
+                } else {
+                    retained.push(r);
+                }
+                continue;
+            }
             if r.source != RelationSource::Dictionary
                 && r.contradictions > 0
                 && r.contradictions >= r.evidence_count
@@ -7047,6 +7240,7 @@ impl AssociativeMemory {
             self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
         }
+        self.retract_unsupported_thoughts();
         pruned
     }
 
@@ -7633,7 +7827,7 @@ impl AssociativeMemory {
     /// `grace_epochs` whose Hebbian edges, typed relations, and modality prototypes are all gone.
     fn collect_orphaned_induced_concepts(&self, current_epoch: u64, grace_epochs: u64) -> Vec<ConceptId> {
         let mut relation_endpoints: HashSet<ConceptId> = HashSet::new();
-        for r in &self.relations {
+        for r in self.relations.iter().filter(|r| !r.is_unverified_thought()) {
             relation_endpoints.insert(self.canonical_id(r.subject));
             relation_endpoints.insert(self.canonical_id(r.target));
         }
@@ -13811,5 +14005,84 @@ mod m97_priming_tests {
         let plain = mem.resolve_lexeme_with_hint(&en, "crane", None);
         assert_eq!(cold.len(), plain.len());
         assert_eq!(cold[0].0, plain[0].0);
+    }
+
+    #[test]
+    fn thought_hypotheses_stay_hidden_until_verified_and_fall_with_their_premises() {
+        use SemanticRelationKind::LocatedIn;
+        let mut mem = AssociativeMemory::new(16);
+        let mut add = |i: u64| {
+            let emb = deterministic_unit_vec(i, 16);
+            mem.insert_concept(SemanticCategory::Location, PartOfSpeech::Noun, None, emb, None, 1)
+                .expect("concept")
+        };
+        let [a, b, c, d] = [add(1), add(2), add(3), add(4)];
+        let human = RelationSource::HumanDirect;
+        for (s, t) in [(a, b), (b, c), (c, d)] {
+            mem.learn_relation_with_source(s, LocatedIn, t, 0.9, 1, human);
+        }
+        let (ab, bc) = ((a, LocatedIn, b), (b, LocatedIn, c));
+        let knows = |m: &AssociativeMemory, s, t| m.relations_for(s).iter().any(|r| r.1 == t);
+
+        // Staged: invisible to every reader, and not a premise for another thought.
+        assert!(mem.stage_thought_hypothesis(a, LocatedIn, c, &[ab, bc], 2));
+        assert_eq!(mem.all_relations_for(a).len(), 1);
+        assert!(!knows(&mem, a, c));
+        assert!(!mem.stage_thought_hypothesis(a, LocatedIn, d, &[(a, LocatedIn, c)], 2));
+        let direct = RelationSource::ThoughtHypothesis;
+        assert_eq!(
+            mem.learn_relation_with_source_status(a, LocatedIn, d, 0.9, 2, direct),
+            RelationLearnStatus::Rejected
+        );
+
+        // Verified by deduction: known, but gone as soon as a premise is.
+        assert!(mem.confirm_thought_hypothesis(a, LocatedIn, c, ThoughtOracle::Deduction, 3));
+        assert!(knows(&mem, a, c));
+        assert!(!mem.stage_thought_hypothesis(a, LocatedIn, d, &[(a, LocatedIn, c)], 3));
+        mem.contradict_relation(b, Some(LocatedIn), c, 4);
+        assert!(!knows(&mem, a, c));
+        assert!(!mem.relations().iter().any(|r| r.source == direct));
+
+        // Refuted: a tombstone blocks the same thought, even across a save, until a human teaches it.
+        mem.learn_relation_with_source(b, LocatedIn, c, 0.9, 5, human);
+        assert!(mem.stage_thought_hypothesis(a, LocatedIn, c, &[ab, bc], 5));
+        mem.contradict_relation(a, Some(LocatedIn), c, 6);
+        let path = std::env::temp_dir().join(format!("m114_{}.cbor", std::process::id()));
+        mem.save_cbor(&path).expect("save");
+        let mut mem = AssociativeMemory::load_cbor(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert!(!mem.stage_thought_hypothesis(a, LocatedIn, c, &[ab, bc], 7));
+        assert!(!mem.confirm_thought_hypothesis(a, LocatedIn, c, ThoughtOracle::External, 7));
+        mem.learn_relation_with_source(a, LocatedIn, c, 0.9, 8, human);
+        assert!(knows(&mem, a, c));
+    }
+
+    #[test]
+    fn a_thought_is_not_evidence_for_a_corpus_claim_and_expires_untested() {
+        use SemanticRelationKind::Causes;
+        let mut mem = AssociativeMemory::new(16);
+        let mut add = |i: u64| {
+            let emb = deterministic_unit_vec(i, 16);
+            mem.insert_concept(SemanticCategory::Abstract, PartOfSpeech::Noun, None, emb, None, 1)
+                .expect("concept")
+        };
+        let [a, b, c] = [add(1), add(2), add(3)];
+        for (s, t) in [(a, b), (b, c)] {
+            mem.learn_relation_with_source(s, Causes, t, 0.9, 1, RelationSource::HumanDirect);
+        }
+        let premises = [(a, Causes, b), (b, Causes, c)];
+        assert!(mem.stage_thought_hypothesis(a, Causes, c, &premises, 2));
+        mem.prune_relations_in_sleep(100);
+        assert_eq!(mem.thought_hypotheses().count(), 1);
+        mem.prune_relations_in_sleep(2 + THOUGHT_HYPOTHESIS_TTL_EPOCHS);
+        assert_eq!(mem.thought_hypotheses().count(), 0);
+
+        // One sighting plus a thought must stay a one-sighting candidate.
+        assert!(mem.stage_thought_hypothesis(a, Causes, c, &premises, 3));
+        let sighting = |m: &mut AssociativeMemory, epoch| {
+            m.learn_relation_with_source_status(a, Causes, c, 0.9, epoch, RelationSource::Corpus)
+        };
+        assert_eq!(sighting(&mut mem, 4), RelationLearnStatus::Staged);
+        assert!(matches!(sighting(&mut mem, 5), RelationLearnStatus::Confirmed { .. }));
     }
 }

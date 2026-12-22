@@ -21,7 +21,7 @@ use neuroaxis_core::{
     SemanticRelationKind, SpatialRelationCue, cosine_similarity, l2_norm, l2_normalize,
     tokenize_words,
 };
-use neuroaxis_memory::{AssociativeMemory, EpisodicTrace, RelationSource};
+use neuroaxis_memory::{AssociativeMemory, EpisodicTrace, RelationSource, RelationTriple};
 use serde::{Deserialize, Serialize};
 
 /// Conceptual action role inferred from an episode's active action concepts (language-agnostic
@@ -1114,6 +1114,20 @@ pub struct AutonomousGapResolution {
     pub completed_goal_id: Option<u64>,
 }
 
+/// `true` when `cid` exists but nothing yet says what it is.
+pub(crate) fn is_ungrounded(memory: &AssociativeMemory, cid: ConceptId) -> bool {
+    memory.concept(cid).is_some_and(|n| {
+        // `induce_concept` fills in "Induced <category> concept for ..." without knowing more.
+        let defined = n.definition.as_deref().is_some_and(|d| !d.starts_with("Induced "));
+        n.provisional
+            || n.category == SemanticCategory::Unknown
+            || (!defined && memory.all_relations_for(cid).is_empty())
+    })
+}
+
+/// Bound on open epistemic gaps, so silent thinking cannot flood the goal stack.
+const MAX_OPEN_GAPS: usize = 16;
+
 /// Persistent System 2 hierarchical goal & subgoal stack (`M34`).
 #[derive(Debug, Clone, Default)]
 pub struct S2GoalStack {
@@ -1237,12 +1251,7 @@ impl S2GoalStack {
             let cands = memory.resolve_lexeme(lang, tok);
             if let Some(&(raw_cid, _)) = cands.first() {
                 let cid = memory.canonical_id(raw_cid);
-                let is_gap = memory.concept(cid).is_some_and(|n| {
-                    n.provisional
-                        || n.category == SemanticCategory::Unknown
-                        || (n.definition.is_none() && memory.all_relations_for(cid).is_empty())
-                });
-                if is_gap {
+                if is_ungrounded(memory, cid) {
                     if !gap_concepts.iter().any(|(c, _)| *c == cid) {
                         gap_concepts.push((cid, tok.clone()));
                     }
@@ -1491,6 +1500,48 @@ impl S2GoalStack {
         }
     }
 
+    /// Records a gap found while thinking (`M114`) below the active goal, so it never preempts the
+    /// current task. Ignored when already open or when `MAX_OPEN_GAPS` are.
+    pub fn note_epistemic_gap(&mut self, target: ConceptId, surface: &str) {
+        let open = self.open_gaps();
+        if open.len() >= MAX_OPEN_GAPS || open.iter().any(|(t, _)| *t == target) {
+            return;
+        }
+        let surface = surface.to_string();
+        self.push_typed_subgoal(
+            None,
+            format!("learn what '{surface}' relates to"),
+            Some(target),
+            GoalKind::EpistemicGap { target, surface },
+        );
+        self.stack.rotate_right(1);
+    }
+
+    /// Open epistemic gaps as `(concept, surface)`.
+    pub fn open_gaps(&self) -> Vec<(ConceptId, String)> {
+        self.stack
+            .iter()
+            .filter_map(|g| match &g.kind {
+                GoalKind::EpistemicGap { target, surface } => Some((*target, surface.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Completes every open gap about `target`.
+    pub fn close_epistemic_gap(&mut self, target: ConceptId) {
+        let is_gap = |g: &CognitiveGoal| {
+            matches!(&g.kind, GoalKind::EpistemicGap { target: t, .. } if *t == target)
+        };
+        let (closed, open) = std::mem::take(&mut self.stack).into_iter().partition(is_gap);
+        self.stack = open;
+        let closed: Vec<CognitiveGoal> = closed;
+        self.history.extend(closed.into_iter().map(|g| CognitiveGoal {
+            status: GoalStatus::Completed,
+            ..g
+        }));
+    }
+
     pub fn active_goal(&self) -> Option<&CognitiveGoal> {
         self.stack.last()
     }
@@ -1701,6 +1752,9 @@ impl AbstractReasoner {
     ) -> Vec<ConceptAbstraction> {
         let mut grouped: HashMap<SemanticRelationKind, Vec<(ConceptId, ConceptId)>> = HashMap::new();
         for rel in memory.relations() {
+            if rel.source == RelationSource::ThoughtHypothesis {
+                continue;
+            }
             let s = memory.canonical_id(rel.subject);
             let o = memory.canonical_id(rel.target);
             if memory.is_quarantined(s) || memory.is_quarantined(o) {
@@ -1748,7 +1802,8 @@ impl AbstractReasoner {
         let mut all_rels: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
 
         for rel in memory.relations() {
-            if rel.weight < 0.25 {
+            // Rules are mined from real evidence only, never from earlier thoughts (`R-075`).
+            if rel.weight < 0.25 || rel.source == RelationSource::ThoughtHypothesis {
                 continue;
             }
             let s = memory.canonical_id(rel.subject);
@@ -1864,6 +1919,58 @@ impl AbstractReasoner {
             sb.total_cmp(&sa)
         });
         rules
+    }
+
+    /// Relation entailed or suggested by `X --a--> Y --b--> Z`, and whether it is deductively
+    /// valid. Part-whole, causal and inherited links often fail to carry over, so those need an
+    /// outside oracle (`M114`).
+    fn compose_relations(
+        a: SemanticRelationKind,
+        b: SemanticRelationKind,
+    ) -> Option<(SemanticRelationKind, bool)> {
+        use SemanticRelationKind as K;
+        match (a, b) {
+            (K::Hypernym, K::Hypernym) | (K::LocatedIn, K::LocatedIn) => Some((a, true)),
+            (K::PartOf, K::PartOf) | (K::Causes, K::Causes) | (K::DependsOn, K::DependsOn) => {
+                Some((a, false))
+            }
+            (K::PartOf, K::LocatedIn) => Some((b, false)),
+            (K::Hypernym, K::HasProperty | K::UsedFor | K::DependsOn) => Some((b, false)),
+            _ => None,
+        }
+    }
+
+    /// Conclusions of a thought `chain`, one per composable prefix of two or more hops, as
+    /// `(relation, hops, deductively valid)`.
+    pub fn conclusions_of_chain(chain: &[RelationTriple]) -> Vec<(SemanticRelationKind, usize, bool)> {
+        let Some(&(_, mut kind, mut end)) = chain.first() else {
+            return Vec::new();
+        };
+        let mut valid = true;
+        let mut out = Vec::new();
+        for (i, &(s, next, t)) in chain.iter().enumerate().skip(1) {
+            let Some((head, ok)) = (s == end)
+                .then(|| Self::compose_relations(kind, next))
+                .flatten()
+            else {
+                break;
+            };
+            (kind, end, valid) = (head, t, valid && ok);
+            out.push((kind, i + 1, valid));
+        }
+        out
+    }
+
+    /// `true` while every hop of a thought `chain` still leads toward a conclusion.
+    pub fn can_conclude(chain: &[RelationTriple]) -> bool {
+        use SemanticRelationKind as K;
+        match chain {
+            [(_, first, _)] => matches!(
+                first,
+                K::Hypernym | K::LocatedIn | K::PartOf | K::Causes | K::DependsOn
+            ),
+            _ => Self::conclusions_of_chain(chain).len() + 1 == chain.len(),
+        }
     }
 
     /// Applies induced [`RelationalSchemaRule`]s to predict unseen `(subject, head_rel, ?Z)`
@@ -3315,5 +3422,40 @@ mod tests {
         );
         assert_eq!(overridden[0].0, wolf);
         assert_eq!(overridden[0].3, None);
+    }
+
+    #[test]
+    fn epistemic_gaps_wait_below_the_active_goal_and_close_once_answered() {
+        let mut stack = S2GoalStack::new();
+        stack.push_goal("current task", None);
+        stack.note_epistemic_gap(ConceptId(7), "glorb");
+        stack.note_epistemic_gap(ConceptId(7), "glorb");
+        assert_eq!(stack.open_gaps(), vec![(ConceptId(7), "glorb".to_string())]);
+        assert_eq!(stack.active_goal().map(|g| g.description.as_str()), Some("current task"));
+
+        stack.close_epistemic_gap(ConceptId(7));
+        assert!(stack.open_gaps().is_empty());
+        assert_eq!(stack.depth(), 1);
+        assert_eq!(stack.history().last().map(|g| g.status), Some(GoalStatus::Completed));
+
+        for i in 0..100 {
+            stack.note_epistemic_gap(ConceptId(i), "x");
+        }
+        assert_eq!(stack.open_gaps().len(), MAX_OPEN_GAPS);
+    }
+
+    #[test]
+    fn only_composable_chains_conclude_and_only_deductive_ones_are_valid() {
+        use SemanticRelationKind as K;
+        let c = |i| ConceptId(i);
+        let conclude = AbstractReasoner::conclusions_of_chain;
+        let located = [(c(1), K::LocatedIn, c(2)), (c(2), K::LocatedIn, c(3)), (c(3), K::LocatedIn, c(4))];
+        assert_eq!(conclude(&located), vec![(K::LocatedIn, 2, true), (K::LocatedIn, 3, true)]);
+        // Part-whole then location is plausible, and one weak link taints the rest of the chain.
+        let mixed = [(c(1), K::PartOf, c(2)), located[1], located[2]];
+        assert_eq!(conclude(&mixed), vec![(K::LocatedIn, 2, false), (K::LocatedIn, 3, false)]);
+        assert!(conclude(&[(c(1), K::Causes, c(2)), located[1]]).is_empty());
+        assert!(conclude(&[located[0], located[2]]).is_empty(), "links must connect");
+        assert!(conclude(&[]).is_empty());
     }
 }

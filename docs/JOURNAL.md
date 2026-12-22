@@ -1580,3 +1580,21 @@
   | Adversarial: `1,000`-epoch soak with imagined frames | `0` leaks | `0` new episodes, concepts or synapses; hypothesis count stops growing; no thought rests on another thought |
 
 - Margins were committed before any learning code was written. Also required: `0` frozen `.bpk` writes, the 4 invariant tests, no `eval` regression, `Composite 100.0`.
+- **Results** (same bench and machine; margins unchanged):
+
+  | Channel | Baseline | `M114` | Gate |
+  |---|---|---|---|
+  | 1. Derivation recall / false derivations | `0.0%` / `0` | `85.0%` / `0` | PASS |
+  | 2. Graduation recall / precision / refuted staged again | `0.0%` / n/a / `0` | `100%` / `100%` / `0` | PASS |
+  | 3. Rehearsal nodes / solved / rehearsed share of library | `6.0` / `100%` / `0%` | `3.0` / `100%` / `33%` | PASS |
+  | 4. Gap recall / false gaps / asked on first mention | `0.0%` / `0` / `12.5%` | `100%` / `0` / `100%` | PASS |
+  | Adversarial soak (`1,000` epochs) | `0` leaks | `0` leaks, `0` visible unverified, `0` thoughts on thoughts, `0` late hypotheses | PASS |
+
+- **Two first-attempt misses, fixed in code and probe, not in margins.** Derivation was `5%`: the latent walk took competing property edges, then stopped early once predictions settled. Thought walks now follow only hops that can still conclude and run to `K = 3`. First-mention questions stayed at `12.5%` because of a **probe** flaw: "she" in the next sentence referred back to the previous unknown word. Each mention now gets its own conversation and must ask about that word. The baseline row is from the old probe; under the new one, the same restart without thinking asks `0%`.
+- **Design:** thoughts rank below corpus evidence, carry their premises, and are hidden from every reader until verified. Premises must be real evidence, never another thought (`R-075`). Losing a premise retracts the conclusion (`R-281`). Refuted thoughts stay as weight-`0` tombstones. Graduation moves no embedding or synapse.
+- **Counterpoint applied (`R-282`):** part-whole transitivity fails across relation types, so part-whole and causal chains yield only hypotheses that need an outside oracle. Locations taken from the dictionary are typical, not actual, so they yield only a hypothesis, never a deduction.
+- **Live mind (clone):** thinking stages `0` new relations there, because its edges are almost all dictionary edges and restating the dictionary is skipped. Expect gains only from taught or witnessed facts. One pass takes `4.6 s` the first time and `0.6 s` after (M1), so the daemon repeats it only after a new lived episode.
+- **Gaps on the live clone:** the daemon saved an unknown word as a gap and, after a restart, asked "What does 'glorb' mean?" on its second mention (not the first, a bare one-word message). This needed a fix the bench had missed: the trained parser gives unknown words a guessed category and a stub definition, which had counted as knowledge.
+- **IPC bug found and fixed:** on macOS, accepted sockets kept the listener's non-blocking mode, so the daemon dropped requests that arrived in two pieces (the client then waited `30 s`) and cut replies over `8 KB`. The bug predates `M114`, but idle thinking exposed it (`3/5` runs of the IPC test hung, `0/5` on `M118`; `15/15` pass after the fix).
+- **Limits:** `M113` is still planned, so its sketches do not feed this. The code-sandbox oracle and mental rehearsal are APIs proven only in the bench; nothing in the daemon calls them yet.
+- **Verification (Apple M1):** the 4 invariant tests pass; `375/380` `neuroaxis-workspace` tests pass, and the 5 failures (curriculum timing, 2 UDP loopback, 2 cockpit RSS) also fail on `M118`. Clippy reports only `needless_range_loop` in untouched files. Live-clone `eval --skip-perceptual` `Composite 100.0 -> 100.0`, `scientist-bench 98.6%` and `bench dialogue` are unchanged. `0` `.bpk` writes. The perceptual `eval` suites were not run.

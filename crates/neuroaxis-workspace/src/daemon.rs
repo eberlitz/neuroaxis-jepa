@@ -110,6 +110,9 @@ pub struct StudyQueueState {
     pub modality_counts: BTreeMap<String, u64>,
     #[serde(default)]
     pub modality_dropout_applied: u64,
+    /// Open [`GoalKind::EpistemicGap`](crate::reasoning::GoalKind) goals, kept across restarts (`M114`).
+    #[serde(default)]
+    pub epistemic_gaps: Vec<(ConceptId, String)>,
 }
 
 impl StudyQueueState {
@@ -612,11 +615,31 @@ fn append_metric_sample(
 }
 
 fn persist_queue_and_cursors(shared: &Arc<Mutex<DaemonSharedState>>) {
-    let Ok(guard) = shared.lock() else {
+    let Ok(mut guard) = shared.lock() else {
         return;
     };
+    guard.queue.epistemic_gaps = guard.goal_stack.open_gaps();
     let _ = guard.queue.save_json(&queue_path(&guard.cfg.session_dir));
     let _ = guard.cursors.save_json(&cursors_path(&guard.cfg.session_dir));
+}
+
+/// Thinks once between idle checkpoints and syncs the resulting epistemic gaps (`M114`).
+fn think_while_idle(handle: &RuntimeHandle, shared: &Arc<Mutex<DaemonSharedState>>) {
+    let open: Vec<ConceptId> = shared
+        .lock()
+        .map(|g| g.goal_stack.open_gaps().into_iter().map(|(c, _)| c).collect())
+        .unwrap_or_default();
+    let Ok(report) = handle.think_silently(open) else {
+        return;
+    };
+    if let Ok(mut g) = shared.lock() {
+        for cid in report.closed_gaps {
+            g.goal_stack.close_epistemic_gap(cid);
+        }
+        for (cid, surface) in report.gaps {
+            g.goal_stack.note_epistemic_gap(cid, &surface);
+        }
+    }
 }
 
 fn parse_text_record_line(raw: &str) -> Option<String> {
@@ -1423,6 +1446,9 @@ impl NeuroaxisDaemon {
         };
         let mut goal_stack = S2GoalStack::new();
         goal_stack.push_goal("continuous autonomous learning & reasoning", None);
+        for (target, surface) in &queue.epistemic_gaps {
+            goal_stack.note_epistemic_gap(*target, surface);
+        }
 
         let shared = Arc::new(Mutex::new(DaemonSharedState {
             cfg: cfg.clone(),
@@ -1904,6 +1930,7 @@ fn run_scheduler_loop(
             if let Ok(st) = handle.stats() {
                 let ckpt_every = cfg.checkpoint_every_sleeps.max(1);
                 if st.sleep_cycles >= last_idle_ckpt_sleep.saturating_add(ckpt_every) {
+                    think_while_idle(&handle, &shared);
                     let cursors_snap = shared
                         .lock()
                         .map(|g| g.cursors.clone())

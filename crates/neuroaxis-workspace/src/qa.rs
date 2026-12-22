@@ -1616,7 +1616,7 @@ fn answer_examples_of_category(
                 RelationSource::HumanDirect => 0,
                 RelationSource::Corpus => 2,
                 RelationSource::Dictionary => 3,
-                RelationSource::InnerVoice => 4,
+                RelationSource::InnerVoice | RelationSource::ThoughtHypothesis => 4,
             };
             ranked.push((tier, rel.weight, s));
         }

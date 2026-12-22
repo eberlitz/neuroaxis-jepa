@@ -366,6 +366,9 @@ pub struct ProceduralSkill {
     pub stats: SkillUtilityStats,
     #[serde(default)]
     pub created_epoch: u64,
+    /// Compiled from an imagined plan and not yet from a real trace (`M114`).
+    #[serde(default)]
+    pub rehearsed: bool,
 }
 
 impl ProceduralSkill {
@@ -568,18 +571,49 @@ impl ProceduralSkillLibrary {
                 last_used_epoch: epoch,
             },
             created_epoch: epoch,
+            rehearsed: false,
         };
         let sig = candidate.structural_signature();
         if let Some(existing) = self.skills.iter_mut().find(|s| s.structural_signature() == sig) {
             existing.stats.uses = existing.stats.uses.saturating_add(1);
             existing.stats.successes = existing.stats.successes.saturating_add(1);
             existing.stats.last_used_epoch = existing.stats.last_used_epoch.max(epoch);
+            existing.rehearsed = false;
             return Some(existing.id);
         }
 
         let id = candidate.id;
         self.next_skill_id = self.next_skill_id.saturating_add(1);
         self.skills.push(candidate);
+        Some(id)
+    }
+
+    /// Compiles a skill from an imagined plan (`M114`). It starts with no recorded successes, and
+    /// is admitted only while at least half of the library comes from real traces (`R-075`).
+    pub fn compile_rehearsed_skill(
+        &mut self,
+        name: impl Into<String>,
+        trace: &[GroundedActionStep],
+        epoch: u64,
+    ) -> Option<u64> {
+        let rehearsed = self.skills.iter().filter(|s| s.rehearsed).count();
+        if 2 * (rehearsed + 1) > self.skills.len() + 1 {
+            return None;
+        }
+        // Compile apart from `self`, so imagination never adds successes to a known skill.
+        let mut scratch = Self::default();
+        scratch.compile_trace_to_skill(name, trace, epoch)?;
+        let mut skill = scratch.skills.pop()?;
+        let sig = skill.structural_signature();
+        if self.skills.iter().any(|s| s.structural_signature() == sig) {
+            return None;
+        }
+        skill.id = self.next_skill_id;
+        skill.stats = SkillUtilityStats::default();
+        skill.rehearsed = true;
+        self.next_skill_id = self.next_skill_id.saturating_add(1);
+        let id = skill.id;
+        self.skills.push(skill);
         Some(id)
     }
 
@@ -952,10 +986,42 @@ mod tests {
                 last_used_epoch: 1,
             },
             created_epoch: 1,
+            rehearsed: false,
         });
         let pruned = lib.prune_low_utility_in_sleep(5, 100);
         assert_eq!(pruned, 1);
         assert_eq!(lib.len(), 1);
         assert_eq!(lib.skills[0].id, sid);
+    }
+
+    #[test]
+    fn rehearsed_skills_gain_no_success_from_imagination_and_stay_a_minority() {
+        let fact = |p, x| GroundedAtom { predicate: ConceptId(p), args: vec![ConceptId(x)] };
+        let trace = |k: u32| -> Vec<GroundedActionStep> {
+            (k..k + 2)
+                .map(|p| GroundedActionStep {
+                    action_kind: ConceptId(100 + p),
+                    args: vec![ConceptId(9)],
+                    pre: vec![fact(p, 9)],
+                    add: vec![fact(p + 1, 9)],
+                    del: vec![],
+                })
+                .collect()
+        };
+        let mut lib = ProceduralSkillLibrary::default();
+        assert_eq!(lib.compile_rehearsed_skill("dream", &trace(1), 1), None, "no real skill yet");
+
+        let real = lib.compile_trace_to_skill("real", &trace(1), 1).expect("real");
+        let before = lib.skills[0].stats.clone();
+        assert_eq!(lib.compile_rehearsed_skill("same", &trace(1), 2), None);
+        assert_eq!(lib.skills[0].stats, before, "imagining a known skill is not a success");
+
+        let dream = lib.compile_rehearsed_skill("dream", &trace(11), 3).expect("rehearsed");
+        assert_ne!(dream, real);
+        assert_eq!(lib.skills[1].stats, SkillUtilityStats::default());
+        assert_eq!(lib.compile_rehearsed_skill("more", &trace(21), 4), None, "half is the cap");
+
+        lib.compile_trace_to_skill("done for real", &trace(11), 5);
+        assert!(!lib.skills[1].rehearsed);
     }
 }

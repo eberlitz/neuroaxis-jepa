@@ -559,6 +559,7 @@ pub fn run_scientist_bench(cfg: &ScientistBenchConfig) -> ScientistBenchReport {
                 }
             },
             created_epoch: 1,
+            rehearsed: false,
         });
     }
 

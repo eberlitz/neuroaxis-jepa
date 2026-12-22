@@ -140,7 +140,7 @@ pub use encoder_alignment::{
     AlignedEncoderBridge, AnchorPair, SdcReport, relative_representation,
     semantic_drift_compensation,
 };
-pub use engine::{CognitiveEngine, LatentReasoningTrace};
+pub use engine::{CognitiveEngine, LatentReasoningTrace, ThoughtLearningReport};
 pub use episodic_bench::{
     EpisodicBenchConfig, EpisodicBenchReport, print_episodic_bench_comparison,
     print_episodic_bench_report, run_episodic_mem_bench,
@@ -386,7 +386,7 @@ pub use robotics_train::{
 };
 pub use scientist::{
     CausalExperimentOutcome, CausalLabEnv, PrimitiveOp, SymbolicPlanOutcome, plan_symbolic_task,
-    run_active_causal_experiment,
+    rehearse_skill_in_imagination, run_active_causal_experiment,
 };
 pub use scientist_bench::{
     ScientistBenchConfig, ScientistBenchReport, print_scientist_bench_comparison,

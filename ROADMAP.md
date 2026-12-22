@@ -467,7 +467,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** All pre-registered `D-112` gates PASS; `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M66` *(done)*, `M67` *(done)*, `M92` *(done)*, `M93` *(done)*, `M94` *(done)*. **Cost:** CPU + inference-only GPU, zero new `.bpk` weights.
 
-### Milestone 114 — Source-Monitored Learning from Thought & Imagination *(Planned — `BRAIN-7`)*
+### Milestone 114 — Source-Monitored Learning from Thought & Imagination *(Implemented — Gate PASSED — `D-107`)*
+- **Status:** All four channels clear their pre-registered margins (`bench thought`: derivation `0% -> 85%`, graduation `100% / 100%`, rehearsal `6.0 -> 3.0` nodes, gap recall `0% -> 100%`). The daemon thinks silently when idle and keeps its epistemic gaps across restarts. Still open: `M113` sketches as a source (not built yet), and live callers for the code-sandbox oracle and mental rehearsal, which run only in the bench.
 - **Why:** `M67`'s `is_imagination = true` wall prevents imagined pixels/audio from masquerading as raw witnessed perception (blocking false memories & recursive model collapse, `R-075`), but human cognition *does* learn from quiet thought via **source monitoring (provenance)**: thoughts create revisable hypotheses, verified discoveries, better plans/skills, and awareness of knowledge gaps without overwriting sensory truth.
 - **Step 0:** Build a 4-channel thought-learning probe (multi-hop inference derivation, oracle-verified graduation via `M63`/`M70`/human confirmation, mental-rehearsal skill improvement, and `EpistemicGap` persistence) plus an adversarial false-memory probe confirming `0` raw sensory/episodic contamination; record baseline (`0%` learning from quarantined thought) and pre-register margins in `docs/JOURNAL.md`.
 - **Scope:**
