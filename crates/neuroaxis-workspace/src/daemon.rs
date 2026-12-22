@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -279,6 +279,10 @@ pub struct DaemonStatus {
     pub latest_vocoder_output: Option<neuroaxis_core::TalkerOutput>,
     #[serde(default)]
     pub voice_backend: String,
+    #[serde(default)]
+    pub discourse_ruminations_total: u64,
+    #[serde(default)]
+    pub mental_sketches_accepted_total: u64,
 }
 
 fn default_true() -> bool {
@@ -450,6 +454,10 @@ pub struct DaemonSharedState {
     pub latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>>,
     pub latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>>,
     pub voice_backend: String,
+    pub style_reload_generation: Arc<AtomicU64>,
+    pub discourse_ruminations_total: u64,
+    pub last_rumination_at: Option<Instant>,
+    pub mental_sketches_accepted_total: u64,
 }
 
 fn unix_secs_now() -> u64 {
@@ -567,6 +575,8 @@ pub fn build_daemon_status(
             .ok()
             .and_then(|v| v.clone()),
         voice_backend: guard.voice_backend.clone(),
+        discourse_ruminations_total: guard.discourse_ruminations_total,
+        mental_sketches_accepted_total: guard.mental_sketches_accepted_total,
     })
 }
 
@@ -625,10 +635,22 @@ fn persist_queue_and_cursors(shared: &Arc<Mutex<DaemonSharedState>>) {
 
 /// Thinks once between idle checkpoints and syncs the resulting epistemic gaps (`M114`).
 fn think_while_idle(handle: &RuntimeHandle, shared: &Arc<Mutex<DaemonSharedState>>) {
-    let open: Vec<ConceptId> = shared
+    let (open, rum_seed, should_ruminate): (Vec<ConceptId>, String, bool) = shared
         .lock()
-        .map(|g| g.goal_stack.open_gaps().into_iter().map(|(c, _)| c).collect())
-        .unwrap_or_default();
+        .map(|g| {
+            let gaps = g.goal_stack.open_gaps();
+            let seed = gaps
+                .first()
+                .map(|(_, s)| s.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "idle".to_string());
+            let ids = gaps.into_iter().map(|(c, _)| c).collect();
+            let cooldown_ok = g
+                .last_rumination_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+            (ids, seed, cooldown_ok)
+        })
+        .unwrap_or_else(|_| (Vec::new(), "idle".to_string(), false));
     let Ok(report) = handle.think_silently(open) else {
         return;
     };
@@ -638,6 +660,54 @@ fn think_while_idle(handle: &RuntimeHandle, shared: &Arc<Mutex<DaemonSharedState
         }
         for (cid, surface) in report.gaps {
             g.goal_stack.note_epistemic_gap(cid, &surface);
+        }
+    }
+    if should_ruminate {
+        let lang = handle
+            .engine_snapshot()
+            .map(|s| s.preferred_lang)
+            .unwrap_or_else(|_| LanguageTag::new("en"));
+        if let Ok(steps) = handle.ruminate_discourse_background(lang, rum_seed) {
+            if let Ok(mut g) = shared.lock() {
+                g.last_rumination_at = Some(Instant::now());
+                if steps > 0 {
+                    g.discourse_ruminations_total =
+                        g.discourse_ruminations_total.saturating_add(1);
+                }
+            }
+        } else if let Ok(mut g) = shared.lock() {
+            g.last_rumination_at = Some(Instant::now());
+        }
+    }
+}
+
+fn maybe_consolidate_style_adapters_in_sleep(
+    cfg: &DaemonConfig,
+    handle: &RuntimeHandle,
+    shared: &Arc<Mutex<DaemonSharedState>>,
+) {
+    let Some(ckpt_dir) = cfg.checkpoint_dir.as_deref() else {
+        return;
+    };
+    let data_root = ckpt_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("data"))
+        .to_path_buf();
+    let style_cfg = crate::style_consolidation::SleepStyleConsolidationConfig::default();
+    match handle.consolidate_style_adapters_in_sleep(
+        ckpt_dir.to_path_buf(),
+        data_root,
+        cfg.session_dir.clone(),
+        style_cfg,
+    ) {
+        Ok(Some(_rep)) => {
+            if let Ok(g) = shared.lock() {
+                g.style_reload_generation.fetch_add(1, Ordering::Release);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("[daemon] sleep style consolidation skipped/failed: {e}");
         }
     }
 }
@@ -698,7 +768,11 @@ impl OutputSubscriber for DaemonInnerVoiceSubscriber {
     }
 
     fn on_epoch(&mut self, thought: &ThoughtState, engine: &CognitiveEngine) {
-        if thought.is_idle || thought.telemetry.is_inner_voice || thought.telemetry.is_imagination {
+        if thought.is_idle
+            || thought.telemetry.is_inner_voice
+            || thought.telemetry.is_imagination
+            || engine.is_corpus_study_mode()
+        {
             return;
         }
         // Strictly non-blocking so external LLM latency can never stall the neural thread.
@@ -736,9 +810,33 @@ pub fn spawn_async_inner_voice_worker(
                 match rx.recv_timeout(Duration::from_millis(80)) {
                     Ok((thought, ws)) => {
                         output.observe_external_stimulus();
-                        if let Some(utt) = output.evaluate_thought(&thought, &ws) {
-                            let frame = input.encode_utterance(&utt, concept_dim);
-                            let _ = handle.send_input(frame);
+                        let max_chain =
+                            (output.config().max_deliberative_chain as usize).clamp(1, 3);
+                        let mut curr_thought = thought;
+                        let mut curr_ws = ws;
+                        for step in 0..max_chain {
+                            if shutdown_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let Some(utt) = output.evaluate_thought(&curr_thought, &curr_ws) else {
+                                break;
+                            };
+                            let frame = input.encode_clause_imagination(
+                                utt.language.clone(),
+                                utt.text.clone(),
+                                concept_dim,
+                            );
+                            if step + 1 < max_chain {
+                                match handle.step_and_wait(frame) {
+                                    Ok(next_thought) => {
+                                        curr_ws = next_thought.context_state.clone();
+                                        curr_thought = next_thought;
+                                    }
+                                    Err(_) => break,
+                                }
+                            } else {
+                                let _ = handle.send_input(frame);
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -927,6 +1025,7 @@ fn run_daemon_mic_loop(
                             }
                         }
                     }
+                    let semantic_emb = out.semantic_frame.embedding.clone();
                     let mut frames = vec![out.semantic_frame];
                     if let Some(sf) = out.spatial_cue.spatial_frame {
                         frames.push(sf);
@@ -939,6 +1038,19 @@ fn run_daemon_mic_loop(
                     if let Ok(snap) = handle.engine_snapshot() {
                         if let Ok(mut g) = shared.lock() {
                             g.audio_spatial.detail_entries = snap.acoustic_detail_entries;
+                        }
+                        if snap.epistemic_dispersion >= 0.45 {
+                            if let Ok(true) = handle.try_mental_sketch(
+                                snap.epoch,
+                                crate::multimodal_monitor::SketchModality::Audio,
+                                snap.epistemic_dispersion,
+                                semantic_emb,
+                            ) {
+                                if let Ok(mut g) = shared.lock() {
+                                    g.mental_sketches_accepted_total =
+                                        g.mental_sketches_accepted_total.saturating_add(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -1023,7 +1135,8 @@ fn run_daemon_camera_loop(
             }
         }
 
-        let cur_epoch = handle.engine_snapshot().map(|s| s.epoch).unwrap_or(0);
+        let snap_cam = handle.engine_snapshot().ok();
+        let cur_epoch = snap_cam.as_ref().map(|s| s.epoch).unwrap_or(0);
         if let Some(ref chw) = raw_feat_opt {
             if let Ok(mut bank) = shared_visual_bank.lock() {
                 bank.store(
@@ -1037,7 +1150,7 @@ fn run_daemon_camera_loop(
         }
         let frame_in = SensoryFrame {
             modality: ModalityId::vision(),
-            embedding: canonical_emb,
+            embedding: canonical_emb.clone(),
             raw_features: raw_feat_opt,
             text: None,
             salience: 1.0,
@@ -1045,6 +1158,21 @@ fn run_daemon_camera_loop(
             is_imagination: false,
         };
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
+        if let Some(ref snap) = snap_cam {
+            if snap.epistemic_dispersion >= 0.45 {
+                if let Ok(true) = handle.try_mental_sketch(
+                    frames_captured,
+                    crate::multimodal_monitor::SketchModality::Visual,
+                    snap.epistemic_dispersion,
+                    canonical_emb,
+                ) {
+                    if let Ok(mut g) = shared.lock() {
+                        g.mental_sketches_accepted_total =
+                            g.mental_sketches_accepted_total.saturating_add(1);
+                    }
+                }
+            }
+        }
 
         let elapsed = t_start.elapsed().as_secs_f32().max(0.1);
         if let Ok(mut g) = shared.lock() {
@@ -1224,6 +1352,7 @@ impl NeuroaxisDaemon {
             Arc::new(Mutex::new(None));
         let latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>> =
             Arc::new(Mutex::new(None));
+        let style_reload_generation = Arc::new(AtomicU64::new(0));
         let mut text_vocoder_loaded = false;
         if cfg.enable_text_vocoder {
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
@@ -1233,7 +1362,12 @@ impl NeuroaxisDaemon {
                     concept_dim_pre,
                     engine_device.clone(),
                 ) {
-                    Ok(pipe) => {
+                    Ok(mut pipe) => {
+                        let session_paths = crate::session::SessionPaths::in_dir(&cfg.session_dir);
+                        pipe.set_session_style_dir(&session_paths.style_adapters_dir);
+                        pipe.set_halting_prefs(engine.halting_prefs().clone());
+                        pipe = pipe
+                            .with_style_reload_generation(Arc::clone(&style_reload_generation));
                         pipe.warmup();
                         reg.register(Box::new(
                             pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot))
@@ -1482,6 +1616,10 @@ impl NeuroaxisDaemon {
             latest_vocoder_slot,
             latest_verified_slot,
             voice_backend,
+            style_reload_generation,
+            discourse_ruminations_total: 0,
+            last_rumination_at: None,
+            mental_sketches_accepted_total: 0,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let subscriber_count = Arc::new(AtomicUsize::new(0));
@@ -1802,6 +1940,7 @@ fn sleep_checkpoint_and_verify(
     if let Ok(_thought) = sleep_res {
         *items_since_sleep = 0;
         *sleeps_since_ckpt = sleeps_since_ckpt.saturating_add(1);
+        maybe_consolidate_style_adapters_in_sleep(cfg, handle, shared);
         if *sleeps_since_ckpt >= cfg.checkpoint_every_sleeps.max(1) {
             let cursors_snap = shared
                 .lock()
@@ -1941,6 +2080,7 @@ fn run_scheduler_loop(
                 let ckpt_every = cfg.checkpoint_every_sleeps.max(1);
                 if st.sleep_cycles >= last_idle_ckpt_sleep.saturating_add(ckpt_every) {
                     think_while_idle(&handle, &shared);
+                    maybe_consolidate_style_adapters_in_sleep(&cfg, &handle, &shared);
                     let cursors_snap = shared
                         .lock()
                         .map(|g| g.cursors.clone())
@@ -4174,5 +4314,84 @@ mod tests {
             Some(0),
             "expected study job resumption after recovery sleep: {snap:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    #[test]
+    fn live_hooks_are_zero_leak_on_idle_runtime() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
+        let mem = AssociativeMemory::new(dim);
+        let engine = CognitiveEngine::new(model, mem, ws_cfg, device);
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 0.0,
+                start_paused: true,
+                max_batch_frames: 4,
+            },
+            Vec::new(),
+        )
+        .expect("spawn runtime");
+        let handle = runtime.handle();
+        let before = handle.engine_snapshot().expect("snapshot before");
+
+        // 1. Style consolidation with no pending recasts/halting returns Ok(None) immediately.
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_zero_leak_hooks_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let style_rep = handle
+            .consolidate_style_adapters_in_sleep(
+                tmp.clone(),
+                tmp.clone(),
+                tmp.clone(),
+                crate::style_consolidation::SleepStyleConsolidationConfig::default(),
+            )
+            .expect("style consolidation cmd");
+        assert!(style_rep.is_none());
+
+        // 2. Quarantined inner-voice clause imagination frame carries `is_imagination = true`.
+        let iv_in = InnerVoiceInputPipeline::new();
+        let iv_frame = iv_in.encode_clause_imagination(
+            LanguageTag::new("en"),
+            "check consistency".to_string(),
+            dim,
+        );
+        match &iv_frame {
+            SensoryInput::PerceptualFrame(f) => assert!(f.is_imagination),
+            _ => panic!("expected PerceptualFrame"),
+        }
+        let _ = handle.step_and_wait(iv_frame).expect("step iv frame");
+
+        // 3. Mental sketch at low uncertainty skips cleanly with 0 memory mutations.
+        let sketched = handle
+            .try_mental_sketch(
+                1,
+                crate::multimodal_monitor::SketchModality::Visual,
+                0.05,
+                vec![0.1; dim],
+            )
+            .expect("try mental sketch");
+        assert!(!sketched);
+
+        let after = handle.engine_snapshot().expect("snapshot after");
+        assert_eq!(after.concepts, before.concepts, "0 spurious concept mints");
+        assert_eq!(after.episodes, before.episodes, "0 leaked episodes");
+        assert_eq!(after.synapses, before.synapses, "0 leaked synapses");
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = runtime.shutdown();
     }
 }

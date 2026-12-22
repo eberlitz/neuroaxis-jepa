@@ -2065,6 +2065,35 @@ impl CognitiveEngine {
         )
     }
 
+    /// Strictly read-only semantic recall around `query` (uses GPU `VramMemoryIndex` first,
+    /// falling back to CPU `AssociativeMemory::recall` when the index returns no hits).
+    /// Never mutates memory, episodes, synapses, or affect (`M109`).
+    pub fn recall_semantic_readonly(
+        &self,
+        query: &[f32],
+        top_k: usize,
+        min_sim: f32,
+    ) -> Vec<(ConceptId, f32)> {
+        if query.is_empty() || top_k == 0 {
+            return Vec::new();
+        }
+        if let Ok(hits) = self.vram_index.search_semantic_topk(query, top_k, min_sim) {
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        let (_, cpu_hits) = self.memory.recall(query, &[], &self.preferred_lang, top_k);
+        cpu_hits
+            .into_iter()
+            .filter_map(|(cid, _, sim)| (sim >= min_sim).then_some((cid, sim)))
+            .collect()
+    }
+
+    /// Returns `true` when offline bulk corpus study mode is active.
+    pub fn is_corpus_study_mode(&self) -> bool {
+        self.corpus_study_mode
+    }
+
     /// Read-only access to the mounted Neural Wernicke head, if any (`M98`).
     pub fn wernicke(&self) -> Option<&crate::wernicke::WernickeHead> {
         self.wernicke.as_ref()

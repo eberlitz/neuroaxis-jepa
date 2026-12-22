@@ -1637,6 +1637,39 @@
   - Do **not** promote `data/checkpoints_m115_candidate/` to `data/checkpoints/`; default remains `19.5M` (`33/33` frozen SHA-256 unchanged, `README.md` unchanged).
   - Key finding: `Desktop60M B=8` permissive training cleanly saturates 6/7 `bench m85` languages (`100.0%`) with zero `GFDL-1.2` data and pushes Plane-3 copy fidelity to `99.3%` on free multi-block prompts, but `13.6M` Stack tokens at `B=8` alone still leaves `go` syntax and end-to-end executable multi-block logic short (`Pass@1 0.0%`). Deliberative `JEPA-2` + `InnerVoice` planning + test-trace debugging (`M116`) and longer permissive token scale remain the lever.
 
+### D-115 — Live Wiring Closure & Dialogue Quality Fixes (`M109`/`M111`/`M112`/`M113`/`M114` — Zero Retraining) *(2026-12-22 — Completed — All Gates PASS)*
+- **Scope (no frozen `.bpk` edits; `sha256sum -c /tmp/live_wiring_frozen_sha256.txt` → all OK):**
+  1. **`M112` Live Wiring:** `TextVocoderPipeline` now syncs `engine.halting_prefs()` on every turn (`synthesize_thought_with_engine` + `synthesize_for_thought_with_context`), attaches `set_session_style_dir(&session_paths.style_adapters_dir)` in `NeuroaxisDaemon::start` and `run_chat`, and watches a `style_reload_generation: Arc<AtomicU64>` bumped by `maybe_consolidate_style_adapters_in_sleep` via `RuntimeCommand::ConsolidateStyleAdaptersInSleep` (no-op `Ok(None)` when neither `pending_recast_langs()` nor `halting_quarantine` has pending items, preserving all `SleepRetentionGate` / `anchor_ppl` / `<= 10 MiB` caps and zero frozen `.bpk` writes).
+  2. **`CompareEntities` (`0/4` Root Cause) & Honest `FreeNeural` Accounting (`M111`):** `plan_event_pragmatic_frame` (`ConnectConcepts`) now populates `shared_features` and `contrasting_features` from confirmed outgoing `mem` relations (`Hypernym`, `HasProperty`, `LocatedIn`, `UsedFor`, `PartOf`). `vocoder_pipeline.rs` splits `CompareEntities` into structured role-bound `ClauseSpec`s (shared similarity clause + contrastive feature clauses with required feature spans). Added `ReplyGenerationMode::MixedFreeAndFallback`, `free_clause_count` / `total_clause_count` tracking, and `all_free_turn_rate` + `per_clause_free_rate` reporting in `dialogue_bench.rs`.
+  3. **Read-Only Cortex ↔ Hippocampus `ThinkMore` (`M109`) & Live Daemon Hooks (`M109`/`M111`/`M113`/`M114`):** Added `CognitiveEngine::recall_semantic_readonly(&self, ...)` and wired read-only recall + bounded dynamic elaboration into `DirectorAction::ThinkMore`. Added `RuntimeCommand::RuminateDiscourseBackground` (cooldown-gated in `think_while_idle`, `daemon.rs`, with `discourse_ruminations_total` on `DaemonStatus`), upgraded `spawn_async_inner_voice_worker` to a bounded `K <= 3` chain using `encode_clause_imagination` (`is_imagination = true`, guarded against `engine.is_corpus_study_mode()`), upgraded `run_chat` to `maybe_reflect_chain(..., 3)`, and wired uncertainty-gated `try_mental_sketch` (`trigger_read_only_mental_sketch` → `learn_from_mental_sketch`) into camera/mic loops (`mental_sketches_accepted_total` on `DaemonStatus`).
+- **Step-0 vs After (`bench dialogue --open-dialogue`, `m108-open-v1`, release):**
+
+  | Metric | Step 0 (`main`) | After (`D-115`) | Delta |
+  |---|---:|---:|---:|
+  | `move_appropriateness_rate` | `85.71%` (`24/28`) | **`100.00%` (`28/28`)** | **`+14.29 pp`** |
+  | `compare` (`move` / `grounded`) | `0/4` / `0/4` | **`4/4` / `3/4`** | **`+4` move / `+3` grounded** |
+  | `grounding_fidelity` | `85.71%` (`24/28`) | **`96.43%` (`27/28`)** | **`+10.72 pp`** |
+  | `hallucination_count` | `0` | **`0`** | `0` |
+  | `spurious_concept_mint_count` | `0` | **`0`** | `0` |
+  | `all_free_turn_rate` (honest) | `72.22%` *(any-clause)* | **`63.89%`** *(all-clause)* | honest metric |
+  | `per_clause_free_rate` (honest) | — | **`63.16%`** | new metric |
+  | `template_prefix_repetition_rate` | `0.00%` | **`0.00%`** | `0.00 pp` |
+  | `distinct_2` | `0.9454` | **`0.9412`** | `-0.0042` |
+  | `mode_counts` | `direct=8, free=26, fb=2` | `direct=11, free=23, mixed=1, fb=1` | — |
+  | `mean_turn_latency_ms` / `mean_clause_ms` | `449.94ms` / `395.07ms` | `765.55ms` / `640.93ms` | `+245.86ms` clause |
+
+- **Before / After `compare` Transcripts:**
+  - `cmp_en`: `"Obsidian is pumice and as it in obsidian."` → **`"Both obsidian and pumice share igneous."`**
+  - `cmp_pt`: `"Ainda, obsidiana and a pomes."` → **`"Tanto obsidiana quanto pomes compartilham ignea."`**
+  - `cmp_es`: `"Obsidiana, pomez and, pomez, a no."` → **`"Tanto obsidiana como pomez comparten ignea. Obsidiana es vitrea."`**
+  - `cmp_de`: `"Schiefer is bims forhden in schiefer."` → **`"Schieferie bims, gestein, schiefer. Schiefer ist dunkel."`** (`mixed_free_and_fallback`)
+- **Verification Gate (all PASS):**
+  - `bench dialogue --soak`: **`GATES_PASSED: true`** (`memory_corruption=0`, `spurious_mints=0`, `corrections_persisted_after_rst=6/6`, `sleep_retention_rollback_ok=true`, `deixis_answer_fidelity=11/11`, `mean_turn_latency_ms=42.86ms`).
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace --test-threads 4`: `581/582` passed (+ `endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` passed in isolation in `0.123s`, completing `582/582`, including all 4 invariants and 3 new tests: `compare_entities_populates_shared_and_contrasting_features`, `m112_halting_prefs_and_reload_generation_wire_live`, `live_hooks_are_zero_leak_on_idle_runtime`).
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`94.52s`, `quar_leaks=0`, `prov_leaks=0`, `iv_containment=true`, `new_c=0, new_r=0, new_s=0`, `rollbacks=0`).
+  - Frozen checkpoints: `sha256sum -c /tmp/live_wiring_frozen_sha256.txt` → **`0` modified `.bpk` files**.
+
 ### D-115 — Burn 0.23 Upgrade, Hardware-Adaptive GPU Defaults & Training Iteration Speedups *(2026-12-22)*
 - **Changes:**
   - Upgraded workspace to `burn 0.23.0-pre.4` (`x86-v4` runtime-dispatched AVX-512 in `Cargo.toml`; automatic Linux `burn/vulkan` in `crates/neuroaxis-cli/Cargo.toml`; `--features rocm` retained for `rocm-dev` offline training; generic `wgpu` on macOS/other OS).

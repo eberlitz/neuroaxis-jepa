@@ -1087,7 +1087,10 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             dim,
             engine.device().clone(),
         ) {
-            Ok(p) => {
+            Ok(mut p) => {
+                let session_paths = neuroaxis_workspace::SessionPaths::in_dir(&session_dir);
+                p.set_session_style_dir(&session_paths.style_adapters_dir);
+                p.set_halting_prefs(engine.halting_prefs().clone());
                 p.warmup();
                 Some(p)
             }
@@ -1820,19 +1823,21 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             }
             if let Some(ref mut iv) = inner_voice_loop {
                 iv.output_mut().observe_external_stimulus();
-                if let Ok(Some((utt, iv_tel))) = iv.maybe_reflect(&mut engine, &thought) {
-                    let recalls: Vec<&str> = iv_tel
-                        .recalled_associations
-                        .iter()
-                        .take(4)
-                        .map(|(_, l, _)| l.as_str())
-                        .collect();
-                    println!(
-                        "  [InnerVoice/{:?}] \"{}\" -> recalls=[{}]",
-                        utt.source,
-                        utt.text,
-                        recalls.join(", ")
-                    );
+                if let Ok(chain) = iv.maybe_reflect_chain(&mut engine, &thought, 3) {
+                    for (utt, iv_tel) in chain {
+                        let recalls: Vec<&str> = iv_tel
+                            .recalled_associations
+                            .iter()
+                            .take(4)
+                            .map(|(_, l, _)| l.as_str())
+                            .collect();
+                        println!(
+                            "  [InnerVoice/{:?}] \"{}\" -> recalls=[{}]",
+                            utt.source,
+                            utt.text,
+                            recalls.join(", ")
+                        );
+                    }
                 }
             }
         }

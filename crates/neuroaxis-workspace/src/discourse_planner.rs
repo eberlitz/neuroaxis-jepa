@@ -654,6 +654,71 @@ pub fn plan_event_pragmatic_frame(
                 let b_lbl = b
                     .map(|c| mem.label_for(mem.canonical_id(c), &lang).replace('_', " "))
                     .unwrap_or_else(|| b_surface.clone());
+                if let (Some(raw_a), Some(raw_b)) = (a, b) {
+                    let ca = mem.canonical_id(*raw_a);
+                    let cb = mem.canonical_id(*raw_b);
+                    let collect_rels = |cid: neuroaxis_core::ConceptId| -> Vec<(
+                        neuroaxis_core::SemanticRelationKind,
+                        neuroaxis_core::ConceptId,
+                        String,
+                    )> {
+                        let mut out = Vec::new();
+                        for r in mem.all_relations_for(cid) {
+                            if !r.is_confirmed() || mem.canonical_id(r.subject) != cid {
+                                continue;
+                            }
+                            if !matches!(
+                                r.relation,
+                                neuroaxis_core::SemanticRelationKind::Hypernym
+                                    | neuroaxis_core::SemanticRelationKind::HasProperty
+                                    | neuroaxis_core::SemanticRelationKind::LocatedIn
+                                    | neuroaxis_core::SemanticRelationKind::UsedFor
+                                    | neuroaxis_core::SemanticRelationKind::PartOf
+                            ) {
+                                continue;
+                            }
+                            let tid = mem.canonical_id(r.target);
+                            if tid == cid {
+                                continue;
+                            }
+                            let lbl = mem.label_for(tid, &lang).replace('_', " ").trim().to_string();
+                            if !lbl.is_empty() && !out.iter().any(|(_, id, _)| *id == tid) {
+                                out.push((r.relation, tid, lbl));
+                            }
+                        }
+                        out
+                    };
+                    let rels_a = collect_rels(ca);
+                    let rels_b = collect_rels(cb);
+                    for (rel_a, tid_a, lbl_a) in &rels_a {
+                        if rels_b
+                            .iter()
+                            .any(|(rel_b, tid_b, _)| tid_b == tid_a && rel_b == rel_a)
+                        {
+                            if f.shared_features.len() < 3
+                                && !f
+                                    .shared_features
+                                    .iter()
+                                    .any(|e| e.eq_ignore_ascii_case(lbl_a))
+                            {
+                                f.shared_features.push(lbl_a.clone());
+                            }
+                        } else if f.contrasting_features.len() < 2 {
+                            f.contrasting_features.push(format!("{a_lbl}: {lbl_a}"));
+                        }
+                    }
+                    let mut only_b_added = 0usize;
+                    for (rel_b, tid_b, lbl_b) in &rels_b {
+                        if !rels_a
+                            .iter()
+                            .any(|(rel_a, tid_a, _)| tid_a == tid_b && rel_a == rel_b)
+                            && only_b_added < 2
+                        {
+                            f.contrasting_features.push(format!("{b_lbl}: {lbl_b}"));
+                            only_b_added += 1;
+                        }
+                    }
+                }
                 f.primary_subject = Some(a_lbl.clone());
                 f.secondary_subject = Some(b_lbl.clone());
                 f.copy_spans = vec![a_lbl, b_lbl];

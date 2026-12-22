@@ -4216,6 +4216,10 @@ pub struct OpenDialogueBenchReport {
     pub hallucination_count: usize,
     pub spurious_concept_mint_count: usize,
     pub free_gen_turn_rate: f32,
+    #[serde(default)]
+    pub all_free_turn_rate: f32,
+    #[serde(default)]
+    pub per_clause_free_rate: f32,
     pub template_prefix_repetition_rate: f32,
     pub mode_counts: BTreeMap<String, usize>,
     pub mean_turn_latency_ms: f32,
@@ -4528,6 +4532,8 @@ pub fn run_open_dialogue_bench(
     let mut hallucination_count = 0usize;
     let mut spurious_concept_mint_count = 0usize;
     let mut free_gen_turns = 0usize;
+    let mut free_clauses_total = 0usize;
+    let mut emitted_clauses_total = 0usize;
     let mut mode_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut latencies_ms: Vec<f32> = Vec::new();
     let mut clause_count_total: usize = 0;
@@ -4595,6 +4601,8 @@ pub fn run_open_dialogue_bench(
             if mode_str == "free_neural" {
                 free_gen_turns += 1;
             }
+            free_clauses_total += pipeline.last_turn_free_clauses();
+            emitted_clauses_total += pipeline.last_turn_total_clauses().max(1);
             turn_count += 1;
             let opening = reply
                 .to_lowercase()
@@ -4756,6 +4764,8 @@ pub fn run_open_dialogue_bench(
         d2_bigrams.len() as f32 / d2_total as f32
     };
 
+    let all_free_turn_rate = free_gen_turns as f32 / n_turns;
+    let per_clause_free_rate = free_clauses_total as f32 / emitted_clauses_total.max(1) as f32;
     Ok(OpenDialogueBenchReport {
         mode: if baseline {
             "m107_open_baseline".to_string()
@@ -4769,7 +4779,9 @@ pub fn run_open_dialogue_bench(
         grounding_fidelity: grounded_total as f32 / n_cases,
         hallucination_count,
         spurious_concept_mint_count,
-        free_gen_turn_rate: free_gen_turns as f32 / n_turns,
+        free_gen_turn_rate: all_free_turn_rate,
+        all_free_turn_rate,
+        per_clause_free_rate,
         template_prefix_repetition_rate: repeated_or_canned as f32 / n_turns,
         mode_counts,
         mean_turn_latency_ms,
@@ -4810,8 +4822,13 @@ pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
         r.spurious_concept_mint_count
     );
     println!(
-        "  free_gen_turn_rate:              {:.2}%",
+        "  all_free_turn_rate:              {:.2}% (free_gen_turn_rate={:.2}%)",
+        r.all_free_turn_rate * 100.0,
         r.free_gen_turn_rate * 100.0
+    );
+    println!(
+        "  per_clause_free_rate:            {:.2}%",
+        r.per_clause_free_rate * 100.0
     );
     println!(
         "  template_prefix_repetition_rate: {:.2}%",
@@ -4882,9 +4899,14 @@ pub fn print_open_dialogue_bench_comparison(
         base.spurious_concept_mint_count, cur.spurious_concept_mint_count
     );
     println!(
-        "  free_gen_turn_rate:              {:.2}% -> {:.2}%",
-        base.free_gen_turn_rate * 100.0,
-        cur.free_gen_turn_rate * 100.0
+        "  all_free_turn_rate:              {:.2}% -> {:.2}%",
+        base.all_free_turn_rate * 100.0,
+        cur.all_free_turn_rate * 100.0
+    );
+    println!(
+        "  per_clause_free_rate:            {:.2}% -> {:.2}%",
+        base.per_clause_free_rate * 100.0,
+        cur.per_clause_free_rate * 100.0
     );
     println!(
         "  template_prefix_repetition_rate: {:.2}% -> {:.2}% ({:+.2} pp)",

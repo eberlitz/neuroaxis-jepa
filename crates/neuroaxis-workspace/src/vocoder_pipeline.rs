@@ -9,6 +9,7 @@
 //!   text never feeds back unchecked into `AssociativeMemory` (`R-075`).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 
@@ -333,6 +334,7 @@ impl Default for TextVocoderPipelineConfig {
 #[serde(rename_all = "snake_case")]
 pub enum ReplyGenerationMode {
     FreeNeural,
+    MixedFreeAndFallback,
     MaskedInpaint,
     TemplateFallback,
     DirectAnchor,
@@ -342,6 +344,7 @@ impl ReplyGenerationMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::FreeNeural => "free_neural",
+            Self::MixedFreeAndFallback => "mixed_free_and_fallback",
             Self::MaskedInpaint => "masked_inpaint",
             Self::TemplateFallback => "template_fallback",
             Self::DirectAnchor => "direct_anchor",
@@ -359,11 +362,17 @@ pub struct TextVocoderPipelineStats {
     #[serde(default)]
     pub free_neural_count: u64,
     #[serde(default)]
+    pub mixed_free_and_fallback_count: u64,
+    #[serde(default)]
     pub masked_inpaint_count: u64,
     #[serde(default)]
     pub template_fallback_count: u64,
     #[serde(default)]
     pub direct_anchor_count: u64,
+    #[serde(default)]
+    pub free_clause_count: u64,
+    #[serde(default)]
+    pub total_clause_count: u64,
 }
 
 /// Realizes specialized [`crate::discourse_planner::EventPragmaticFrame`] moves cleanly across
@@ -1037,6 +1046,8 @@ pub struct TextVocoderPipeline {
     bpe: Option<ByteBpeTokenizer>,
     adapter_cache: Option<LazyLangAdapterCache>,
     session_style_adapter_cache: Option<LazyLangAdapterCache>,
+    style_reload_generation: Option<Arc<AtomicU64>>,
+    last_seen_style_generation: u64,
     halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs,
     director: Option<crate::discourse_director::DiscourseDirector>,
     construction_bank: EpisodicConstructionBank,
@@ -1046,6 +1057,8 @@ pub struct TextVocoderPipeline {
     last_output: Option<TalkerOutput>,
     last_verified_reply: Option<VerifiedReplyMeta>,
     last_generation_mode: Option<ReplyGenerationMode>,
+    last_turn_free_clauses: usize,
+    last_turn_total_clauses: usize,
     last_clauses: Vec<String>,
     recent_construction_ids: Vec<String>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
@@ -1062,6 +1075,8 @@ impl TextVocoderPipeline {
             bpe: None,
             adapter_cache: None,
             session_style_adapter_cache: None,
+            style_reload_generation: None,
+            last_seen_style_generation: 0,
             halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs::default(),
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
@@ -1071,6 +1086,8 @@ impl TextVocoderPipeline {
             last_output: None,
             last_verified_reply: None,
             last_generation_mode: None,
+            last_turn_free_clauses: 0,
+            last_turn_total_clauses: 0,
             last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
@@ -1092,6 +1109,8 @@ impl TextVocoderPipeline {
             bpe: Some(bpe),
             adapter_cache: None,
             session_style_adapter_cache: None,
+            style_reload_generation: None,
+            last_seen_style_generation: 0,
             halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs::default(),
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
@@ -1101,6 +1120,8 @@ impl TextVocoderPipeline {
             last_output: None,
             last_verified_reply: None,
             last_generation_mode: None,
+            last_turn_free_clauses: 0,
+            last_turn_total_clauses: 0,
             last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
@@ -1192,10 +1213,20 @@ impl TextVocoderPipeline {
         if let Some(cache) = self.session_style_adapter_cache.as_mut() {
             cache.set_ckpt_dir(dir);
         } else if let Some(bpe) = self.bpe.as_ref() {
-            let mut voc_cfg = TextVocoderConfig::desktop_60m(512);
+            let mut voc_cfg = TextVocoderConfig::desktop_60m(
+                self.vocoder.as_ref().map_or(512, TextVocoder::d_model),
+            );
             voc_cfg.vocab_size = bpe.vocab_size();
             self.session_style_adapter_cache = Some(LazyLangAdapterCache::new(dir, voc_cfg));
         }
+    }
+
+    /// Attaches a generation counter bumped by `NeuroaxisDaemon` after sleep style consolidation
+    /// so the live pipeline automatically reloads `<session_dir>/style_adapters/` on the next turn.
+    pub fn with_style_reload_generation(mut self, gen: Arc<AtomicU64>) -> Self {
+        self.last_seen_style_generation = gen.load(Ordering::Acquire);
+        self.style_reload_generation = Some(gen);
+        self
     }
 
     /// Reloads session style adapters from disk (clearing the cached active language adapter).
@@ -1297,11 +1328,27 @@ impl TextVocoderPipeline {
         &self.last_clauses
     }
 
+    /// Honest count of free-neural clauses emitted in the most recent turn (`M111`).
+    pub fn last_turn_free_clauses(&self) -> usize {
+        self.last_turn_free_clauses
+    }
+
+    /// Total clauses emitted in the most recent turn (`M111`).
+    pub fn last_turn_total_clauses(&self) -> usize {
+        self.last_turn_total_clauses
+    }
+
     fn record_generation_mode(&mut self, mode: ReplyGenerationMode) {
         self.last_generation_mode = Some(mode);
         match mode {
             ReplyGenerationMode::FreeNeural => {
                 self.stats.free_neural_count = self.stats.free_neural_count.saturating_add(1);
+            }
+            ReplyGenerationMode::MixedFreeAndFallback => {
+                self.stats.mixed_free_and_fallback_count = self
+                    .stats
+                    .mixed_free_and_fallback_count
+                    .saturating_add(1);
             }
             ReplyGenerationMode::MaskedInpaint => {
                 self.stats.masked_inpaint_count = self.stats.masked_inpaint_count.saturating_add(1);
@@ -1357,6 +1404,8 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
+        // Sync live M112 halting preferences from the engine on every turn.
+        self.halting_prefs = engine.halting_prefs().clone();
         let last_turn = engine.discourse_memory().recent_turns().back();
         let act = last_turn.map(|t| t.parsed_act);
         let raw_user_text = last_turn
@@ -1418,6 +1467,20 @@ impl TextVocoderPipeline {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return None;
         }
+        // Hot-reload session style adapters if daemon sleep consolidation bumped the generation.
+        if let Some(ref gen_arc) = self.style_reload_generation {
+            let g = gen_arc.load(Ordering::Acquire);
+            if g != self.last_seen_style_generation {
+                self.reload_session_style_adapters();
+                self.last_seen_style_generation = g;
+            }
+        }
+        let active_halting_prefs = engine_opt
+            .map(CognitiveEngine::halting_prefs)
+            .unwrap_or(&self.halting_prefs)
+            .clone();
+        self.last_turn_free_clauses = 0;
+        self.last_turn_total_clauses = 0;
         let lang_str = thought.preferred_lang.as_str();
 
         // M101: Anchor 1st/2nd-person deixis queries ("Who am I?", "Quem sou eu?", "Quem é você?")
@@ -1552,6 +1615,98 @@ impl TextVocoderPipeline {
                 if let Some(ref frame) = frame_opt {
                     if frame.is_specialized_move() {
                         use crate::discourse_planner::CommunicativeMove;
+                        if matches!(frame.move_kind, CommunicativeMove::CompareEntities)
+                            && (!frame.shared_features.is_empty()
+                                || !frame.contrasting_features.is_empty())
+                        {
+                            let a_lbl = frame.primary_subject.as_deref().unwrap_or("").trim();
+                            let b_lbl = frame.secondary_subject.as_deref().unwrap_or("").trim();
+                            // Clause 1: Shared similarity (`[a, b, shared_feat]`).
+                            if let Some(shared_feat) = frame.shared_features.first() {
+                                let mut c_spans = Vec::new();
+                                for s in [a_lbl, b_lbl, shared_feat.as_str()] {
+                                    if !s.is_empty()
+                                        && !c_spans.iter().any(|e: &String| e.eq_ignore_ascii_case(s))
+                                    {
+                                        c_spans.push(s.to_string());
+                                    }
+                                }
+                                let c_keys: Vec<Vec<f32>> =
+                                    c_spans.iter().map(|s| span_key(s)).collect();
+                                let anchor_vec = ctx_enc.and_then(|enc| {
+                                    let q = c_spans.join(" ");
+                                    enc.encode_sentences_with_lookup(&[q], lookup_fn, &self.device)
+                                        .ok()
+                                        .and_then(|mut v| v.pop())
+                                        .filter(|v| l2_norm(v) > 1e-6)
+                                        .map(|v| l2_normalize(&v))
+                                });
+                                let fb = match lang_str {
+                                    "pt" => format!(
+                                        "Tanto {a_lbl} quanto {b_lbl} compartilham {shared_feat}."
+                                    ),
+                                    "es" => format!(
+                                        "Tanto {a_lbl} como {b_lbl} comparten {shared_feat}."
+                                    ),
+                                    "de" => format!(
+                                        "Sowohl {a_lbl} als auch {b_lbl} teilen {shared_feat}."
+                                    ),
+                                    _ => format!(
+                                        "Both {a_lbl} and {b_lbl} share {shared_feat}."
+                                    ),
+                                };
+                                clause_specs.push(ClauseSpec {
+                                    required_spans: c_spans.clone(),
+                                    copy_spans: c_spans,
+                                    copy_keys: c_keys,
+                                    expected_polarity: None,
+                                    anchor_vec,
+                                    fallback_text: Some(fb),
+                                    intent_id: VOCODER_INTENT_ANSWER,
+                                    is_social: false,
+                                });
+                            }
+                            // Clause 2+: Contrastive features (`[subj, feat]`).
+                            for entry in frame.contrasting_features.iter().take(2) {
+                                let (subj, feat) = entry
+                                    .split_once(": ")
+                                    .map(|(s, f)| (s.trim(), f.trim()))
+                                    .unwrap_or((a_lbl, entry.trim()));
+                                if subj.is_empty() || feat.is_empty() {
+                                    continue;
+                                }
+                                let mut c_spans = vec![subj.to_string()];
+                                if !feat.eq_ignore_ascii_case(subj) {
+                                    c_spans.push(feat.to_string());
+                                }
+                                let c_keys: Vec<Vec<f32>> =
+                                    c_spans.iter().map(|s| span_key(s)).collect();
+                                let anchor_vec = ctx_enc.and_then(|enc| {
+                                    let q = format!("{subj} {feat}");
+                                    enc.encode_sentences_with_lookup(&[q], lookup_fn, &self.device)
+                                        .ok()
+                                        .and_then(|mut v| v.pop())
+                                        .filter(|v| l2_norm(v) > 1e-6)
+                                        .map(|v| l2_normalize(&v))
+                                });
+                                let fb = match lang_str {
+                                    "pt" => format!("{subj} é {feat}."),
+                                    "es" => format!("{subj} es {feat}."),
+                                    "de" => format!("{subj} ist {feat}."),
+                                    _ => format!("{subj} is {feat}."),
+                                };
+                                clause_specs.push(ClauseSpec {
+                                    required_spans: c_spans.clone(),
+                                    copy_spans: c_spans,
+                                    copy_keys: c_keys,
+                                    expected_polarity: None,
+                                    anchor_vec,
+                                    fallback_text: Some(fb),
+                                    intent_id: VOCODER_INTENT_ANSWER,
+                                    is_social: false,
+                                });
+                            }
+                        } else {
                         let is_social = matches!(
                             frame.move_kind,
                             CommunicativeMove::SocialGreeting | CommunicativeMove::ExpressAffect
@@ -1639,6 +1794,7 @@ impl TextVocoderPipeline {
                             intent_id,
                             is_social,
                         });
+                        }
                     }
                 }
 
@@ -1732,10 +1888,12 @@ impl TextVocoderPipeline {
                 }
 
                 if !clause_specs.is_empty() {
-                    let effective_clause_cap = self
-                        .halting_prefs
+                    let effective_clause_cap = active_halting_prefs
                         .effective_max_clauses(lang_str, clause_specs.len());
-                    let active_clause_specs = &clause_specs[..effective_clause_cap.min(clause_specs.len())];
+                    let mut active_clause_specs: Vec<ClauseSpec> = clause_specs
+                        .into_iter()
+                        .take(effective_clause_cap)
+                        .collect();
                     let slot_dim = slots.first().map(Vec::len).unwrap_or(512).max(1);
                     let mut live_slots: Vec<Vec<f32>> = (0..VOCODER_MAX_SLOTS)
                         .map(|i| {
@@ -1757,7 +1915,7 @@ impl TextVocoderPipeline {
                     let mut total_copy_hits = 0usize;
                     let mut cos_sum = 0.0f32;
                     let mut fid_sum = 0.0f32;
-                    let mut any_free_neural = false;
+                    let mut free_clause_count = 0usize;
                     let mut clause_idx = 0usize;
                     let mut consecutive_think = 0usize;
                     let max_prefix_toks = 32usize;
@@ -1787,7 +1945,7 @@ impl TextVocoderPipeline {
                             };
                             dir.predict_step(&flat, &zc, &za, step, &self.device)
                                 .map(|(zp, _, probs)| {
-                                    let steered = self.halting_prefs.apply_to_action_probs(
+                                    let steered = active_halting_prefs.apply_to_action_probs(
                                         lang_str,
                                         step,
                                         emitted_clauses.len(),
@@ -1798,7 +1956,7 @@ impl TextVocoderPipeline {
                                 .unwrap_or((z_curr.clone(), crate::discourse_director::DirectorAction::SpeakClause))
                         } else {
                             let probs = [0.05, 0.70, 0.25];
-                            let steered = self.halting_prefs.apply_to_action_probs(
+                            let steered = active_halting_prefs.apply_to_action_probs(
                                 lang_str,
                                 step,
                                 emitted_clauses.len(),
@@ -1822,10 +1980,147 @@ impl TextVocoderPipeline {
                         match action {
                             crate::discourse_director::DirectorAction::ThinkMore => {
                                 consecutive_think += 1;
-                                for s in live_slots.iter_mut().take(4) {
+                                for s in live_slots.iter_mut().take(2) {
                                     for (d, x) in s.iter_mut().enumerate() {
                                         if let Some(&zp) = z_pred.get(d) {
                                             *x = 0.85 * *x + 0.15 * zp;
+                                        }
+                                    }
+                                }
+                                // M109: True read-only Cortex <-> Hippocampus recall around `z_pred`.
+                                let mut recalled_emb: Option<Vec<f32>> = None;
+                                if let Some(engine) = engine_opt {
+                                    let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
+                                    if let Some(&(cid, _sim)) = hits.first() {
+                                        let canon = engine.memory().canonical_id(cid);
+                                        if let Some(emb) = engine.memory().concept_embedding(canon) {
+                                            if l2_norm(emb) > 1e-6 {
+                                                recalled_emb = Some(l2_normalize(emb));
+                                            }
+                                        }
+                                        // Bounded dynamic elaboration when a novel grounded relation exists.
+                                        if active_clause_specs.len() < effective_clause_cap
+                                            && clause_idx + 1 >= active_clause_specs.len()
+                                        {
+                                            let mem = engine.memory();
+                                            let subj_cid = frame_opt
+                                                .as_ref()
+                                                .and_then(|f| f.primary_subject.as_deref())
+                                                .and_then(|s| {
+                                                    mem.resolve_lexeme(&thought.preferred_lang, s)
+                                                        .into_iter()
+                                                        .next()
+                                                        .map(|(c, _)| c)
+                                                })
+                                                .map(|c| mem.canonical_id(c))
+                                                .unwrap_or(canon);
+                                            let subj_lbl = mem
+                                                .label_for(subj_cid, &thought.preferred_lang)
+                                                .replace('_', " ")
+                                                .trim()
+                                                .to_string();
+                                            if !subj_lbl.is_empty() {
+                                                for r in mem.all_relations_for(subj_cid) {
+                                                    if !r.is_confirmed()
+                                                        || mem.canonical_id(r.subject) != subj_cid
+                                                        || !matches!(
+                                                            r.relation,
+                                                            SemanticRelationKind::Hypernym
+                                                                | SemanticRelationKind::HasProperty
+                                                                | SemanticRelationKind::LocatedIn
+                                                                | SemanticRelationKind::UsedFor
+                                                                | SemanticRelationKind::PartOf
+                                                                | SemanticRelationKind::Causes
+                                                        )
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let tid = mem.canonical_id(r.target);
+                                                    if tid == subj_cid {
+                                                        continue;
+                                                    }
+                                                    let tgt_lbl = mem
+                                                        .label_for(tid, &thought.preferred_lang)
+                                                        .replace('_', " ")
+                                                        .trim()
+                                                        .to_string();
+                                                    if tgt_lbl.is_empty()
+                                                        || is_closed_class_or_modal_span(&tgt_lbl)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let already_used = all_copy_spans
+                                                        .iter()
+                                                        .any(|s| s.eq_ignore_ascii_case(&tgt_lbl))
+                                                        || active_clause_specs.iter().any(|cs| {
+                                                            cs.copy_spans
+                                                                .iter()
+                                                                .any(|s| s.eq_ignore_ascii_case(&tgt_lbl))
+                                                        });
+                                                    if !already_used {
+                                                        let c_spans = vec![subj_lbl.clone(), tgt_lbl.clone()];
+                                                        let c_keys: Vec<Vec<f32>> =
+                                                            c_spans.iter().map(|s| span_key(s)).collect();
+                                                        let bank = bank_override
+                                                            .unwrap_or(&self.construction_bank);
+                                                        let entries = bank.retrieve_top_k_readonly(
+                                                            act,
+                                                            affect_b,
+                                                            conf_b,
+                                                            lang_str,
+                                                            recalled_emb.as_deref(),
+                                                            1,
+                                                            &self.recent_construction_ids,
+                                                        );
+                                                        let fb = entries.first().map(|e| {
+                                                            EpisodicConstructionBank::realize_grounded_fallback(
+                                                                e,
+                                                                &c_spans,
+                                                            )
+                                                        });
+                                                        let anchor_vec = ctx_enc.and_then(|enc| {
+                                                            let q = c_spans.join(" ");
+                                                            enc.encode_sentences_with_lookup(
+                                                                &[q],
+                                                                lookup_fn,
+                                                                &self.device,
+                                                            )
+                                                            .ok()
+                                                            .and_then(|mut v| v.pop())
+                                                            .filter(|v| l2_norm(v) > 1e-6)
+                                                            .map(|v| l2_normalize(&v))
+                                                        });
+                                                        active_clause_specs.push(ClauseSpec {
+                                                            required_spans: c_spans.clone(),
+                                                            copy_spans: c_spans,
+                                                            copy_keys: c_keys,
+                                                            expected_polarity: None,
+                                                            anchor_vec,
+                                                            fallback_text: fb,
+                                                            intent_id: VOCODER_INTENT_ANSWER,
+                                                            is_social: false,
+                                                        });
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(ref remb) = recalled_emb {
+                                    for s in live_slots.iter_mut().skip(2).take(2) {
+                                        for (d, x) in s.iter_mut().enumerate() {
+                                            if let Some(&rv) = remb.get(d) {
+                                                *x = 0.5 * *x + 0.5 * rv;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for s in live_slots.iter_mut().skip(2).take(2) {
+                                        for (d, x) in s.iter_mut().enumerate() {
+                                            if let Some(&zp) = z_pred.get(d) {
+                                                *x = 0.85 * *x + 0.15 * zp;
+                                            }
                                         }
                                     }
                                 }
@@ -1983,7 +2278,7 @@ impl TextVocoderPipeline {
                                     };
 
                                 if was_free {
-                                    any_free_neural = true;
+                                    free_clause_count += 1;
                                 }
                                 total_copy_hits += win_hits;
                                 cos_sum += win_cos;
@@ -2026,14 +2321,28 @@ impl TextVocoderPipeline {
                     }
 
                     if !emitted_clauses.is_empty() {
-                        let n = emitted_clauses.len() as f32;
+                        let total_clauses = emitted_clauses.len();
+                        let all_free_neural = total_clauses > 0 && free_clause_count == total_clauses;
+                        let n = total_clauses as f32;
                         let mean_cos = cos_sum / n;
                         let mean_fid = fid_sum / n;
                         let full_text = emitted_clauses.join(" ");
                         self.last_clauses = emitted_clauses;
+                        self.last_turn_free_clauses = free_clause_count;
+                        self.last_turn_total_clauses = total_clauses;
+                        self.stats.free_clause_count = self
+                            .stats
+                            .free_clause_count
+                            .saturating_add(free_clause_count as u64);
+                        self.stats.total_clause_count = self
+                            .stats
+                            .total_clause_count
+                            .saturating_add(total_clauses as u64);
                         self.stats.native_emissions = self.stats.native_emissions.saturating_add(1);
-                        let win_mode = if any_free_neural {
+                        let win_mode = if all_free_neural {
                             ReplyGenerationMode::FreeNeural
+                        } else if free_clause_count > 0 {
+                            ReplyGenerationMode::MixedFreeAndFallback
                         } else if frame_opt
                             .as_ref()
                             .is_some_and(|f| f.is_specialized_move())
@@ -2792,5 +3101,155 @@ mod tests {
             build_live_vocoder_inputs(&engine, &thought, engine.workspace_summary());
         assert_eq!(copy_spans.first().map(String::as_str), Some("lynx"));
         assert_eq!(copy_spans.get(1).map(String::as_str), Some("feline"));
+    }
+
+    #[test]
+    fn compare_entities_populates_shared_and_contrasting_features() {
+        use neuroaxis_core::{SemanticCategory, deterministic_unit_vec, stable_hash};
+        use neuroaxis_memory::AssociativeMemory;
+        let device = Device::flex();
+        let dim = 64usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::new("en");
+        let mk = |m: &mut AssociativeMemory, word: &str, pos: PartOfSpeech| {
+            let emb = deterministic_unit_vec(stable_hash(word.as_bytes()), dim);
+            let id = m
+                .insert_concept(SemanticCategory::PhysicalObject, pos, None, emb, None, 1)
+                .expect("insert");
+            m.bind_lexeme_hebbian(word, en.clone(), id, 1.0);
+            m.set_canonical_label(id, en.clone(), word);
+            id
+        };
+        let obs = mk(&mut mem, "obsidian", PartOfSpeech::Noun);
+        let pum = mk(&mut mem, "pumice", PartOfSpeech::Noun);
+        let ign = mk(&mut mem, "igneous", PartOfSpeech::Noun);
+        let gls = mk(&mut mem, "glassy", PartOfSpeech::Adjective);
+        let por = mk(&mut mem, "porous", PartOfSpeech::Adjective);
+        mem.learn_relation_with_source_status(
+            obs,
+            SemanticRelationKind::Hypernym,
+            ign,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source_status(
+            pum,
+            SemanticRelationKind::Hypernym,
+            ign,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source_status(
+            obs,
+            SemanticRelationKind::HasProperty,
+            gls,
+            0.90,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source_status(
+            pum,
+            SemanticRelationKind::HasProperty,
+            por,
+            0.90,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, device);
+        let _ = engine.step_with_source(
+            neuroaxis_core::SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "Compare obsidian and pumice.".to_string(),
+            },
+            RelationSource::HumanDirect,
+        );
+        let thought = make_thought(engine.epoch(), false, false, "");
+        let frame = crate::discourse_planner::plan_event_pragmatic_frame(
+            &engine,
+            &thought,
+            DialogueAct::Query,
+            "Compare obsidian and pumice.",
+            3,
+        );
+        assert_eq!(
+            frame.move_kind,
+            crate::discourse_planner::CommunicativeMove::CompareEntities
+        );
+        assert!(
+            frame.shared_features.iter().any(|s| s == "igneous"),
+            "expected shared feature 'igneous', got {:?}",
+            frame.shared_features
+        );
+        assert!(
+            frame.contrasting_features.iter().any(|s| s.contains("glassy")),
+            "expected contrasting feature containing 'glassy', got {:?}",
+            frame.contrasting_features
+        );
+        assert!(
+            frame.contrasting_features.iter().any(|s| s.contains("porous")),
+            "expected contrasting feature containing 'porous', got {:?}",
+            frame.contrasting_features
+        );
+    }
+
+    #[test]
+    fn m112_halting_prefs_and_reload_generation_wire_live() {
+        use neuroaxis_memory::AssociativeMemory;
+        let device = Device::flex();
+        let dim = 64usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = WorkspaceModel::new(&ws_cfg, &device);
+        let mem = AssociativeMemory::new(dim);
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, device.clone());
+        let reload_gen = Arc::new(AtomicU64::new(0));
+        let mut pipe = TextVocoderPipeline::disconnected(
+            TextVocoderPipelineConfig::default(),
+            device,
+        )
+        .with_style_reload_generation(Arc::clone(&reload_gen));
+
+        // Simulate "be brief" directive consolidated into halting_prefs.
+        engine
+            .style_recast_state_mut()
+            .record_halting_feedback("en", crate::style_consolidation::HaltingStyleMode::Concise, 1);
+        engine.style_recast_state_mut().consolidate_halting_in_sleep();
+        let brief_cap = engine.halting_prefs().effective_max_clauses("en", 3);
+        let thought = make_thought(2, false, false, "ok");
+        let _ = pipe.synthesize_thought_with_engine(&thought, &engine);
+        assert_eq!(pipe.halting_prefs().effective_max_clauses("en", 3), brief_cap);
+        assert!(brief_cap <= 2);
+
+        // Simulate "explain in detail" directive -> cap increases immediately on next turn.
+        engine
+            .style_recast_state_mut()
+            .record_halting_feedback("en", crate::style_consolidation::HaltingStyleMode::Detailed, 2);
+        engine.style_recast_state_mut().consolidate_halting_in_sleep();
+        let detailed_cap = engine.halting_prefs().effective_max_clauses("en", 3);
+        let _ = pipe.synthesize_thought_with_engine(&thought, &engine);
+        assert_eq!(pipe.halting_prefs().effective_max_clauses("en", 3), detailed_cap);
+        assert!(detailed_cap >= brief_cap);
+
+        // Verify generation bump is tracked cleanly without panicking.
+        reload_gen.fetch_add(1, Ordering::Release);
+        let _ = pipe.synthesize_thought_with_engine(&thought, &engine);
+        assert_eq!(pipe.last_seen_style_generation, 1);
+
+        // Honest MixedFreeAndFallback stats accounting check.
+        assert_eq!(
+            ReplyGenerationMode::MixedFreeAndFallback.as_str(),
+            "mixed_free_and_fallback"
+        );
+        pipe.record_generation_mode(ReplyGenerationMode::MixedFreeAndFallback);
+        assert_eq!(pipe.stats().mixed_free_and_fallback_count, 1);
     }
 }

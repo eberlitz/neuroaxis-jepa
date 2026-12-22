@@ -158,6 +158,8 @@ pub struct RuntimeEngineSnapshot {
     pub episodic_chapters: usize,
     #[serde(default)]
     pub total_evicted_episodes: u64,
+    #[serde(default)]
+    pub epistemic_dispersion: f32,
 }
 
 type ThoughtReplyTx = mpsc::Sender<Result<ThoughtState, WorkspaceError>>;
@@ -196,6 +198,30 @@ pub enum RuntimeCommand {
     ThinkSilently {
         open_gaps: Vec<ConceptId>,
         reply: mpsc::Sender<ThoughtLearningReport>,
+    },
+    ConsolidateStyleAdaptersInSleep {
+        ckpt_dir: PathBuf,
+        data_root: PathBuf,
+        session_dir: PathBuf,
+        cfg: crate::style_consolidation::SleepStyleConsolidationConfig,
+        reply: mpsc::Sender<
+            Result<
+                Option<crate::style_consolidation::SleepStyleConsolidationReport>,
+                WorkspaceError,
+            >,
+        >,
+    },
+    RuminateDiscourseBackground {
+        lang: LanguageTag,
+        seed_text: String,
+        reply: mpsc::Sender<Result<usize, WorkspaceError>>,
+    },
+    TryMentalSketch {
+        turn_id: u64,
+        modality: crate::multimodal_monitor::SketchModality,
+        uncertainty: f32,
+        target_z: Vec<f32>,
+        reply: mpsc::Sender<Result<bool, WorkspaceError>>,
     },
     SetPreferredLang(LanguageTag),
     BindTranslation {
@@ -456,6 +482,64 @@ impl RuntimeHandle {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::ThinkSilently { open_gaps, reply })?;
         rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Runs `M112` sleep style adapter & halting consolidation on the runtime thread only when
+    /// `StyleRecastState` has pending recasts or halting feedback. Returns `Ok(None)` immediately
+    /// when nothing is pending (zero overhead, zero disk I/O).
+    pub fn consolidate_style_adapters_in_sleep(
+        &self,
+        ckpt_dir: PathBuf,
+        data_root: PathBuf,
+        session_dir: PathBuf,
+        cfg: crate::style_consolidation::SleepStyleConsolidationConfig,
+    ) -> Result<Option<crate::style_consolidation::SleepStyleConsolidationReport>, WorkspaceError>
+    {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::ConsolidateStyleAdaptersInSleep {
+            ckpt_dir,
+            data_root,
+            session_dir,
+            cfg,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Runs one strictly read-only DMN discourse rumination rollout (`M109`, `is_imagination = true`,
+    /// `0` memory/affect mutations). Returns the number of trajectory steps produced.
+    pub fn ruminate_discourse_background(
+        &self,
+        lang: LanguageTag,
+        seed_text: String,
+    ) -> Result<usize, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::RuminateDiscourseBackground {
+            lang,
+            seed_text,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Triggers a selective, cooldown-bounded, uncertainty-gated read-only mental sketch (`M113`)
+    /// and feeds any accepted recalled concepts into `learn_from_mental_sketch` (`0` raw sensory writes).
+    pub fn try_mental_sketch(
+        &self,
+        turn_id: u64,
+        modality: crate::multimodal_monitor::SketchModality,
+        uncertainty: f32,
+        target_z: Vec<f32>,
+    ) -> Result<bool, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::TryMentalSketch {
+            turn_id,
+            modality,
+            uncertainty,
+            target_z,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
     }
 
     /// Online bilingual lexical binding without duplicates (`bind_translation_online`).
@@ -792,6 +876,7 @@ struct RuntimeWorkerState {
     code_vocoder: Option<CodeVocoderPipeline>,
     queued_inputs: VecDeque<QueuedInput>,
     queued_frames: VecDeque<SensoryFrame>,
+    last_epistemic_dispersion: f32,
 }
 
 impl RuntimeWorkerState {
@@ -887,6 +972,7 @@ impl RuntimeWorkerState {
         if step_ms > self.max_step_ms {
             self.max_step_ms = step_ms;
         }
+        self.last_epistemic_dispersion = telemetry.epistemic_dispersion;
         let thought = self.build_thought_state(engine, telemetry, is_idle, step_ms);
         for sub in &mut self.subscribers {
             sub.on_epoch(&thought, engine);
@@ -1350,6 +1436,7 @@ impl RuntimeWorkerState {
                         .unwrap_or_default(),
                     episodic_chapters: m.episodic_chapter_count(),
                     total_evicted_episodes: m.total_evicted_episodes(),
+                    epistemic_dispersion: self.last_epistemic_dispersion,
                 };
                 let _ = reply.send(snap);
             }
@@ -1482,6 +1569,100 @@ impl RuntimeWorkerState {
             RuntimeCommand::ThinkSilently { open_gaps, reply } => {
                 let _ = reply.send(engine.think_silently(&open_gaps));
             }
+            RuntimeCommand::ConsolidateStyleAdaptersInSleep {
+                ckpt_dir,
+                data_root,
+                session_dir,
+                cfg,
+                reply,
+            } => {
+                let has_pending = !engine.style_recast_state().pending_recast_langs().is_empty()
+                    || !engine.style_recast_state().halting_quarantine.is_empty();
+                if !has_pending {
+                    let _ = reply.send(Ok(None));
+                } else {
+                    let mut next_state = engine.style_recast_state().clone();
+                    let res = crate::style_consolidation::consolidate_vocoder_style_adapters_in_sleep(
+                        &mut next_state,
+                        engine.memory(),
+                        &ckpt_dir,
+                        &data_root,
+                        &session_dir,
+                        &cfg,
+                        engine.device(),
+                    );
+                    match res {
+                        Ok(rep) => {
+                            engine.set_style_recast_state(next_state);
+                            let _ = reply.send(Ok(Some(rep)));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                }
+            }
+            RuntimeCommand::RuminateDiscourseBackground {
+                lang,
+                seed_text,
+                reply,
+            } => {
+                let res = engine
+                    .ruminate_discourse_background(&lang, &seed_text)
+                    .map(|t| t.steps.len());
+                let _ = reply.send(res);
+            }
+            RuntimeCommand::TryMentalSketch {
+                turn_id,
+                modality,
+                uncertainty,
+                target_z,
+                reply,
+            } => {
+                let z_valid = neuroaxis_core::l2_norm(&target_z) > 1e-6;
+                let z_clone = target_z.clone();
+                let outcome = engine.trigger_read_only_mental_sketch(
+                    turn_id,
+                    modality,
+                    uncertainty,
+                    false,
+                    &target_z,
+                    move || {
+                        if z_valid {
+                            let score = crate::multimodal_monitor::MultimodalCandidateScore {
+                                index: 0,
+                                seed: turn_id,
+                                cycle_cosine: 1.0,
+                                signal_quality_ok: true,
+                                rejected_reason: None,
+                            };
+                            crate::multimodal_monitor::MultimodalMonitorDecision {
+                                winner: Some(((z_clone.clone(), z_clone), score.clone())),
+                                scores: vec![score],
+                                candidates_evaluated: 1,
+                                rejected: false,
+                                elapsed_ms: 0.0,
+                            }
+                        } else {
+                            crate::multimodal_monitor::MultimodalMonitorDecision {
+                                winner: None,
+                                scores: Vec::new(),
+                                candidates_evaluated: 0,
+                                rejected: true,
+                                elapsed_ms: 0.0,
+                            }
+                        }
+                    },
+                );
+                let recalled = matches!(
+                    outcome,
+                    crate::multimodal_monitor::MentalSketchOutcome::Recalled { .. }
+                );
+                if recalled {
+                    let _ = engine.learn_from_mental_sketch(&outcome);
+                }
+                let _ = reply.send(Ok(recalled));
+            }
             RuntimeCommand::SetHostFastPath(enabled) => {
                 engine.set_host_fast_path(enabled);
             }
@@ -1583,6 +1764,7 @@ impl CognitiveRuntime {
                     code_vocoder: None,
                     queued_inputs: VecDeque::new(),
                     queued_frames: VecDeque::new(),
+                    last_epistemic_dispersion: 0.0,
                 };
 
                 loop {
