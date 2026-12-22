@@ -11,7 +11,9 @@ use neuroaxis_memory::{
 };
 use serde::{Deserialize, Serialize};
 
-use neuroaxis_grounding::{ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer};
+use neuroaxis_grounding::{
+    ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer, SenseHead,
+};
 
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
@@ -22,6 +24,7 @@ use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, load_workspa
 use crate::output_router::HostOutputRouterCache;
 use crate::policy::{ActiveInferencePolicy, PolicyConfig};
 use crate::rim::{RimConfig, RimSpecialistBank};
+use crate::sense_head_train::SENSE_HEAD_CKPT;
 use crate::speech_decoder::HostSpeechDecoderCache;
 
 /// Canonical filenames inside a saved live `neuroaxis` session directory.
@@ -382,6 +385,14 @@ pub fn build_configured_engine_from_dir(
             {
                 engine = engine.with_contextual_text_encoder(ctx_enc);
             }
+        }
+        let sense_p = ckpt_dir.join(SENSE_HEAD_CKPT);
+        if sense_p.is_file() {
+            engine = engine.with_sense_head(
+                SenseHead::new(dim, &infer_device)
+                    .load_checkpoint(&sense_p)
+                    .map_err(|e| WorkspaceError::Store(e.to_string()))?,
+            );
         }
         let wernicke_p = ckpt_dir.join(format!("wernicke_{dim}d.bpk"));
         if wernicke_p.is_file() {

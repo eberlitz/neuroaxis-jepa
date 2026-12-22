@@ -18,6 +18,7 @@ pub mod mixed_precision;
 pub mod model;
 pub mod plausibility;
 pub mod proposal_validator;
+pub mod sense_head;
 pub mod text_vocoder;
 pub mod train;
 pub mod visual_genome_hydrate;
@@ -85,6 +86,7 @@ pub use proposal_validator::{
     default_proposal_validator, map_invalid_spans_to_hole_positions, merge_invalid_spans,
     set_default_proposal_validator,
 };
+pub use sense_head::{SENSE_DIM, SENSE_LOGIT_SCALE, SenseHead, maxsim, maxsim_matrix};
 pub use text_vocoder::{
     LangAdapterLayer, LazyLangAdapterCache, TextVocoder, TextVocoderConfig,
     TextVocoderLangAdapter, TextVocoderLangAdapterConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE,

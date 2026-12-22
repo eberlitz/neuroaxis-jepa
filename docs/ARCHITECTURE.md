@@ -122,6 +122,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
     3. `VisualSlotBinder`: `T = 3` competitive Slot Attention over `[320, 8, 8]` spatial features emitting `M = 8` object-centric `512d` slots + `(x, y)` centroids directly into `Core v3`'s `16` entity slots, plus residual-boosted compositional slot-caption scoring.
 - **Plane 2 Focus & Plane 3 Detached Detail + Zero-Retrain `swap-encoder`:**
   - Selective `audio_focus` beamforming (`+29.8 dB`) and `text_focus` span attention; detached `TextDetailBank` and `AcousticDetailBank` preserving exact verbatim names, numbers, and acoustic timbre outside JEPA's autodiff graph.
+  - Opt-in multi-view text (`M118`, `D-106`, gate failed, off by default): `sense_head.rs` (`512 -> 64` per-token MaxSim) and `text_multiview.rs` (byte-trigram BM25 + RRF). With the head installed, `SelfModel` uncertainty or disagreeing rankings make Plane 2 re-read candidates token by token.
   - Closed-form ridge/relative alignment (`swap-encoder`, `M31`) migrates stored modality prototypes via Semantic Drift Compensation (`R-038`) without retraining `WorkspaceModel`.
 
 ---
@@ -166,6 +167,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 | `temporal_vision_512d.bpk` | `3.3 MiB` | `V-JEPA` multi-frame temporal video encoder (`M51`) |
 | `tactile_adapter_512d.bpk` | `292 KiB` | `ModalityId("tactile")` force-torque/touch encoder (`M51`) |
 | `workspace_jepa_v3_512d.bpk` | `49.3 MiB` | `JEPA-2 Core v3` (`12.91M`, `16` slots, recurrent depth `T∈[1..6]`, M59 factorized) |
+| `sense_head_64d.bpk` *(opt-in, absent by default)* | `128 KiB` | `M118` `64d` late-interaction `SenseHead` over frozen `contextual_text_512d.bpk` (`train sense-head`) |
 | `discourse_director_512d.bpk` | `13.6 MiB` | Detached pure-`512d` `JEPA-2` Discourse Director (`3.55M`, `{ThinkMore, SpeakClause, Yield}`, `M109`) |
 | `stasis_gate_512d.bpk` | `522 KiB` | Additive M59 `StasisGateModule` (U-barrier stasis calibration) |
 | `vision_bind_512d.bpk` | `3.4 MiB` | Additive M60/M60b `VisionBindModule` (`SR-RoPE` `Fovea` + `APT` + `FoveaTer` + `MotionGatedCanvas` + `M=8` Slots) |

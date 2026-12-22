@@ -1499,3 +1499,23 @@
   - Sparse index `< 5 MiB` and `< 1 ms` CPU per query on the largest `LoCoMo` conversation.
   - No regression: `bench dialogue --sense` `24/24` and live `>= 5/8`, `Composite 100.0`, `0` writes to frozen `.bpk` files.
 - **Design fixed in advance (no tuning on eval splits):** RRF `k = 60` and BM25 `k1 = 1.2`, `b = 0.75` at their published values; the three fused views are the existing dense hybrid ranking, `64d` MaxSim and byte-trigram BM25, equally weighted. The sense head is selected only on held-out WordNet synsets, and trains on clean glosses with example quotes removed because `WiC` is partly built from them.
+- **Results (Apple M1 / Metal, same command as Step 0, each arm on its own clone of the live session):**
+
+  | Metric | Baseline | Margin | Hybrid + trigram | Hybrid + trigram + `64d` MaxSim (pre-registered) |
+  |---|---|---|---|---|
+  | `WiC dev` | `57.21%` | `>= 58.2%` | `57.21%` (view not used) | **`56.11%`** ❌ |
+  | `LoCoMo R@1` | `29.5%` | `>= 31.5%` | `34.6%` | **`26.8%`** ❌ |
+  | `LoCoMo R@5` | `51.4%` | `>= 54.4%` | `56.7%` | **`50.1%`** ❌ |
+  | `LoCoMo R@10` / `Full@5` | `58.4%` / `41.1%` | — | `64.3%` / `46.2%` | `59.7%` / `40.4%` |
+  | `LongMemEval R@5` / `Ans@5` | `81.3%` / `80.0%` | `R@5 >= 82.3%` | `78.7%` / `82.3%` | **`81.5%`** ❌ / `81.1%` |
+  | Sparse index / CPU per query | — | `< 5 MiB`, `< 1 ms` | `982 KiB`, `17 us` | `982 KiB`, `19 us` ✅ |
+  | `bench dialogue --sense` / live | `24/24`, `5/8` | no regression | — | `24/24`, `6/8` ✅ |
+  | `Composite` | `100.0` | `100.0` | `100.0` | `100.0` ✅ |
+
+- **Verdict: gate FAILED, not promoted.** No arm clears all margins. The trigram view alone clears both `LoCoMo` margins but costs `LongMemEval R@5` `2.6 pp`; adding the sense head at equal weight removes the `LoCoMo` gain. Fusion weights were not retuned, because the only data that could guide it are the eval splits.
+- **Sense head (`131 KiB`, `33k` params):** `183,107` gloss/relation pairs (`84,495` PT), `3` epochs, `~20 min` on a shared M1. On `512` held-out synsets: gloss -> relations `R@1 28.9%` vs `26.6%` mean-pooled and `21.7%` raw `512d` MaxSim; own sense preferred over a sibling `65.1%` vs `66.3%` mean-pooled. It beats raw MaxSim but barely beats mean pooling, and glosses and word lists are far from dialogue turns.
+- **Order of events:** the trigram arm was measured before the head was finished. Head recipes were compared only on held-out synsets. Earlier heads were discarded, and the one eval started on them was stopped unread, because they were trained from the live session graph, which mixes ConceptNet (`CC BY-SA`) edges into WordNet relations; pairs now come from the raw WordNet 3.0 and OpenWordNet-PT files.
+- **What ships:** defaults are unchanged and reproduce the Step 0 numbers exactly. Opt-in: `eval --text-multiview` adds the trigram view, plus MaxSim if `sense_head_64d.bpk` is in the checkpoint directory. `train sense-head` writes to `data/checkpoints_m118/`; copying the file into `data/checkpoints/` also enables the live token-level zoom for sense disambiguation and verbatim recall.
+- **Default behavior change:** `text_focus` now reads the real `JEPA-2` dispersion through the `SelfModel` gate. It previously received a constant `0.25`, below its `0.42` threshold, so dispersion could never trigger it.
+- **Verification:** `0` frozen `.bpk` changes; the 4 invariant tests pass; workspace clippy is clean except `needless_range_loop` in untouched files (already failing on `main` with Rust `1.98.1`). On this Mac 5 tests fail identically on `main` (2 UDP loopback, 2 cockpit RSS, 1 daemon curriculum timing). Perceptual suites, MCQ, SimLex, SugarCrepe and bAbI were not run (data not on this host).
+- **Open:** a fusion rule that keeps the trigram gain on `LoCoMo` without the `LongMemEval` loss needs a retrieval development set that is not an eval split.

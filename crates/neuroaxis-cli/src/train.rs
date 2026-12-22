@@ -2407,6 +2407,56 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
 }
 
 
+/// Milestone 118: `64d` late-interaction text sense head over the frozen contextual encoder.
+pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
+    use neuroaxis_ingest::OpenWordNetPt;
+    use neuroaxis_workspace::{SENSE_HEAD_CKPT, SenseHeadTrainConfig, train_sense_head};
+
+    let mut cfg = SenseHeadTrainConfig::default();
+    cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
+    let data_root = parse_string_flag(args, "--data-root")?
+        .map_or_else(default_data_root, PathBuf::from);
+    let session_dir = data_root.join("sessions").join("live");
+    let (memory, _) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+        .ok_or_else(|| {
+            format!(
+                "train sense-head reads word vectors from a live session; none at '{}'",
+                session_dir.display()
+            )
+        })?;
+    let wn_dir = data_root.join("cache/wordnet30");
+    let wn = WordNetCorpus::load_from_dir(&wn_dir).map_err(|e| {
+        format!("failed loading WordNet '{}' (fetched by `train grounding`): {e}", wn_dir.display())
+    })?;
+    let pt_tab = data_root.join("cache/datasets/wordnet_pt/wn-data-por.tab");
+    let own_pt = OpenWordNetPt::load(&pt_tab).map_err(|e| {
+        format!("failed loading '{}' (run scripts/download_datasets.sh): {e}", pt_tab.display())
+    })?;
+    let out_dir = parse_string_flag(args, "--out-dir")?
+        .map_or_else(|| data_root.join("checkpoints_m118"), PathBuf::from);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
+    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    println!("=== M118: training {SENSE_HEAD_CKPT} ({} synsets) ===", wn.synsets.len());
+    let rep = train_sense_head(&memory, &wn, &own_pt, &data_root.join("checkpoints"), &out_dir, &cfg, &device)
+        .map_err(|e| format!("train sense-head failed: {e}"))?;
+    println!(
+        "Summary: train={} (pt={}) val={} | loss={:.4} ({:.1}s)",
+        rep.train_pairs, rep.pt_pairs, rep.val_pairs, rep.mean_loss, rep.elapsed_secs
+    );
+    for (name, v) in [
+        ("mean-pooled 512d", rep.val_mean_pooled),
+        ("raw MaxSim 512d", rep.val_raw_maxsim),
+        ("sense head 64d", rep.val_sense_head),
+    ] {
+        println!("  {name:<17} R@1={:.1}% | own sense over sibling={:.1}%", v.r1 * 100.0, v.sibling_acc * 100.0);
+    }
+    println!("Saved {} (opt-in: copy it into data/checkpoints/ to enable)", out_dir.join(SENSE_HEAD_CKPT).display());
+    Ok(())
+}
+
 /// Milestone 57: Additive leak-free bilingual training for native `BD3-LM` `TextVocoder`.
 pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::TextVocoderTrainConfig::default();

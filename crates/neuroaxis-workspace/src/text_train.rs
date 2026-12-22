@@ -28,7 +28,7 @@ use neuroaxis_grounding::{
     CTX_MAX_SEQ_LEN, CTX_SEQ_WITH_CLS, ConceptualGroundingModel, ContextualTextConfig,
     ContextualTextEncoder, ContextualTextMeta, build_contextual_text_batch_trimmed_with_lex,
     build_contextual_text_batch_with_lex, contextual_text_meta_path, encode_raw_glosses_matrix,
-    lookup_with_morph,
+    SENSE_LOGIT_SCALE, lookup_with_morph,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -37,6 +37,7 @@ use crate::neural_encoders::{
     Flickr30kDataset, NeuralVisionEncoder, VISION_INPUT_SIZE, rgb_u8_hwc_to_chw_into,
     synthesize_negclip_caption,
 };
+use crate::text_multiview::TextZoom;
 
 /// Training configuration for [`train_contextual_text_encoder`].
 #[derive(Debug, Clone)]
@@ -136,7 +137,7 @@ fn is_stopword_en(w: &str) -> bool {
     )
 }
 
-fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
+pub(crate) fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
     let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
     for i in (1..items.len()).rev() {
         state = state
@@ -174,7 +175,13 @@ fn crop_local_window(toks: &[String], target_pos: usize, radius: usize) -> (Vec<
 /// Builds a fast English `word -> unit dim-d vector` lookup from non-provisional, non-quarantined
 /// concepts in `memory` (shared identically by training, live engine, and `eval.rs`).
 pub fn build_word_embedding_lookup(memory: &AssociativeMemory) -> HashMap<String, Vec<f32>> {
-    let en = LanguageTag::en();
+    build_word_embedding_lookup_for(memory, &LanguageTag::en())
+}
+
+pub(crate) fn build_word_embedding_lookup_for(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+) -> HashMap<String, Vec<f32>> {
     let mut map: HashMap<String, (Vec<f32>, f32)> = HashMap::new();
     for &cid in memory.concept_order() {
         let Some(node) = memory.concept(cid) else {
@@ -189,7 +196,7 @@ pub fn build_word_embedding_lookup(memory: &AssociativeMemory) -> HashMap<String
         if l2_norm(emb) <= 1e-4 {
             continue;
         }
-        for (lemma, conf) in memory.lexemes_for_concept(cid, &en) {
+        for (lemma, conf) in memory.lexemes_for_concept(cid, lang) {
             let low = lemma.trim().to_ascii_lowercase();
             if low.len() < 3 || low.contains('_') || low.contains(' ') || is_stopword_en(&low) {
                 continue;
@@ -996,6 +1003,7 @@ pub fn score_wic_pair_components(
     z_m1: &[f32],
     z_m2: &[f32],
     gloss_cache: &mut HashMap<ConceptId, Vec<f32>>,
+    zoom: Option<&TextZoom<'_>>,
     device: &Device,
 ) -> (f32, f32, f32, bool) {
     let en = LanguageTag::en();
@@ -1096,8 +1104,20 @@ pub fn score_wic_pair_components(
                 let s: f32 = exps.iter().sum::<f32>().max(1e-8);
                 exps.into_iter().map(|x| x / s).collect()
             };
-            let p1 = softmax(&logits1);
-            let p2 = softmax(&logits2);
+            let mut p1 = softmax(&logits1);
+            let mut p2 = softmax(&logits2);
+            // Token-level sense posterior (`M118`), averaged with the mean-pooled one.
+            let contexts = [(raw_toks1.to_vec(), idx1), (raw_toks2.to_vec(), idx2)];
+            let zoomed = zoom.filter(|_| p1.len() == cands.len()).and_then(|z| {
+                let lookup = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+                z.score_senses(memory, target, &contexts, &cands, lookup).ok()
+            });
+            for (p, sims) in [&mut p1, &mut p2].into_iter().zip(zoomed.iter().flatten()) {
+                let logits: Vec<f32> = sims.iter().map(|s| SENSE_LOGIT_SCALE * s).collect();
+                for (dst, s) in p.iter_mut().zip(softmax(&logits)) {
+                    *dst = 0.5 * (*dst + s);
+                }
+            }
             cosine_similarity(&p1, &p2)
         } else {
             ctx_sim
@@ -1904,6 +1924,7 @@ fn calibrate_loaded_models(
                 &ma[i],
                 &mb[i],
                 &mut gloss_cache,
+                None,
                 infer_dev,
             );
             comps.push((c_s, s_s, a_s, p.same_article));
@@ -2982,6 +3003,7 @@ pub fn train_contextual_text_long_context(
                 &ma[i],
                 &mb[i],
                 &mut gloss_cache,
+                None,
                 &infer_dev,
             );
             comps.push((c_s, s_s, a_s, p.same_article));

@@ -6,7 +6,8 @@
 //!   clauses into `512d` semantic gist vectors for `WorkspaceModel` JEPA (discarding unpredictable
 //!   surface noise).
 //! - **Plane 2 (On-Demand Syntactic Focus — "Reading Fovea"):** [`maybe_run_text_focus`] activates
-//!   selectively on high epistemic dispersion, unknowns, polysemy, or verbatim tokens.
+//!   selectively on high epistemic dispersion, unknowns, polysemy, or verbatim tokens. When recall is
+//!   uncertain it zooms: stored text is re-read token by token (`M118`, [`crate::text_multiview`]).
 //! - **Plane 3 (Detached `TextDetailBank`):** Stores exact verbatim spans (numbers, code
 //!   identifiers, quoted strings, dates/versions, paths/URLs, proper names) outside JEPA autodiff,
 //!   keyed by Plane-1 semantic vectors with 24-probe coverage-preserving eviction and `rekey_all`,
@@ -15,8 +16,12 @@
 use neuroaxis_core::{ConceptId, LanguageTag, cosine_similarity, l2_norm, l2_normalize, tokenize_words};
 use serde::{Deserialize, Serialize};
 
+use crate::text_multiview::{ByteTrigramIndex, rrf_rank};
+
 /// Default capacity of [`TextDetailBank`] (detached from JEPA autodiff).
 pub const DEFAULT_TEXT_DETAIL_CAPACITY: usize = 512;
+/// Candidates re-read by one Plane-2 zoom.
+const ZOOM_CANDIDATES: usize = 16;
 
 /// Category of an exact verbatim span stored in Plane 3 [`TextDetailBank`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,17 +282,17 @@ pub fn extract_verbatim_spans(raw_text: &str) -> Vec<VerbatimSpan> {
 
 /// Plane 2 on-demand syntactic/morphological focus ("Reading Fovea").
 ///
-/// Returns `None` on simple familiar text (zero overhead), engaging only when epistemic
+/// Returns `None` on simple familiar text (zero overhead), engaging only when high epistemic
 /// dispersion, unknown vocabulary, polysemy, or exact verbatim spans warrant fine inspection.
 pub fn maybe_run_text_focus(
     raw_text: &str,
-    epistemic_dispersion: f32,
+    high_dispersion: bool,
     unknown_ratio: f32,
     has_polysemy: bool,
 ) -> Option<TextFocusOutput> {
     let exact_spans = extract_verbatim_spans(raw_text);
     let trigger = TextFocusTrigger {
-        high_dispersion: epistemic_dispersion >= 0.42,
+        high_dispersion,
         high_unknown_ratio: unknown_ratio > 0.0,
         has_verbatim_spans: !exact_spans.is_empty(),
         has_polysemy,
@@ -590,13 +595,19 @@ impl TextDetailBank {
         }
     }
 
-    /// Pointer-Generator style verbatim lookup matching requested `kind` + lexical/concept/key score.
+    /// Pointer-Generator style verbatim lookup matching requested `kind`.
+    ///
+    /// Entries are ranked by lexical/concept/key score. If byte trigrams pick another best entry, or
+    /// `uncertain` is set, `zoom` re-reads the leading candidates (query, texts -> one score each)
+    /// and the three rankings are fused. Without a zoom result the first ranking stands.
     pub fn lookup_verbatim_for_query(
         &self,
         query_text: &str,
         query_key: &[f32],
         active_concepts: &[ConceptId],
         wanted_kind: Option<VerbatimSpanKind>,
+        uncertain: bool,
+        zoom: impl FnOnce(&str, &[&str]) -> Option<Vec<f32>>,
     ) -> Option<(VerbatimSpan, String)> {
         if self.entries.is_empty() {
             return None;
@@ -611,8 +622,12 @@ impl TextDetailBank {
             None
         };
 
-        let mut best: Option<(f32, u64, VerbatimSpan, String)> = None;
-        for entry in &self.entries {
+        // Newest first, so equal scores resolve to the most recent mention.
+        let mut entries: Vec<&TextDetailEntry> = self.entries.iter().collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.epoch));
+        let mut found: Vec<(f32, &VerbatimSpan, &str)> = Vec::new();
+        for entry in entries {
+            let mut best: Option<(f32, &VerbatimSpan)> = None;
             let matching_spans: Vec<&VerbatimSpan> = entry
                 .exact_spans
                 .iter()
@@ -658,18 +673,35 @@ impl TextDetailBank {
                 };
                 let score =
                     1.5 * lex_overlap + 1.0 * cid_overlap + 0.8 * key_sim + ctx_bonus + subtype_bonus;
-                let replace = match &best {
-                    None => true,
-                    Some((bs, be, _, _)) => {
-                        score > *bs + 1e-5 || ((score - *bs).abs() <= 1e-5 && entry.epoch > *be)
-                    }
-                };
-                if replace {
-                    best = Some((score, entry.epoch, sp.clone(), entry.raw_text.clone()));
+                if best.is_none_or(|(bs, _)| score > bs + 1e-5) {
+                    best = Some((score, sp));
                 }
             }
+            if let Some((score, span)) = best {
+                found.push((score, span, &entry.raw_text));
+            }
         }
-        best.map(|(_, _, sp, raw)| (sp, raw))
+
+        // shortcut: the trigram index is rebuilt per lookup, fine for a 512-entry bank; keep it
+        // incrementally if DEFAULT_TEXT_DETAIL_CAPACITY grows.
+        let index = ByteTrigramIndex::build(found.iter().map(|f| f.2));
+        // Scores within 1e-5 count as equal, so the most recent mention wins.
+        let base: Vec<f32> = found.iter().map(|f| (f.0 * 1e5).round()).collect();
+        let views = [base, index.scores(query_text)];
+        let mut order = rrf_rank(&views[..1]);
+        let confident = order.first() == rrf_rank(&views[1..]).first();
+        if order.len() > 1 && (uncertain || !confident) {
+            let mut leading = rrf_rank(&views);
+            leading.truncate(ZOOM_CANDIDATES);
+            let texts: Vec<&str> = leading.iter().map(|&i| found[i].2).collect();
+            if let Some(zoomed) = zoom(query_text, &texts).filter(|z| z.len() == texts.len()) {
+                let pick = |v: &Vec<f32>| leading.iter().map(|&i| v[i]).collect();
+                let fused = [pick(&views[0]), pick(&views[1]), zoomed];
+                order = rrf_rank(&fused).into_iter().map(|r| leading[r]).collect();
+            }
+        }
+        let (_, span, raw) = found.get(*order.first()?)?;
+        Some(((*span).clone(), (*raw).to_string()))
     }
 }
 
@@ -698,11 +730,11 @@ mod tests {
 
     #[test]
     fn text_focus_is_dormant_on_simple_text_and_activates_selectively() {
-        assert!(maybe_run_text_focus("the dog runs fast", 0.15, 0.0, false).is_none());
-        let f1 = maybe_run_text_focus("the price is $42.95", 0.15, 0.0, false)
+        assert!(maybe_run_text_focus("the dog runs fast", false, 0.0, false).is_none());
+        let f1 = maybe_run_text_focus("the price is $42.95", false, 0.0, false)
             .expect("verbatim triggers focus");
         assert!(f1.trigger.has_verbatim_spans);
-        let f2 = maybe_run_text_focus("the dog runs fast", 0.55, 0.0, false)
+        let f2 = maybe_run_text_focus("the dog runs fast", true, 0.0, false)
             .expect("high dispersion triggers focus");
         assert!(f2.trigger.high_dispersion);
     }
@@ -732,12 +764,12 @@ mod tests {
         }));
 
         let (num_sp, _) = bank
-            .lookup_verbatim_for_query("what value for budget?", &k1, &[ConceptId(1)], Some(VerbatimSpanKind::Number))
+            .lookup_verbatim_for_query("what value for budget?", &k1, &[ConceptId(1)], Some(VerbatimSpanKind::Number), false, |_, _| None)
             .expect("number recall");
         assert_eq!(num_sp.text, "$42.95");
 
         let (code_sp, _) = bank
-            .lookup_verbatim_for_query("what code identifier?", &k2, &[ConceptId(2)], Some(VerbatimSpanKind::CodeIdentifier))
+            .lookup_verbatim_for_query("what code identifier?", &k2, &[ConceptId(2)], Some(VerbatimSpanKind::CodeIdentifier), false, |_, _| None)
             .expect("code recall");
         assert_eq!(code_sp.text, "VramMemoryIndex");
 
@@ -746,6 +778,50 @@ mod tests {
         let top = bank.retrieve(&rev_k1, 1);
         assert!(top[0].0 > 0.99);
         assert_eq!(top[0].1.raw_text, "the budget value is $42.95");
+    }
+
+    #[test]
+    fn verbatim_lookup_zooms_only_when_views_disagree_or_the_reader_is_uncertain() {
+        let mut bank = TextDetailBank::new(8);
+        for (epoch, text) in [
+            (1, "Katarzyna paid $64.20 for the train"),
+            (2, "the hotel in Kraków costs $120.50"),
+            (3, "the museum in Gdańsk costs $18.75"),
+        ] {
+            assert!(bank.insert(TextDetailEntry {
+                semantic_key: deterministic_unit_vec(epoch, 32),
+                concept_ids: Vec::new(),
+                raw_text: text.to_string(),
+                exact_spans: extract_verbatim_spans(text),
+                lang: LanguageTag::en(),
+                epoch,
+                document_seq: 0,
+            }));
+        }
+        let ask = |query: &str, uncertain: bool, winner: &str| {
+            let mut zoomed = false;
+            let (span, _) = bank
+                .lookup_verbatim_for_query(
+                    query,
+                    &[],
+                    &[],
+                    Some(VerbatimSpanKind::Number),
+                    uncertain,
+                    |_, texts| {
+                        zoomed = true;
+                        Some(texts.iter().map(|t| f32::from(t.contains(winner))).collect())
+                    },
+                )
+                .expect("a number is stored");
+            (span.text, zoomed)
+        };
+
+        // Word overlap and trigrams both pick the museum: no zoom needed.
+        assert_eq!(ask("how much is the museum in Gdańsk", false, "hotel"), ("$18.75".to_string(), false));
+        // Same question while the reader is uncertain: re-read, and two of three views still win.
+        assert_eq!(ask("how much is the museum in Gdańsk", true, "museum"), ("$18.75".to_string(), true));
+        // The misspelled name matches no whole word, so the views disagree and the zoom decides.
+        assert_eq!(ask("how much did Katarzina pay", false, "Katarzyna"), ("$64.20".to_string(), true));
     }
 
     #[test]

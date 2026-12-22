@@ -1,0 +1,195 @@
+//! Text Encoder C (`M118`): a sparse byte-trigram BM25 index over raw text, plus parameter-free
+//! Reciprocal Rank Fusion (`R-276`) of the dense, late-interaction and sparse rankings.
+//!
+//! Trigrams see exact names, timestamps and inflected morphology that subword or whole-word views
+//! miss, and need no tokenizer, vocabulary or language-specific table.
+
+use std::collections::{BTreeMap, HashMap};
+
+use burn::prelude::Device;
+use neuroaxis_core::ConceptId;
+use neuroaxis_grounding::features::tokenize_ordered_words;
+use neuroaxis_grounding::{ContextualTextEncoder, GroundingError, SenseHead, maxsim};
+use neuroaxis_memory::AssociativeMemory;
+
+use crate::text_train::build_clean_sense_profile;
+
+const BM25_K1: f32 = 1.2;
+const BM25_B: f32 = 0.75;
+/// Rank-smoothing constant from Cormack et al. 2009 (`R-276`).
+const RRF_K: f32 = 60.0;
+
+/// Byte trigrams of every lowercased alphanumeric word, space-padded so word edges are visible.
+/// Ordered, so float scores add up identically on every run.
+fn byte_trigrams(text: &str) -> BTreeMap<[u8; 3], u32> {
+    let mut counts = BTreeMap::new();
+    let lower = text.to_lowercase();
+    for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let padded = format!(" {word} ");
+        for tri in padded.as_bytes().windows(3) {
+            *counts.entry([tri[0], tri[1], tri[2]]).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+/// In-memory inverted index `byte trigram -> (document, term frequency)`.
+#[derive(Debug, Clone, Default)]
+pub struct ByteTrigramIndex {
+    postings: HashMap<[u8; 3], Vec<(u32, u32)>>,
+    doc_lens: Vec<f32>,
+    mean_len: f32,
+}
+
+impl ByteTrigramIndex {
+    pub fn build<'a>(docs: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut index = Self::default();
+        for (doc, text) in docs.into_iter().enumerate() {
+            let counts = byte_trigrams(text);
+            index.doc_lens.push(counts.values().sum::<u32>() as f32);
+            for (tri, tf) in counts {
+                index.postings.entry(tri).or_default().push((doc as u32, tf));
+            }
+        }
+        index.mean_len =
+            (index.doc_lens.iter().sum::<f32>() / index.doc_lens.len().max(1) as f32).max(1.0);
+        index
+    }
+
+    /// BM25 score of every indexed document, in insertion order.
+    pub fn scores(&self, query: &str) -> Vec<f32> {
+        let mut scores = vec![0.0f32; self.doc_lens.len()];
+        let n = self.doc_lens.len() as f32;
+        for tri in byte_trigrams(query).keys() {
+            let Some(postings) = self.postings.get(tri) else {
+                continue;
+            };
+            let df = postings.len() as f32;
+            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            for &(doc, tf) in postings {
+                let tf = tf as f32;
+                let len_norm = 1.0 - BM25_B + BM25_B * self.doc_lens[doc as usize] / self.mean_len;
+                scores[doc as usize] += idf * tf * (BM25_K1 + 1.0) / (tf + BM25_K1 * len_norm);
+            }
+        }
+        scores
+    }
+
+    /// Approximate heap footprint.
+    pub fn size_bytes(&self) -> usize {
+        let entry = size_of::<([u8; 3], Vec<(u32, u32)>)>() + 1;
+        self.postings.capacity() * entry
+            + self
+                .postings
+                .values()
+                .map(|p| p.capacity() * size_of::<(u32, u32)>())
+                .sum::<usize>()
+            + self.doc_lens.capacity() * size_of::<f32>()
+    }
+}
+
+/// Plane-2 zoom (`M118`): re-reads text token by token through the `64d` sense head when the
+/// mean-pooled gist is not enough to decide.
+#[derive(Clone, Copy)]
+pub struct TextZoom<'a> {
+    pub encoder: &'a ContextualTextEncoder,
+    pub head: &'a SenseHead,
+    pub device: &'a Device,
+}
+
+impl TextZoom<'_> {
+    /// MaxSim of `query` against each document.
+    pub fn score_texts<'v>(
+        &self,
+        query: &str,
+        docs: &[&str],
+        lookup: impl Fn(&str) -> Option<&'v [f32]>,
+    ) -> Result<Vec<f32>, GroundingError> {
+        let items: Vec<_> = std::iter::once(&query)
+            .chain(docs)
+            .map(|t| (tokenize_ordered_words(t), None))
+            .collect();
+        let toks = self.head.encode_tokens(self.encoder, &items, lookup, self.device)?;
+        Ok(toks[1..].iter().map(|d| maxsim(&toks[0], d)).collect())
+    }
+
+    /// MaxSim of each `(tokens, masked target)` context against the clean profile of every
+    /// candidate sense of `surface`: one row per context, one column per sense.
+    pub fn score_senses<'v>(
+        &self,
+        memory: &AssociativeMemory,
+        surface: &str,
+        contexts: &[(Vec<String>, Option<usize>)],
+        senses: &[ConceptId],
+        lookup: impl Fn(&str) -> Option<&'v [f32]>,
+    ) -> Result<Vec<Vec<f32>>, GroundingError> {
+        let mut items = contexts.to_vec();
+        items.extend(senses.iter().map(|&cid| {
+            let profile = build_clean_sense_profile(memory, cid, Some(surface));
+            (tokenize_ordered_words(&profile), None)
+        }));
+        let toks = self.head.encode_tokens(self.encoder, &items, lookup, self.device)?;
+        let (contexts, profiles) = toks.split_at(contexts.len());
+        Ok(contexts
+            .iter()
+            .map(|c| profiles.iter().map(|p| maxsim(c, p)).collect())
+            .collect())
+    }
+}
+
+/// Fuses per-view scores of the same candidates by reciprocal rank and returns candidate indices,
+/// best first. Equal scores share a rank, so candidates a view cannot tell apart gain nothing from
+/// their order. Ties after fusion fall back to the first view, then to candidate order.
+pub fn rrf_rank(views: &[Vec<f32>]) -> Vec<usize> {
+    let Some(first) = views.first() else {
+        return Vec::new();
+    };
+    let mut fused = vec![0.0f32; first.len()];
+    for view in views {
+        let mut sorted = view.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        for (score, total) in view.iter().zip(&mut fused) {
+            let rank = 1 + sorted.partition_point(|s| s.total_cmp(score).is_gt());
+            *total += 1.0 / (RRF_K + rank as f32);
+        }
+    }
+    let mut order: Vec<usize> = (0..fused.len()).collect();
+    order.sort_by(|&a, &b| {
+        fused[b]
+            .total_cmp(&fused[a])
+            .then_with(|| first[b].total_cmp(&first[a]))
+    });
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigram_index_matches_names_times_and_portuguese_morphology() {
+        let docs = [
+            "We talked about the weather for a while.",
+            "Meet Katarzyna at 7:55 near the station.",
+            "As gaivotas voavam sobre o cais.",
+        ];
+        let index = ByteTrigramIndex::build(docs);
+        let best = |q: &str| rrf_rank(&[index.scores(q)])[0];
+        assert_eq!(best("Katarzina?"), 1, "misspelled name");
+        assert_eq!(best("what happens at 7:55"), 1, "timestamp");
+        assert_eq!(best("gaivota voando"), 2, "inflected Portuguese");
+        assert_eq!(index.scores("zzz"), vec![0.0; 3]);
+        assert!(ByteTrigramIndex::build([]).scores("x").is_empty());
+    }
+
+    #[test]
+    fn rrf_rewards_agreement_and_shares_ranks_on_ties() {
+        // Candidate 1 is second in both views; 0 and 2 each win one view and come last in the other.
+        let a = vec![0.9, 0.8, 0.1, 0.2];
+        let b = vec![0.1, 0.8, 0.9, 0.2];
+        assert_eq!(rrf_rank(&[a.clone(), b])[0], 1);
+        // A view that cannot separate the candidates leaves the other view's order intact.
+        assert_eq!(rrf_rank(&[a, vec![0.0; 4]]), vec![0, 1, 3, 2]);
+        assert!(rrf_rank(&[]).is_empty());
+    }
+}

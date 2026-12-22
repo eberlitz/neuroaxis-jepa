@@ -2509,6 +2509,7 @@ pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
         include_external: !skip_external,
         include_extended: !skip_extended,
         include_frontier: !skip_frontier,
+        text_multiview: args.iter().any(|a| a == "--text-multiview"),
         plan_steps,
         data_root: data_root.clone(),
         benchmarks_dir,

@@ -12,7 +12,7 @@ use neuroaxis_core::{
     encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
     l2_normalize, tokenize_words,
 };
-use neuroaxis_grounding::{ContextualTextEncoder, PlausibilityScorer};
+use neuroaxis_grounding::{ContextualTextEncoder, PlausibilityScorer, SenseHead};
 use neuroaxis_memory::{AssociativeMemory, RelationSource, SleepConfig};
 
 use crate::audio_spatial::{
@@ -65,6 +65,7 @@ use crate::speech_decoder::{
     decode_thought_to_speech_with_relations_and_grammar,
 };
 use crate::system1::{CompiledS1Skill, S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler};
+use crate::text_multiview::TextZoom;
 use crate::text_planes::{
     DEFAULT_TEXT_DETAIL_CAPACITY, PendingClarification, TextDetailBank, TextDetailEntry,
     detect_verbatim_query_kind, maybe_run_text_focus, try_parse_clarification_reply,
@@ -209,6 +210,9 @@ pub struct CognitiveEngine {
     pending_micro_adapt_pairs: HashMap<ModalityId, Vec<MicroAdaptSample>>,
     s1_nmi_handled: u64,
     contextual_text: Option<ContextualTextEncoder>,
+    sense_head: Option<SenseHead>,
+    /// `JEPA-2` dispersion of the previous tick; high values make Plane 2 re-inspect text (`M118`).
+    last_epistemic_dispersion: f32,
     stasis_gate: Option<crate::jepa_geom::StasisGateModule>,
     plausibility_scorer: Option<PlausibilityScorer>,
     text_detail_bank: TextDetailBank,
@@ -561,6 +565,8 @@ impl CognitiveEngine {
             pending_micro_adapt_pairs: HashMap::new(),
             s1_nmi_handled: 0,
             contextual_text: None,
+            sense_head: None,
+            last_epistemic_dispersion: 0.0,
             stasis_gate: None,
             plausibility_scorer: None,
             text_detail_bank: TextDetailBank::new(DEFAULT_TEXT_DETAIL_CAPACITY),
@@ -778,6 +784,24 @@ impl CognitiveEngine {
 
     pub fn contextual_text_encoder(&self) -> Option<&ContextualTextEncoder> {
         self.contextual_text.as_ref()
+    }
+
+    /// Attaches the `64d` late-interaction [`SenseHead`] (`M118`), used with the contextual encoder.
+    pub fn with_sense_head(mut self, head: SenseHead) -> Self {
+        self.sense_head = Some(head.valid().to_device(&self.device));
+        self
+    }
+
+    /// Whether the [`neuroaxis_core::SelfModel`] gate would re-check a read, given the previous
+    /// tick's `JEPA-2` dispersion and the share of unknown words.
+    fn text_read_is_uncertain(&self, unknown_ratio: f32) -> bool {
+        let gate = self.self_model.evaluate_decision_gate(
+            1.0,
+            self.last_epistemic_dispersion,
+            unknown_ratio,
+            None,
+        );
+        gate.action != neuroaxis_core::KnowDoAbstain::Answer
     }
 
     /// Attaches an additive causal-geometric [`StasisGateModule`] (`M59`, `stasis_gate_512d.bpk`).
@@ -2119,6 +2143,7 @@ impl CognitiveEngine {
         self.cached_context_state.fill(0.0);
         self.cached_prev_pred.fill(0.0);
         self.cached_prev_pred_branches.clear();
+        self.last_epistemic_dispersion = 0.0;
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
         self.pending_action_cond = None;
@@ -2829,8 +2854,27 @@ impl CognitiveEngine {
                                     .map(|&(c, _)| self.memory.canonical_id(c))
                             })
                             .collect();
+                        let zoom = |query: &str, texts: &[&str]| {
+                            let zoom = TextZoom {
+                                encoder: self.contextual_text.as_ref()?,
+                                head: self.sense_head.as_ref()?,
+                                device: &self.device,
+                            };
+                            let lookup = |w: &str| {
+                                let (cid, _) = *self.memory.resolve_lexeme(lang, w).first()?;
+                                self.memory.concept_embedding(self.memory.canonical_id(cid))
+                            };
+                            zoom.score_texts(query, texts, lookup).ok()
+                        };
                         self.text_detail_bank
-                            .lookup_verbatim_for_query(text, &q_key, &q_cids, wanted_kind)
+                            .lookup_verbatim_for_query(
+                                text,
+                                &q_key,
+                                &q_cids,
+                                wanted_kind,
+                                self.text_read_is_uncertain(0.0),
+                                zoom,
+                            )
                             .map(|(span, src_raw)| MemoryQaResult {
                                 kind: crate::qa::MemoryQueryKind::RecallEpisodic {
                                     modality_filter: Some(ModalityId::text()),
@@ -3052,6 +3096,12 @@ impl CognitiveEngine {
                     } else {
                         workspace_summary.clone()
                     };
+                    let sense_zoom = match (&self.contextual_text, &self.sense_head) {
+                        (Some(encoder), Some(head)) if source == RelationSource::HumanDirect => {
+                            Some(TextZoom { encoder, head, device: &self.device })
+                        }
+                        _ => None,
+                    };
                     let analysis =
                         SyntacticRelationalSpecialist::analyze_with_learner_source_gate_and_topic(
                             &mut self.memory,
@@ -3064,7 +3114,9 @@ impl CognitiveEngine {
                             source,
                             dialogue_gate,
                             &topic_neighbors,
+                            sense_zoom.as_ref(),
                         )?;
+                    let zoomed_polysemy = analysis.zoomed_polysemy;
                     let has_learn_rel = analysis
                         .actions
                         .iter()
@@ -3131,12 +3183,10 @@ impl CognitiveEngine {
                                 blend_unit_vecs(&[(&syntactic_vec, 0.75), (gist.as_slice(), 0.25)], dim);
                         }
                     }
-                    let prev_disp = if !self.cached_prev_pred_branches.is_empty() {
-                        0.25f32
-                    } else {
-                        0.0f32
-                    };
-                    if let Some(focus) = maybe_run_text_focus(text, prev_disp, unknown_ratio, false) {
+                    let uncertain = self.text_read_is_uncertain(unknown_ratio);
+                    if let Some(focus) =
+                        maybe_run_text_focus(text, uncertain, unknown_ratio, zoomed_polysemy)
+                    {
                         self.text_focus_activations = self.text_focus_activations.saturating_add(1);
                         if !focus.exact_spans.is_empty() {
                             let sem_key = ctx_gist_opt.unwrap_or_else(|| syntactic_vec.clone());
@@ -4998,6 +5048,7 @@ impl CognitiveEngine {
         self.cached_workspace_summary = next_summary;
         self.cached_prev_pred = next_pred_vec;
         self.cached_prev_pred_branches = next_pred_branches_vecs;
+        self.last_epistemic_dispersion = epistemic_dispersion;
         self.cached_context_state = next_context_vec;
         self.cached_prev_sensory = sensory_vec;
         self.last_slot_energies = slot_energies.clone();

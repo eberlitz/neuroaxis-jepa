@@ -508,7 +508,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** Zero regression on `SpeechCmd` (`>= 93.1%`); clears pre-registered `ESC-50 Fold 5` Top-1 lift over `64.5%` and simultaneous-event recall on the overlap probe; `0` Freesound-ID overlap with `ESC-50`; `0` frozen `.bpk` writes *during A/B* (promote and replace default cleanly once gate passes — no retrocompat shims, Invariant 6); `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
 - **Depends on:** `M84` *(done)*. **Cost:** ~1–3 GPU-h (`rocm-dev`), `+~5–10M` params.
 
-### Milestone 118 — Multi-View Text Encoders: `64d` Late-Interaction Sense Head & Sparse Byte-Trigram RRF *(Planned — `TEXT-1`)*
+### Milestone 118 — Multi-View Text Encoders: `64d` Late-Interaction Sense Head & Sparse Byte-Trigram RRF *(Implemented — Gate FAILED, Opt-In — `D-106`)*
+- **Status:** Implemented, not promoted (`D-106`). The pre-registered three-view fusion missed every retrieval margin (`WiC 57.2% -> 56.1%`, `LoCoMo R@1 29.5% -> 26.8%`, `R@5 51.4% -> 50.1%`, `LongMemEval R@5 81.3% -> 81.5%`). The byte-trigram view alone lifts `LoCoMo` (`R@1 34.6%`, `R@5 56.7%`, `982 KiB`, `17 us`/query) but lowers `LongMemEval R@5` to `78.7%`. Defaults are unchanged; opt in with `eval --text-multiview` and `train sense-head`.
 - **Why:** Single-vector `512d` mean pooling blurs polysemy on `WiC` (`55.5%–57.2%`) and multi-fact `LoCoMo` turns (`R@1 29.5%`, `R@5 51.4%`), while subword tokenization is fragile on exact names, timestamps, and Portuguese morphology.
 - **Step 0:** Record baselines for `WiC dev` (`55.5%–57.2%`), `LoCoMo` (`R@1 29.5%`, `R@5 51.4%`, `Full@5 41.1%`), and `LongMemEval` (`R@5 81.7%`, `n=500`); pre-register margins & latency budgets in `docs/JOURNAL.md`.
 - **Scope:**

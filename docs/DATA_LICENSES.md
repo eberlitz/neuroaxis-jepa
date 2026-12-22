@@ -61,6 +61,7 @@
 | `vision_encoder_512d.bpk` | Flickr30k (**Non-commercial**) (+ opt-in CC3M/VG) | `grounding_512d.bpk` | **Non-commercial** | Flickr30k + upstream `grounding_512d.bpk` |
 | `audio_encoder_512d.bpk` | ESC-50 Folds 1–4 (**Non-commercial**) + SpeechCmd v2 (**Permissive**) | `grounding_512d.bpk` | **Non-commercial** | ESC-50 + upstream `grounding_512d.bpk` |
 | `contextual_text_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + Flickr30k captions (`--max-flickr`, `crates/neuroaxis-cli/src/train.rs:1925-1930`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + Flickr30k + SimpleWiki SA decision + upstream |
+| `sense_head_64d.bpk` *(opt-in, `M118`)* | WordNet 3.0 (**Permissive**) + OpenWordNet-PT (listed **Permissive** above, but the OMW `wn-data-por.tab` header says `CC BY-SA`; to be confirmed) | frozen `contextual_text_512d.bpk` | **Synthetic-restricted** (via upstream) | Upstream `contextual_text_512d.bpk` + OpenWordNet-PT licence check |
 | `text_vocoder_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) | `contextual_text_512d.bpk` / `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + SimpleWiki SA decision + upstream |
 | `code_vocoder_512d.bpk` | Procedural + repo Rust/Python (**Permissive**) | `grounding_512d.bpk` (cond alignment) | **Unclear** (via upstream) | Upstream `grounding_512d.bpk` only |
 | `vision_bind_512d.bpk` | `unknown — determine in M76a Step 0` | `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `vision_encoder_512d.bpk` |

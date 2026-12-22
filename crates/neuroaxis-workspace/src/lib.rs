@@ -59,6 +59,7 @@ pub mod robotics_train;
 pub mod runtime;
 pub mod scientist;
 pub mod scientist_bench;
+pub mod sense_head_train;
 pub mod session;
 pub mod soak;
 pub mod sound_imagination;
@@ -68,6 +69,7 @@ pub mod speech_decoder;
 pub mod speech_stream;
 pub mod style_consolidation;
 pub mod system1;
+pub mod text_multiview;
 pub mod text_planes;
 pub mod text_train;
 pub mod tom;
@@ -327,6 +329,10 @@ pub use system1::{
     S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler, SafetyConfig, SafetyLayer,
     SkillCompileReport, System1Handle, System1Runtime, primitive_idx_to_motor_kind,
 };
+pub use sense_head_train::{
+    SENSE_HEAD_CKPT, SenseHeadTrainConfig, SenseHeadTrainReport, train_sense_head,
+};
+pub use text_multiview::{ByteTrigramIndex, TextZoom, rrf_rank};
 pub use text_planes::{
     DEFAULT_TEXT_DETAIL_CAPACITY, PendingClarification, TextDetailBank, TextDetailEntry,
     TextFocusOutput, TextFocusTrigger, TextTokenFocus, VerbatimSpan, VerbatimSpanKind,

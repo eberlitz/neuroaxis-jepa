@@ -7,6 +7,7 @@ use neuroaxis_core::{
     blend_unit_vecs, cosine_similarity, l2_norm, l2_normalize, tokenize_words,
 };
 use crate::frame_learner::{SyntacticFrameLearner, extract_frame_features};
+use crate::text_multiview::{TextZoom, rrf_rank};
 
 use neuroaxis_memory::{AssociativeMemory, MemoryError, RelationLearnStatus, RelationSource};
 
@@ -43,6 +44,8 @@ pub struct UtteranceAnalysis {
     pub episode_roles: EpisodeRoles,
     /// Unknown or low-confidence spans withheld from induction for clarification (`M97`).
     pub uncertain_spans: Vec<(String, f32)>,
+    /// Whether an ambiguous word was re-read token by token to pick its sense (`M118`).
+    pub zoomed_polysemy: bool,
 }
 
 /// Result produced by [`SpatialVisualSpecialist`] on visual or multimodal input.
@@ -1104,6 +1107,7 @@ impl SyntacticRelationalSpecialist {
             source,
             dialogue_gate,
             &[],
+            None,
         )
     }
 
@@ -1122,8 +1126,10 @@ impl SyntacticRelationalSpecialist {
             &crate::grammar_rules::GrammarRuleStore,
         )>,
         topic_neighbors: &[(ConceptId, f32)],
+        sense_zoom: Option<&TextZoom<'_>>,
     ) -> Result<UtteranceAnalysis, MemoryError> {
         let dim = memory.dim();
+        let mut zoomed_polysemy = false;
         let mut resolved = Self::resolve_tokens_bidirectional(memory, lang, text);
         let n = resolved.tokens.len();
 
@@ -1356,6 +1362,37 @@ impl SyntacticRelationalSpecialist {
                     };
                     if allow_gloss_override {
                         chosen = Some((top.concept_id, (0.75 + top.score).clamp(0.5, 1.0)));
+                    }
+                    // Embedding and gloss evidence pick different senses: zoom in (`M118`) and let
+                    // token-level MaxSim cast the deciding vote.
+                    let disputed = ranked.first().is_some_and(|r| r.0 != top.concept_id);
+                    if let Some(zoom) = sense_zoom.filter(|_| disputed) {
+                        let mem: &AssociativeMemory = memory;
+                        let senses: Vec<ConceptId> = ranked.iter().map(|r| r.0).collect();
+                        let lookup = |w: &str| {
+                            let (cid, _) = *mem.resolve_lexeme(lang, w).first()?;
+                            mem.concept_embedding(mem.canonical_id(cid))
+                        };
+                        let context = [(resolved.tokens.clone(), Some(i))];
+                        if let Some(token_view) = zoom
+                            .score_senses(mem, cur_tok, &context, &senses, lookup)
+                            .ok()
+                            .and_then(|mut rows| rows.pop())
+                        {
+                            let gloss_view = senses
+                                .iter()
+                                .map(|c| {
+                                    gloss_ranked
+                                        .iter()
+                                        .find(|g| g.concept_id == *c)
+                                        .map_or(f32::NEG_INFINITY, |g| g.score)
+                                })
+                                .collect();
+                            let topic_view = ranked.iter().map(|r| r.1).collect();
+                            let best = rrf_rank(&[topic_view, gloss_view, token_view])[0];
+                            chosen = Some((ranked[best].0, ranked[best].1));
+                            zoomed_polysemy = true;
+                        }
                     }
                 }
             }
@@ -1827,6 +1864,7 @@ impl SyntacticRelationalSpecialist {
             predictions,
             episode_roles,
             uncertain_spans,
+            zoomed_polysemy,
         })
     }
 
@@ -2285,6 +2323,7 @@ pub fn run_multimodal_induction_step(
                 predictions: Vec::new(),
                 episode_roles: EpisodeRoles::default(),
                 uncertain_spans: Vec::new(),
+                zoomed_polysemy: false,
             },
             None,
         )),

@@ -20,13 +20,14 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, PlausibilityScorer,
-    encode_raw_glosses_matrix, features::tokenize_ordered_words,
+    SenseHead, encode_raw_glosses_matrix, features::tokenize_ordered_words, maxsim,
 };
 use neuroaxis_memory::{AssociativeMemory, is_non_inducible_function_word};
 use serde::{Deserialize, Serialize};
 
 use crate::declarative_index::DeclarativeMemoryIndex;
 use crate::model::{WorkspaceModel, WorkspaceProfile};
+use crate::text_multiview::{ByteTrigramIndex, rrf_rank};
 
 /// Per-benchmark multiple-choice accuracy stats (`PIQA`, `CommonsenseQA`, `WinoGrande`, `ARC`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +111,10 @@ pub struct LoCoMoStats {
     pub cat5_adversarial_r5: f32,
     pub used_contextual_text: bool,
     pub used_grounding_projector: bool,
+    /// Largest per-conversation byte-trigram index, and mean CPU time to score one question
+    /// (`M118`; `0` unless `text_multiview` is on).
+    pub sparse_index_kib: f32,
+    pub sparse_query_us: f32,
 }
 
 /// Aggregate Suite J frontier intelligence & long-term memory scorecard.
@@ -144,6 +149,8 @@ pub fn run_frontier_benchmarks(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    text_multiview: bool,
+    sense_head: Option<&SenseHead>,
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
@@ -266,6 +273,8 @@ pub fn run_frontier_benchmarks(
         memory,
         grounding,
         contextual_text,
+        text_multiview,
+        sense_head,
         word_lookup,
         bench_dir,
         device,
@@ -276,6 +285,8 @@ pub fn run_frontier_benchmarks(
         memory,
         grounding,
         contextual_text,
+        text_multiview,
+        sense_head,
         word_lookup,
         bench_dir,
         device,
@@ -1067,6 +1078,21 @@ fn late_interaction_maxsim(
         w_sum += cw;
     }
     if w_sum > 0.0 { acc / w_sum } else { 0.0 }
+}
+
+/// Encodes texts into `64d` token matrices for MaxSim (when the sense head is loaded, `M118`).
+fn encode_texts_sense<'t>(
+    texts: impl IntoIterator<Item = &'t str>,
+    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    sense_head: Option<&SenseHead>,
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    device: &Device,
+) -> Option<Vec<Vec<f32>>> {
+    let (ctx_enc, _) = contextual_text?;
+    let items: Vec<_> = texts.into_iter().map(|t| (tokenize_ordered_words(t), None)).collect();
+    sense_head?
+        .encode_tokens(ctx_enc, &items, |w| word_lookup?.get(w).map(Vec::as_slice), device)
+        .ok()
 }
 
 /// Encodes a slice of texts in batches of 256 via `ContextualTextEncoder` (when loaded).
@@ -2007,6 +2033,8 @@ pub fn evaluate_longmemeval(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    text_multiview: bool,
+    sense_head: Option<&SenseHead>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -2174,8 +2202,18 @@ pub fn evaluate_longmemeval(
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let shortlist_len = lex_scores.len().min(24);
-        let shortlist: Vec<(usize, f32)> = lex_scores[..shortlist_len].to_vec();
+        let lex_len = lex_scores.len().min(24);
+        let (lex_top, lex_rest) = lex_scores.split_at(lex_len);
+        let mut shortlist = lex_top.to_vec();
+        // `M118` opt-in: also shortlist the top 24 by byte trigrams.
+        let trigram_scores = text_multiview.then(|| {
+            ByteTrigramIndex::build(turns.iter().map(|t| t.text)).scores(&item.question)
+        });
+        if let Some(scores) = &trigram_scores {
+            let top = rrf_rank(std::slice::from_ref(scores));
+            shortlist.extend(lex_rest.iter().filter(|(ti, _)| top[..lex_len].contains(ti)));
+        }
+        let shortlist_len = shortlist.len();
 
         // Dense encode query + shortlisted turns in a single GPU batch
         let mut enc_texts = Vec::with_capacity(shortlist_len + 1);
@@ -2231,6 +2269,22 @@ pub fn evaluate_longmemeval(
             ranked.push((ti, rank_score, pure_ev, lex_ratio, dense_pos));
         }
 
+        let mut views: Vec<Vec<f32>> = vec![ranked.iter().map(|r| r.1).collect()];
+        if let Some(scores) = &trigram_scores {
+            views.push(shortlist.iter().map(|&(ti, _)| scores[ti]).collect());
+        }
+        let texts = std::iter::once(item.question.as_str())
+            .chain(shortlist.iter().map(|&(ti, _)| turns[ti].text));
+        if let Some(toks) =
+            encode_texts_sense(texts, contextual_text, sense_head, word_lookup, device)
+        {
+            views.push(toks[1..].iter().map(|t| maxsim(&toks[0], t)).collect());
+        }
+        let top5: Vec<usize> =
+            rrf_rank(&views).into_iter().take(5).map(|pos| shortlist[pos].0).collect();
+
+        // Abstention keeps its calibrated evidence scale: the hybrid score over the word shortlist.
+        ranked.truncate(lex_len);
         ranked.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -2260,7 +2314,6 @@ pub fn evaluate_longmemeval(
             answerable_non_abstain += 1;
         }
 
-        let top5: Vec<usize> = ranked.iter().take(5).map(|&(ti, _, _, _, _)| ti).collect();
         let hit_r5 = top5.iter().any(|&ti| turns[ti].is_ground_truth);
 
         let top5_combined_lower: String = top5
@@ -2423,6 +2476,8 @@ pub fn evaluate_locomo(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    text_multiview: bool,
+    sense_head: Option<&SenseHead>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -2562,6 +2617,8 @@ pub fn evaluate_locomo(
     let mut cat_r5_hits = [0usize; 6];
     let mut used_ctx = false;
     let mut used_gnd = false;
+    let mut sparse_bytes = 0usize;
+    let mut sparse_time = std::time::Duration::ZERO;
 
     for (ci, conv) in parsed_convs.iter().enumerate() {
         let q_indices = &selected_by_conv[ci];
@@ -2607,6 +2664,15 @@ pub fn evaluate_locomo(
             (None, None)
         };
 
+        let trigrams = text_multiview
+            .then(|| ByteTrigramIndex::build(conv.turns.iter().map(|t| t.full_text.as_str())));
+        sparse_bytes = sparse_bytes.max(trigrams.as_ref().map_or(0, ByteTrigramIndex::size_bytes));
+        let sense = |texts: Vec<&str>| {
+            encode_texts_sense(texts, contextual_text, sense_head, word_lookup, device)
+        };
+        let turn_toks = sense(conv.turns.iter().map(|t| t.full_text.as_str()).collect());
+        let q_toks = sense(q_indices.iter().map(|&qi| conv.qas[qi].question.as_str()).collect());
+
         let turn_concepts: Vec<HashSet<ConceptId>> = conv
             .turns
             .iter()
@@ -2630,7 +2696,7 @@ pub fn evaluate_locomo(
             }
             let q_idf_denom = q_idf_total.max(1.0);
 
-            let mut scored: Vec<(usize, f32)> = Vec::with_capacity(conv.turns.len());
+            let mut hybrid: Vec<f32> = Vec::with_capacity(conv.turns.len());
             for (ti, t) in conv.turns.iter().enumerate() {
                 let mut match_idf = 0.0_f32;
                 for qt in &q_tokens {
@@ -2661,30 +2727,22 @@ pub fn evaluate_locomo(
                 } else {
                     0.0
                 };
-                let score = 0.65 * lex_ratio + 0.35 * dense_pos + concept_bonus;
-                scored.push((ti, score));
+                hybrid.push(0.65 * lex_ratio + 0.35 * dense_pos + concept_bonus);
             }
-            scored.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-
-            let top1: HashSet<&str> = scored
-                .iter()
-                .take(1)
-                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
-                .collect();
-            let top5: HashSet<&str> = scored
-                .iter()
-                .take(5)
-                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
-                .collect();
-            let top10: HashSet<&str> = scored
-                .iter()
-                .take(10)
-                .map(|&(ti, _)| conv.turns[ti].dia_id.as_str())
-                .collect();
+            let mut views = vec![hybrid];
+            if let Some(index) = &trigrams {
+                let start = Instant::now();
+                views.push(index.scores(&qa.question));
+                sparse_time += start.elapsed();
+            }
+            if let (Some(qt), Some(tt)) = (&q_toks, &turn_toks) {
+                views.push(tt.iter().map(|t| maxsim(&qt[q_pos], t)).collect());
+            }
+            let ranked = rrf_rank(&views);
+            let top_ids = |k: usize| -> HashSet<&str> {
+                ranked.iter().take(k).map(|&ti| conv.turns[ti].dia_id.as_str()).collect()
+            };
+            let (top1, top5, top10) = (top_ids(1), top_ids(5), top_ids(10));
 
             let hit1 = qa.evidence.iter().any(|e| top1.contains(e.as_str()));
             let hit5 = qa.evidence.iter().any(|e| top5.contains(e.as_str()));
@@ -2744,6 +2802,8 @@ pub fn evaluate_locomo(
         cat5_adversarial_r5: ratio(cat_r5_hits[5], cat_totals[5]),
         used_contextual_text: used_ctx,
         used_grounding_projector: used_gnd,
+        sparse_index_kib: sparse_bytes as f32 / 1024.0,
+        sparse_query_us: sparse_time.as_secs_f32() * 1e6 / total_items as f32,
     })
 }
 
@@ -2907,7 +2967,7 @@ mod tests {
 
         let mem = AssociativeMemory::new(64);
         let device = Device::flex();
-        let lme = evaluate_longmemeval(&mem, None, None, None, &tmp, &device, 64, 10)
+        let lme = evaluate_longmemeval(&mem, None, None, true, None, None, &tmp, &device, 64, 10)
             .expect("lme eval");
         assert_eq!(lme.total_evaluated, 2);
         assert_eq!(lme.answerable_count, 1);
@@ -2970,7 +3030,7 @@ mod tests {
 
         let mem = AssociativeMemory::new(64);
         let device = Device::flex();
-        let lme = evaluate_longmemeval(&mem, None, None, None, &tmp, &device, 64, 10)
+        let lme = evaluate_longmemeval(&mem, None, None, true, None, None, &tmp, &device, 64, 10)
             .expect("lme eval");
         assert_eq!(lme.recall_at_5, 1.0);
         assert_eq!(lme.abstention_acc, Some(1.0));
@@ -3045,7 +3105,7 @@ mod tests {
         let concepts_before = mem.concept_count();
         let synapses_before = mem.total_synapse_count();
         let device = Device::flex();
-        let stats = evaluate_locomo(&mem, None, None, None, &tmp, &device, 64, 100)
+        let stats = evaluate_locomo(&mem, None, None, true, None, None, &tmp, &device, 64, 100)
             .expect("locomo eval");
 
         assert_eq!(stats.conversations, 1);

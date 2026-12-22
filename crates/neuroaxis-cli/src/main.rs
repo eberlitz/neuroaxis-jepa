@@ -103,6 +103,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "neural-voice" => train::run_train_neural_voice_cli(rest),
         "router" => train::run_train_router(rest),
         "plausibility" => train::run_train_plausibility(rest),
+        "sense-head" => train::run_train_sense_head(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();
@@ -258,6 +259,7 @@ fn print_train_usage() {
     println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
+    println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --data-root, --out-dir)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
 

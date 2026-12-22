@@ -17,7 +17,7 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
-    contextual_text_meta_path, encode_raw_glosses_matrix,
+    SenseHead, contextual_text_meta_path, encode_raw_glosses_matrix,
 };
 use neuroaxis_memory::{AssociativeMemory, RelationSource, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,8 @@ use crate::planner::PlannerConfig;
 use crate::qa::try_answer_memory_query_at;
 use crate::reasoning::{AbstractReasoner, HypothesisVerdict};
 use crate::soak::read_process_rss_mib;
+use crate::sense_head_train::SENSE_HEAD_CKPT;
+use crate::text_multiview::TextZoom;
 use crate::text_train::{build_word_embedding_lookup, score_wic_pair_components};
 
 /// Configuration for [`run_cognitive_eval`].
@@ -46,6 +48,8 @@ pub struct EvalConfig {
     pub include_external: bool,
     pub include_extended: bool,
     pub include_frontier: bool,
+    /// Opt-in `M118` arm: fuse byte-trigram and, if its checkpoint is present, `64d` MaxSim rankings.
+    pub text_multiview: bool,
     pub full_splits: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
@@ -69,6 +73,7 @@ impl Default for EvalConfig {
             include_external: true,
             include_extended: true,
             include_frontier: true,
+            text_multiview: false,
             full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
@@ -931,6 +936,12 @@ impl EvalReport {
                     lcm.cat4_multi_hop_r5 * 100.0,
                     lcm.cat5_adversarial_r5 * 100.0,
                 ));
+                if lcm.sparse_index_kib > 0.0 {
+                    s.push_str(&format!(
+                        "  M118 byte-trigram view: index={:.0} KiB | {:.0} us/query\n",
+                        lcm.sparse_index_kib, lcm.sparse_query_us
+                    ));
+                }
             }
         }
         if !self.comparative_leaderboard.is_empty() {
@@ -1408,6 +1419,15 @@ pub fn run_cognitive_eval(
         } else {
             None
         };
+    let sense_path = ckpt_dir.join(SENSE_HEAD_CKPT);
+    let sense_head = if cfg.text_multiview && sense_path.is_file() {
+        let head = SenseHead::new(dim, &infer_device)
+            .load_checkpoint(&sense_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        Some(head)
+    } else {
+        None
+    };
     let contextual_text: Option<(ContextualTextEncoder, ContextualTextMeta)> =
         if cfg.include_perceptual || cfg.include_external || cfg.include_frontier {
             let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
@@ -1681,6 +1701,7 @@ pub fn run_cognitive_eval(
             engine.memory(),
             grounding_model.as_ref(),
             contextual_text.as_ref(),
+            sense_head.as_ref(),
             eval_word_lookup.as_ref(),
             &cfg.benchmarks_dir,
             &infer_device,
@@ -1778,6 +1799,8 @@ pub fn run_cognitive_eval(
             engine.memory(),
             grounding_model.as_ref(),
             contextual_text.as_ref(),
+            cfg.text_multiview,
+            sense_head.as_ref(),
             plausibility_model.as_ref(),
             declarative_idx.as_ref(),
             eval_word_lookup.as_ref(),
@@ -2120,6 +2143,7 @@ fn eval_wic_benchmark(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
     contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    sense_head: Option<&SenseHead>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -2232,6 +2256,7 @@ fn eval_wic_benchmark(
             let empty_map = HashMap::new();
             let wl = word_lookup.unwrap_or(&empty_map);
             let mut gloss_cache: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+            let zoom = sense_head.map(|head| TextZoom { encoder: ctx_enc, head, device });
             let wc = meta.wic_ctx_weight;
             let ws = meta.wic_sense_weight;
             let wa = meta.wic_align_weight;
@@ -2256,6 +2281,7 @@ fn eval_wic_benchmark(
                     m1,
                     m2,
                     &mut gloss_cache,
+                    zoom.as_ref(),
                     device,
                 );
                 let score = wc * c_s + ws * s_s + wa * a_s;
