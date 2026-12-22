@@ -1036,6 +1036,8 @@ pub struct TextVocoderPipeline {
     vocoder: Option<TextVocoder>,
     bpe: Option<ByteBpeTokenizer>,
     adapter_cache: Option<LazyLangAdapterCache>,
+    session_style_adapter_cache: Option<LazyLangAdapterCache>,
+    halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs,
     director: Option<crate::discourse_director::DiscourseDirector>,
     construction_bank: EpisodicConstructionBank,
     self_monitor: LeveltSelfMonitor,
@@ -1059,6 +1061,8 @@ impl TextVocoderPipeline {
             vocoder: None,
             bpe: None,
             adapter_cache: None,
+            session_style_adapter_cache: None,
+            halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs::default(),
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
@@ -1087,6 +1091,8 @@ impl TextVocoderPipeline {
             vocoder: Some(vocoder),
             bpe: Some(bpe),
             adapter_cache: None,
+            session_style_adapter_cache: None,
+            halting_prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs::default(),
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
@@ -1127,7 +1133,7 @@ impl TextVocoderPipeline {
             EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
         };
         let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
-        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
+        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg.clone()));
         pipe.construction_bank = construction_bank;
         let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
         if dir_path.is_file() {
@@ -1163,7 +1169,7 @@ impl TextVocoderPipeline {
             EpisodicConstructionBank::load_or_default(Path::new(DEFAULT_CONSTRUCTION_BANK_REL))
         };
         let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
-        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg));
+        pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg.clone()));
         pipe.construction_bank = construction_bank;
         let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
         if dir_path.is_file() {
@@ -1178,6 +1184,38 @@ impl TextVocoderPipeline {
         if let Some(cache) = self.adapter_cache.as_mut() {
             cache.set_ckpt_dir(dir);
         }
+    }
+
+    /// Configures a per-session directory containing `M112` sleep-consolidated `MAD-X` style
+    /// adapters (`<session_dir>/style_adapters/`), strictly isolated from frozen `data/checkpoints/`.
+    pub fn set_session_style_dir(&mut self, dir: &Path) {
+        if let Some(cache) = self.session_style_adapter_cache.as_mut() {
+            cache.set_ckpt_dir(dir);
+        } else if let Some(bpe) = self.bpe.as_ref() {
+            let mut voc_cfg = TextVocoderConfig::desktop_60m(512);
+            voc_cfg.vocab_size = bpe.vocab_size();
+            self.session_style_adapter_cache = Some(LazyLangAdapterCache::new(dir, voc_cfg));
+        }
+    }
+
+    /// Reloads session style adapters from disk (clearing the cached active language adapter).
+    pub fn reload_session_style_adapters(&mut self) {
+        if let Some(cache) = self.session_style_adapter_cache.as_mut() {
+            cache.unload();
+        }
+    }
+
+    /// Installs consolidated `DiscourseDirectorHaltingPrefs` (`M112`).
+    pub fn set_halting_prefs(
+        &mut self,
+        prefs: crate::style_consolidation::DiscourseDirectorHaltingPrefs,
+    ) {
+        self.halting_prefs = prefs;
+    }
+
+    /// Read-only access to active `DiscourseDirectorHaltingPrefs` (`M112`).
+    pub fn halting_prefs(&self) -> &crate::style_consolidation::DiscourseDirectorHaltingPrefs {
+        &self.halting_prefs
     }
 
     pub fn active_adapter_ram_mb(&self) -> f32 {
@@ -1694,6 +1732,10 @@ impl TextVocoderPipeline {
                 }
 
                 if !clause_specs.is_empty() {
+                    let effective_clause_cap = self
+                        .halting_prefs
+                        .effective_max_clauses(lang_str, clause_specs.len());
+                    let active_clause_specs = &clause_specs[..effective_clause_cap.min(clause_specs.len())];
                     let slot_dim = slots.first().map(Vec::len).unwrap_or(512).max(1);
                     let mut live_slots: Vec<Vec<f32>> = (0..VOCODER_MAX_SLOTS)
                         .map(|i| {
@@ -1703,13 +1745,13 @@ impl TextVocoderPipeline {
                                 .unwrap_or_else(|| vec![0.0f32; slot_dim])
                         })
                         .collect();
-                    let z_anchor = clause_specs[0]
+                    let z_anchor = active_clause_specs[0]
                         .anchor_vec
                         .clone()
                         .or_else(|| slots.first().cloned())
                         .unwrap_or_else(|| vec![0.0f32; slot_dim]);
                     let mut z_curr = l2_normalize(&z_anchor);
-                    let mut emitted_clauses: Vec<String> = Vec::with_capacity(clause_specs.len());
+                    let mut emitted_clauses: Vec<String> = Vec::with_capacity(active_clause_specs.len());
                     let mut emitted_tids: Vec<u16> = Vec::new();
                     let mut all_copy_spans: Vec<String> = Vec::new();
                     let mut total_copy_hits = 0usize;
@@ -1721,7 +1763,7 @@ impl TextVocoderPipeline {
                     let max_prefix_toks = 32usize;
 
                     for step in 0..crate::discourse_director::DISCOURSE_DIRECTOR_MAX_HORIZON {
-                        if clause_idx >= clause_specs.len() {
+                        if clause_idx >= active_clause_specs.len() {
                             break;
                         }
                         let (z_pred, mut action) = if let Some(ref dir) = self.director {
@@ -1744,13 +1786,25 @@ impl TextVocoderPipeline {
                                 vec![0.0f32; dir_dim]
                             };
                             dir.predict_step(&flat, &zc, &za, step, &self.device)
-                                .map(|(zp, act_d, _)| (zp, act_d))
+                                .map(|(zp, _, probs)| {
+                                    let steered = self.halting_prefs.apply_to_action_probs(
+                                        lang_str,
+                                        step,
+                                        emitted_clauses.len(),
+                                        probs,
+                                    );
+                                    (zp, steered)
+                                })
                                 .unwrap_or((z_curr.clone(), crate::discourse_director::DirectorAction::SpeakClause))
                         } else {
-                            (
-                                z_curr.clone(),
-                                crate::discourse_director::DirectorAction::SpeakClause,
-                            )
+                            let probs = [0.05, 0.70, 0.25];
+                            let steered = self.halting_prefs.apply_to_action_probs(
+                                lang_str,
+                                step,
+                                emitted_clauses.len(),
+                                probs,
+                            );
+                            (z_curr.clone(), steered)
                         };
 
                         if action == crate::discourse_director::DirectorAction::ThinkMore
@@ -1760,7 +1814,7 @@ impl TextVocoderPipeline {
                             action = crate::discourse_director::DirectorAction::SpeakClause;
                         }
                         if action == crate::discourse_director::DirectorAction::Yield
-                            && (emitted_clauses.is_empty() || clause_idx < clause_specs.len())
+                            && emitted_clauses.is_empty()
                         {
                             action = crate::discourse_director::DirectorAction::SpeakClause;
                         }
@@ -1780,7 +1834,7 @@ impl TextVocoderPipeline {
                             crate::discourse_director::DirectorAction::Yield => break,
                             crate::discourse_director::DirectorAction::SpeakClause => {
                                 consecutive_think = 0;
-                                let spec = &clause_specs[clause_idx];
+                                let spec = &active_clause_specs[clause_idx];
                                 let mut clause_slots = live_slots.clone();
                                 if let Some(ref av) = spec.anchor_vec {
                                     clause_slots[0] = av.clone();
@@ -1843,8 +1897,12 @@ impl TextVocoderPipeline {
                                         prefix_tokens: pref_slice.clone(),
                                         ..self.config.decode.clone()
                                     };
-                                    // M111: Pass `None` adapter for free generation so stale M107
-                                    // inpaint adapters do not corrupt M110 free `BD3-LM` logits.
+                                    // M111/M112: Use only per-session sleep-consolidated `MAD-X`
+                                    // style adapters (never stale frozen M107 inpaint adapters).
+                                    let session_adp = self
+                                        .session_style_adapter_cache
+                                        .as_mut()
+                                        .and_then(|c| c.get_or_load(lang_str, &self.device));
                                     if let Ok(res) = voc.generate_blocks_with_adapter(
                                         bpe,
                                         &clause_slots,
@@ -1852,7 +1910,7 @@ impl TextVocoderPipeline {
                                         &spec.copy_keys,
                                         &spec.copy_spans,
                                         &dec_cfg,
-                                        None,
+                                        session_adp,
                                         &self.device,
                                     ) {
                                         let txt = format_clause_sentence(&res.text);

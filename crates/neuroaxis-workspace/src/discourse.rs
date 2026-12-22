@@ -1276,6 +1276,19 @@ pub fn try_handle_contrast_repair(
     grammar: &GrammarRuleStore,
 ) -> Option<ContrastRepairResult> {
     let trimmed = text.trim().trim_end_matches(['.', '!']);
+    // Strip conversational correction openers so natural EN/PT phrasing matches cleanly (`M112`).
+    let trimmed_lc = trimmed.to_lowercase();
+    let trimmed = if let Some(rest) = trimmed_lc
+        .strip_prefix("actually,")
+        .or_else(|| trimmed_lc.strip_prefix("actually "))
+        .or_else(|| trimmed_lc.strip_prefix("na verdade,"))
+        .or_else(|| trimmed_lc.strip_prefix("na verdade "))
+    {
+        let off = trimmed.len().saturating_sub(rest.len());
+        trimmed.get(off..).map(str::trim).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
     // Split on comma/semicolon followed by a negation cue (data-driven via GrammarRuleStore).
     let (left_raw, right_raw) = trimmed.split_once(',').or_else(|| trimmed.split_once(';'))?;
     let left_tokens = tokenize_words(left_raw);

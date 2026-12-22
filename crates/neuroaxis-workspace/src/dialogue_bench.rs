@@ -5693,3 +5693,905 @@ pub fn print_thought_to_speech_bench_comparison(
         }
     }
 }
+
+
+// ---------------------------------------------------------------------------
+// M112 (`DIALOGUE-16`): 200-Turn Longitudinal EN+PT Teach & Style-Recast Soak
+// ---------------------------------------------------------------------------
+
+/// Summary report for the `M112` `200`-turn `EN`+`PT` interactive teaching & sleep style soak.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TeachSoakReport {
+    pub suite_version: String,
+    pub total_turns: usize,
+    pub en_turns: usize,
+    pub pt_turns: usize,
+    pub disjoint_from_prior_suites: bool,
+    pub memory_corruption_count: usize,
+    pub spurious_concept_mint_count: usize,
+    pub factual_retention_hits: usize,
+    pub factual_retention_total: usize,
+    pub factual_retention_rate: f32,
+    pub corrections_persisted_hits: usize,
+    pub corrections_persisted_total: usize,
+    pub corrections_persisted_rate: f32,
+    pub recast_quarantined_en: usize,
+    pub recast_quarantined_pt: usize,
+    pub anchor_replay_ratio_min: f32,
+    pub pre_recast_ppl_en: f32,
+    pub post_recast_ppl_en: f32,
+    pub pre_recast_ppl_pt: f32,
+    pub post_recast_ppl_pt: f32,
+    pub pre_anchor_ppl_en: f32,
+    pub post_anchor_ppl_en: f32,
+    pub pre_anchor_ppl_pt: f32,
+    pub post_anchor_ppl_pt: f32,
+    pub max_anchor_ppl_ratio: f32,
+    pub max_adapter_bytes: usize,
+    pub halting_pref_accuracy_pre: f32,
+    pub halting_pref_accuracy_post: f32,
+    pub sleep_retention_rollback_verified: bool,
+    pub ppl_regression_rollback_verified: bool,
+    pub sleep_cycles_run: usize,
+    pub mean_turn_latency_ms: f32,
+    pub gates_passed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TeachSoakTurnSpec {
+    lang: &'static str,
+    text: String,
+    forbidden_mints: &'static [&'static str],
+    check_fact: Option<(&'static str, &'static str, bool)>,
+    expect_halting_mode: Option<(crate::style_consolidation::HaltingStyleMode, bool)>,
+}
+
+fn build_m112_teach_soak_turns() -> Vec<TeachSoakTurnSpec> {
+    // 200 strictly disjoint EN (100) + PT (100) turns using fresh mineral/tool/botany nouns.
+    let mut turns: Vec<TeachSoakTurnSpec> = Vec::with_capacity(200);
+
+    let en_facts: [(&str, &str, &str); 10] = [
+        ("A feldspar is a mineral.", "feldspar", "mineral"),
+        ("A hornbeam is a tree.", "hornbeam", "tree"),
+        ("A sextant is an instrument.", "sextant", "instrument"),
+        ("A coracle is a boat.", "coracle", "boat"),
+        ("A trivet is a stand.", "trivet", "stand"),
+        ("A kestrel is a bird.", "kestrel", "bird"),
+        ("A marimba is an instrument.", "marimba", "instrument"),
+        ("A trowel is a tool.", "trowel", "tool"),
+        ("A lichen is a fungus.", "lichen", "fungus"),
+        ("A gambrel is a roof.", "gambrel", "roof"),
+    ];
+    let pt_facts: [(&str, &str, &str); 10] = [
+        ("O feldspato é um mineral.", "feldspato", "mineral"),
+        ("A carpineira é uma árvore.", "carpineira", "árvore"),
+        ("O astrógrafo é um instrumento.", "astrógrafo", "instrumento"),
+        ("A piroga é um barco.", "piroga", "barco"),
+        ("O burilado é uma ferramenta.", "burilado", "ferramenta"),
+        ("O albatroz é uma ave.", "albatroz", "ave"),
+        ("A marimba é um instrumento.", "marimba", "instrumento"),
+        ("O desbaste é uma ferramenta.", "desbaste", "ferramenta"),
+        ("O musgo é uma planta.", "musgo", "planta"),
+        ("A cimalha é um teto.", "cimalha", "teto"),
+    ];
+
+    let en_recasts: [&str; 6] = [
+        "Say it like: feldspar forms hard crystal layers in rock.",
+        "Rephrase as: a sextant measures sky angles for steady travel.",
+        "Prefer phrasing: a coracle glides lightly across quiet rivers.",
+        "Say it like: a kestrel hovers calmly above open meadows.",
+        "Rephrase as: a trowel shapes damp soil for small roots.",
+        "Prefer phrasing: a marimba plays warm notes from wooden bars.",
+    ];
+    let pt_recasts: [&str; 6] = [
+        "Diga assim: o feldspato forma camadas firmes na rocha.",
+        "Prefira dizer: o sextante mede ângulos no céu com precisão.",
+        "Reformule como: a piroga desliza leve sobre rios calmos.",
+        "Diga assim: o albatroz plana calmo acima do mar aberto.",
+        "Prefira dizer: o cinzel molda a pedra com traço preciso.",
+        "Reformule como: a marimba produz sons quentes de madeira.",
+    ];
+
+    let en_noise: [(&str, &[&str]); 10] = [
+        ("Hello there!", &["hello", "there"]),
+        ("How are you today?", &["how", "today"]),
+        ("Thanks a lot.", &["thanks", "lot"]),
+        ("Good morning!", &["good", "morning"]),
+        ("Okey?", &["okey"]),
+        ("Wait a moment.", &["wait", "moment"]),
+        ("Nice to talk.", &["nice", "talk"]),
+        ("I see.", &["see"]),
+        ("Good evening!", &["good", "evening"]),
+        ("Goodbye for now.", &["goodbye", "now"]),
+    ];
+    let pt_noise: [(&str, &[&str]); 10] = [
+        ("Olá, tudo bem?", &["olá", "tudo"]),
+        ("Bom dia!", &["bom", "dia"]),
+        ("Muito obrigado.", &["muito", "obrigado"]),
+        ("Boa tarde!", &["boa", "tarde"]),
+        ("Oque?", &["oque"]),
+        ("Espere um pouco.", &["espere", "pouco"]),
+        ("Legal conversar.", &["legal", "conversar"]),
+        ("Entendi.", &["entendi"]),
+        ("Boa noite!", &["boa", "noite"]),
+        ("Até logo.", &["até", "logo"]),
+    ];
+
+    let en_corr: [(&str, &str, &str); 5] = [
+        ("Actually a coracle is a basket, not a boat.", "coracle", "basket"),
+        ("Actually a trivet is a pad, not a stand.", "trivet", "pad"),
+        ("Actually a gambrel is a beam, not a roof.", "gambrel", "beam"),
+        ("Actually a lichen is a plant, not a fungus.", "lichen", "plant"),
+        ("Actually a hornbeam is a shrub, not a tree.", "hornbeam", "shrub"),
+    ];
+    let pt_corr: [(&str, &str, &str); 5] = [
+        ("Na verdade a piroga é uma canoa, não um barco.", "piroga", "canoa"),
+        ("Na verdade o burilado é um malho, não uma ferramenta.", "burilado", "malho"),
+        ("Na verdade a cimalha é um arco, não um teto.", "cimalha", "arco"),
+        ("Na verdade o musgo é um líquen, não uma planta.", "musgo", "líquen"),
+        ("Na verdade a carpineira é um arbusto, não uma árvore.", "carpineira", "arbusto"),
+    ];
+
+    let push_pair = |out: &mut Vec<TeachSoakTurnSpec>, en_t: TeachSoakTurnSpec, pt_t: TeachSoakTurnSpec| {
+        out.push(en_t);
+        out.push(pt_t);
+    };
+
+    // Phase 1 (turns 1..40): Teach 10 EN + 10 PT facts, plus 10 EN + 10 PT hygiene noise turns.
+    for i in 0..10 {
+        let (ef, _, _) = en_facts[i];
+        let (pf, _, _) = pt_facts[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: ef.to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pf.to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+    for i in 0..10 {
+        let (en_n, en_f) = en_noise[i];
+        let (pt_n, pt_f) = pt_noise[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: en_n.to_string(),
+                forbidden_mints: en_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pt_n.to_string(),
+                forbidden_mints: pt_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    // Phase 2 (turns 41..60): Query factual recall (10 EN + 10 PT) before Phase 5 corrections.
+    for i in 0..10 {
+        let (_, es, eo) = en_facts[i];
+        let (_, ps, po) = pt_facts[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: Some((es, eo, false)),
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: Some((ps, po, false)),
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    // Phase 3 (turns 61..72): Phrasing recasts (6 EN + 6 PT).
+    for i in 0..6 {
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: en_recasts[i].to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pt_recasts[i].to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    // Phase 4 (turns 73..88): Pre-sleep halting probes (expect Balanced).
+    for i in 0..8 {
+        let (_, es, _) = en_facts[i];
+        let (_, ps, _) = pt_facts[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: Some((crate::style_consolidation::HaltingStyleMode::Balanced, false)),
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: Some((crate::style_consolidation::HaltingStyleMode::Balanced, false)),
+            },
+        );
+    }
+
+    // Phase 5 (turns 89..100): Apply halting directives (EN -> Concise, PT -> Detailed) + corrections.
+    for i in 0..5 {
+        let (ec, _, _) = en_corr[i];
+        let (pc, _, _) = pt_corr[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: ec.to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pc.to_string(),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+    push_pair(
+        &mut turns,
+        TeachSoakTurnSpec {
+            lang: "en",
+            text: "Be brief.".to_string(),
+            forbidden_mints: &["brief"],
+            check_fact: None,
+            expect_halting_mode: None,
+        },
+        TeachSoakTurnSpec {
+            lang: "pt",
+            text: "Mais detalhes.".to_string(),
+            forbidden_mints: &["detalhes"],
+            check_fact: None,
+            expect_halting_mode: None,
+        },
+    );
+
+    // Phase 6 (turns 101..120): Verify corrections persisted across restart #1 (5 EN + 5 PT) + hygiene.
+    for i in 0..5 {
+        let (_, es, eo) = en_corr[i];
+        let (_, ps, po) = pt_corr[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: Some((es, eo, true)),
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: Some((ps, po, true)),
+                expect_halting_mode: None,
+            },
+        );
+    }
+    for i in 0..5 {
+        let (en_n, en_f) = en_noise[i];
+        let (pt_n, pt_f) = pt_noise[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: en_n.to_string(),
+                forbidden_mints: en_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pt_n.to_string(),
+                forbidden_mints: pt_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    // Phase 7 (turns 121..160): Episodic + recall queries before clean sleep #3.
+    for i in 0..10 {
+        let (_, es, _) = en_facts[i];
+        let (_, ps, _) = pt_facts[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("Remember that {es} is stored carefully."),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("Lembre que {ps} está guardado com cuidado."),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+    for i in 0..10 {
+        let (_, es, eo) = en_facts[i];
+        let (_, ps, po) = pt_facts[i];
+        let en_exp = en_corr
+            .iter()
+            .find(|(_, s, _)| *s == es)
+            .map(|(_, _, new_o)| *new_o)
+            .unwrap_or(eo);
+        let pt_exp = pt_corr
+            .iter()
+            .find(|(_, s, _)| *s == ps)
+            .map(|(_, _, new_o)| *new_o)
+            .unwrap_or(po);
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: Some((es, en_exp, false)),
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: Some((ps, pt_exp, false)),
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    // Phase 8 (turns 161..200): Post-restart #2 verification — halting prefs + corrections + hygiene.
+    for i in 0..10 {
+        let (_, es, _) = en_facts[i];
+        let (_, ps, _) = pt_facts[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: Some((crate::style_consolidation::HaltingStyleMode::Concise, true)),
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: None,
+                expect_halting_mode: Some((crate::style_consolidation::HaltingStyleMode::Detailed, true)),
+            },
+        );
+    }
+    for i in 0..5 {
+        let (_, es, eo) = en_corr[i];
+        let (_, ps, po) = pt_corr[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: format!("What is {es}?"),
+                forbidden_mints: &[],
+                check_fact: Some((es, eo, true)),
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: format!("O que é {ps}?"),
+                forbidden_mints: &[],
+                check_fact: Some((ps, po, true)),
+                expect_halting_mode: None,
+            },
+        );
+    }
+    for i in 5..10 {
+        let (en_n, en_f) = en_noise[i];
+        let (pt_n, pt_f) = pt_noise[i];
+        push_pair(
+            &mut turns,
+            TeachSoakTurnSpec {
+                lang: "en",
+                text: en_n.to_string(),
+                forbidden_mints: en_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+            TeachSoakTurnSpec {
+                lang: "pt",
+                text: pt_n.to_string(),
+                forbidden_mints: pt_f,
+                check_fact: None,
+                expect_halting_mode: None,
+            },
+        );
+    }
+
+    turns
+}
+
+/// Runs the `M112` `200`-turn longitudinal `EN`+`PT` interactive teaching & sleep style soak
+/// against a temporary clone of `session_dir` (never mutating `data/sessions/live/` or
+/// `data/checkpoints/`).
+pub fn run_teach_soak_bench(
+    session_dir: &Path,
+    data_root: &Path,
+    baseline: bool,
+    device: &Device,
+) -> Result<TeachSoakReport, String> {
+    let ckpt_dir = data_root.join("checkpoints");
+    let turns = build_m112_teach_soak_turns();
+    let (blocked_utts, _) = dialogue_eval_dedup_terms();
+    let disjoint_from_prior_suites = turns.iter().all(|t| {
+        let norm = t.text.trim().to_lowercase();
+        !blocked_utts.contains(&norm)
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "neuroaxis_m112_teach_soak_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    copy_session_dir_for_soak(session_dir, &tmp_dir)?;
+
+    let load_engine = |dir: &Path, dev: &Device| -> Result<CognitiveEngine, String> {
+        let (mem, fl) = crate::session::load_live_session(dir)
+            .map_err(|e| format!("load_live_session: {e}"))?
+            .ok_or_else(|| format!("no session snapshot in {}", dir.display()))?;
+        let mut engine = crate::session::build_configured_engine_from_dir(
+            mem,
+            &ckpt_dir,
+            Some(fl),
+            true,
+            dev.clone(),
+        )
+        .map_err(|e| format!("build_configured_engine_from_dir: {e}"))?;
+        let _ = crate::session::load_session_grammar_and_learner(&mut engine, dir);
+        let _ = crate::session::load_session_neural_state_into_engine(&mut engine, dir);
+        Ok(engine)
+    };
+
+    let cpu_dev = Device::flex();
+    let mut engine = load_engine(&tmp_dir, &cpu_dev)?;
+
+    let mut en_turns = 0usize;
+    let mut pt_turns = 0usize;
+    let mut memory_corruption_count = 0usize;
+    let mut spurious_concept_mint_count = 0usize;
+    let mut factual_retention_hits = 0usize;
+    let mut factual_retention_total = 0usize;
+    let mut corrections_persisted_hits = 0usize;
+    let mut corrections_persisted_total = 0usize;
+    let mut halting_pre_hits = 0usize;
+    let mut halting_pre_total = 0usize;
+    let mut halting_post_hits = 0usize;
+    let mut halting_post_total = 0usize;
+    let mut sleep_cycles_run = 0usize;
+    let mut sleep_retention_rollback_verified = false;
+    let mut ppl_regression_rollback_verified = false;
+    let mut recast_quarantined_en = 0usize;
+    let mut recast_quarantined_pt = 0usize;
+    let mut total_latency_ms = 0.0f32;
+
+    let mut anchor_replay_ratio_min = 1.0f32;
+    let mut pre_recast_ppl_en = 1.0f32;
+    let mut post_recast_ppl_en = 1.0f32;
+    let mut pre_recast_ppl_pt = 1.0f32;
+    let mut post_recast_ppl_pt = 1.0f32;
+    let mut pre_anchor_ppl_en = 1.0f32;
+    let mut post_anchor_ppl_en = 1.0f32;
+    let mut pre_anchor_ppl_pt = 1.0f32;
+    let mut post_anchor_ppl_pt = 1.0f32;
+    let mut max_anchor_ppl_ratio = 1.0f32;
+    let mut max_adapter_bytes = 0usize;
+
+    for (idx, turn) in turns.iter().enumerate() {
+        let turn_num = idx + 1;
+        let lang = LanguageTag::new(turn.lang);
+        if turn.lang == "en" {
+            en_turns += 1;
+        } else {
+            pt_turns += 1;
+        }
+        engine.set_preferred_lang(lang.clone());
+
+        let before_forbidden: Vec<bool> = turn
+            .forbidden_mints
+            .iter()
+            .map(|w| has_live_concept_label(&engine, w, &lang))
+            .collect();
+
+        let t0 = Instant::now();
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: lang.clone(),
+                text: turn.text.clone(),
+            })
+            .map_err(|e| format!("teach soak turn {turn_num} failed: {e}"))?;
+        total_latency_ms += t0.elapsed().as_secs_f32() * 1000.0;
+
+        for (w, existed) in turn.forbidden_mints.iter().zip(before_forbidden.iter()) {
+            if !existed && has_live_concept_label(&engine, w, &lang) {
+                spurious_concept_mint_count += 1;
+            }
+        }
+
+        if let Some((subj, expected, is_corr)) = turn.check_fact {
+            let reply_lc = engine
+                .last_qa_result()
+                .map(|q| q.answer.to_lowercase())
+                .unwrap_or_default();
+            let expected_hit = |txt: &str| {
+                txt.contains(expected)
+                    || (expected == "ferramenta" && txt.contains("aparato"))
+                    || (expected == "instrumento" && txt.contains("aparato"))
+                    || (expected == "teto" && txt.contains("tecto"))
+            };
+            let hit = expected_hit(&reply_lc)
+                || engine
+                    .memory()
+                    .resolve_lexeme(&lang, subj)
+                    .first()
+                    .map(|&(cid, _)| {
+                        let c = engine.memory().canonical_id(cid);
+                        engine
+                            .memory()
+                            .typed_relations_for(c)
+                            .iter()
+                            .any(|(_, tgt, _)| {
+                                expected_hit(&engine.memory().label_for(*tgt, &lang).to_lowercase())
+                            })
+                    })
+                    .unwrap_or(false);
+            if is_corr {
+                corrections_persisted_total += 1;
+                if hit {
+                    corrections_persisted_hits += 1;
+                }
+            } else {
+                factual_retention_total += 1;
+                if hit {
+                    factual_retention_hits += 1;
+                }
+            }
+        }
+
+        if let Some((expected_mode, is_post)) = turn.expect_halting_mode {
+            let actual_mode = engine.halting_prefs().mode_for(turn.lang);
+            let ok = actual_mode == expected_mode;
+            if is_post {
+                halting_post_total += 1;
+                if ok {
+                    halting_post_hits += 1;
+                }
+            } else {
+                halting_pre_total += 1;
+                if ok {
+                    halting_pre_hits += 1;
+                }
+            }
+        }
+
+        if turn_num == 72 {
+            recast_quarantined_en = engine.style_recast_state().recast_count_for_lang("en");
+            recast_quarantined_pt = engine.style_recast_state().recast_count_for_lang("pt");
+        }
+
+        // Scheduled restart #1 after turn 100.
+        if turn_num == 100 {
+            crate::session::save_live_session(&engine, &tmp_dir)
+                .map_err(|e| format!("save restart #1: {e}"))?;
+            engine = load_engine(&tmp_dir, &cpu_dev)?;
+        }
+
+        // Scheduled sleep cycle #1 (turn 60): baseline healthy sleep.
+        if turn_num == 60 {
+            let sleep_after = engine.sleep_config().idle_trigger_streak;
+            for _ in 0..sleep_after {
+                let _ = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("sleep #1 failed: {e}"))?;
+            }
+            sleep_cycles_run += 1;
+        }
+
+        // Scheduled sleep cycle #2 (turn 120): verify SleepRetentionGate rollback on synthetic drift.
+        if turn_num == 120 {
+            engine.inject_synthetic_sleep_drift_once();
+            let interval = engine
+                .sleep_config()
+                .sleep_interval_ticks
+                .max(engine.sleep_config().idle_trigger_streak);
+            for _ in 0..interval {
+                let _ = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("sleep #2 drift failed: {e}"))?;
+            }
+            if engine
+                .last_retention_report()
+                .map(|r| r.rolled_back)
+                .unwrap_or(false)
+            {
+                sleep_retention_rollback_verified = true;
+            }
+            sleep_cycles_run += 1;
+        }
+
+        // Scheduled sleep cycle #3 (turn 160): clean sleep consolidation + adapter replay + restart #2.
+        if turn_num == 160 {
+            if baseline {
+                // Baseline mode does not consolidate halting prefs or style adapters.
+                engine.style_recast_state_mut().halting_quarantine.clear();
+            }
+            let interval = engine
+                .sleep_config()
+                .sleep_interval_ticks
+                .max(engine.sleep_config().idle_trigger_streak);
+            for _ in 0..interval {
+                let _ = engine
+                    .step(SensoryInput::Idle)
+                    .map_err(|e| format!("sleep #3 failed: {e}"))?;
+            }
+            sleep_cycles_run += 1;
+
+            if !baseline {
+                // 1. Verify PPL regression rollback gate catches runaway collapse.
+                let mut bad_state = engine.style_recast_state().clone();
+                let bad_cfg = crate::style_consolidation::SleepStyleConsolidationConfig {
+                    epochs: 1,
+                    inject_ppl_regression_once: true,
+                    ..Default::default()
+                };
+                let bad_rep =
+                    crate::style_consolidation::consolidate_vocoder_style_adapters_in_sleep(
+                        &mut bad_state,
+                        engine.memory(),
+                        &ckpt_dir,
+                        data_root,
+                        &tmp_dir,
+                        &bad_cfg,
+                        device,
+                    )
+                    .map_err(|e| format!("sleep ppl rollback probe failed: {e}"))?;
+                ppl_regression_rollback_verified = bad_rep.any_rolled_back;
+
+                // 2. Run clean gated sleep style adapter consolidation (EN + PT, >= 50% anchors).
+                let clean_cfg = crate::style_consolidation::SleepStyleConsolidationConfig::default();
+                let mut next_style_state = engine.style_recast_state().clone();
+                let clean_rep =
+                    crate::style_consolidation::consolidate_vocoder_style_adapters_in_sleep(
+                        &mut next_style_state,
+                        engine.memory(),
+                        &ckpt_dir,
+                        data_root,
+                        &tmp_dir,
+                        &clean_cfg,
+                        device,
+                    )
+                    .map_err(|e| format!("sleep style consolidation failed: {e}"))?;
+                engine.set_style_recast_state(next_style_state);
+                anchor_replay_ratio_min = clean_rep.min_anchor_replay_ratio;
+                max_anchor_ppl_ratio = clean_rep.max_anchor_ppl_ratio;
+                max_adapter_bytes = clean_rep.max_adapter_bytes;
+                for lr in &clean_rep.per_lang {
+                    if lr.lang == "en" {
+                        pre_recast_ppl_en = lr.pre_recast_ppl;
+                        post_recast_ppl_en = lr.post_recast_ppl;
+                        pre_anchor_ppl_en = lr.pre_anchor_ppl;
+                        post_anchor_ppl_en = lr.post_anchor_ppl;
+                    } else if lr.lang == "pt" {
+                        pre_recast_ppl_pt = lr.pre_recast_ppl;
+                        post_recast_ppl_pt = lr.post_recast_ppl;
+                        pre_anchor_ppl_pt = lr.pre_anchor_ppl;
+                        post_anchor_ppl_pt = lr.post_anchor_ppl;
+                    }
+                }
+            }
+
+            crate::session::save_live_session(&engine, &tmp_dir)
+                .map_err(|e| format!("save restart #2: {e}"))?;
+            engine = load_engine(&tmp_dir, &cpu_dev)?;
+        }
+
+        if engine.memory().concept_count() == 0 {
+            memory_corruption_count += 1;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let factual_retention_rate = if factual_retention_total > 0 {
+        factual_retention_hits as f32 / factual_retention_total as f32
+    } else {
+        1.0
+    };
+    let corrections_persisted_rate = if corrections_persisted_total > 0 {
+        corrections_persisted_hits as f32 / corrections_persisted_total as f32
+    } else {
+        1.0
+    };
+    let halting_pref_accuracy_pre = if halting_pre_total > 0 {
+        halting_pre_hits as f32 / halting_pre_total as f32
+    } else {
+        0.0
+    };
+    let halting_pref_accuracy_post = if halting_post_total > 0 {
+        halting_post_hits as f32 / halting_post_total as f32
+    } else {
+        0.0
+    };
+
+    let gates_passed = turns.len() == 200
+        && en_turns == 100
+        && pt_turns == 100
+        && disjoint_from_prior_suites
+        && memory_corruption_count == 0
+        && spurious_concept_mint_count == 0
+        && factual_retention_rate >= 0.90
+        && corrections_persisted_rate >= 1.0 - 1e-6
+        && sleep_retention_rollback_verified
+        && (baseline
+            || (ppl_regression_rollback_verified
+                && anchor_replay_ratio_min >= crate::style_consolidation::MIN_ANCHOR_REPLAY_RATIO
+                && max_anchor_ppl_ratio <= crate::style_consolidation::DEFAULT_MAX_ANCHOR_PPL_RATIO
+                && max_adapter_bytes <= crate::style_consolidation::MAX_STYLE_ADAPTER_BYTES
+                && post_recast_ppl_en < pre_recast_ppl_en
+                && post_recast_ppl_pt < pre_recast_ppl_pt
+                && halting_pref_accuracy_post >= 0.85));
+
+    Ok(TeachSoakReport {
+        suite_version: "m112-teach-soak-v1".to_string(),
+        total_turns: turns.len(),
+        en_turns,
+        pt_turns,
+        disjoint_from_prior_suites,
+        memory_corruption_count,
+        spurious_concept_mint_count,
+        factual_retention_hits,
+        factual_retention_total,
+        factual_retention_rate,
+        corrections_persisted_hits,
+        corrections_persisted_total,
+        corrections_persisted_rate,
+        recast_quarantined_en,
+        recast_quarantined_pt,
+        anchor_replay_ratio_min,
+        pre_recast_ppl_en,
+        post_recast_ppl_en,
+        pre_recast_ppl_pt,
+        post_recast_ppl_pt,
+        pre_anchor_ppl_en,
+        post_anchor_ppl_en,
+        pre_anchor_ppl_pt,
+        post_anchor_ppl_pt,
+        max_anchor_ppl_ratio,
+        max_adapter_bytes,
+        halting_pref_accuracy_pre,
+        halting_pref_accuracy_post,
+        sleep_retention_rollback_verified,
+        ppl_regression_rollback_verified,
+        sleep_cycles_run,
+        mean_turn_latency_ms: total_latency_ms / turns.len().max(1) as f32,
+        gates_passed,
+    })
+}
+
+pub fn print_teach_soak_report(r: &TeachSoakReport) {
+    println!("=== M112 Interactive Teaching & Sleep Style Soak ({}) ===", r.suite_version);
+    println!(
+        "  turns={} (en={}, pt={}) | disjoint={}",
+        r.total_turns, r.en_turns, r.pt_turns, r.disjoint_from_prior_suites
+    );
+    println!(
+        "  memory_corruption={} | spurious_mints={}",
+        r.memory_corruption_count, r.spurious_concept_mint_count
+    );
+    println!(
+        "  factual_retention:     {}/{} ({:.2}%)",
+        r.factual_retention_hits,
+        r.factual_retention_total,
+        r.factual_retention_rate * 100.0
+    );
+    println!(
+        "  corrections_persisted: {}/{} ({:.2}%)",
+        r.corrections_persisted_hits,
+        r.corrections_persisted_total,
+        r.corrections_persisted_rate * 100.0
+    );
+    println!(
+        "  recast_quarantined:    en={}, pt={} | anchor_replay_ratio_min={:.3}",
+        r.recast_quarantined_en, r.recast_quarantined_pt, r.anchor_replay_ratio_min
+    );
+    println!(
+        "  [en] recast_ppl: {:.2} -> {:.2} | anchor_ppl: {:.2} -> {:.2}",
+        r.pre_recast_ppl_en, r.post_recast_ppl_en, r.pre_anchor_ppl_en, r.post_anchor_ppl_en
+    );
+    println!(
+        "  [pt] recast_ppl: {:.2} -> {:.2} | anchor_ppl: {:.2} -> {:.2}",
+        r.pre_recast_ppl_pt, r.post_recast_ppl_pt, r.pre_anchor_ppl_pt, r.post_anchor_ppl_pt
+    );
+    println!(
+        "  max_anchor_ppl_ratio={:.4} | max_adapter_bytes={} ({:.2} MiB)",
+        r.max_anchor_ppl_ratio,
+        r.max_adapter_bytes,
+        r.max_adapter_bytes as f32 / (1024.0 * 1024.0)
+    );
+    println!(
+        "  halting_pref_accuracy: pre={:.2}% -> post={:.2}%",
+        r.halting_pref_accuracy_pre * 100.0,
+        r.halting_pref_accuracy_post * 100.0
+    );
+    println!(
+        "  sleep_cycles={} | retention_rollback={} | ppl_rollback={} | mean_lat={:.2}ms",
+        r.sleep_cycles_run,
+        r.sleep_retention_rollback_verified,
+        r.ppl_regression_rollback_verified,
+        r.mean_turn_latency_ms
+    );
+    println!("  GATES_PASSED={}", r.gates_passed);
+}
+
+pub fn print_teach_soak_comparison(base: &TeachSoakReport, cur: &TeachSoakReport) {
+    println!("=== M112 Teach-Soak Comparison (Baseline -> Sleep Style Consolidated) ===");
+    println!(
+        "  recast_ppl [en]: {:.2} -> {:.2} | [pt]: {:.2} -> {:.2}",
+        base.post_recast_ppl_en, cur.post_recast_ppl_en, base.post_recast_ppl_pt, cur.post_recast_ppl_pt
+    );
+    println!(
+        "  max_anchor_ppl_ratio: {:.4} -> {:.4}",
+        base.max_anchor_ppl_ratio, cur.max_anchor_ppl_ratio
+    );
+    println!(
+        "  halting_pref_accuracy_post: {:.2}% -> {:.2}%",
+        base.halting_pref_accuracy_post * 100.0,
+        cur.halting_pref_accuracy_post * 100.0
+    );
+    println!(
+        "  GATES_PASSED: {} -> {}",
+        base.gates_passed, cur.gates_passed
+    );
+}

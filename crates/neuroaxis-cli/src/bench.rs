@@ -5319,6 +5319,7 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let open_dialogue = args.iter().any(|a| a == "--open-dialogue");
     let director = args.iter().any(|a| a == "--director");
     let thought_to_speech = args.iter().any(|a| a == "--thought-to-speech");
+    let teach_soak = args.iter().any(|a| a == "--teach-soak");
     let ckpt_path = parse_optional_path_flag(args, "--ckpt")?;
     let json_out = parse_optional_path_flag(args, "--json")?
         .or(parse_optional_path_flag(args, "--out")?);
@@ -5329,6 +5330,47 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     let vocoder_path = parse_optional_path_flag(args, "--vocoder")?;
     let adapters_dir = parse_optional_path_flag(args, "--adapters")?;
     let bank_path = parse_optional_path_flag(args, "--bank")?;
+
+    if teach_soak {
+        let data_root = default_data_root();
+        let sdir = session_dir
+            .clone()
+            .unwrap_or_else(|| data_root.join("sessions/live"));
+        let (device, adapter_desc) = init_strix_halo_gpu()?;
+        print_hardware_report(&adapter_desc);
+        let report = neuroaxis_workspace::dialogue_bench::run_teach_soak_bench(
+            &sdir,
+            &data_root,
+            baseline,
+            &device,
+        )?;
+        neuroaxis_workspace::dialogue_bench::print_teach_soak_report(&report);
+        if let Some(base_path) = compare_path {
+            let raw = fs::read_to_string(&base_path)
+                .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+            let base: neuroaxis_workspace::dialogue_bench::TeachSoakReport =
+                serde_json::from_str(&raw)
+                    .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+            neuroaxis_workspace::dialogue_bench::print_teach_soak_comparison(&base, &report);
+        }
+        if let Some(out_path) = json_out {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+                }
+            }
+            let body = serde_json::to_string_pretty(&report)
+                .map_err(|e| format!("failed to serialize report: {e}"))?;
+            fs::write(&out_path, body)
+                .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+            println!(
+                "Wrote M112 teach-soak benchmark JSON to {}",
+                out_path.display()
+            );
+        }
+        return Ok(());
+    }
 
     if thought_to_speech {
         let data_root = default_data_root();

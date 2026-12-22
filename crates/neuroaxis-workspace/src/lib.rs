@@ -65,6 +65,7 @@ pub mod specialists;
 pub mod speaker_encoder;
 pub mod speech_decoder;
 pub mod speech_stream;
+pub mod style_consolidation;
 pub mod system1;
 pub mod text_planes;
 pub mod text_train;

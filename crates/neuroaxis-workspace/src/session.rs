@@ -32,6 +32,8 @@ pub struct SessionPaths {
     pub grammar_rules_path: PathBuf,
     pub language_learner_path: PathBuf,
     pub construction_bank_path: PathBuf,
+    pub style_recast_state_path: PathBuf,
+    pub style_adapters_dir: PathBuf,
     pub workspace_jepa_path: PathBuf,
     pub workspace_jepa_v3_path: PathBuf,
     pub policy_path: PathBuf,
@@ -47,6 +49,8 @@ impl SessionPaths {
             grammar_rules_path: dir.join("grammar_rules.json"),
             language_learner_path: dir.join("language_learner.json"),
             construction_bank_path: dir.join("construction_bank.json"),
+            style_recast_state_path: dir.join(crate::style_consolidation::STYLE_RECAST_STATE_FILENAME),
+            style_adapters_dir: dir.join(crate::style_consolidation::STYLE_ADAPTERS_DIRNAME),
             workspace_jepa_path: dir.join("workspace_jepa.bpk"),
             workspace_jepa_v3_path: dir.join("workspace_jepa_v3.bpk"),
             policy_path: dir.join("policy.bpk"),
@@ -118,6 +122,9 @@ pub fn save_live_session(
         .construction_bank()
         .save_json(&paths.construction_bank_path)
         .map_err(WorkspaceError::Store)?;
+    engine
+        .style_recast_state()
+        .save_json(&paths.style_recast_state_path)?;
     engine.rim_pool().save_to_dir(dir)?;
     if engine.perceptual_adapter_updates() > 0 {
         engine.perceptual_adapters().save_to_dir(dir)?;
@@ -180,6 +187,16 @@ pub fn save_incremental_session(
             .construction_bank()
             .save_json(&paths.construction_bank_path)
             .map_err(WorkspaceError::Store)?;
+    }
+    if delta_stats.compacted
+        || !engine.style_recast_state().recast_quarantine.is_empty()
+        || !engine.style_recast_state().halting_quarantine.is_empty()
+        || engine.style_recast_state().halting_prefs.consolidated_updates > 0
+        || engine.style_recast_state().consolidated_recast_count > 0
+    {
+        engine
+            .style_recast_state()
+            .save_json(&paths.style_recast_state_path)?;
     }
 
     let neural_updates = engine.neural_plasticity_updates();
@@ -297,6 +314,13 @@ pub fn load_session_grammar_and_learner(
             crate::construction_bank::EpisodicConstructionBank::load_json(&paths.construction_bank_path)
         {
             engine.set_construction_bank(bank);
+        }
+    }
+    if paths.style_recast_state_path.is_file() {
+        if let Ok(style_state) =
+            crate::style_consolidation::StyleRecastState::load_json(&paths.style_recast_state_path)
+        {
+            engine.set_style_recast_state(style_state);
         }
     }
     Ok((loaded_grammar, loaded_learner))

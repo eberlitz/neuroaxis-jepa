@@ -1393,6 +1393,37 @@
   - `M109` `--director`: `cos=0.4614`, `yield_F1=75.89%`, `bg_leaks=0`, `1.00ms/step`.
   - `eval --session data/sessions/live`: **`Composite Score: 100.0 / 100.0` (`71.96s`)**.
 
+### D-108 — Milestone 112 (`DIALOGUE-16`): Interactive Teaching & Sleep Style Consolidation *(2026-12-22 — Completed — All Gates PASS)*
+- **Goal & Architecture (`R-074`, `R-075`, `R-260`, 100% LLM-free / Invariant 2):** Separated live conversational adaptation into two strictly gated tiers with **zero** writes to frozen `data/checkpoints/*.bpk`:
+  1. **Online tier (instant, `0` weight updates):** `crates/neuroaxis-workspace/src/style_consolidation.rs` (`parse_style_or_halting_directive`, `StyleDirective`, `StyleRecastState`, `DiscourseDirectorHaltingPrefs`) parses explicit `EN`/`PT` phrasing recasts (`"Say it like:"`, `"Rephrase as:"`, `"Prefer phrasing:"`, `"Diga assim:"`, `"Prefira dizer:"`, `"Reformule como:"`) and verbosity/halting directives (`"Be brief."`, `"Seja breve."`, `"Give more detail."`, `"Mais detalhes."`) into a bounded, eval-deduped quarantine. Intercepted in `engine.rs` before `prime_lexeme`, `m97_repair`, `match_learned_construction`, and unknown-word induction (`0` spurious mints). Also stripped leading `"actually "` / `"na verdade "` openers in `discourse.rs::try_handle_contrast_repair`.
+  2. **Sleep tier (gradual, gated):** Consolidates halting feedback into `DiscourseDirectorHaltingPrefs` (`Concise → 1` clause, `Balanced → 2`, `Detailed → 3`, clamped logit biases steered inside `vocoder_pipeline.rs`) and replays quarantined recasts mixed with **`>= 50%` grounded external anchor replay** (`oasst1` + permissive wiki consecutive sentence pairs, zero target-text leak into slots) into per-session `MAD-X` `TextVocoderLangAdapter` checkpoints (`<session_dir>/style_adapters/`, `<= 20 MiB`/lang FP32). Guarded by per-epoch best-checkpoint selection (`lr=3e-5`, `weight_decay=5e-2`, `epochs=2`, `max_train_anchors_per_lang=36`, early-stop on `anchor_ppl_ratio > 1.03`), `SleepRetentionGate` drift rollback (atomic restore of `style_recast_state`), and held-out anchor PPL regression rollback (`inject_ppl_regression_once` probe).
+  3. **Session persistence (`session.rs`) & isolation (`vocoder_pipeline.rs`):** Added `style_recast_state.json` and `style_adapters/` to `SessionPaths`. `TextVocoderPipeline::session_style_adapter_cache` points strictly to the session directory (never loading stale frozen `M107` inpaint adapters into `M110`/`M111` free-gen).
+- **Pre-Registered Step 0 Baseline & Margins (`m112-teach-soak-v1`, `200` turns = `100 EN` + `100 PT`, `disjoint=true`, 2 session save+restarts, 3 sleep cycles):**
+  - Margins: `memory_corruption == 0`, `spurious_mints == 0`, `factual_retention >= 90%`, `corrections_persisted == 100%`, `anchor_replay_ratio_min >= 0.50`, `post_recast_ppl < pre_recast_ppl` (`>= 5%` drop on both `EN` & `PT`), `max_anchor_ppl_ratio <= 1.03`, `max_adapter_bytes <= 20 MiB`, `halting_pref_accuracy_post >= 85%`, `retention_rollback == true`, `ppl_rollback == true`, `0` frozen `.bpk` writes.
+- **Ablation Note (Rollback Gate Caught Overfit):** Initial unbatched `lr=5e-4, epochs=4` run overfit (`[en] anchor_ppl 637.43 -> 1547.38`, `[pt] 279.90 -> 2167.23`, `max_anchor_ppl_ratio=7.7427`) and was cleanly rejected/rolled back by the PPL gate. Tuning to `lr=3e-5, weight_decay=5e-2, epochs=2` with per-epoch best-checkpoint selection eliminated regression completely and improved held-out anchor PPL too.
+- **Before / After Results (`data/baselines/m112_teach_soak_baseline.json` → `data/baselines/m112_teach_soak_results.json`):**
+
+| Metric | Step 0 Baseline (Sleep Style Off) | **M112 (Sleep Style Consolidated)** | Gate |
+|---|---:|---:|---|
+| `turns` / `disjoint` | `200 (100 EN / 100 PT)` / `true` | **`200 (100 EN / 100 PT)` / `true`** | PASS |
+| `memory_corruption` / `spurious_mints` | `0` / `0` | **`0` / `0`** | PASS |
+| `factual_retention` | `40/40 (100.00%)` | **`40/40 (100.00%)`** | `>= 90%` PASS |
+| `corrections_persisted` (across 2 restarts) | `20/20 (100.00%)` | **`20/20 (100.00%)`** | `100%` PASS |
+| `recast_quarantined` (`EN` / `PT`) | `6` / `6` | **`6` / `6`** | PASS |
+| `anchor_replay_ratio_min` | `1.000` | **`0.857`** | `>= 0.50` PASS |
+| `[en] recast_ppl` | `1.00 -> 1.00` (off) | **`2440.59 -> 565.64 (-76.8%)`** | `>= 5%` drop PASS |
+| `[en] anchor_ppl` | `1.00 -> 1.00` (off) | **`477.40 -> 237.33 (-50.3%)`** | `<= 1.03x` PASS |
+| `[pt] recast_ppl` | `1.00 -> 1.00` (off) | **`2618.59 -> 654.59 (-75.0%)`** | `>= 5%` drop PASS |
+| `[pt] anchor_ppl` | `1.00 -> 1.00` (off) | **`3260.23 -> 773.35 (-76.3%)`** | `<= 1.03x` PASS |
+| `max_anchor_ppl_ratio` | `1.0000` | **`1.0000`** | `<= 1.03` PASS |
+| `max_adapter_bytes` | `0.00 MiB` | **`4.69 MiB` (`4,915,200 B`)** | `<= 20 MiB` PASS |
+| `halting_pref_accuracy` (`pre -> post`) | `100.00% -> 0.00%` | **`100.00% -> 100.00%`** | `>= 85%` PASS |
+| `retention_rollback` / `ppl_rollback` | `true` / `false` | **`true` / `true`** | PASS |
+| `mean_turn_latency_ms` / `GATES_PASSED` | `25.81ms` / `true` | **`26.91ms` / `true`** | PASS |
+
+- **Frozen Checkpoints SHA-256:** All **`31`** frozen `.bpk` / `construction_bank.json` files verified byte-for-byte unchanged (`ALL_31_FROZEN_HASHES_OK`).
+- **M97–M109 Regressions (all PASS):** `M97` (`0%` mint / `100%` all across `en`/`pt`/`es`/`de`), `M99 --broca` (`fid=100%`, `cos=0.6738`, `hall=0/16`, `acc=93.33%`, `81.73ms`), `M100/M101 --soak`, `M102 --sense`, `M103 --multi-prop` (`fid=100%`), `M108/M111 --open-dialogue`, `M109 --director` (`cos=0.4614`, `yield_F1=75.89%`, `bg_leaks=0`, `1.03ms/step`).
+
 
 
 

@@ -172,6 +172,7 @@ pub struct CognitiveEngine {
     discourse_director: Option<std::sync::Arc<crate::discourse_director::DiscourseDirector>>,
     construction_bank: EpisodicConstructionBank,
     conversational_consolidation_config: ConversationalConsolidationConfig,
+    style_recast_state: crate::style_consolidation::StyleRecastState,
     preferred_lang: LanguageTag,
     corpus_study_mode: bool,
     last_stimulus_source: Option<RelationSource>,
@@ -523,6 +524,7 @@ impl CognitiveEngine {
                 bank
             },
             conversational_consolidation_config: ConversationalConsolidationConfig::default(),
+            style_recast_state: crate::style_consolidation::StyleRecastState::default(),
             preferred_lang: LanguageTag::en(),
             corpus_study_mode: false,
             last_stimulus_source: None,
@@ -2297,6 +2299,26 @@ impl CognitiveEngine {
         &self.conversational_consolidation_config
     }
 
+    /// Read-only access to the `M112` interactive style recast & halting preference state.
+    pub fn style_recast_state(&self) -> &crate::style_consolidation::StyleRecastState {
+        &self.style_recast_state
+    }
+
+    /// Mutable access to the `M112` interactive style recast & halting preference state.
+    pub fn style_recast_state_mut(&mut self) -> &mut crate::style_consolidation::StyleRecastState {
+        &mut self.style_recast_state
+    }
+
+    /// Installs a loaded `M112` `StyleRecastState`.
+    pub fn set_style_recast_state(&mut self, state: crate::style_consolidation::StyleRecastState) {
+        self.style_recast_state = state;
+    }
+
+    /// Read-only access to the consolidated `DiscourseDirectorHaltingPrefs` (`M112`).
+    pub fn halting_prefs(&self) -> &crate::style_consolidation::DiscourseDirectorHaltingPrefs {
+        &self.style_recast_state.halting_prefs
+    }
+
     /// Quarantines a verified external human conversational turn for later sleep consolidation (`M100`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_verified_dialogue_turn(
@@ -2582,7 +2604,15 @@ impl CognitiveEngine {
                 let topic_neighbors: Vec<(ConceptId, f32)> =
                     self.discourse_memory.active_topic_concepts().to_vec();
                 let mut turn_primed_surfaces: Vec<(ConceptId, LanguageTag, String)> = Vec::new();
-                if m97_active {
+                if m97_active
+                    && !self.corpus_study_mode
+                    && !is_inner_voice_tick
+                    && crate::style_consolidation::parse_style_or_halting_directive(
+                        lang.as_str(),
+                        text,
+                    )
+                    .is_none()
+                {
                     for tok in tokenize_words(&norm.normalized) {
                         if tok.chars().count() < 2
                             || self.grammar_rules.is_pronoun_or_interrogative(lang, &tok)
@@ -2633,7 +2663,18 @@ impl CognitiveEngine {
                         }
                     }
                 }
-                let m97_repair = if m97_active && taught_grammar_msg.is_none() {
+                let style_dir = if m97_active
+                    && !self.corpus_study_mode
+                    && !is_inner_voice_tick
+                {
+                    crate::style_consolidation::parse_style_or_halting_directive(
+                        lang.as_str(),
+                        text,
+                    )
+                } else {
+                    None
+                };
+                let m97_repair = if m97_active && taught_grammar_msg.is_none() && style_dir.is_none() {
                     try_handle_contrast_repair(
                         &mut self.memory,
                         &self.discourse_memory,
@@ -2814,7 +2855,60 @@ impl CognitiveEngine {
                 } else {
                     None
                 };
-                if let Some(ref gram_msg) = taught_grammar_msg {
+                let mut style_directive_handled = false;
+                if let Some(directive) = style_dir {
+                    style_directive_handled = true;
+                    m97_parsed_act = DialogueAct::Teach;
+                    unknown_ratio = 0.0;
+                    let last_prompt = self
+                        .discourse_memory
+                        .recent_turns()
+                        .back()
+                        .map(|t| t.raw_text.clone())
+                        .unwrap_or_default();
+                    let last_reply = self
+                        .last_qa_result
+                        .as_ref()
+                        .map(|q| q.answer.clone())
+                        .unwrap_or_default();
+                    match &directive {
+                        crate::style_consolidation::StyleDirective::PhrasingRecast {
+                            preferred_phrasing,
+                        } => {
+                            let (blocked, _) = crate::dialogue_bench::dialogue_eval_dedup_terms();
+                            let _ = self.style_recast_state.record_recast(
+                                lang.as_str(),
+                                &last_prompt,
+                                preferred_phrasing,
+                                &last_reply,
+                                Vec::new(),
+                                self.epoch,
+                                &blocked,
+                            );
+                        }
+                        crate::style_consolidation::StyleDirective::HaltingPreference {
+                            mode,
+                        } => {
+                            self.style_recast_state.record_halting_feedback(
+                                lang.as_str(),
+                                *mode,
+                                self.epoch,
+                            );
+                        }
+                    }
+                    let ack =
+                        crate::style_consolidation::style_directive_ack(lang.as_str(), &directive);
+                    qa_answer = Some(crate::qa::MemoryQaResult {
+                        kind: crate::qa::MemoryQueryKind::RecallEpisodic {
+                            modality_filter: None,
+                        },
+                        answer: ack,
+                        active_concepts: Vec::new(),
+                        target_concept: None,
+                        grounded: true,
+                    });
+                    syntactic_vec = workspace_summary.clone();
+                } else if let Some(ref gram_msg) = taught_grammar_msg {
                     unknown_ratio = 0.0;
                     qa_answer = Some(MemoryQaResult {
                         kind: crate::qa::MemoryQueryKind::RecallEpisodic {
@@ -3134,6 +3228,7 @@ impl CognitiveEngine {
                     // ("In French, 'chat' means cat. Un chat est un félin.").
                     if !is_inner_voice_tick
                         && !self.corpus_study_mode
+                        && !style_directive_handled
                         && !text.trim_end().ends_with('?')
                     {
                         let mut parts = text
@@ -3230,6 +3325,7 @@ impl CognitiveEngine {
                     // mint spurious concepts (`0%` mint invariant).
                     if !is_inner_voice_tick
                         && !self.corpus_study_mode
+                        && !style_directive_handled
                         && !text.trim_end().ends_with('?')
                         && m97_claim.is_none()
                         && !matches!(
@@ -3342,6 +3438,7 @@ impl CognitiveEngine {
                     // M106: Live construction induction from grounded declarative external human turns.
                     if !is_inner_voice_tick
                         && !self.corpus_study_mode
+                        && !style_directive_handled
                         && !text.trim_end().ends_with('?')
                     {
                         if let Some((subj_cid, rel, obj_cid)) = m97_claim {
@@ -4289,6 +4386,7 @@ impl CognitiveEngine {
                 let prev_rim_pool = self.rim_pool.clone();
                 let prev_rim_states = self.rim_states.clone();
                 let prev_construction_bank = self.construction_bank.clone();
+                let prev_style_recast_state = self.style_recast_state.clone();
                 let mut tracked_modalities = vec![
                     ModalityId::vision(),
                     ModalityId::audio(),
@@ -4347,6 +4445,7 @@ impl CognitiveEngine {
                 let _bank_rep = self
                     .construction_bank
                     .consolidate_in_sleep(&self.conversational_consolidation_config);
+                let _ = self.style_recast_state.consolidate_halting_in_sleep();
 
                 if self.retention_gate.take_synthetic_drift_armed() {
                     self.policy.invert_precision_for_drift_test();
@@ -4369,6 +4468,9 @@ impl CognitiveEngine {
                     self.rim_pool = prev_rim_pool;
                     self.rim_states = prev_rim_states;
                     self.construction_bank = prev_construction_bank;
+                    self.style_recast_state = prev_style_recast_state;
+                    self.style_recast_state.rollback_count =
+                        self.style_recast_state.rollback_count.saturating_add(1);
                     for (mod_id, protos) in prev_modality_protos {
                         for (cid, proto) in protos {
                             let _ = self.memory.update_perceptual_embedding(
@@ -9553,6 +9655,66 @@ mod tests {
         assert_eq!(engine.construction_bank().entries.len(), base_count + 1);
         assert_eq!(engine.construction_bank().learned_entry_count(), 1);
         assert_eq!(engine.construction_bank().quarantine_len(), 0);
+    }
+
+    #[test]
+    fn m112_engine_sleep_retention_gate_rolls_back_style_state_on_drift() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(16);
+        let mem = AssociativeMemory::new(16);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let base_concepts = engine.memory().concept_count();
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: LanguageTag::en(),
+                text: "Be brief.".to_string(),
+            })
+            .expect("en halting directive");
+        let _ = engine
+            .step(SensoryInput::Utterance {
+                lang: LanguageTag::pt(),
+                text: "Diga assim: o quartzo continua muito duro.".to_string(),
+            })
+            .expect("pt recast directive");
+
+        // Online tier: 0 spurious concept mints and 0 immediate weight updates.
+        assert_eq!(engine.memory().concept_count(), base_concepts);
+        assert_eq!(engine.style_recast_state().halting_quarantine.len(), 1);
+        assert_eq!(engine.style_recast_state().recast_count_for_lang("pt"), 1);
+        assert_eq!(
+            engine.halting_prefs().mode_for("en"),
+            crate::style_consolidation::HaltingStyleMode::Balanced
+        );
+
+        // Synthetic drift during sleep must roll back halting prefs & quarantine atomically.
+        engine.inject_synthetic_sleep_drift_once();
+        let sleep_after = engine.sleep_config().idle_trigger_streak;
+        for _ in 0..sleep_after {
+            let _ = engine.step(SensoryInput::Idle).expect("idle sleep step");
+        }
+        let report = engine
+            .last_retention_report()
+            .expect("retention report recorded");
+        assert!(report.rolled_back, "expected retention gate rollback");
+        assert_eq!(
+            engine.halting_prefs().mode_for("en"),
+            crate::style_consolidation::HaltingStyleMode::Balanced
+        );
+        assert_eq!(engine.style_recast_state().halting_quarantine.len(), 1);
+        assert!(engine.style_recast_state().rollback_count >= 1);
+
+        // Clean sleep consolidates the halting feedback into halting_prefs.
+        let interval = engine.sleep_config().sleep_interval_ticks.max(1);
+        for _ in 0..interval {
+            let _ = engine.step(SensoryInput::Idle).expect("clean sleep step");
+        }
+        assert_eq!(
+            engine.halting_prefs().mode_for("en"),
+            crate::style_consolidation::HaltingStyleMode::Concise
+        );
+        assert_eq!(engine.style_recast_state().halting_quarantine.len(), 0);
     }
 
     #[test]
