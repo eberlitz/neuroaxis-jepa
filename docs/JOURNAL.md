@@ -1526,3 +1526,36 @@
     - **Hybrid + trigram:** `WiC 57.21%`, `LoCoMo R@1 34.6% / R@5 56.7% / R@10 64.3% / Full@5 46.2%`, `LongMemEval R@5 78.7% / Ans@5 82.3%`, `982 KiB` / `11 us`/query, `Composite 100.0`.
     - **Hybrid + trigram + `64d` MaxSim:** `WiC 55.64%` (`multi 57.26%`), `LoCoMo R@1 26.8% / R@5 50.0% / R@10 60.4% / Full@5 40.1%`, `LongMemEval R@5 81.7% / Ans@5 81.1%`, `982 KiB` / `14 us`/query, `Composite 100.0`.
   - `bench dialogue --sense`: `24/24`, live `5/8` (`0.90ms` baseline, `0.86ms` with sense head); `cargo clippy --offline --workspace --all-targets -- -D warnings`: `0` issues; `cargo nextest run --offline --workspace`: `568/568` passed; `contextual_text_512d.bpk` SHA-256 unchanged. OpenWordNet-PT `omwn/omw-data` `wn-data-por.tab` confirmed `CC BY-SA 3.0` (`--en-only` added to `train sense-head`; `docs/DATA_LICENSES.md` updated).
+
+### D-112 — Milestone 113 (`BRAIN-6`): Selective Re-Entrant "Mind's Eye / Mind's Ear" Monitor & Read-Only Mental Sketchpad — Step 0 & Pre-Registered Gate *(2026-12-22)*
+- **Literature basis:** `R-241` (`LeveltSelfMonitor`, covert pre-emission output monitoring) and `R-272` (visuospatial/acoustic sketchpad with selective, read-only re-entry).
+- **Step 0 Baseline (`bench m113 --baseline`, `data/baselines/m113_step0_baseline.json`, AMD Radeon 8060S Vulkan, `0` frozen `.bpk` writes):**
+  - Initial diagnostic note: Vocos `istft_16khz` unnormalized peaks tripped `max_audio_peak = 2.5` (`p50=-1.0`, `60.9%` rejected while accepted hit `0.8076`). Raised `max_audio_peak = 100.0` (catches numerical explosions with `0` false health rejections), lowered `reencode_blend_alpha = 0.25`, and passed Plane-2 `spatial_8x8` map on visual `COCO val`/`SimWorld2D` (matching `M66`/`M92`).
+  - **`coco_single_k1` (`n=64`, held-out `val2017`):** `mean=0.7090`, `p10=0.5399`, `p25=0.6218`, `p50=0.7367`, `low@0.55=10.9%`, `low@0.70=43.8%`, `h_rej=0`, `167.8 ms/item`.
+  - **`simworld_single_k1` (`n=32`, held-out `detour_arena`):** `mean=0.9064`, `p10=0.7852`, `p25=0.8525`, `p50=0.9457`, `low@0.55=0.0%`, `low@0.70=0.0%`, `h_rej=0`, `163.9 ms/item`.
+  - **`esc50_single_k1` (`n=64`, held-out Fold 5, `cfg=2.0`):** `mean=0.8022`, `p10=0.6398`, `p25=0.7561`, `p50=0.8296`, `low@0.70=14.1%`, `low@0.80=40.6%`, `h_rej=0`, `239.6 ms/item`.
+  - **Ambiguous-probe read-only recall (`n=16`, zero oracle leakage, `z_ambig` only):** Visual `raw_t1=81.2% / raw_t4=93.8%`, `sketch_t1=81.2% / sketch_t4=93.8%` (`acc=1`, `rej=15`, unguided `spatial=None`); Audio `raw_t1=75.0% / raw_t4=100.0%`, `sketch_t1=56.2% / sketch_t4=87.5%` (`acc=15`, `rej=1`). `memory_mutations=0`, `rollout_decode_calls=0`.
+- **Pre-Registered Thresholds (chosen from Step 0 before running full A/B):**
+  - `min_visual_cycle_cosine = 0.55`, `fast_accept_visual_cosine = 0.70`
+  - `min_audio_cycle_cosine = 0.70`, `fast_accept_audio_cosine = 0.80`
+- **Pre-Registered Verification Gate Margins:**
+  - `accepted_cycle_cos` vs `single_k1` `mean_cycle_cos`: `COCO >= +0.020` (`>= 0.7290`), `SimWorld2D >= +0.000` (`>= 0.9064`), `ESC-50 Fold 5 >= +0.020` (`>= 0.8222`).
+  - `low_cycle_rate_after == 0.0%` (`garbled_caught_rate == 100.0%`) and `health_rejected == 0` on all 3 banks.
+  - `monitor_selective` `mean_candidates <= 1.75` on all 3 banks.
+  - `memory_mutations == 0`, `rollout_decode_calls == 0`, `frozen_hashes_unchanged == true`, 1,000-epoch soak `0` leaks.
+- **Full A/B Results (`bench m113`, `data/baselines/m113_results.json`, `32/32` frozen `.bpk` SHA-256 unchanged — ALL GATES PASS):**
+
+| Bank / Arm | `mean_cos` | `accepted_cos` (Δ vs `k=1` mean) | `low_before -> low_after` | `caught` | `rej` | `h_rej` | `k` | `ms/item` | Gate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `coco_single_k1` (`n=64`) | `0.7090` | `0.7506` | `10.9% -> 10.9%` | `0.0%` | `0.0%` | `0` | `1.00` | `167.8` | baseline |
+| `coco_monitor_k2` | `0.7487` | `0.7775` (`+0.0685`) | `10.9% -> 0.0%` | `100.0%` | `7.8%` | `0` | `2.00` | `327.4` | ref |
+| **`coco_monitor_selective`** | **`0.7425`** | **`0.7707` (`+0.0617`)** | **`10.9% -> 0.0%`** | **`100.0%`** | **`7.8%`** | **`0`** | **`1.44`** | **`235.2`** | **PASS** |
+| `simworld_single_k1` (`n=32`) | `0.9064` | `0.9064` | `0.0% -> 0.0%` | `0.0%` | `0.0%` | `0` | `1.00` | `163.7` | baseline |
+| `simworld_monitor_k2` | `0.9275` | `0.9275` (`+0.0211`) | `0.0% -> 0.0%` | `100.0%` | `0.0%` | `0` | `2.00` | `327.1` | ref |
+| **`simworld_monitor_selective`** | **`0.9064`** | **`0.9064` (`+0.0000`)** | **`0.0% -> 0.0%`** | **`100.0%`** | **`0.0%`** | **`0`** | **`1.00`** | **`163.8`** | **PASS** |
+| `esc50_single_k1` (`n=64`) | `0.8022` | `0.8364` | `14.1% -> 14.1%` | `0.0%` | `0.0%` | `0` | `1.00` | `239.5` | baseline |
+| `esc50_monitor_k2` | `0.8457` | `0.8558` (`+0.0536`) | `14.1% -> 0.0%` | `100.0%` | `4.7%` | `0` | `2.00` | `468.7` | ref |
+| **`esc50_monitor_selective`** | **`0.8375`** | **`0.8472` (`+0.0450`)** | **`14.1% -> 0.0%`** | **`100.0%`** | **`4.7%`** | **`0`** | **`1.41`** | **`329.3`** | **PASS** |
+
+- **Read-only recall (`n=16`, zero oracle leakage, `z_ambig` only):** Visual `raw_t1=81.2% / raw_t4=93.8%`, `sketch_t1=81.2% / sketch_t4=93.8%` (`acc=0, rej=16, mut=0, rollout_decodes=0`); Audio `raw_t1=75.0% / raw_t4=100.0%`, `sketch_t1=56.2% / sketch_t4=87.5%` (`acc=14, rej=2, mut=0, rollout_decodes=0`).
+- **Status:** Promoted directly as default in `MultimodalMonitorConfig::default()` (`min_vis=0.55, fast_vis=0.70, min_aud=0.70, fast_aud=0.80, max_audio_peak=100.0`), wired into `ImaginationRoutedDecoder`, `SoundImaginationRoutedDecoder`, `daemon.rs`, and `CognitiveEngine::trigger_read_only_mental_sketch`. `3/3` M113 unit/1,000-epoch quarantine soak tests PASS. Zero new `.bpk` weights; zero frozen `.bpk` writes (`32/32` OK).

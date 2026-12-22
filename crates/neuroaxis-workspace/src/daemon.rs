@@ -1291,6 +1291,21 @@ impl NeuroaxisDaemon {
                                 }
                             }
                         }
+                        let vis_enc_path = dir.join(format!("vision_encoder_{dim_imag}d.bpk"));
+                        if vis_enc_path.is_file() {
+                            if let Ok(vis_enc) =
+                                crate::neural_encoders::NeuralVisionEncoder::new(
+                                    dim_imag,
+                                    &infer_dev,
+                                )
+                                .load_checkpoint(&vis_enc_path)
+                            {
+                                dec = dec.with_self_monitor(
+                                    vis_enc,
+                                    crate::multimodal_monitor::MultimodalSelfMonitor::default(),
+                                );
+                            }
+                        }
                         reg.register(Box::new(dec));
                     }
                 }
@@ -1306,12 +1321,31 @@ impl NeuroaxisDaemon {
                         crate::neural_voice::VoiceVocosModel::new(&v_cfg, &infer_dev)
                             .load_checkpoint(&vocos_path),
                     ) {
-                        let dec = crate::sound_imagination::SoundImaginationRoutedDecoder::new(
-                            "sound_imagination_m93",
-                            s_ren,
-                            vocos,
-                            infer_dev,
-                        );
+                        let mut dec =
+                            crate::sound_imagination::SoundImaginationRoutedDecoder::new(
+                                "sound_imagination_m93",
+                                s_ren,
+                                vocos,
+                                infer_dev.clone(),
+                            );
+                        let aud_enc_path = dir.join(format!(
+                            "audio_encoder_{}d.bpk",
+                            engine.workspace_config().dim.max(1)
+                        ));
+                        if aud_enc_path.is_file() {
+                            if let Ok(aud_enc) =
+                                crate::neural_encoders::NeuralAudioEncoder::new(
+                                    engine.workspace_config().dim.max(1),
+                                    &infer_dev,
+                                )
+                                .load_checkpoint(&aud_enc_path)
+                            {
+                                dec = dec.with_self_monitor(
+                                    aud_enc,
+                                    crate::multimodal_monitor::MultimodalSelfMonitor::default(),
+                                );
+                            }
+                        }
                         reg.register(Box::new(dec));
                     }
                 }

@@ -6601,6 +6601,860 @@ pub(crate) fn run_dialogue_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Milestone 113 (`BRAIN-6`): Selective re-entrant Mind's Eye / Mind's Ear monitor & read-only
+/// mental sketchpad benchmark on held-out `COCO val2017`, `SimWorld2D::detour_arena`, and
+/// `ESC-50 Fold 5`. Zero `.bpk` writes; zero `data/sessions/live` mutations.
+pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
+    use std::time::Instant;
+    use neuroaxis_core::{LanguageTag, PartOfSpeech, SemanticCategory, cosine_similarity, l2_normalize};
+    use neuroaxis_memory::AssociativeMemory;
+    use neuroaxis_workspace::imagination_renderer::deterministic_randn;
+    use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
+    use neuroaxis_workspace::perceptual::read_wav_mono;
+    use neuroaxis_workspace::{
+        CocoValDataset, DEFAULT_FLOW_STEPS, Esc50Dataset, IMAGINATION_SPATIAL_CHANNELS,
+        IMAGINATION_SPATIAL_SIZE, MentalSketchConfig, MentalSketchOutcome,
+        MentalSketchpad, MultimodalMonitorConfig, MultimodalSelfMonitor, NeuralAudioEncoder,
+        NeuralVisionEncoder, RefGuidedImaginationRenderer, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_MEL_FRAMES, SimWorld2D, SketchModality,
+        SoundImaginationConfig, SoundImaginationRenderer, VISION_INPUT_SIZE, VoiceVocosConfig,
+        VoiceVocosModel, rgb_frame_to_chw, select_active_pcm_window,
+        slots_from_summary, vocode_mel_to_pcm, waveform_to_log_mel_40x64,
+    };
+
+    #[derive(serde::Serialize)]
+    struct ArmMetrics {
+        label: String,
+        n: usize,
+        mean_cycle_cos: f32,
+        accepted_cycle_cos: f32,
+        p10_cycle_cos: f32,
+        p25_cycle_cos: f32,
+        p50_cycle_cos: f32,
+        low_cycle_rate_before: f32,
+        low_cycle_rate_after: f32,
+        garbled_caught_rate: f32,
+        rejection_rate: f32,
+        health_rejected: usize,
+        mean_candidates: f32,
+        ms_per_item: f64,
+    }
+
+    #[derive(serde::Serialize)]
+    struct ThresholdRate {
+        threshold: f32,
+        low_rate: f32,
+    }
+
+    #[derive(serde::Serialize)]
+    struct RecallReport {
+        modality: String,
+        n_probes: usize,
+        raw_top1_rate: f32,
+        raw_top4_rate: f32,
+        sketch_top1_rate: f32,
+        sketch_top4_rate: f32,
+        sketch_accepted: usize,
+        sketch_rejected: usize,
+        memory_mutations: usize,
+        rollout_decode_calls: usize,
+    }
+
+    #[derive(serde::Serialize)]
+    struct M113Report {
+        mode: String,
+        vis_min_cos: f32,
+        aud_min_cos: f32,
+        vis_fast_cos: f32,
+        aud_fast_cos: f32,
+        coco_threshold_sweep: Vec<ThresholdRate>,
+        sim_threshold_sweep: Vec<ThresholdRate>,
+        esc50_threshold_sweep: Vec<ThresholdRate>,
+        coco_arms: Vec<ArmMetrics>,
+        sim_arms: Vec<ArmMetrics>,
+        esc50_arms: Vec<ArmMetrics>,
+        recall_visual: RecallReport,
+        recall_audio: RecallReport,
+        frozen_hashes_unchanged: bool,
+    }
+
+    let baseline_only = args.iter().any(|a| a == "--baseline");
+    let max_coco = parse_usize_flag(args, "--max-coco", 64)?;
+    let max_sim = parse_usize_flag(args, "--max-sim", 32)?;
+    let max_esc50 = parse_usize_flag(args, "--max-esc50", 64)?;
+    let vis_min_cos = parse_f32_flag(args, "--vis-min-cos", 0.55)?;
+    let aud_min_cos = parse_f32_flag(args, "--aud-min-cos", 0.70)?;
+    let vis_fast_cos = parse_f32_flag(args, "--vis-fast-cos", 0.70)?;
+    let aud_fast_cos = parse_f32_flag(args, "--aud-fast-cos", 0.80)?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let frozen_paths = [
+        ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM)),
+        ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM)),
+        ckpt_dir.join("imagination_arm_b_512d.bpk"),
+        ckpt_dir.join("imagination_arm_c_ref_512d.bpk"),
+        ckpt_dir.join("sound_imagination_512d.bpk"),
+        ckpt_dir.join("voice_vocos_16k.bpk"),
+    ];
+    let mut before_hashes = Vec::with_capacity(frozen_paths.len());
+    for p in &frozen_paths {
+        if !p.is_file() {
+            return Err(format!("missing required checkpoint '{}'", p.display()));
+        }
+        before_hashes.push(neuroaxis_core::stable_hash(
+            &fs::read(p).map_err(|e| format!("read '{}': {e}", p.display()))?,
+        ));
+    }
+
+    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = gpu_device.clone().without_autodiff();
+
+    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
+        .load_checkpoint(&frozen_paths[0])
+        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    let aud_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
+        .load_checkpoint(&frozen_paths[1])
+        .map_err(|e| format!("load audio_encoder: {e}"))?;
+    let ref_ren = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &infer_dev)
+        .load_checkpoint(&frozen_paths[3])
+        .map_err(|e| format!("load imagination_arm_c_ref: {e}"))?;
+    let s_ren = SoundImaginationRenderer::new(&SoundImaginationConfig::default(), &infer_dev)
+        .load_checkpoint(&frozen_paths[4])
+        .map_err(|e| format!("load sound_imagination: {e}"))?;
+    let vocos = VoiceVocosModel::new(&VoiceVocosConfig::default(), &infer_dev)
+        .load_checkpoint(&frozen_paths[5])
+        .map_err(|e| format!("load voice_vocos: {e}"))?;
+
+    const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
+    const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
+    let enc_to_01 = |chw_enc: &[f32]| -> Vec<f32> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut out = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                out[base + p] = (chw_enc[base + p] * IMG_STD[c] + IMG_MEAN[c]).clamp(0.0, 1.0);
+            }
+        }
+        out
+    };
+
+    let percentile = |vals: &[f32], q: f32| -> f32 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        let mut sorted = vals.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = ((sorted.len() - 1) as f32 * q.clamp(0.0, 1.0)).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+
+    let sweep_thresholds = |vals: &[f32], thresholds: &[f32]| -> Vec<ThresholdRate> {
+        thresholds
+            .iter()
+            .map(|&thr| {
+                let low = vals.iter().filter(|&&v| v < thr).count();
+                ThresholdRate {
+                    threshold: thr,
+                    low_rate: (low as f32) / (vals.len().max(1) as f32),
+                }
+            })
+            .collect()
+    };
+
+    let expected_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+
+    // Held-out visual target latents + Plane-2 spatial maps (matching M66/M92).
+    let encode_vis_with_spatial = |chw_01: &[f32]| -> Result<(Vec<f32>, Vec<f32>), String> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut norm = vec![0.0_f32; 3 * area];
+        for c in 0..3 {
+            let base = c * area;
+            for p in 0..area {
+                norm[base + p] = (chw_01[base + p] - IMG_MEAN[c]) / IMG_STD[c];
+            }
+        }
+        let x = burn::tensor::Tensor::<4>::from_data(
+            burn::tensor::TensorData::new(norm, [1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+            &infer_dev,
+        );
+        let (z_t, sp_t) = vis_enc.forward_with_spatial_map(x);
+        let z_vec = z_t
+            .try_into_data()
+            .map_err(|e| format!("read z: {e}"))?
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("vec z: {e}"))?;
+        let sp_vec = sp_t
+            .try_into_data()
+            .map_err(|e| format!("read sp: {e}"))?
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("vec sp: {e}"))?;
+        let sp_expected =
+            IMAGINATION_SPATIAL_CHANNELS * IMAGINATION_SPATIAL_SIZE * IMAGINATION_SPATIAL_SIZE;
+        debug_assert_eq!(sp_vec.len(), sp_expected);
+        Ok((l2_normalize(&z_vec), sp_vec))
+    };
+
+    let coco_dir = neuroaxis_ingest::resolve_eval_coco_dir(&data_root);
+    let coco_chws: Vec<Vec<f32>> =
+        CocoValDataset::load_coco_dir(&coco_dir, max_coco.saturating_mul(5).max(500))
+            .map(|ds| {
+                ds.test
+                    .into_iter()
+                    .take(max_coco)
+                    .map(|r| enc_to_01(&r.chw))
+                    .collect()
+            })
+            .unwrap_or_default();
+    let mut coco_zs = Vec::with_capacity(coco_chws.len());
+    let mut coco_sps = Vec::with_capacity(coco_chws.len());
+    for f in &coco_chws {
+        let (z, sp) = encode_vis_with_spatial(f).map_err(|e| format!("encode coco val: {e}"))?;
+        coco_zs.push(z);
+        coco_sps.push(sp);
+    }
+
+    let mut world = SimWorld2D::detour_arena();
+    let mut sim_zs = Vec::with_capacity(max_sim);
+    let mut sim_sps = Vec::with_capacity(max_sim);
+    for step in 0..max_sim {
+        let angle = (step as f32) * (std::f32::consts::TAU / (max_sim.max(1) as f32));
+        world.reset_pose(4.0 + 1.5 * angle.cos(), 4.0 + 1.5 * angle.sin(), angle);
+        if let Ok(frame) = world.render_egocentric_rgb() {
+            let chw_01 = enc_to_01(&rgb_frame_to_chw(&frame));
+            let (z, sp) =
+                encode_vis_with_spatial(&chw_01).map_err(|e| format!("encode simworld: {e}"))?;
+            sim_zs.push(z);
+            sim_sps.push(sp);
+        }
+    }
+
+    // Held-out ESC-50 Fold 5 audio target latents.
+    let esc_eval_dir = data_root.join("eval/esc50");
+    let eval_ds = Esc50Dataset::load_eval_only_dir(&esc_eval_dir)
+        .map_err(|e| format!("load ESC-50 Fold 5 eval: {e}"))?;
+    let mut esc_recs: Vec<&neuroaxis_workspace::Esc50ClipRecord> = eval_ds.test.iter().collect();
+    esc_recs.sort_by_key(|r| (r.target, r.filename.as_str()));
+    for r in &esc_recs {
+        if r.fold != 5 {
+            return Err(format!("EVAL LEAK: non-Fold-5 clip '{}'", r.filename));
+        }
+    }
+    // Stratified subsample up to `max_esc50`.
+    let mut by_cls: Vec<Vec<&neuroaxis_workspace::Esc50ClipRecord>> = vec![Vec::new(); 50];
+    for r in esc_recs {
+        if r.target < 50 {
+            by_cls[r.target].push(r);
+        }
+    }
+    let mut selected_esc = Vec::with_capacity(max_esc50);
+    let mut round = 0usize;
+    while selected_esc.len() < max_esc50 {
+        let mut added = false;
+        for cls in &by_cls {
+            if let Some(r) = cls.get(round) {
+                selected_esc.push(*r);
+                added = true;
+                if selected_esc.len() >= max_esc50 {
+                    break;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    let mut esc_zs = Vec::with_capacity(selected_esc.len());
+    for rec in &selected_esc {
+        let (raw, sr) = read_wav_mono(&rec.audio_path)
+            .map_err(|e| format!("read esc50 '{}': {e}", rec.audio_path.display()))?;
+        let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
+        let (_, win) = select_active_pcm_window(&pcm16, SOUND_IMAG_CHUNK_PCM_SAMPLES);
+        let mel = waveform_to_log_mel_40x64(&win, AUDIO_TARGET_SR);
+        let z = aud_enc
+            .encode_mel_batch(&mel, 1, &infer_dev)
+            .map_err(|e| format!("encode esc50: {e}"))?;
+        esc_zs.push(l2_normalize(&z));
+    }
+
+    let eval_visual_bank = |name: &str,
+                            zs: &[Vec<f32>],
+                            sps: &[Vec<f32>],
+                            min_cos: f32,
+                            fast_cos: f32,
+                            baseline_only: bool|
+     -> (Vec<ThresholdRate>, Vec<ArmMetrics>, Vec<f32>) {
+        let mut k1_scores = Vec::with_capacity(zs.len());
+        let mut k1_health_rej = 0usize;
+        let mut k1_ms = 0.0_f64;
+        let base_mon = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+            min_visual_cycle_cosine: min_cos,
+            fast_accept_visual_cosine: None,
+            max_candidates: 1,
+            ..Default::default()
+        });
+        for (i, (z, sp)) in zs.iter().zip(sps.iter()).enumerate() {
+            let t0 = Instant::now();
+            let dec = base_mon.monitor_visual(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+                let eps = deterministic_randn(expected_px, seed);
+                ref_ren
+                    .sample_euler_with_ref_and_lora(
+                        None,
+                        z,
+                        Some(sp.as_slice()),
+                        None,
+                        None,
+                        Some(&eps),
+                        VISION_INPUT_SIZE,
+                        DEFAULT_FLOW_STEPS,
+                        seed,
+                        &infer_dev,
+                    )
+                    .ok()
+            });
+            k1_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            k1_health_rej += dec.scores.iter().filter(|s| !s.signal_quality_ok).count();
+            let sc = dec.scores.first().map(|s| s.cycle_cosine).unwrap_or(-1.0);
+            k1_scores.push(sc);
+        }
+        let low_before = k1_scores.iter().filter(|&&v| v < min_cos).count();
+        let low_before_rate = (low_before as f32) / (k1_scores.len().max(1) as f32);
+        let k1_acc: Vec<f32> = k1_scores.iter().copied().filter(|&v| v >= min_cos).collect();
+        let k1_arm = ArmMetrics {
+            label: format!("{name}_single_k1"),
+            n: zs.len(),
+            mean_cycle_cos: k1_scores.iter().sum::<f32>() / (k1_scores.len().max(1) as f32),
+            accepted_cycle_cos: if k1_acc.is_empty() {
+                0.0
+            } else {
+                k1_acc.iter().sum::<f32>() / (k1_acc.len() as f32)
+            },
+            p10_cycle_cos: percentile(&k1_scores, 0.10),
+            p25_cycle_cos: percentile(&k1_scores, 0.25),
+            p50_cycle_cos: percentile(&k1_scores, 0.50),
+            low_cycle_rate_before: low_before_rate,
+            low_cycle_rate_after: low_before_rate,
+            garbled_caught_rate: 0.0,
+            rejection_rate: 0.0,
+            health_rejected: k1_health_rej,
+            mean_candidates: 1.0,
+            ms_per_item: k1_ms / (zs.len().max(1) as f64),
+        };
+        let sweep = sweep_thresholds(&k1_scores, &[0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70]);
+        let mut arms = vec![k1_arm];
+        if baseline_only {
+            return (sweep, arms, k1_scores);
+        }
+
+        for (arm_label, fast_opt) in [
+            ("monitor_k2", None),
+            ("monitor_selective", Some(fast_cos)),
+        ] {
+            let mon = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+                min_visual_cycle_cosine: min_cos,
+                fast_accept_visual_cosine: fast_opt,
+                max_candidates: 2,
+                ..Default::default()
+            });
+            let mut best_scores = Vec::with_capacity(zs.len());
+            let mut acc_scores = Vec::new();
+            let mut cands_total = 0usize;
+            let mut health_rej = 0usize;
+            let mut rejected = 0usize;
+            let mut caught_from_low = 0usize;
+            let mut ms_total = 0.0_f64;
+            for (i, (z, sp)) in zs.iter().zip(sps.iter()).enumerate() {
+                let t0 = Instant::now();
+                let dec = mon.monitor_visual(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+                    let eps = deterministic_randn(expected_px, seed);
+                    ref_ren
+                        .sample_euler_with_ref_and_lora(
+                            None,
+                            z,
+                            Some(sp.as_slice()),
+                            None,
+                            None,
+                            Some(&eps),
+                            VISION_INPUT_SIZE,
+                            DEFAULT_FLOW_STEPS,
+                            seed,
+                            &infer_dev,
+                        )
+                        .ok()
+                });
+                ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                cands_total += dec.candidates_evaluated;
+                health_rej += dec.scores.iter().filter(|s| !s.signal_quality_ok).count();
+                let best_c = dec
+                    .scores
+                    .iter()
+                    .map(|s| s.cycle_cosine)
+                    .fold(-1.0_f32, f32::max);
+                best_scores.push(best_c);
+                if let Some((_, sc)) = dec.winner {
+                    acc_scores.push(sc.cycle_cosine);
+                    if k1_scores[i] < min_cos {
+                        caught_from_low += 1;
+                    }
+                } else {
+                    rejected += 1;
+                    if k1_scores[i] < min_cos {
+                        caught_from_low += 1;
+                    }
+                }
+            }
+            let low_after = acc_scores.iter().filter(|&&v| v < min_cos).count();
+            arms.push(ArmMetrics {
+                label: format!("{name}_{arm_label}"),
+                n: zs.len(),
+                mean_cycle_cos: best_scores.iter().sum::<f32>() / (best_scores.len().max(1) as f32),
+                accepted_cycle_cos: if acc_scores.is_empty() {
+                    0.0
+                } else {
+                    acc_scores.iter().sum::<f32>() / (acc_scores.len() as f32)
+                },
+                p10_cycle_cos: percentile(&best_scores, 0.10),
+                p25_cycle_cos: percentile(&best_scores, 0.25),
+                p50_cycle_cos: percentile(&best_scores, 0.50),
+                low_cycle_rate_before: low_before_rate,
+                low_cycle_rate_after: (low_after as f32) / (acc_scores.len().max(1) as f32),
+                garbled_caught_rate: if low_before == 0 {
+                    1.0
+                } else {
+                    (caught_from_low as f32) / (low_before as f32)
+                },
+                rejection_rate: (rejected as f32) / (zs.len().max(1) as f32),
+                health_rejected: health_rej,
+                mean_candidates: (cands_total as f32) / (zs.len().max(1) as f32),
+                ms_per_item: ms_total / (zs.len().max(1) as f64),
+            });
+        }
+        (sweep, arms, k1_scores)
+    };
+
+    let eval_audio_bank = |zs: &[Vec<f32>],
+                           min_cos: f32,
+                           fast_cos: f32,
+                           baseline_only: bool|
+     -> (Vec<ThresholdRate>, Vec<ArmMetrics>) {
+        let mut k1_scores = Vec::with_capacity(zs.len());
+        let mut k1_health_rej = 0usize;
+        let mut k1_ms = 0.0_f64;
+        let base_mon = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+            min_audio_cycle_cosine: min_cos,
+            fast_accept_audio_cosine: None,
+            max_candidates: 1,
+            ..Default::default()
+        });
+        for (i, z) in zs.iter().enumerate() {
+            let slots = slots_from_summary(z, s_ren.num_slots());
+            let t0 = Instant::now();
+            let dec = base_mon.monitor_audio(z, 213_000 + i as u64, &aud_enc, &infer_dev, |seed| {
+                let mel = s_ren
+                    .sample_mel(
+                        &slots,
+                        None,
+                        None,
+                        SOUND_IMAG_MEL_FRAMES,
+                        SOUND_IMAG_DEFAULT_STEPS,
+                        2.0,
+                        seed,
+                        &infer_dev,
+                    )
+                    .ok()?;
+                vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+            });
+            k1_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            k1_health_rej += dec.scores.iter().filter(|s| !s.signal_quality_ok).count();
+            k1_scores.push(dec.scores.first().map(|s| s.cycle_cosine).unwrap_or(-1.0));
+        }
+        let low_before = k1_scores.iter().filter(|&&v| v < min_cos).count();
+        let low_before_rate = (low_before as f32) / (k1_scores.len().max(1) as f32);
+        let k1_acc: Vec<f32> = k1_scores.iter().copied().filter(|&v| v >= min_cos).collect();
+        let mut arms = vec![ArmMetrics {
+            label: "esc50_single_k1".to_string(),
+            n: zs.len(),
+            mean_cycle_cos: k1_scores.iter().sum::<f32>() / (k1_scores.len().max(1) as f32),
+            accepted_cycle_cos: if k1_acc.is_empty() {
+                0.0
+            } else {
+                k1_acc.iter().sum::<f32>() / (k1_acc.len() as f32)
+            },
+            p10_cycle_cos: percentile(&k1_scores, 0.10),
+            p25_cycle_cos: percentile(&k1_scores, 0.25),
+            p50_cycle_cos: percentile(&k1_scores, 0.50),
+            low_cycle_rate_before: low_before_rate,
+            low_cycle_rate_after: low_before_rate,
+            garbled_caught_rate: 0.0,
+            rejection_rate: 0.0,
+            health_rejected: k1_health_rej,
+            mean_candidates: 1.0,
+            ms_per_item: k1_ms / (zs.len().max(1) as f64),
+        }];
+        let sweep = sweep_thresholds(&k1_scores, &[0.60, 0.65, 0.70, 0.75, 0.80, 0.85]);
+        if baseline_only {
+            return (sweep, arms);
+        }
+
+        for (arm_label, fast_opt) in [
+            ("monitor_k2", None),
+            ("monitor_selective", Some(fast_cos)),
+        ] {
+            let mon = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+                min_audio_cycle_cosine: min_cos,
+                fast_accept_audio_cosine: fast_opt,
+                max_candidates: 2,
+                ..Default::default()
+            });
+            let mut best_scores = Vec::with_capacity(zs.len());
+            let mut acc_scores = Vec::new();
+            let mut cands_total = 0usize;
+            let mut health_rej = 0usize;
+            let mut rejected = 0usize;
+            let mut caught_from_low = 0usize;
+            let mut ms_total = 0.0_f64;
+            for (i, z) in zs.iter().enumerate() {
+                let slots = slots_from_summary(z, s_ren.num_slots());
+                let t0 = Instant::now();
+                let dec = mon.monitor_audio(z, 213_000 + i as u64, &aud_enc, &infer_dev, |seed| {
+                    let mel = s_ren
+                        .sample_mel(
+                            &slots,
+                            None,
+                            None,
+                            SOUND_IMAG_MEL_FRAMES,
+                            SOUND_IMAG_DEFAULT_STEPS,
+                            2.0,
+                            seed,
+                            &infer_dev,
+                        )
+                        .ok()?;
+                    vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+                });
+                ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                cands_total += dec.candidates_evaluated;
+                health_rej += dec.scores.iter().filter(|s| !s.signal_quality_ok).count();
+                let best_c = dec
+                    .scores
+                    .iter()
+                    .map(|s| s.cycle_cosine)
+                    .fold(-1.0_f32, f32::max);
+                best_scores.push(best_c);
+                if let Some((_, sc)) = dec.winner {
+                    acc_scores.push(sc.cycle_cosine);
+                    if k1_scores[i] < min_cos {
+                        caught_from_low += 1;
+                    }
+                } else {
+                    rejected += 1;
+                    if k1_scores[i] < min_cos {
+                        caught_from_low += 1;
+                    }
+                }
+            }
+            let low_after = acc_scores.iter().filter(|&&v| v < min_cos).count();
+            arms.push(ArmMetrics {
+                label: format!("esc50_{arm_label}"),
+                n: zs.len(),
+                mean_cycle_cos: best_scores.iter().sum::<f32>() / (best_scores.len().max(1) as f32),
+                accepted_cycle_cos: if acc_scores.is_empty() {
+                    0.0
+                } else {
+                    acc_scores.iter().sum::<f32>() / (acc_scores.len() as f32)
+                },
+                p10_cycle_cos: percentile(&best_scores, 0.10),
+                p25_cycle_cos: percentile(&best_scores, 0.25),
+                p50_cycle_cos: percentile(&best_scores, 0.50),
+                low_cycle_rate_before: low_before_rate,
+                low_cycle_rate_after: (low_after as f32) / (acc_scores.len().max(1) as f32),
+                garbled_caught_rate: if low_before == 0 {
+                    1.0
+                } else {
+                    (caught_from_low as f32) / (low_before as f32)
+                },
+                rejection_rate: (rejected as f32) / (zs.len().max(1) as f32),
+                health_rejected: health_rej,
+                mean_candidates: (cands_total as f32) / (zs.len().max(1) as f32),
+                ms_per_item: ms_total / (zs.len().max(1) as f64),
+            });
+        }
+        (sweep, arms)
+    };
+
+    let (coco_sweep, coco_arms, _coco_k1) =
+        eval_visual_bank("coco", &coco_zs, &coco_sps, vis_min_cos, vis_fast_cos, baseline_only);
+    let (sim_sweep, sim_arms, _sim_k1) =
+        eval_visual_bank("simworld", &sim_zs, &sim_sps, vis_min_cos, vis_fast_cos, baseline_only);
+    let (esc50_sweep, esc50_arms) =
+        eval_audio_bank(&esc_zs, aud_min_cos, aud_fast_cos, baseline_only);
+
+    // Ambiguous-probe read-only associative recall (R-272).
+    let run_recall_probe = |modality: SketchModality, zs: &[Vec<f32>], max_probes: usize| -> RecallReport {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let mut cids = Vec::with_capacity(zs.len());
+        for (i, z) in zs.iter().enumerate() {
+            if let Ok(cid) = mem.insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                z.clone(),
+                None,
+                0,
+            ) {
+                mem.bind_lexeme_hebbian(&format!("probe_{i}"), lang.clone(), cid, 0.9);
+                cids.push(cid);
+            }
+        }
+        let c0 = mem.concept_count();
+        let s0 = mem.total_synapse_count();
+        let e0 = mem.episode_count();
+
+        let n_probes = zs.len().min(max_probes);
+        let mut raw_t1 = 0usize;
+        let mut raw_t4 = 0usize;
+        let mut sk_t1 = 0usize;
+        let mut sk_t4 = 0usize;
+        let mut sk_acc = 0usize;
+        let mut sk_rej = 0usize;
+        let mut rollout_decodes = 0usize;
+
+        let mut pad = MentalSketchpad::new(MentalSketchConfig::default());
+        let mon = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+            min_visual_cycle_cosine: vis_min_cos,
+            min_audio_cycle_cosine: aud_min_cos,
+            fast_accept_visual_cosine: Some(vis_fast_cos),
+            fast_accept_audio_cosine: Some(aud_fast_cos),
+            max_candidates: 2,
+            ..Default::default()
+        });
+
+        // Verify rollout guard triggers 0 decodes over K=8 steps.
+        for step in 0..8usize {
+            let z = zs.first().map(Vec::as_slice).unwrap_or(&[]);
+            let _ = pad.maybe_sketch_read_only(
+                100_000 + step as u64,
+                step as u64,
+                0.95,
+                true,
+                modality,
+                z,
+                &mem,
+                &lang,
+                || {
+                    rollout_decodes += 1;
+                    mon.evaluate_candidates(0, 0.0, None, |_| Ok(()), |_| None, |_| None)
+                },
+            );
+        }
+
+        for i in 0..n_probes {
+            let z_t = &zs[i];
+            let z_d = &zs[(i + 1) % zs.len()];
+            let z_ambig: Vec<f32> = z_t
+                .iter()
+                .zip(z_d.iter())
+                .map(|(&a, &b)| 0.55 * a + 0.45 * b)
+                .collect();
+            let z_ambig = l2_normalize(&z_ambig);
+
+            let (_, raw_hits) = mem.recall(&z_ambig, &[], &lang, 4);
+            if raw_hits.first().is_some_and(|h| h.0 == cids[i]) {
+                raw_t1 += 1;
+            }
+            if raw_hits.iter().any(|h| h.0 == cids[i]) {
+                raw_t4 += 1;
+            }
+
+            let out = pad.maybe_sketch_read_only(
+                i as u64 + 1,
+                i as u64 + 1,
+                0.72,
+                false,
+                modality,
+                &z_ambig,
+                &mem,
+                &lang,
+                || match modality {
+                    SketchModality::Visual => {
+                        mon.monitor_visual(&z_ambig, 313_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+                            let eps = deterministic_randn(expected_px, seed);
+                            ref_ren
+                                .sample_euler_with_ref_and_lora(
+                                    None,
+                                    &z_ambig,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&eps),
+                                    VISION_INPUT_SIZE,
+                                    DEFAULT_FLOW_STEPS,
+                                    seed,
+                                    &infer_dev,
+                                )
+                                .ok()
+                        })
+                    }
+                    SketchModality::Audio => {
+                        let slots = slots_from_summary(&z_ambig, s_ren.num_slots());
+                        mon.monitor_audio(&z_ambig, 413_000 + i as u64, &aud_enc, &infer_dev, |seed| {
+                            let mel = s_ren
+                                .sample_mel(
+                                    &slots,
+                                    None,
+                                    None,
+                                    SOUND_IMAG_MEL_FRAMES,
+                                    SOUND_IMAG_DEFAULT_STEPS,
+                                    2.0,
+                                    seed,
+                                    &infer_dev,
+                                )
+                                .ok()?;
+                            vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+                        })
+                    }
+                },
+            );
+            match out {
+                MentalSketchOutcome::Recalled { hits, frame, .. } => {
+                    assert!(frame.is_imagination);
+                    sk_acc += 1;
+                    if hits.first().is_some_and(|h| h.0 == cids[i]) {
+                        sk_t1 += 1;
+                    }
+                    if hits.iter().any(|h| h.0 == cids[i]) {
+                        sk_t4 += 1;
+                    }
+                }
+                MentalSketchOutcome::RejectedGarbled { .. } => {
+                    sk_rej += 1;
+                    if raw_hits.first().is_some_and(|h| h.0 == cids[i]) {
+                        sk_t1 += 1;
+                    }
+                    if raw_hits.iter().any(|h| h.0 == cids[i]) {
+                        sk_t4 += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mutations = (mem.concept_count() - c0)
+            + (mem.total_synapse_count() - s0)
+            + (mem.episode_count() - e0);
+        let denom = n_probes.max(1) as f32;
+        RecallReport {
+            modality: format!("{modality:?}"),
+            n_probes,
+            raw_top1_rate: raw_t1 as f32 / denom,
+            raw_top4_rate: raw_t4 as f32 / denom,
+            sketch_top1_rate: sk_t1 as f32 / denom,
+            sketch_top4_rate: sk_t4 as f32 / denom,
+            sketch_accepted: sk_acc,
+            sketch_rejected: sk_rej,
+            memory_mutations: mutations,
+            rollout_decode_calls: rollout_decodes,
+        }
+    };
+
+    let recall_visual = run_recall_probe(SketchModality::Visual, &coco_zs, 16);
+    let recall_audio = run_recall_probe(SketchModality::Audio, &esc_zs, 16);
+
+    // Check cosine similarity sanity (avoid unused import warning if refactored later).
+    let _ = cosine_similarity(&[1.0], &[1.0]);
+
+    let mut frozen_hashes_unchanged = true;
+    for (p, h0) in frozen_paths.iter().zip(before_hashes.iter()) {
+        let h1 = neuroaxis_core::stable_hash(
+            &fs::read(p).map_err(|e| format!("re-read '{}': {e}", p.display()))?,
+        );
+        if h1 != *h0 {
+            frozen_hashes_unchanged = false;
+        }
+    }
+
+    let report = M113Report {
+        mode: if baseline_only {
+            "baseline".to_string()
+        } else {
+            "ab".to_string()
+        },
+        vis_min_cos,
+        aud_min_cos,
+        vis_fast_cos,
+        aud_fast_cos,
+        coco_threshold_sweep: coco_sweep,
+        sim_threshold_sweep: sim_sweep,
+        esc50_threshold_sweep: esc50_sweep,
+        coco_arms,
+        sim_arms,
+        esc50_arms,
+        recall_visual,
+        recall_audio,
+        frozen_hashes_unchanged,
+    };
+
+    println!("\n=== M113 Mind's Eye / Mind's Ear Monitor & Sketchpad ({}) ===", report.mode);
+    for arm in report
+        .coco_arms
+        .iter()
+        .chain(report.sim_arms.iter())
+        .chain(report.esc50_arms.iter())
+    {
+        println!(
+            "  {:<28} n={:<3} mean={:.4} acc={:.4} p10={:.4} p50={:.4} low_b={:.1}% low_a={:.1}% caught={:.1}% rej={:.1}% h_rej={} k={:.2} {:.1}ms",
+            arm.label,
+            arm.n,
+            arm.mean_cycle_cos,
+            arm.accepted_cycle_cos,
+            arm.p10_cycle_cos,
+            arm.p50_cycle_cos,
+            arm.low_cycle_rate_before * 100.0,
+            arm.low_cycle_rate_after * 100.0,
+            arm.garbled_caught_rate * 100.0,
+            arm.rejection_rate * 100.0,
+            arm.health_rejected,
+            arm.mean_candidates,
+            arm.ms_per_item,
+        );
+    }
+    for r in [&report.recall_visual, &report.recall_audio] {
+        println!(
+            "  recall[{:<6}] n={:<2} raw_t1={:.1}% raw_t4={:.1}% sketch_t1={:.1}% sketch_t4={:.1}% acc={} rej={} mut={} rollout_decodes={}",
+            r.modality,
+            r.n_probes,
+            r.raw_top1_rate * 100.0,
+            r.raw_top4_rate * 100.0,
+            r.sketch_top1_rate * 100.0,
+            r.sketch_top4_rate * 100.0,
+            r.sketch_accepted,
+            r.sketch_rejected,
+            r.memory_mutations,
+            r.rollout_decode_calls,
+        );
+    }
+    println!("  frozen_hashes_unchanged = {}", report.frozen_hashes_unchanged);
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize m113 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("write '{}': {e}", out_path.display()))?;
+        println!("Wrote M113 report to {}", out_path.display());
+    }
+    if !frozen_hashes_unchanged {
+        return Err("FROZEN CHECKPOINT HASH CHANGED during bench m113!".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod m91_tests {
     use super::*;

@@ -171,6 +171,7 @@ pub struct CognitiveEngine {
     dialogue_m97_enabled: bool,
     wernicke: Option<crate::wernicke::WernickeHead>,
     discourse_director: Option<std::sync::Arc<crate::discourse_director::DiscourseDirector>>,
+    mental_sketchpad: crate::multimodal_monitor::MentalSketchpad,
     construction_bank: EpisodicConstructionBank,
     conversational_consolidation_config: ConversationalConsolidationConfig,
     style_recast_state: crate::style_consolidation::StyleRecastState,
@@ -522,6 +523,7 @@ impl CognitiveEngine {
             dialogue_m97_enabled: true,
             wernicke: None,
             discourse_director: None,
+            mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
             construction_bank: {
                 let mut bank = EpisodicConstructionBank::default_multilingual();
                 bank.load_default_eval_exclusions();
@@ -2040,6 +2042,45 @@ impl CognitiveEngine {
     /// Read-only access to the mounted Neural Wernicke head, if any (`M98`).
     pub fn wernicke(&self) -> Option<&crate::wernicke::WernickeHead> {
         self.wernicke.as_ref()
+    }
+
+    /// Read-only access to the selective mental sketchpad (`M113`, `R-272`).
+    pub fn mental_sketchpad(&self) -> &crate::multimodal_monitor::MentalSketchpad {
+        &self.mental_sketchpad
+    }
+
+    /// Mutable access to configure the selective mental sketchpad (`M113`, `R-272`).
+    pub fn mental_sketchpad_mut(&mut self) -> &mut crate::multimodal_monitor::MentalSketchpad {
+        &mut self.mental_sketchpad
+    }
+
+    /// Triggers a selective, cooldown-bounded, uncertainty-gated **read-only** mental sketch
+    /// (`M113`, `R-272`). Never mutates `AssociativeMemory`, `EpisodicMemory`, or `JEPA` weights,
+    /// and is hard-blocked when `in_latent_rollout == true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trigger_read_only_mental_sketch<F>(
+        &mut self,
+        turn_id: u64,
+        modality: crate::multimodal_monitor::SketchModality,
+        uncertainty: f32,
+        in_latent_rollout: bool,
+        target_z: &[f32],
+        render_and_score: F,
+    ) -> crate::multimodal_monitor::MentalSketchOutcome
+    where
+        F: FnOnce() -> crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>,
+    {
+        self.mental_sketchpad.maybe_sketch_read_only(
+            turn_id,
+            self.epoch,
+            uncertainty,
+            in_latent_rollout,
+            modality,
+            target_z,
+            &self.memory,
+            &self.preferred_lang,
+            render_and_score,
+        )
     }
 
     /// `SelfModel` confidence floor for trusting Neural Wernicke parses (`M98`, adapted from PR #6).
@@ -9703,6 +9744,150 @@ mod tests {
         assert_eq!(rel_count(engine.memory()), base_relations, "0 imagined audio relations leaked");
         assert_eq!(engine.memory().episode_count(), base_episodes, "0 imagined audio episodes leaked");
         assert_eq!(engine.acoustic_detail_bank().len(), base_detail, "0 imagined entries in AcousticDetailBank");
+    }
+
+    #[test]
+    fn m113_mental_sketchpad_1000_epoch_soak_zero_memory_and_weight_leaks() {
+        use crate::multimodal_monitor::{
+            MentalSketchOutcome, MultimodalCandidateScore, MultimodalMonitorDecision,
+            SketchModality,
+        };
+
+        let device = Device::flex();
+        device.seed(113);
+        let cfg = WorkspaceConfig {
+            dim: 64,
+            num_slots: 4,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &device),
+            seed_english_lexicon(cfg.dim),
+            cfg.clone(),
+            device,
+        );
+        let rel_count = |m: &AssociativeMemory| -> usize {
+            m.concept_order()
+                .iter()
+                .map(|&c| m.relations_for(c).len())
+                .sum()
+        };
+        let base_concepts = engine.memory().concept_count();
+        let base_synapses = engine.memory().total_synapse_count();
+        let base_relations = rel_count(engine.memory());
+        let base_episodes = engine.memory().episode_count();
+        let base_detail = engine.acoustic_detail_bank().len();
+        let base_target_z = engine
+            .memory()
+            .concept_embedding(engine.memory().concept_order()[0])
+            .expect("target concept emb")
+            .to_vec();
+
+        let mut sketch_ticks = 0usize;
+        let mut rollout_decodes = 0usize;
+        for step in 0..1000usize {
+            let turn_id = (step / 20) as u64 + 1;
+            let input = if step % 20 == 0 {
+                let modality = if (step / 20) % 2 == 0 {
+                    SketchModality::Visual
+                } else {
+                    SketchModality::Audio
+                };
+                let emb = deterministic_unit_vec(
+                    neuroaxis_core::stable_hash(format!("m113_sketch_{step}").as_bytes()),
+                    cfg.dim,
+                );
+                let out = engine.trigger_read_only_mental_sketch(
+                    turn_id,
+                    modality,
+                    0.78,
+                    false,
+                    &base_target_z,
+                    || MultimodalMonitorDecision {
+                        winner: Some((
+                            (vec![0.1, 0.7, 0.3], emb.clone()),
+                            MultimodalCandidateScore {
+                                index: 0,
+                                seed: step as u64,
+                                cycle_cosine: 0.84,
+                                signal_quality_ok: true,
+                                rejected_reason: None,
+                            },
+                        )),
+                        scores: Vec::new(),
+                        candidates_evaluated: 1,
+                        rejected: false,
+                        elapsed_ms: 0.5,
+                    },
+                );
+                match out {
+                    MentalSketchOutcome::Recalled { frame, hits, .. } => {
+                        assert!(frame.is_imagination, "sketch frame must stay M67 quarantined");
+                        assert!(!hits.is_empty(), "read-only recall must return hits");
+                        SensoryInput::PerceptualFrame(frame)
+                    }
+                    other => panic!("expected Recalled on step {step}, got {other:?}"),
+                }
+            } else if step % 20 == 5 {
+                // Inside latent rollout: must block with ZERO decode calls.
+                let out = engine.trigger_read_only_mental_sketch(
+                    turn_id + 10_000,
+                    SketchModality::Visual,
+                    0.95,
+                    true,
+                    &base_target_z,
+                    || {
+                        rollout_decodes += 1;
+                        panic!("rollout sketch must never invoke decoder");
+                    },
+                );
+                assert!(matches!(out, MentalSketchOutcome::BlockedInLatentRollout));
+                SensoryInput::Idle
+            } else if step % 20 == 10 {
+                // Same-turn cooldown: at most 1 sketch per turn.
+                let out = engine.trigger_read_only_mental_sketch(
+                    turn_id,
+                    SketchModality::Audio,
+                    0.95,
+                    false,
+                    &base_target_z,
+                    || panic!("same-turn cooldown must block second sketch"),
+                );
+                assert!(matches!(out, MentalSketchOutcome::SkippedCooldown));
+                SensoryInput::Idle
+            } else {
+                SensoryInput::Idle
+            };
+
+            let tel = engine.step(input).expect("m113 soak step");
+            if step % 20 == 0 {
+                sketch_ticks += 1;
+                assert!(tel.is_imagination);
+                assert!(
+                    tel.actions.iter().all(|a| !matches!(
+                        a,
+                        CognitiveAction::InducePerceptualConcept { .. }
+                            | CognitiveAction::InduceConcept { .. }
+                            | CognitiveAction::LearnRelation { .. }
+                            | CognitiveAction::BindLexeme { .. }
+                    )),
+                    "sketched tick emitted a mutating action: {:?}",
+                    tel.actions
+                );
+            } else {
+                assert!(!tel.is_imagination);
+            }
+        }
+        assert_eq!(sketch_ticks, 50);
+        assert_eq!(rollout_decodes, 0);
+        assert_eq!(engine.mental_sketchpad().stats().accepted, 50);
+        assert_eq!(engine.mental_sketchpad().stats().blocked_rollout, 50);
+        assert_eq!(engine.mental_sketchpad().stats().skipped_cooldown, 50);
+        assert_eq!(engine.memory().concept_count(), base_concepts, "0 sketched concepts leaked");
+        assert_eq!(engine.memory().total_synapse_count(), base_synapses, "0 sketched synapses leaked");
+        assert_eq!(rel_count(engine.memory()), base_relations, "0 sketched relations leaked");
+        assert_eq!(engine.memory().episode_count(), base_episodes, "0 sketched episodes leaked");
+        assert_eq!(engine.acoustic_detail_bank().len(), base_detail, "0 sketched entries in AcousticDetailBank");
     }
 
     #[test]

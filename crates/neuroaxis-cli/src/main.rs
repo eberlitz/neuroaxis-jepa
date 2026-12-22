@@ -133,6 +133,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m92" => bench::run_m92_bench_cli(rest),
         "m93" => bench::run_m93_bench_cli(rest),
         "m94" => bench::run_m94_bench_cli(rest),
+        "m113" => bench::run_m113_bench_cli(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
@@ -276,6 +277,7 @@ fn print_bench_usage() {
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  m93           M93 non-speech sound imagination Step-0 & Fold-5 bench [--baseline] [--ckpt PATH] [--vocos PATH] [--steps N] [--cfg-scale F] [--max-eval N] [--json PATH]");
     println!("  m94           M94 motion-regime LoRA & multi-step video rollout bench [--step0-only] [--lora PATH] [--rho F] [--steps N] [--sim-episodes N] [--push-episodes N] [--json PATH]");
+    println!("  m113          M113 selective Mind's Eye/Ear monitor & read-only mental sketchpad bench [--baseline] [--max-coco N] [--max-sim N] [--max-esc50 N] [--vis-min-cos F] [--aud-min-cos F] [--vis-fast-cos F] [--aud-fast-cos F] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");

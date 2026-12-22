@@ -38,6 +38,7 @@ pub mod language_learner;
 pub mod m64_bench;
 pub mod mcp;
 pub mod model;
+pub mod multimodal_monitor;
 pub mod neural_encoders;
 pub mod neural_voice;
 pub mod neurogenesis;
@@ -446,6 +447,11 @@ pub use camera::{
     encode_base64_standard, encode_rgb_frame_png_base64,
 };
 pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
+pub use multimodal_monitor::{
+    MentalSketchConfig, MentalSketchOutcome, MentalSketchStats, MentalSketchpad,
+    MultimodalCandidateScore, MultimodalMonitorConfig, MultimodalMonitorDecision,
+    MultimodalSelfMonitor, SketchModality,
+};
 pub use neural_voice::{
     ConsentedSynthesisOutcome, ExpressiveVoiceCfmModel, ExpressiveVoiceTrainConfig,
     ExpressiveVoiceTrainReport, NeuralVoiceSynthesizer, NeuralVoiceTrainConfig,

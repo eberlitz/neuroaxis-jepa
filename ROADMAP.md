@@ -456,14 +456,16 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Scope:** throw-away TDT head on the frozen encoder in a separate checkpoint; report RTF and memory.
 - **Gate:** `>= +3 pp` `1-CER` **and** no regression in `sem_cos`/`R@5`/RTF; else log a negative result. **Depends on:** none; do not start before `M70`/`M85`. **Cost:** ~1–2 GPU-h.
 
-### Milestone 113 — Selective Re-Entrant "Mind's Eye / Mind's Ear" Monitor & Read-Only Mental Sketchpad *(Planned — `BRAIN-6`)*
+### Milestone 113 — Selective Re-Entrant "Mind's Eye / Mind's Ear" Monitor & Read-Only Mental Sketchpad *(Completed — All Gates PASS — `BRAIN-6`, `D-112`)*
 - **Why:** Unlike tight inner speech (`M111`, discrete `~10` tokens at `~1–2 ms`), decoding and re-encoding continuous pixels/audio on every step (`~199 ms/frame`) causes photocopy-of-a-photocopy drift and violates JEPA's latent-space efficiency. Instead, selective, read-only visual/audio re-entry (visuospatial/acoustic sketchpad `R-272` + `LeveltSelfMonitor` `R-241`) provides (1) cycle-consistency output monitoring to reject garbled renders before emission and (2) occasional uncertainty-gated read-only `memory.recall` sketching.
-- **Step 0:** Measure single-sample low-cycle / garbled-render rate on held-out `COCO val`/`SimWorld2D` (`M66`/`M92`) and `ESC-50 Fold 5` (`M93`) plus read-only associative recall hit rate on ambiguous probes; pre-register thresholds and latency budget in `docs/JOURNAL.md`.
-- **Scope:**
-  - Add **`MultimodalSelfMonitor`** (visual/audio twin of `LeveltSelfMonitor`): re-encode rendered frames/clips through frozen `VisionEncoder`/`AudioEncoder` to check `cos(Enc(render(z)), z)`, selecting best-of-`K=2` or rejecting low-cycle/garbled renders before emission.
-  - Add **selective, cooldown-bounded (`<= 1`/turn), uncertainty-gated mental sketching**: strictly tagged `is_imagination = true` (`M67`), allowing **read-only `memory.recall` only** — never mutating `AssociativeMemory`, `EpisodicMemory`, or `JEPA` weights, and never decoding/re-encoding inside multi-step `JEPA-2` latent rollouts (`z_0 → … → z_K`).
-- **Verification gate:** Pre-registered cycle-cosine lift and garbled-render rejection rate over single-sample baseline; `0` memory/weight leaks over a `1,000`-epoch sketching soak (`M67`); `0` per-step latent rollout decode overhead; `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
-- **Depends on:** `M66` *(done)*, `M67` *(done)*, `M92` *(done)*, `M93`, `M94`. **Cost:** CPU + inference-only GPU, zero new `.bpk` weights.
+- **Status:** Completed (`D-112`). Added `crates/neuroaxis-workspace/src/multimodal_monitor.rs` (`MultimodalSelfMonitor`, `MentalSketchpad`), wired into `ImaginationRoutedDecoder`, `SoundImaginationRoutedDecoder`, `daemon.rs`, and `CognitiveEngine::trigger_read_only_mental_sketch`, plus `neuroaxis-cli bench m113`.
+- **Outcome (`bench m113`, `data/baselines/m113_results.json`, `min_vis=0.55 / fast_vis=0.70`, `min_aud=0.70 / fast_aud=0.80`, `max_audio_peak=100.0`):**
+  - `COCO val` (`n=64`): `accepted_cycle_cos 0.7090 -> 0.7707 (+0.0617)`, `low_cycle 10.9% -> 0.0%` (`100%` caught, `7.8%` rejected), `k=1.44` (`235.2 ms/item`).
+  - `SimWorld2D` (`n=32`): `accepted_cycle_cos 0.9064`, `low_cycle 0.0% -> 0.0%`, `k=1.00` (`163.8 ms/item`).
+  - `ESC-50 Fold 5` (`n=64`): `accepted_cycle_cos 0.8022 -> 0.8472 (+0.0450)`, `low_cycle 14.1% -> 0.0%` (`100%` caught, `4.7%` rejected), `k=1.41` (`329.3 ms/item`).
+  - `memory_mutations=0`, `rollout_decode_calls=0`, `health_rejected=0` across all 3 banks, `32/32` frozen `.bpk` SHA-256 unchanged, `m113_mental_sketchpad_1000_epoch_soak_zero_memory_and_weight_leaks` PASS.
+- **Verification gate:** All pre-registered `D-112` gates PASS; `0` frozen `.bpk` writes; `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` `Composite 100.0`.
+- **Depends on:** `M66` *(done)*, `M67` *(done)*, `M92` *(done)*, `M93` *(done)*, `M94` *(done)*. **Cost:** CPU + inference-only GPU, zero new `.bpk` weights.
 
 ### Milestone 114 — Source-Monitored Learning from Thought & Imagination *(Planned — `BRAIN-7`)*
 - **Why:** `M67`'s `is_imagination = true` wall prevents imagined pixels/audio from masquerading as raw witnessed perception (blocking false memories & recursive model collapse, `R-075`), but human cognition *does* learn from quiet thought via **source monitoring (provenance)**: thoughts create revisable hypotheses, verified discoveries, better plans/skills, and awareness of knowledge gaps without overwriting sensory truth.

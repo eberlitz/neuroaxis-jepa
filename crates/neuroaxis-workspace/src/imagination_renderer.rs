@@ -636,7 +636,7 @@ fn sinusoidal_time_emb(t: &Tensor<1>, out_dim: usize, device: &Device) -> Tensor
 }
 
 /// Deterministic Box-Muller standard normal vector (for reproducible Euler flow sampling).
-fn deterministic_randn(len: usize, seed: u64) -> Vec<f32> {
+pub fn deterministic_randn(len: usize, seed: u64) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut next_u01 = || -> f32 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -1787,12 +1787,17 @@ pub struct ImaginationRoutedDecoder {
     motion_lora: Option<MotionRegimeLoraBank>,
     pub detail_bank: Option<VisualDetailBank>,
     shared_detail_bank: Option<std::sync::Arc<std::sync::Mutex<VisualDetailBank>>>,
+    vision_encoder: Option<crate::neural_encoders::NeuralVisionEncoder>,
+    monitor: Option<crate::multimodal_monitor::MultimodalSelfMonitor>,
     device: Device,
     steps: usize,
     noise_rho: f32,
     prev_z: Option<Vec<f32>>,
     prev_eps: Option<Vec<f32>>,
     pub last_rendered_frame: Option<SensoryFrame>,
+    pub last_monitor_cycle_cosine: Option<f32>,
+    pub total_accepted_renders: u64,
+    pub total_rejected_renders: u64,
 }
 
 impl ImaginationRoutedDecoder {
@@ -1805,12 +1810,17 @@ impl ImaginationRoutedDecoder {
             motion_lora: None,
             detail_bank: None,
             shared_detail_bank: None,
+            vision_encoder: None,
+            monitor: None,
             device,
             steps: DEFAULT_FLOW_STEPS,
             noise_rho: DEFAULT_ROLLOUT_NOISE_RHO,
             prev_z: None,
             prev_eps: None,
             last_rendered_frame: None,
+            last_monitor_cycle_cosine: None,
+            total_accepted_renders: 0,
+            total_rejected_renders: 0,
         }
     }
 
@@ -1839,6 +1849,18 @@ impl ImaginationRoutedDecoder {
         self.shared_detail_bank = Some(bank);
         self
     }
+
+    /// Attaches an M113 [`MultimodalSelfMonitor`] + frozen `NeuralVisionEncoder` to gate
+    /// emitted visual imagination frames on signal health and cycle consistency (`R-241`).
+    pub fn with_self_monitor(
+        mut self,
+        vision_encoder: crate::neural_encoders::NeuralVisionEncoder,
+        monitor: crate::multimodal_monitor::MultimodalSelfMonitor,
+    ) -> Self {
+        self.vision_encoder = Some(vision_encoder);
+        self.monitor = Some(monitor);
+        self
+    }
 }
 
 impl RoutedDecoder for ImaginationRoutedDecoder {
@@ -1856,76 +1878,135 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
             return;
         }
         let expected_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
-        let rendered = if let Some(ref_ren) = &self.ref_renderer {
+        let detail_ref_chw = if self.ref_renderer.is_some() {
             let shared_ref = self.shared_detail_bank.as_ref().and_then(|arc| {
-                arc.lock()
-                    .ok()
-                    .and_then(|mut bank| {
-                        bank.recall_best(z, packet.thought.epoch, 0.70)
-                            .map(|(chw, _)| chw.to_vec())
-                    })
+                arc.lock().ok().and_then(|mut bank| {
+                    bank.recall_best(z, packet.thought.epoch, 0.70)
+                        .map(|(chw, _)| chw.to_vec())
+                })
             });
-            let detail_ref_chw = shared_ref.or_else(|| {
+            shared_ref.or_else(|| {
                 self.detail_bank
                     .as_mut()
                     .and_then(|bank| bank.recall_best(z, packet.thought.epoch, 0.70))
                     .map(|(chw, _)| chw.to_vec())
-            });
-            if let (Some(lora), Some(prev_z), Some(prev_frame)) = (
-                self.motion_lora.as_ref(),
-                self.prev_z.as_deref(),
-                self.last_rendered_frame
-                    .as_ref()
-                    .and_then(|f| f.raw_features.as_deref()),
-            ) {
-                let eps = match self.prev_eps.as_deref() {
-                    Some(p) if p.len() == expected_px => {
-                        correlated_randn_step(p, self.noise_rho, packet.thought.epoch)
-                    }
-                    _ => deterministic_randn(expected_px, packet.thought.epoch),
-                };
-                let res = ref_ren.sample_euler_with_ref_and_lora(
-                    Some(prev_z),
-                    z,
-                    None,
-                    Some(prev_frame),
-                    Some(lora),
-                    Some(&eps),
-                    VISION_INPUT_SIZE,
-                    self.steps,
-                    packet.thought.epoch,
-                    &self.device,
-                );
-                self.prev_eps = Some(eps);
-                res
-            } else {
-                let eps = deterministic_randn(expected_px, packet.thought.epoch);
-                let res = ref_ren.sample_euler_with_ref_and_lora(
-                    None,
-                    z,
-                    None,
-                    detail_ref_chw.as_deref(),
-                    self.motion_lora.as_ref(),
-                    Some(&eps),
-                    VISION_INPUT_SIZE,
-                    self.steps,
-                    packet.thought.epoch,
-                    &self.device,
-                );
-                self.prev_eps = Some(eps);
-                res
-            }
+            })
         } else {
-            self.renderer.sample_euler(
-                z,
-                None,
-                VISION_INPUT_SIZE,
-                self.steps,
-                packet.thought.epoch,
-                &self.device,
-            )
+            None
         };
-        if let Ok(chw) = rendered {
+        let use_lora_rollout = self.ref_renderer.is_some()
+            && self.motion_lora.is_some()
+            && self.prev_z.is_some()
+            && self
+                .last_rendered_frame
+                .as_ref()
+                .and_then(|f| f.raw_features.as_deref())
+                .is_some();
+        let prev_eps_snapshot = self.prev_eps.clone();
+        let prev_z_snapshot = self.prev_z.clone();
+        let prev_frame_snapshot = self
+            .last_rendered_frame
+            .as_ref()
+            .and_then(|f| f.raw_features.clone());
+        let mut last_eps_used: Option<Vec<f32>> = None;
+
+        let mut render_once = |seed: u64| -> Option<Vec<f32>> {
+            if let Some(ref_ren) = &self.ref_renderer {
+                if use_lora_rollout {
+                    let (Some(lora), Some(prev_z), Some(prev_frame)) = (
+                        self.motion_lora.as_ref(),
+                        prev_z_snapshot.as_deref(),
+                        prev_frame_snapshot.as_deref(),
+                    ) else {
+                        return None;
+                    };
+                    let eps = match prev_eps_snapshot.as_deref() {
+                        Some(p) if p.len() == expected_px => {
+                            correlated_randn_step(p, self.noise_rho, seed)
+                        }
+                        _ => deterministic_randn(expected_px, seed),
+                    };
+                    let res = ref_ren
+                        .sample_euler_with_ref_and_lora(
+                            Some(prev_z),
+                            z,
+                            None,
+                            Some(prev_frame),
+                            Some(lora),
+                            Some(&eps),
+                            VISION_INPUT_SIZE,
+                            self.steps,
+                            seed,
+                            &self.device,
+                        )
+                        .ok();
+                    if res.is_some() {
+                        last_eps_used = Some(eps);
+                    }
+                    res
+                } else {
+                    let eps = deterministic_randn(expected_px, seed);
+                    let res = ref_ren
+                        .sample_euler_with_ref_and_lora(
+                            None,
+                            z,
+                            None,
+                            detail_ref_chw.as_deref(),
+                            self.motion_lora.as_ref(),
+                            Some(&eps),
+                            VISION_INPUT_SIZE,
+                            self.steps,
+                            seed,
+                            &self.device,
+                        )
+                        .ok();
+                    if res.is_some() {
+                        last_eps_used = Some(eps);
+                    }
+                    res
+                }
+            } else {
+                self.renderer
+                    .sample_euler(
+                        z,
+                        None,
+                        VISION_INPUT_SIZE,
+                        self.steps,
+                        seed,
+                        &self.device,
+                    )
+                    .ok()
+            }
+        };
+
+        let accepted_chw: Option<(Vec<f32>, Option<f32>)> =
+            if let (Some(vis_enc), Some(monitor)) = (&self.vision_encoder, &self.monitor) {
+                let dec = monitor.monitor_visual(
+                    z,
+                    packet.thought.epoch,
+                    vis_enc,
+                    &self.device,
+                    &mut render_once,
+                );
+                if let Some(((chw, _z_re), sc)) = dec.winner {
+                    self.last_monitor_cycle_cosine = Some(sc.cycle_cosine);
+                    self.total_accepted_renders = self.total_accepted_renders.saturating_add(1);
+                    Some((chw, Some(sc.cycle_cosine)))
+                } else {
+                    self.total_rejected_renders = self.total_rejected_renders.saturating_add(1);
+                    None
+                }
+            } else {
+                render_once(packet.thought.epoch).map(|chw| {
+                    self.total_accepted_renders = self.total_accepted_renders.saturating_add(1);
+                    (chw, None)
+                })
+            };
+
+        if let Some((chw, _cyc)) = accepted_chw {
+            if let Some(eps) = last_eps_used {
+                self.prev_eps = Some(eps);
+            }
             self.prev_z = Some(l2_normalize(z));
             self.last_rendered_frame = Some(
                 SensoryFrame {

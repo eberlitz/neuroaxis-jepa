@@ -809,11 +809,16 @@ pub struct SoundImaginationRoutedDecoder {
     channel: DecoderChannelKind,
     renderer: SoundImaginationRenderer,
     vocos: VoiceVocosModel,
+    audio_encoder: Option<crate::neural_encoders::NeuralAudioEncoder>,
+    monitor: Option<crate::multimodal_monitor::MultimodalSelfMonitor>,
     device: Device,
     steps: usize,
     cfg_scale: f32,
     pub last_rendered_frame: Option<SensoryFrame>,
     pub last_rendered_pcm: Option<Vec<f32>>,
+    pub last_monitor_cycle_cosine: Option<f32>,
+    pub total_accepted_renders: u64,
+    pub total_rejected_renders: u64,
 }
 
 impl SoundImaginationRoutedDecoder {
@@ -828,11 +833,16 @@ impl SoundImaginationRoutedDecoder {
             channel: DecoderChannelKind::Custom("sound_imagination".to_string()),
             renderer,
             vocos,
+            audio_encoder: None,
+            monitor: None,
             device,
             steps: SOUND_IMAG_DEFAULT_STEPS,
             cfg_scale: 2.0,
             last_rendered_frame: None,
             last_rendered_pcm: None,
+            last_monitor_cycle_cosine: None,
+            total_accepted_renders: 0,
+            total_rejected_renders: 0,
         }
     }
 
@@ -843,6 +853,18 @@ impl SoundImaginationRoutedDecoder {
 
     pub fn with_cfg_scale(mut self, cfg_scale: f32) -> Self {
         self.cfg_scale = cfg_scale.max(1.0);
+        self
+    }
+
+    /// Attaches an M113 [`MultimodalSelfMonitor`] + frozen `NeuralAudioEncoder` to gate
+    /// emitted audio imagination clips on signal health and cycle consistency (`R-241`).
+    pub fn with_self_monitor(
+        mut self,
+        audio_encoder: crate::neural_encoders::NeuralAudioEncoder,
+        monitor: crate::multimodal_monitor::MultimodalSelfMonitor,
+    ) -> Self {
+        self.audio_encoder = Some(audio_encoder);
+        self.monitor = Some(monitor);
         self
     }
 }
@@ -873,32 +895,60 @@ impl RoutedDecoder for SoundImaginationRoutedDecoder {
             .find(|(cos, entry)| *cos >= 0.70 && entry.fine_log_mel.len() == SOUND_IMAG_DETAIL_DIM)
             .map(|(_, entry)| entry.fine_log_mel.as_slice());
 
-        if let Ok(mel) = self.renderer.sample_mel(
-            &slots,
-            detail_opt,
-            None,
-            SOUND_IMAG_MEL_FRAMES,
-            self.steps,
-            self.cfg_scale,
-            packet.thought.epoch,
-            &self.device,
-        ) {
-            if let Ok(pcm) = vocode_mel_to_pcm(&self.vocos, &mel, SOUND_IMAG_MEL_FRAMES, &self.device)
-            {
-                self.last_rendered_pcm = Some(pcm.clone());
-                self.last_rendered_frame = Some(
-                    SensoryFrame {
-                        modality: ModalityId::audio(),
-                        embedding: l2_normalize(z),
-                        raw_features: Some(pcm),
-                        text: None,
-                        salience: 0.5,
-                        source_summary: Some(format!("sound_imagination_e{}", packet.thought.epoch)),
-                        is_imagination: true,
-                    }
-                    .with_imagination(true),
+        let render_once = |seed: u64| -> Option<Vec<f32>> {
+            let mel = self
+                .renderer
+                .sample_mel(
+                    &slots,
+                    detail_opt,
+                    None,
+                    SOUND_IMAG_MEL_FRAMES,
+                    self.steps,
+                    self.cfg_scale,
+                    seed,
+                    &self.device,
+                )
+                .ok()?;
+            vocode_mel_to_pcm(&self.vocos, &mel, SOUND_IMAG_MEL_FRAMES, &self.device).ok()
+        };
+
+        let accepted_pcm: Option<Vec<f32>> =
+            if let (Some(audio_enc), Some(monitor)) = (&self.audio_encoder, &self.monitor) {
+                let dec = monitor.monitor_audio(
+                    z,
+                    packet.thought.epoch,
+                    audio_enc,
+                    &self.device,
+                    render_once,
                 );
-            }
+                if let Some(((pcm, _z_re), sc)) = dec.winner {
+                    self.last_monitor_cycle_cosine = Some(sc.cycle_cosine);
+                    self.total_accepted_renders = self.total_accepted_renders.saturating_add(1);
+                    Some(pcm)
+                } else {
+                    self.total_rejected_renders = self.total_rejected_renders.saturating_add(1);
+                    None
+                }
+            } else {
+                render_once(packet.thought.epoch).inspect(|_| {
+                    self.total_accepted_renders = self.total_accepted_renders.saturating_add(1);
+                })
+            };
+
+        if let Some(pcm) = accepted_pcm {
+            self.last_rendered_pcm = Some(pcm.clone());
+            self.last_rendered_frame = Some(
+                SensoryFrame {
+                    modality: ModalityId::audio(),
+                    embedding: l2_normalize(z),
+                    raw_features: Some(pcm),
+                    text: None,
+                    salience: 0.5,
+                    source_summary: Some(format!("sound_imagination_e{}", packet.thought.epoch)),
+                    is_imagination: true,
+                }
+                .with_imagination(true),
+            );
         }
     }
 }
