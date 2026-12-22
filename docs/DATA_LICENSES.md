@@ -80,6 +80,7 @@
 | `voice_expressive_cfm_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | None | **Permissive** | None (opt-in `M87`) |
 | `voice_expressive_vocos_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | `voice_vocos_16k.bpk` (**Permissive**) | **Permissive** | None (opt-in `M87`) |
 | `voice_speaker_cfm_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | `speaker_encoder_192d.bpk` (**Permissive**) | **Permissive** | None (opt-in `M88`) |
+| `sound_imagination_512d.bpk` | ESC-50 Folds 1–4 (**Non-commercial**, `M93`) | `audio_encoder_512d.bpk` (**Non-commercial**) | **Non-commercial** | ESC-50 + upstream `audio_encoder_512d.bpk` (queued for permissive reboot in `M122`) |
 | `frame_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
 | `grammar_rules_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
 | `language_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |

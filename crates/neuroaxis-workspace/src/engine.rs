@@ -9582,6 +9582,78 @@ mod tests {
     }
 
     #[test]
+    fn m93_sound_imagination_quarantine_zero_leaks_1000_epochs() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig {
+            dim: 64,
+            num_slots: 4,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &device),
+            seed_english_lexicon(cfg.dim),
+            cfg,
+            device,
+        );
+        let rel_count = |m: &AssociativeMemory| -> usize {
+            m.concept_order()
+                .iter()
+                .map(|&c| m.relations_for(c).len())
+                .sum()
+        };
+        let base_concepts = engine.memory().concept_count();
+        let base_synapses = engine.memory().total_synapse_count();
+        let base_relations = rel_count(engine.memory());
+        let base_episodes = engine.memory().episode_count();
+        let base_detail = engine.acoustic_detail_bank().len();
+
+        let mut imagined_ticks = 0usize;
+        for step in 0..1_000usize {
+            let input = if step % 20 == 0 {
+                let emb = deterministic_unit_vec(93_100 + step as u64, 64);
+                SensoryInput::PerceptualFrame(
+                    SensoryFrame {
+                        modality: ModalityId::audio(),
+                        embedding: emb,
+                        raw_features: Some(vec![0.01f32; 320]),
+                        text: None,
+                        salience: 0.9,
+                        source_summary: Some(format!("sound_imagination_e{step}")),
+                        is_imagination: true,
+                    }
+                    .with_imagination(true),
+                )
+            } else {
+                SensoryInput::Idle
+            };
+            let tel = engine.step(input).expect("m93 quarantine step");
+            if step % 20 == 0 {
+                imagined_ticks += 1;
+                assert!(tel.is_imagination);
+                assert!(
+                    tel.actions.iter().all(|a| !matches!(
+                        a,
+                        CognitiveAction::InducePerceptualConcept { .. }
+                            | CognitiveAction::InduceConcept { .. }
+                            | CognitiveAction::LearnRelation { .. }
+                            | CognitiveAction::BindLexeme { .. }
+                    )),
+                    "imagined audio tick emitted a mutating action: {:?}",
+                    tel.actions
+                );
+            } else {
+                assert!(!tel.is_imagination);
+            }
+        }
+        assert_eq!(imagined_ticks, 50);
+        assert_eq!(engine.memory().concept_count(), base_concepts, "0 imagined audio concepts leaked");
+        assert_eq!(engine.memory().total_synapse_count(), base_synapses, "0 imagined audio synapses leaked");
+        assert_eq!(rel_count(engine.memory()), base_relations, "0 imagined audio relations leaked");
+        assert_eq!(engine.memory().episode_count(), base_episodes, "0 imagined audio episodes leaked");
+        assert_eq!(engine.acoustic_detail_bank().len(), base_detail, "0 imagined entries in AcousticDetailBank");
+    }
+
+    #[test]
     fn m100_sleep_retention_gate_rolls_back_construction_bank_on_drift() {
         let device = Device::flex();
         let cfg = WorkspaceConfig::compact(16);

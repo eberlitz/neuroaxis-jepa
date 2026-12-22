@@ -1278,6 +1278,27 @@ impl NeuroaxisDaemon {
                         reg.register(Box::new(dec));
                     }
                 }
+                let sound_imag_path = dir.join("sound_imagination_512d.bpk");
+                let vocos_path = dir.join("voice_vocos_16k.bpk");
+                if sound_imag_path.is_file() && vocos_path.is_file() {
+                    let infer_dev = engine_device.clone().without_autodiff();
+                    let s_cfg = crate::sound_imagination::SoundImaginationConfig::default();
+                    let v_cfg = crate::neural_voice::VoiceVocosConfig::default();
+                    if let (Ok(s_ren), Ok(vocos)) = (
+                        crate::sound_imagination::SoundImaginationRenderer::new(&s_cfg, &infer_dev)
+                            .load_checkpoint(&sound_imag_path),
+                        crate::neural_voice::VoiceVocosModel::new(&v_cfg, &infer_dev)
+                            .load_checkpoint(&vocos_path),
+                    ) {
+                        let dec = crate::sound_imagination::SoundImaginationRoutedDecoder::new(
+                            "sound_imagination_m93",
+                            s_ren,
+                            vocos,
+                            infer_dev,
+                        );
+                        reg.register(Box::new(dec));
+                    }
+                }
             }
         }
         let ep = engine.epoch();

@@ -64,7 +64,7 @@ fn splitmix64_next(state: &mut u64) -> u64 {
 }
 
 #[inline]
-fn next_standard_normal(state: &mut u64) -> f32 {
+pub(crate) fn next_standard_normal(state: &mut u64) -> f32 {
     let u1 = (((splitmix64_next(state) >> 40) as f32) / ((1u32 << 24) as f32)).clamp(1e-6, 1.0 - 1e-6);
     let u2 = ((splitmix64_next(state) >> 40) as f32) / ((1u32 << 24) as f32);
     (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
@@ -364,7 +364,7 @@ pub fn build_voice_cond_vec(req: &VoiceSynthesisRequest) -> [f32; VOICE_COND_DIM
 
 /// ConvNeXt1d block implemented via battle-tested `Conv2d [1, k]` (`Vocos` `R-140`).
 #[derive(Module, Debug)]
-struct VocosConvNeXtBlock {
+pub(crate) struct VocosConvNeXtBlock {
     conv: Conv2d,
     norm: LayerNorm,
     pw1: Linear,
@@ -373,7 +373,7 @@ struct VocosConvNeXtBlock {
 }
 
 impl VocosConvNeXtBlock {
-    fn new(d_model: usize, d_ff: usize, kernel: usize, device: &Device) -> Self {
+    pub(crate) fn new(d_model: usize, d_ff: usize, kernel: usize, device: &Device) -> Self {
         Self {
             conv: Conv2dConfig::new([d_model, d_model], [1, kernel])
                 .with_padding(PaddingConfig2d::Same)
@@ -385,7 +385,7 @@ impl VocosConvNeXtBlock {
         }
     }
 
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+    pub(crate) fn forward(&self, x: Tensor<3>) -> Tensor<3> {
         let [b, t, d] = x.dims();
         let c_in = x.clone().swap_dims(1, 2).reshape([b, d, 1, t]);
         let c_out = self.conv.forward(c_in).reshape([b, d, t]).swap_dims(1, 2);
@@ -516,7 +516,7 @@ impl VoiceCfmConfig {
     }
 }
 
-fn sinusoidal_flow_t(t_vals: &[f32], dim: usize) -> Vec<f32> {
+pub(crate) fn sinusoidal_flow_t(t_vals: &[f32], dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let mut out = vec![0.0f32; t_vals.len() * dim];
     for (bi, &t) in t_vals.iter().enumerate() {

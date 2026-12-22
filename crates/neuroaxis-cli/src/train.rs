@@ -3728,6 +3728,383 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `neuroaxis-cli train sound-imagination [--epochs N] [--batch-size B] [--lr F] [--seed S] [--bf16] [--out PATH]` (`M93`, `AUDIO-5`).
+///
+/// Trains a detached `SoundImaginationRenderer` on ESC-50 Folds 1–3 (`1,200` clips) with Fold 4
+/// (`400` clips) internal validation for best-checkpoint selection. ESC-50 Fold 5 is strictly
+/// never loaded or touched. Frozen `audio_encoder_512d.bpk` is verified unchanged.
+pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
+    use burn::optim::{AdamWConfig, GradientsParams};
+    use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
+    use neuroaxis_workspace::neural_voice::{VOICE_HOP_SIZE, VOICE_MEL_BANDS};
+    use neuroaxis_workspace::perceptual::read_wav_mono;
+    use neuroaxis_workspace::{
+        Esc50Dataset, NeuralAudioEncoder, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        SOUND_IMAG_DETAIL_DIM, SOUND_IMAG_MEL_FRAMES, SOUND_IMAG_PREFIX_FRAMES,
+        SoundImaginationConfig, SoundImaginationRenderer,
+        pcm_16k_to_detail_patch, pcm_16k_to_vocos_mel,
+        select_active_pcm_window, slots_from_summary, waveform_to_log_mel_40x64,
+    };
+
+    let epochs = parse_usize_flag(args, "--epochs", 60)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
+    let lr = parse_f32_flag(args, "--lr", 3e-4)? as f64;
+    let seed = parse_usize_flag(args, "--seed", 93)? as u64;
+    let _bf16 = args.iter().any(|a| a == "--bf16");
+    let out_ckpt = parse_optional_path_flag(args, "--out")?
+        .unwrap_or_else(|| PathBuf::from("data/checkpoints_research/m93_sound_imagination_512d.bpk"));
+    let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
+    if !audio_ckpt.is_file() {
+        return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
+    }
+    let esc_train_dir = PathBuf::from("data/train/esc50");
+    if !esc_train_dir.is_dir() {
+        return Err(format!("missing ESC-50 train directory '{}'", esc_train_dir.display()));
+    }
+    let audio_bytes_before = fs::read(&audio_ckpt).map_err(|e| format!("read audio ckpt: {e}"))?;
+    let t_total = Instant::now();
+    let device = Device::default().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+
+    println!(
+        "=== M93 SoundImaginationRenderer Training | epochs={epochs} bs={batch_size} lr={lr:.2e} seed={seed} ==="
+    );
+    let train_root = esc_train_dir.parent().unwrap_or(esc_train_dir.as_path());
+    let ds = Esc50Dataset::load_train_val(train_root)
+        .map_err(|e| format!("failed loading ESC-50 train/val: {e}"))?;
+    for r in ds.train.iter().chain(ds.test.iter()) {
+        if r.fold == 5 {
+            return Err(format!(
+                "EVAL LEAK VIOLATION: ESC-50 Fold 5 clip '{}' appeared in train/val split!",
+                r.filename
+            ));
+        }
+    }
+    println!(
+        "Loaded ESC-50 Folds 1-3 train={} | Fold 4 val={} | Fold 5 clips=0 (strictly isolated)",
+        ds.train.len(),
+        ds.test.len()
+    );
+
+    let audio_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
+        .load_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("load audio encoder: {e}"))?;
+
+    struct PreparedAudioChunk {
+        mel_target: Vec<f32>,
+        prefix_mel: Vec<f32>,
+        prefix_mask: Vec<f32>,
+        slots_flat: Vec<f32>,
+        detail: Vec<f32>,
+    }
+
+    struct PendingAudioChunk {
+        mel_target: Vec<f32>,
+        prefix_mel: Vec<f32>,
+        prefix_mask: Vec<f32>,
+        detail: Vec<f32>,
+    }
+
+    let prepare_split = |records: &[neuroaxis_workspace::Esc50ClipRecord]| -> Result<Vec<PreparedAudioChunk>, String> {
+        let mut out = Vec::with_capacity(records.len() * 2);
+        let mut mel_batch_40x64 = Vec::with_capacity(records.len() * 40 * 64);
+        let mut pending: Vec<PendingAudioChunk> = Vec::with_capacity(records.len() * 2);
+        let prefix_samples = SOUND_IMAG_PREFIX_FRAMES * VOICE_HOP_SIZE;
+
+        for rec in records {
+            let (raw, sr) = read_wav_mono(&rec.audio_path)
+                .map_err(|e| format!("read '{}': {e}", rec.audio_path.display()))?;
+            let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
+
+            // Sample 1: highest-RMS active window (no prefix).
+            let (best_start, active_win) = select_active_pcm_window(&pcm16, SOUND_IMAG_CHUNK_PCM_SAMPLES);
+            let mel_tgt = pcm_16k_to_vocos_mel(&active_win, SOUND_IMAG_MEL_FRAMES);
+            let detail = pcm_16k_to_detail_patch(&active_win);
+            let enc_mel = waveform_to_log_mel_40x64(&active_win, AUDIO_TARGET_SR);
+            mel_batch_40x64.extend_from_slice(&enc_mel);
+            pending.push(PendingAudioChunk {
+                mel_target: mel_tgt,
+                prefix_mel: vec![0.0f32; SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS],
+                prefix_mask: vec![0.0f32; SOUND_IMAG_MEL_FRAMES],
+                detail,
+            });
+
+            // Sample 2: continuation window with real 16-frame prefix if available.
+            if best_start >= prefix_samples {
+                let p_start = best_start - prefix_samples;
+                let pref_pcm = &pcm16[p_start..p_start + prefix_samples + 512];
+                let pref_full = pcm_16k_to_vocos_mel(pref_pcm, SOUND_IMAG_PREFIX_FRAMES);
+                let mut p_mel = vec![0.0f32; SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS];
+                let mut p_mask = vec![0.0f32; SOUND_IMAG_MEL_FRAMES];
+                let copy_len = SOUND_IMAG_PREFIX_FRAMES * VOICE_MEL_BANDS;
+                p_mel[..copy_len].copy_from_slice(&pref_full[..copy_len]);
+                for m in p_mask.iter_mut().take(SOUND_IMAG_PREFIX_FRAMES) {
+                    *m = 1.0;
+                }
+                let mel_tgt2 = pcm_16k_to_vocos_mel(&active_win, SOUND_IMAG_MEL_FRAMES);
+                let detail2 = pcm_16k_to_detail_patch(&active_win);
+                let enc_mel2 = waveform_to_log_mel_40x64(&active_win, AUDIO_TARGET_SR);
+                mel_batch_40x64.extend_from_slice(&enc_mel2);
+                pending.push(PendingAudioChunk {
+                    mel_target: mel_tgt2,
+                    prefix_mel: p_mel,
+                    prefix_mask: p_mask,
+                    detail: detail2,
+                });
+            } else if pcm16.len() > SOUND_IMAG_CHUNK_PCM_SAMPLES + prefix_samples {
+                let c_start = prefix_samples;
+                let end = (c_start + SOUND_IMAG_CHUNK_PCM_SAMPLES).min(pcm16.len());
+                let mut cont_win = vec![0.0f32; SOUND_IMAG_CHUNK_PCM_SAMPLES];
+                cont_win[..(end - c_start)].copy_from_slice(&pcm16[c_start..end]);
+                let pref_full = pcm_16k_to_vocos_mel(&pcm16[..prefix_samples + 512], SOUND_IMAG_PREFIX_FRAMES);
+                let mut p_mel = vec![0.0f32; SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS];
+                let mut p_mask = vec![0.0f32; SOUND_IMAG_MEL_FRAMES];
+                let copy_len = SOUND_IMAG_PREFIX_FRAMES * VOICE_MEL_BANDS;
+                p_mel[..copy_len].copy_from_slice(&pref_full[..copy_len]);
+                for m in p_mask.iter_mut().take(SOUND_IMAG_PREFIX_FRAMES) {
+                    *m = 1.0;
+                }
+                let mel_tgt2 = pcm_16k_to_vocos_mel(&cont_win, SOUND_IMAG_MEL_FRAMES);
+                let detail2 = pcm_16k_to_detail_patch(&cont_win);
+                let enc_mel2 = waveform_to_log_mel_40x64(&cont_win, AUDIO_TARGET_SR);
+                mel_batch_40x64.extend_from_slice(&enc_mel2);
+                pending.push(PendingAudioChunk {
+                    mel_target: mel_tgt2,
+                    prefix_mel: p_mel,
+                    prefix_mask: p_mask,
+                    detail: detail2,
+                });
+            }
+        }
+
+        // Batch-encode target latents with frozen AudioEncoder (zero grad).
+        let n_items = pending.len();
+        let mut z_all = Vec::with_capacity(n_items * DEFAULT_CONCEPT_DIM);
+        let enc_bs = 64usize;
+        let stride = 40 * 64;
+        for start in (0..n_items).step_by(enc_bs) {
+            let end = (start + enc_bs).min(n_items);
+            let slice = &mel_batch_40x64[start * stride..end * stride];
+            let emb = audio_enc
+                .encode_mel_batch(slice, end - start, &infer_dev)
+                .map_err(|e| format!("encode audio batch: {e}"))?;
+            z_all.extend_from_slice(&emb);
+        }
+
+        for (i, p) in pending.into_iter().enumerate() {
+            let z = &z_all[i * DEFAULT_CONCEPT_DIM..(i + 1) * DEFAULT_CONCEPT_DIM];
+            out.push(PreparedAudioChunk {
+                mel_target: p.mel_target,
+                prefix_mel: p.prefix_mel,
+                prefix_mask: p.prefix_mask,
+                slots_flat: slots_from_summary(z, 16),
+                detail: p.detail,
+            });
+        }
+        Ok(out)
+    };
+
+    let t_prep = Instant::now();
+    let train_items = prepare_split(&ds.train)?;
+    let val_items = prepare_split(&ds.test)?;
+    println!(
+        "Prepared train_chunks={} val_chunks={} in {:.1}s",
+        train_items.len(),
+        val_items.len(),
+        t_prep.elapsed().as_secs_f64()
+    );
+
+    let cfg = SoundImaginationConfig::default();
+    let mut model = SoundImaginationRenderer::new(&cfg, &device);
+    let mut optim = AdamWConfig::new().with_weight_decay(1e-2).init();
+    let mut best_val = f32::INFINITY;
+    let mut best_epoch = 0usize;
+    let mut rng = seed ^ 0x51A0_9300;
+    let next_u01 = |s: &mut u64| -> f32 {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((z ^ (z >> 31)) >> 40) as f32 / ((1u32 << 24) as f32)
+    };
+
+    if let Some(parent) = out_ckpt.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create dir '{}': {e}", parent.display()))?;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..train_items.len()).collect();
+    for ep in 0..epochs {
+        let t_ep = Instant::now();
+        // Fisher-Yates shuffle.
+        for i in (1..order.len()).rev() {
+            let j = (next_u01(&mut rng) * (i + 1) as f32) as usize % (i + 1);
+            order.swap(i, j);
+        }
+        // Cosine LR schedule with 5% warmup.
+        let prog = (ep as f64) / (epochs.max(1) as f64);
+        let warmup = 0.05;
+        let cur_lr = if prog < warmup {
+            lr * (prog / warmup).max(0.1)
+        } else {
+            let c = ((prog - warmup) / (1.0 - warmup)).clamp(0.0, 1.0);
+            lr * (0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * c).cos()))
+        };
+
+        let mut train_loss_sum = 0.0f32;
+        let mut n_batches = 0usize;
+        for start in (0..order.len()).step_by(batch_size) {
+            let end = (start + batch_size).min(order.len());
+            let bn = end - start;
+            let mut mel_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS);
+            let mut pmel_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS);
+            let mut pmask_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES);
+            let mut slots_b = Vec::with_capacity(bn * cfg.num_slots * cfg.latent_dim);
+            let mut det_b = Vec::with_capacity(bn * SOUND_IMAG_DETAIL_DIM);
+            let mut dp_b = Vec::with_capacity(bn);
+            let mut ck_b = Vec::with_capacity(bn);
+
+            for &idx in &order[start..end] {
+                let it = &train_items[idx];
+                mel_b.extend_from_slice(&it.mel_target);
+                pmel_b.extend_from_slice(&it.prefix_mel);
+                pmask_b.extend_from_slice(&it.prefix_mask);
+                slots_b.extend_from_slice(&it.slots_flat);
+                let keep_detail = next_u01(&mut rng) >= 0.50;
+                if keep_detail {
+                    det_b.extend_from_slice(&it.detail);
+                    dp_b.push(1.0f32);
+                } else {
+                    det_b.extend(std::iter::repeat_n(0.0f32, SOUND_IMAG_DETAIL_DIM));
+                    dp_b.push(0.0f32);
+                }
+                let keep_cond = next_u01(&mut rng) >= 0.10;
+                ck_b.push(if keep_cond { 1.0f32 } else { 0.0f32 });
+            }
+
+            let loss = model.cfm_batch_loss(
+                &mel_b,
+                &pmel_b,
+                &pmask_b,
+                &slots_b,
+                &det_b,
+                &dp_b,
+                &ck_b,
+                bn,
+                SOUND_IMAG_MEL_FRAMES,
+                seed.wrapping_add((ep as u64) * 10_000 + start as u64),
+                &device,
+            );
+            let l_val = loss
+                .clone()
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| format!("loss scalar: {e}"))?[0];
+            if !l_val.is_finite() {
+                return Err(format!("non-finite loss at epoch {} batch {}", ep + 1, n_batches));
+            }
+            train_loss_sum += l_val;
+            n_batches += 1;
+
+            let grads = loss.backward();
+            let grads_params = GradientsParams::from_grads(grads, &model);
+            model = optim.step(cur_lr, model, grads_params);
+        }
+
+        // Fold 4 internal validation (every 5 epochs + first/last epoch).
+        let should_val = ep == 0 || (ep + 1) % 5 == 0 || ep + 1 == epochs;
+        let train_mean = train_loss_sum / n_batches.max(1) as f32;
+        if should_val {
+            let mut val_sum = 0.0f32;
+            let mut val_n = 0usize;
+            for start in (0..val_items.len()).step_by(batch_size) {
+                let end = (start + batch_size).min(val_items.len());
+                let bn = end - start;
+                let mut mel_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS);
+                let mut pmel_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS);
+                let mut pmask_b = Vec::with_capacity(bn * SOUND_IMAG_MEL_FRAMES);
+                let mut slots_b = Vec::with_capacity(bn * cfg.num_slots * cfg.latent_dim);
+                let mut det_b = Vec::with_capacity(bn * SOUND_IMAG_DETAIL_DIM);
+                let mut dp_b = Vec::with_capacity(bn);
+                let mut ck_b = Vec::with_capacity(bn);
+                for (bi, it) in val_items[start..end].iter().enumerate() {
+                    mel_b.extend_from_slice(&it.mel_target);
+                    pmel_b.extend_from_slice(&it.prefix_mel);
+                    pmask_b.extend_from_slice(&it.prefix_mask);
+                    slots_b.extend_from_slice(&it.slots_flat);
+                    // Alternate slots-only and slots+detail deterministically on val.
+                    if bi % 2 == 0 {
+                        det_b.extend_from_slice(&it.detail);
+                        dp_b.push(1.0f32);
+                    } else {
+                        det_b.extend(std::iter::repeat_n(0.0f32, SOUND_IMAG_DETAIL_DIM));
+                        dp_b.push(0.0f32);
+                    }
+                    ck_b.push(1.0f32);
+                }
+                let loss = model.cfm_batch_loss(
+                    &mel_b,
+                    &pmel_b,
+                    &pmask_b,
+                    &slots_b,
+                    &det_b,
+                    &dp_b,
+                    &ck_b,
+                    bn,
+                    SOUND_IMAG_MEL_FRAMES,
+                    0x4444_0000 + start as u64,
+                    &device,
+                );
+                let v_val = loss
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .map_err(|e| format!("val loss scalar: {e}"))?[0];
+                val_sum += v_val;
+                val_n += 1;
+            }
+            let val_mean = val_sum / val_n.max(1) as f32;
+            let saved_tag = if val_mean < best_val {
+                best_val = val_mean;
+                best_epoch = ep + 1;
+                model
+                    .save_checkpoint(&out_ckpt)
+                    .map_err(|e| format!("save best checkpoint: {e}"))?;
+                " *BEST*"
+            } else {
+                ""
+            };
+            println!(
+                "Epoch {:3}/{:3} | lr={cur_lr:.2e} | train_loss={train_mean:.4} | val_loss={val_mean:.4} | {:.1}s{saved_tag}",
+                ep + 1,
+                epochs,
+                t_ep.elapsed().as_secs_f64()
+            );
+        } else {
+            println!(
+                "Epoch {:3}/{:3} | lr={cur_lr:.2e} | train_loss={train_mean:.4} | {:.1}s",
+                ep + 1,
+                epochs,
+                t_ep.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    let audio_bytes_after = fs::read(&audio_ckpt).map_err(|e| format!("re-read audio ckpt: {e}"))?;
+    if audio_bytes_before != audio_bytes_after {
+        return Err("INVARIANT VIOLATION: frozen audio_encoder_512d.bpk changed!".to_string());
+    }
+    println!(
+        "Saved {} (best_epoch={best_epoch}, best_val={best_val:.4}) in {:.1}s | frozen audio_encoder_512d.bpk unchanged=true",
+        out_ckpt.display(),
+        t_total.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 
 /// `neuroaxis-cli train speaker [--epochs N] [--batch-size N] [--lr F] [--max-clips N] [--out <path>]` (`M79`).
 pub fn run_train_wernicke_cli(args: &[String]) -> Result<(), String> {

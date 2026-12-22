@@ -3920,6 +3920,490 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Milestone 93 (`AUDIO-5`): Non-speech sound imagination Step-0 & Fold-5 benchmark.
+///
+/// Always strictly isolates ESC-50 Fold 5 (`data/eval/esc50`) for evaluation only; `data/train/esc50`
+/// (Folds 1–4) is used ONLY to compute `trivial_mean` and `trivial_nn_retrieval` reference pools.
+pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_core::cosine_similarity;
+    use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
+    use neuroaxis_workspace::neural_voice::VOICE_MEL_BANDS;
+    use neuroaxis_workspace::perceptual::read_wav_mono;
+    use neuroaxis_workspace::{
+        Esc50Dataset, NeuralAudioEncoder, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_MEL_FRAMES, SOUND_IMAG_OVERLAP_PCM_SAMPLES,
+        SeamMetrics, SoundImaginationConfig, SoundImaginationRenderer,
+        VoiceVocosConfig, VoiceVocosModel, compute_seam_metrics, pcm_16k_to_detail_patch,
+        pcm_16k_to_vocos_mel, select_active_pcm_window,
+        slots_from_summary, vocode_mel_to_pcm, waveform_to_log_mel_40x64,
+    };
+
+    let baseline_mode = args.iter().any(|a| a == "--baseline");
+    let ckpt_opt = parse_optional_path_flag(args, "--ckpt")?;
+    let vocos_path = parse_optional_path_flag(args, "--vocos")?
+        .unwrap_or_else(|| PathBuf::from("data/checkpoints/voice_vocos_16k.bpk"));
+    let steps = parse_usize_flag(args, "--steps", SOUND_IMAG_DEFAULT_STEPS)?;
+    let cfg_scale = parse_f32_flag(args, "--cfg-scale", 1.5)?;
+    let max_eval = parse_usize_flag(args, "--max-eval", 400)?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
+    let esc_eval_dir = PathBuf::from("data/eval/esc50");
+    let esc_train_dir = PathBuf::from("data/train/esc50");
+    if !audio_ckpt.is_file() {
+        return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
+    }
+    if !esc_eval_dir.is_dir() || !esc_train_dir.is_dir() {
+        return Err("missing data/eval/esc50 or data/train/esc50".to_string());
+    }
+
+    let device = Device::default().without_autodiff();
+    let audio_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &device)
+        .load_checkpoint(&audio_ckpt)
+        .map_err(|e| format!("load audio encoder: {e}"))?;
+    let vocos_main = VoiceVocosModel::new(&VoiceVocosConfig::default(), &device)
+        .load_checkpoint(&vocos_path)
+        .map_err(|e| format!("load vocos '{}': {e}", vocos_path.display()))?;
+
+    let eval_ds = Esc50Dataset::load_eval_only_dir(&esc_eval_dir)
+        .map_err(|e| format!("load ESC-50 Fold 5 eval: {e}"))?;
+    let train_root = esc_train_dir.parent().unwrap_or(esc_train_dir.as_path());
+    let train_ds_tv = Esc50Dataset::load_train_val(train_root)
+        .map_err(|e| format!("load ESC-50 train pool: {e}"))?;
+    let train_recs: Vec<neuroaxis_workspace::Esc50ClipRecord> = train_ds_tv
+        .train
+        .into_iter()
+        .chain(train_ds_tv.test)
+        .collect();
+    for r in &eval_ds.test {
+        if r.fold != 5 {
+            return Err(format!("non-Fold-5 clip '{}' in eval split!", r.filename));
+        }
+    }
+    for r in &train_recs {
+        if r.fold == 5 {
+            return Err(format!("EVAL LEAK: Fold-5 clip '{}' in train pool!", r.filename));
+        }
+    }
+
+    // Stratified selection across all 50 classes up to `max_eval`.
+    let mut eval_recs: Vec<&neuroaxis_workspace::Esc50ClipRecord> = eval_ds.test.iter().collect();
+    eval_recs.sort_by_key(|r| (r.target, r.filename.as_str()));
+    if eval_recs.len() > max_eval {
+        let mut selected = Vec::with_capacity(max_eval);
+        let n_classes = 50usize;
+        let mut by_cls: Vec<Vec<&neuroaxis_workspace::Esc50ClipRecord>> = vec![Vec::new(); n_classes];
+        for r in eval_recs {
+            if r.target < n_classes {
+                by_cls[r.target].push(r);
+            }
+        }
+        let mut round = 0usize;
+        while selected.len() < max_eval {
+            let mut added = false;
+            for cls in &by_cls {
+                if let Some(r) = cls.get(round) {
+                    selected.push(*r);
+                    added = true;
+                    if selected.len() >= max_eval {
+                        break;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+            round += 1;
+        }
+        eval_recs = selected;
+    }
+
+    struct EvalClipPrep {
+        z_gt: Vec<f32>,
+        mel_gt: Vec<f32>,
+        detail: Vec<f32>,
+        pcm_gt: Vec<f32>,
+        pcm_full: Vec<f32>,
+    }
+
+    let mut eval_items = Vec::with_capacity(eval_recs.len());
+    let mut eval_mels_40x64 = Vec::with_capacity(eval_recs.len() * 40 * 64);
+    for rec in &eval_recs {
+        let (raw, sr) = read_wav_mono(&rec.audio_path)
+            .map_err(|e| format!("read eval '{}': {e}", rec.audio_path.display()))?;
+        let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
+        let (_, win) = select_active_pcm_window(&pcm16, SOUND_IMAG_CHUNK_PCM_SAMPLES);
+        let mel_gt = pcm_16k_to_vocos_mel(&win, SOUND_IMAG_MEL_FRAMES);
+        let detail = pcm_16k_to_detail_patch(&win);
+        let enc_mel = waveform_to_log_mel_40x64(&win, AUDIO_TARGET_SR);
+        eval_mels_40x64.extend_from_slice(&enc_mel);
+        eval_items.push(EvalClipPrep {
+            z_gt: Vec::new(),
+            mel_gt,
+            detail,
+            pcm_gt: win,
+            pcm_full: pcm16,
+        });
+    }
+    let enc_stride = 40 * 64;
+    for start in (0..eval_items.len()).step_by(64) {
+        let end = (start + 64).min(eval_items.len());
+        let emb = audio_enc
+            .encode_mel_batch(&eval_mels_40x64[start * enc_stride..end * enc_stride], end - start, &device)
+            .map_err(|e| format!("encode eval batch: {e}"))?;
+        for (local_i, item) in eval_items[start..end].iter_mut().enumerate() {
+            let off = local_i * DEFAULT_CONCEPT_DIM;
+            item.z_gt = emb[off..off + DEFAULT_CONCEPT_DIM].to_vec();
+        }
+    }
+
+    // Prepare train-pool reference mels & embeddings for trivial_mean & trivial_nn_retrieval.
+    let mut train_mels_mean = vec![0.0f32; SOUND_IMAG_MEL_FRAMES * VOICE_MEL_BANDS];
+    let mut train_mels_pool: Vec<Vec<f32>> = Vec::with_capacity(train_recs.len());
+    let mut train_mels_40x64 = Vec::with_capacity(train_recs.len() * enc_stride);
+    for rec in &train_recs {
+        let (raw, sr) = read_wav_mono(&rec.audio_path)
+            .map_err(|e| format!("read train '{}': {e}", rec.audio_path.display()))?;
+        let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
+        let (_, win) = select_active_pcm_window(&pcm16, SOUND_IMAG_CHUNK_PCM_SAMPLES);
+        let mel = pcm_16k_to_vocos_mel(&win, SOUND_IMAG_MEL_FRAMES);
+        for (dst, &v) in train_mels_mean.iter_mut().zip(mel.iter()) {
+            *dst += v;
+        }
+        train_mels_pool.push(mel);
+        train_mels_40x64.extend_from_slice(&waveform_to_log_mel_40x64(&win, AUDIO_TARGET_SR));
+    }
+    let inv_train = 1.0 / (train_recs.len().max(1) as f32);
+    for v in &mut train_mels_mean {
+        *v *= inv_train;
+    }
+    let mut train_z_pool = Vec::with_capacity(train_recs.len() * DEFAULT_CONCEPT_DIM);
+    for start in (0..train_recs.len()).step_by(64) {
+        let end = (start + 64).min(train_recs.len());
+        let emb = audio_enc
+            .encode_mel_batch(&train_mels_40x64[start * enc_stride..end * enc_stride], end - start, &device)
+            .map_err(|e| format!("encode train pool: {e}"))?;
+        train_z_pool.extend_from_slice(&emb);
+    }
+
+    let mean_l1 = |a: &[f32], b: &[f32]| -> f32 {
+        let n = a.len().min(b.len()).max(1);
+        a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).sum::<f32>() / n as f32
+    };
+    let eval_vocos_arm = |vocos: &VoiceVocosModel, label: &str| -> Result<(f32, f32), String> {
+        let mut cos_sum = 0.0f32;
+        let mut l1_sum = 0.0f32;
+        let mut enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
+        for it in &eval_items {
+            let pcm_hat = vocode_mel_to_pcm(vocos, &it.mel_gt, SOUND_IMAG_MEL_FRAMES, &device)
+                .map_err(|e| format!("vocode oracle {label}: {e}"))?;
+            enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&pcm_hat, AUDIO_TARGET_SR));
+            l1_sum += mean_l1(&it.mel_gt, &it.mel_gt);
+        }
+        for start in (0..eval_items.len()).step_by(64) {
+            let end = (start + 64).min(eval_items.len());
+            let emb = audio_enc
+                .encode_mel_batch(&enc_in[start * enc_stride..end * enc_stride], end - start, &device)
+                .map_err(|e| format!("encode oracle {label}: {e}"))?;
+            for (local_i, item) in eval_items[start..end].iter().enumerate() {
+                let off = local_i * DEFAULT_CONCEPT_DIM;
+                cos_sum += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
+            }
+        }
+        let n = eval_items.len().max(1) as f32;
+        Ok((cos_sum / n, l1_sum / n))
+    };
+
+    // 1. Trivial noise baseline.
+    let mut noise_rng = 0x9300_1234u64;
+    let mut noise_in = Vec::with_capacity(eval_items.len() * enc_stride);
+    for _ in &eval_items {
+        let mut noise_pcm = Vec::with_capacity(SOUND_IMAG_CHUNK_PCM_SAMPLES);
+        for _ in 0..SOUND_IMAG_CHUNK_PCM_SAMPLES {
+            noise_rng = noise_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((noise_rng >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+            noise_pcm.push(u * 0.15);
+        }
+        noise_in.extend_from_slice(&waveform_to_log_mel_40x64(&noise_pcm, AUDIO_TARGET_SR));
+    }
+    let mut trivial_noise_cos = 0.0f32;
+    for start in (0..eval_items.len()).step_by(64) {
+        let end = (start + 64).min(eval_items.len());
+        let emb = audio_enc
+            .encode_mel_batch(&noise_in[start * enc_stride..end * enc_stride], end - start, &device)
+            .map_err(|e| format!("encode trivial_noise: {e}"))?;
+        for (local_i, item) in eval_items[start..end].iter().enumerate() {
+            let off = local_i * DEFAULT_CONCEPT_DIM;
+            trivial_noise_cos += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
+        }
+    }
+    trivial_noise_cos /= eval_items.len().max(1) as f32;
+
+    // 2. Trivial mean mel baseline.
+    let mean_pcm = vocode_mel_to_pcm(&vocos_main, &train_mels_mean, SOUND_IMAG_MEL_FRAMES, &device)
+        .map_err(|e| format!("vocode mean: {e}"))?;
+    let mean_z = audio_enc
+        .encode_mel_batch(&waveform_to_log_mel_40x64(&mean_pcm, AUDIO_TARGET_SR), 1, &device)
+        .map_err(|e| format!("encode mean: {e}"))?;
+    let trivial_mean_cos: f32 = eval_items
+        .iter()
+        .map(|it| cosine_similarity(&mean_z, &it.z_gt))
+        .sum::<f32>()
+        / eval_items.len().max(1) as f32;
+    let trivial_mean_l1: f32 = eval_items
+        .iter()
+        .map(|it| mean_l1(&train_mels_mean, &it.mel_gt))
+        .sum::<f32>()
+        / eval_items.len().max(1) as f32;
+
+    // 3. Trivial nearest-neighbor retrieval baseline (from train Folds 1-4).
+    let mut nn_enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
+    let mut nn_l1_sum = 0.0f32;
+    for it in &eval_items {
+        let mut best_idx = 0usize;
+        let mut best_sim = f32::NEG_INFINITY;
+        for ti in 0..train_mels_pool.len() {
+            let off = ti * DEFAULT_CONCEPT_DIM;
+            let sim = cosine_similarity(&it.z_gt, &train_z_pool[off..off + DEFAULT_CONCEPT_DIM]);
+            if sim > best_sim {
+                best_sim = sim;
+                best_idx = ti;
+            }
+        }
+        let nn_mel = &train_mels_pool[best_idx];
+        nn_l1_sum += mean_l1(nn_mel, &it.mel_gt);
+        let nn_pcm = vocode_mel_to_pcm(&vocos_main, nn_mel, SOUND_IMAG_MEL_FRAMES, &device)
+            .map_err(|e| format!("vocode nn: {e}"))?;
+        nn_enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&nn_pcm, AUDIO_TARGET_SR));
+    }
+    let mut trivial_nn_cos = 0.0f32;
+    for start in (0..eval_items.len()).step_by(64) {
+        let end = (start + 64).min(eval_items.len());
+        let emb = audio_enc
+            .encode_mel_batch(&nn_enc_in[start * enc_stride..end * enc_stride], end - start, &device)
+            .map_err(|e| format!("encode nn: {e}"))?;
+        for (local_i, item) in eval_items[start..end].iter().enumerate() {
+            let off = local_i * DEFAULT_CONCEPT_DIM;
+            trivial_nn_cos += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
+        }
+    }
+    trivial_nn_cos /= eval_items.len().max(1) as f32;
+    let trivial_nn_l1 = nn_l1_sum / eval_items.len().max(1) as f32;
+
+    // 4. Oracle Vocos ceiling(s).
+    let (oracle_main_cos, _) = eval_vocos_arm(&vocos_main, &vocos_path.display().to_string())?;
+    let mut oracle_expressive_cos: Option<f32> = None;
+    let expr_vocos_path = PathBuf::from("data/checkpoints/voice_expressive_vocos_16k.bpk");
+    if baseline_mode && expr_vocos_path.is_file() && expr_vocos_path != vocos_path {
+        let vocos_expr = VoiceVocosModel::new(&VoiceVocosConfig::default(), &device)
+            .load_checkpoint(&expr_vocos_path)
+            .map_err(|e| format!("load expressive vocos: {e}"))?;
+        let (c, _) = eval_vocos_arm(&vocos_expr, "voice_expressive_vocos_16k")?;
+        oracle_expressive_cos = Some(c);
+    }
+
+    // 5. Naive hard-splice seam baseline on 32 Fold-5 3-step sequences.
+    let n_seq = 32usize.min(eval_items.len() / 2);
+    let mut naive_click_sum = 0.0f32;
+    let mut naive_flux_sum = 0.0f32;
+    for s in 0..n_seq {
+        let a = &eval_items[s];
+        let b = &eval_items[(s + 1) % eval_items.len()];
+        let c = &eval_items[(s + 7) % eval_items.len()];
+        let mut cat_pcm = a.pcm_gt.clone();
+        let b0 = cat_pcm.len();
+        cat_pcm.extend_from_slice(&b.pcm_gt);
+        let b1 = cat_pcm.len();
+        cat_pcm.extend_from_slice(&c.pcm_gt);
+        let mut cat_mel = a.mel_gt.clone();
+        let m0 = SOUND_IMAG_MEL_FRAMES;
+        cat_mel.extend_from_slice(&b.mel_gt);
+        let m1 = SOUND_IMAG_MEL_FRAMES * 2;
+        cat_mel.extend_from_slice(&c.mel_gt);
+        let sm = compute_seam_metrics(&cat_pcm, &[b0, b1], &cat_mel, VOICE_MEL_BANDS, &[m0, m1]);
+        naive_click_sum += sm.boundary_click_ratio;
+        naive_flux_sum += sm.boundary_mel_flux_ratio;
+    }
+    let naive_click_ratio = naive_click_sum / n_seq.max(1) as f32;
+    let naive_flux_ratio = naive_flux_sum / n_seq.max(1) as f32;
+
+    println!(
+        "=== M93 Sound Imagination Bench | Fold-5 n={} | eval_fold_ingested=0 ===",
+        eval_items.len()
+    );
+    println!(
+        "  trivial_noise        : cycle_cos={trivial_noise_cos:.4}"
+    );
+    println!(
+        "  trivial_mean         : cycle_cos={trivial_mean_cos:.4}  mel_l1={trivial_mean_l1:.4}"
+    );
+    println!(
+        "  trivial_nn_retrieval : cycle_cos={trivial_nn_cos:.4}  mel_l1={trivial_nn_l1:.4}"
+    );
+    println!(
+        "  oracle_vocos ({}): cycle_cos={oracle_main_cos:.4}",
+        vocos_path.display()
+    );
+    if let Some(ec) = oracle_expressive_cos {
+        println!("  oracle_vocos (voice_expressive_vocos_16k.bpk): cycle_cos={ec:.4}");
+    }
+    println!(
+        "  seam_naive_splice    : click_ratio={naive_click_ratio:.3}  mel_flux_ratio={naive_flux_ratio:.3}"
+    );
+
+    let mut report_json = serde_json::json!({
+        "eval_n": eval_items.len(),
+        "eval_fold_ingested": 0,
+        "vocos": vocos_path.display().to_string(),
+        "trivial_noise_cycle_cos": trivial_noise_cos,
+        "trivial_mean_cycle_cos": trivial_mean_cos,
+        "trivial_mean_mel_l1": trivial_mean_l1,
+        "trivial_nn_cycle_cos": trivial_nn_cos,
+        "trivial_nn_mel_l1": trivial_nn_l1,
+        "oracle_vocos_cycle_cos": oracle_main_cos,
+        "oracle_expressive_vocos_cycle_cos": oracle_expressive_cos,
+        "seam_naive_click_ratio": naive_click_ratio,
+        "seam_naive_mel_flux_ratio": naive_flux_ratio,
+    });
+
+    if let Some(ckpt_path) = ckpt_opt {
+        let model = SoundImaginationRenderer::new(&SoundImaginationConfig::default(), &device)
+            .load_checkpoint(&ckpt_path)
+            .map_err(|e| format!("load sound imagination '{}': {e}", ckpt_path.display()))?;
+
+        let eval_model_arm = |use_detail: bool, label: &str| -> Result<(f32, f32, f64), String> {
+            let t0 = Instant::now();
+            let mut l1_sum = 0.0f32;
+            let mut enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
+            for (idx, it) in eval_items.iter().enumerate() {
+                let slots = slots_from_summary(&it.z_gt, 16);
+                let det = if use_detail {
+                    Some(it.detail.as_slice())
+                } else {
+                    None
+                };
+                let mel = model
+                    .sample_mel(
+                        &slots,
+                        det,
+                        None,
+                        SOUND_IMAG_MEL_FRAMES,
+                        steps,
+                        cfg_scale,
+                        0x9300 + idx as u64,
+                        &device,
+                    )
+                    .map_err(|e| format!("sample {label}: {e}"))?;
+                l1_sum += mean_l1(&mel, &it.mel_gt);
+                let pcm = vocode_mel_to_pcm(&vocos_main, &mel, SOUND_IMAG_MEL_FRAMES, &device)
+                    .map_err(|e| format!("vocode {label}: {e}"))?;
+                enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&pcm, AUDIO_TARGET_SR));
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut cos_sum = 0.0f32;
+            for start in (0..eval_items.len()).step_by(64) {
+                let end = (start + 64).min(eval_items.len());
+                let emb = audio_enc
+                    .encode_mel_batch(&enc_in[start * enc_stride..end * enc_stride], end - start, &device)
+                    .map_err(|e| format!("encode {label}: {e}"))?;
+                for (local_i, item) in eval_items[start..end].iter().enumerate() {
+                    let off = local_i * DEFAULT_CONCEPT_DIM;
+                    cos_sum += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
+                }
+            }
+            let n = eval_items.len().max(1) as f32;
+            Ok((cos_sum / n, l1_sum / n, elapsed_ms / n as f64))
+        };
+
+        let (slots_cos, slots_l1, slots_ms) = eval_model_arm(false, "slots_only")?;
+        let (det_cos, det_l1, det_ms) = eval_model_arm(true, "slots_plus_detail")?;
+
+        // Multi-step 3-chunk overlap-add seam eval (n = 32 Fold-5 sequences).
+        let mut seq_metrics = SeamMetrics::default();
+        let mut seq_max_click = 0.0f32;
+        for s in 0..n_seq {
+            let a = &eval_items[s];
+            let b = &eval_items[(s + 1) % eval_items.len()];
+            let c = &eval_items[(s + 7) % eval_items.len()];
+            let _ = a.pcm_full.len();
+            let seq = model
+                .render_sequence_overlap_add(
+                    &[
+                        slots_from_summary(&a.z_gt, 16),
+                        slots_from_summary(&b.z_gt, 16),
+                        slots_from_summary(&c.z_gt, 16),
+                    ],
+                    &[None, None, None],
+                    &vocos_main,
+                    steps,
+                    cfg_scale,
+                    0x5E40 + s as u64,
+                    &device,
+                )
+                .map_err(|e| format!("render seq {s}: {e}"))?;
+            let sm = compute_seam_metrics(
+                &seq.pcm,
+                &seq.boundary_pcm_indices,
+                &seq.mel,
+                VOICE_MEL_BANDS,
+                &seq.boundary_mel_frames,
+            );
+            seq_metrics.boundary_click_ratio += sm.boundary_click_ratio;
+            seq_metrics.boundary_mel_flux_ratio += sm.boundary_mel_flux_ratio;
+            seq_metrics.max_boundary_jump += sm.max_boundary_jump;
+            seq_metrics.p99_interior_jump += sm.p99_interior_jump;
+            if sm.boundary_click_ratio > seq_max_click {
+                seq_max_click = sm.boundary_click_ratio;
+            }
+        }
+        let inv_s = 1.0 / n_seq.max(1) as f32;
+        seq_metrics.boundary_click_ratio *= inv_s;
+        seq_metrics.boundary_mel_flux_ratio *= inv_s;
+        seq_metrics.max_boundary_jump *= inv_s;
+        seq_metrics.p99_interior_jump *= inv_s;
+        let _ = SOUND_IMAG_OVERLAP_PCM_SAMPLES;
+
+        println!(
+            "  slots_only           : cycle_cos={slots_cos:.4}  mel_l1={slots_l1:.4}  ms/chunk={slots_ms:.1}"
+        );
+        println!(
+            "  slots_plus_detail    : cycle_cos={det_cos:.4}  mel_l1={det_l1:.4}  ms/chunk={det_ms:.1}"
+        );
+        println!(
+            "  seam_overlap_add     : mean_click_ratio={:.3}  max_click_ratio={seq_max_click:.3}  mel_flux_ratio={:.3}",
+            seq_metrics.boundary_click_ratio, seq_metrics.boundary_mel_flux_ratio
+        );
+
+        report_json["ckpt"] = serde_json::json!(ckpt_path.display().to_string());
+        report_json["steps"] = serde_json::json!(steps);
+        report_json["cfg_scale"] = serde_json::json!(cfg_scale);
+        report_json["slots_only_cycle_cos"] = serde_json::json!(slots_cos);
+        report_json["slots_only_mel_l1"] = serde_json::json!(slots_l1);
+        report_json["slots_only_ms_per_chunk"] = serde_json::json!(slots_ms);
+        report_json["slots_plus_detail_cycle_cos"] = serde_json::json!(det_cos);
+        report_json["slots_plus_detail_mel_l1"] = serde_json::json!(det_l1);
+        report_json["slots_plus_detail_ms_per_chunk"] = serde_json::json!(det_ms);
+        report_json["seam_overlap_mean_click_ratio"] = serde_json::json!(seq_metrics.boundary_click_ratio);
+        report_json["seam_overlap_max_click_ratio"] = serde_json::json!(seq_max_click);
+        report_json["seam_overlap_mel_flux_ratio"] = serde_json::json!(seq_metrics.boundary_mel_flux_ratio);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report_json)
+            .map_err(|e| format!("failed serializing M93 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+        println!("Wrote M93 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 
 /// Milestone 86 (`CODE-3`): CDC-style localized proposal-validation remasking benchmark.
 ///

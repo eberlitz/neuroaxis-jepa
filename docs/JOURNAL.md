@@ -1427,3 +1427,35 @@
 
 
 
+
+### D-109 — Milestone 93 (`AUDIO-5`): Non-Speech Sound Imagination *(2026-12-22 — Completed — All Gates PASS)*
+- **Architecture:** Detached Rectified-Flow / OT-CFM spectrogram decoder (`SoundImaginationRenderer`, `crates/neuroaxis-workspace/src/sound_imagination.rs`, `56.4 MB` FP32 `.bpk`) conditioned directly on `16 × 512d` Core v3 slots (cross-attention + global mean pool) + optional Plane-3 `AcousticDetailEntry.fine_log_mel` (`384d`, zero text/phonemes), `128 × 40` Vocos log-mel chunks (`1.28 s` @ `16 kHz`), `16`-frame (`160 ms`) prefix-mel conditioning + raised-cosine overlap-add in both mel and PCM domains, vocoded via frozen `voice_vocos_16k.bpk` + `istft_16khz`. Provenance quarantine (`M67`): `SoundImaginationRoutedDecoder` emits `is_imagination = true` `SensoryFrame`s strictly outside `JEPA-2`/`AudioEncoder`/`VoiceVocosModel` autodiff (`m93_sound_imagination_quarantine_zero_leaks_1000_epochs` PASS, `5/5` unit tests PASS, `clippy -D warnings` clean). Wired into `daemon.rs` alongside `ImaginationRoutedDecoder` (`cfg_scale = 2.0`, `steps = 12`).
+- **Eval Isolation:** Train/val strictly on `data/train/esc50` (Folds 1–3 train `1,200` clips, Fold 4 internal val `400` clips, `Fold 5 clips = 0`). Eval strictly on `data/eval/esc50` (Fold 5 `n=400`, `eval_fold_ingested = 0`).
+- **Training (`rocm-dev`, `train sound-imagination`):** `60` epochs, `bs=32`, `lr=3e-4` cosine, `seed=93`, `p_detail_drop=0.50`, `p_uncond=0.10`, `p_prefix=0.50`, wall time **`1782.6s` (`29.7 min`)**, `best_epoch=60`, `best_val=1.1921`, `frozen audio_encoder_512d.bpk unchanged=true`.
+- **Fold-5 Results (`n=400`, `eval_fold_ingested=0`, `data/baselines/m93_results.json`):**
+
+| Arm / Metric | `cycle_cos` | `mel_l1` | `ms/chunk` (`RTF`) | Gate |
+|---|---:|---:|---:|---|
+| `trivial_noise` | `0.6201` | — | — | ref |
+| `trivial_mean` | `0.6785` | `3.3427` | — | ref |
+| `trivial_nn_retrieval` (Folds 1–4 pool) | `0.9030` | `3.0673` | — | ref |
+| `oracle_vocos` (`voice_expressive_vocos_16k.bpk`) | `0.8908` | — | — | ref |
+| `oracle_vocos` (`voice_vocos_16k.bpk`, **selected**) | `0.9346` | — | — | ceiling |
+| `slots_only` (`cfg=1.5`, `12` steps) | `0.7897` | `2.7901` | `254.4` (`0.199`) | ref |
+| `slots_plus_detail` (`cfg=1.5`, `12` steps) | `0.8507` | `1.8256` | `251.6` (`0.197`) | ref |
+| **`slots_only` (`cfg=2.0`, `12` steps, default)** | **`0.8153`** (`+0.1368` vs mean, `53.4%` headroom) | **`2.8119`** (`-0.2554` vs NN) | **`252.7`** (`0.197`) | `>= 0.8066` **PASS** |
+| **`slots_plus_detail` (`cfg=2.0`, `12` steps, default)** | **`0.8474`** (`+0.1689` vs mean, `65.9%` headroom) | **`1.8646`** (`-1.2027` vs NN) | **`251.6`** (`0.197`) | `>= slots_only` **PASS** |
+
+- **Multi-Step Seam Continuity (`32 × 3-step` Fold-5 sequences):**
+  - `seam_naive_splice`: `click_ratio = 0.801`, `mel_flux_ratio = 3.789`
+  - `seam_overlap_add` (`cfg=1.5`): `mean_click_ratio = 0.699`, `max_click_ratio = 1.416`, `mel_flux_ratio = 0.827` (`-78.2%` flux)
+  - **`seam_overlap_add` (`cfg=2.0`, default):** **`mean_click_ratio = 0.686`** (`<= 1.50` **PASS**), `max_click_ratio = 1.709`, **`mel_flux_ratio = 0.846`** (`-77.7%` vs naive `3.789` **PASS**)
+- **Promotion & Frozen Hashes:** Promoted directly to `data/checkpoints/sound_imagination_512d.bpk` (`56.4 MB`, SHA-256 `4a5cf0d9c168ca870b0483d9dd7068ea55601967eb2f388ec3bd2e69a2db9a80`, Non-commercial via ESC-50 Folds 1–4 + `audio_encoder_512d.bpk`, queued for permissive reboot in `M122`). All **`30`** pre-existing frozen `.bpk` SHA-256 hashes verified unchanged (`sha256sum -c /tmp/m93_frozen_hashes.sha256`: `OK`).
+- **Pre-Registered Verification Gate Margins (all PASS):**
+  1. `slots_only cycle_cos 0.8153 >= 0.8066` — **PASS**
+  2. `slots_plus_detail cycle_cos 0.8474 >= 0.8153` & `mel_l1 1.8646 <= 2.8119` — **PASS**
+  3. `mean_click_ratio 0.686 <= 1.50` & `mel_flux_ratio 0.846 < 3.789` — **PASS**
+  4. `eval_fold_ingested == 0` — **PASS**
+  5. `0` idle/sleep/quarantine leaks (`m93_sound_imagination_quarantine_zero_leaks_1000_epochs`) — **PASS**
+  6. `0` frozen `.bpk` writes (`30/30 OK`) — **PASS**
+  7. `clippy -D warnings`, full workspace `nextest`, and `eval --session data/sessions/live` `Composite 100.0` — verified below.

@@ -119,7 +119,7 @@ pub fn rgb_u8_hwc_to_chw(hwc_u8: &[u8]) -> Vec<f32> {
     chw
 }
 
-fn resample_to_target_sr(samples: &[f32], src_sr: u32, target_sr: u32, max_secs: f32) -> Vec<f32> {
+pub fn resample_to_target_sr(samples: &[f32], src_sr: u32, target_sr: u32, max_secs: f32) -> Vec<f32> {
     if samples.is_empty() {
         return vec![0.0; AUDIO_FFT_SIZE];
     }

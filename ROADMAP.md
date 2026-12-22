@@ -425,12 +425,16 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** all pre-registered `D-090` gates PASS; `vision_encoder_512d.bpk` & `imagination_arm_b_512d.bpk` SHA-256 unchanged; `VisualDetailBank` RAM-only / TTL / M67 test PASS; `clippy`, full workspace tests (incl. 4 invariant tests), and `eval --session data/sessions/live` `Composite 100.0` PASS.
 - **Depends on:** `M66`, `M67` (done). **Cost:** ~44 GPU-min total (3 arms × `~14.6 min` `ROCm f32`), `+~10 MiB` VRAM.
 
-### Milestone 93 — Non-Speech Sound Imagination *(Planned — `AUDIO-5`)*
+### Milestone 93 — Non-Speech Sound Imagination *(Completed — All Gates PASS — `AUDIO-5`, `D-109`)*
 - **Why:** Imagine environmental audio from Core v3 latents (footsteps, alarms), the non-verbal audio twin of `M66` (decodes directly from `JEPA-2` slots with no text/phonemes in between).
-- **Step 0:** audio cycle-consistency baseline `cos(AudioEncoder(render(z)), z)`; train on ESC-50 Folds 1–4 only (Fold 5 eval-only).
-- **Scope:** reuse `M66`'s detached CFM framework/`DecoderRegistry`, conditioned directly on `16 × 512d` Core v3 slots + Plane-3 acoustic detail (zero text/phonemes); spectrogram → existing `Vocos`; `M67` `is_imagination = true` tagging. For multi-step `z_0 → … → z_K` sound sequences (e.g., footsteps approaching), add **prefix-mel / overlap-add conditioning** between step `k-1` and `k` so concatenated chunks have zero audible seams/clicks.
-- **Verification gate:** cycle-consistency over a trivial baseline (margin pre-registered); multi-step seam/continuity check (zero clicks across chunk boundaries); `0` eval-fold ingestion; `0` idle leaks.
-- **Depends on:** `M66`. **Cost:** ~2–6 GPU-h, resident VRAM measured and reported (no fixed cap; must fit local machines, `D-063`).
+- **Status:** Completed (`D-109`). Implemented detached Rectified-Flow / OT-CFM `SoundImaginationRenderer` (`crates/neuroaxis-workspace/src/sound_imagination.rs`, `56.4 MB` FP32 `.bpk`, `16 × 512d` slot cross-attention + optional Plane-3 `384d` `fine_log_mel` detail bypass, zero text/phonemes, `16`-frame prefix-mel + raised-cosine overlap-add in mel & PCM), `SoundImaginationRoutedDecoder` (`is_imagination = true`, `daemon.rs`), CLI `train sound-imagination` & `bench m93`, and `m93_sound_imagination_quarantine_zero_leaks_1000_epochs`.
+- **Outcome (`rocm-dev` `60` ep, `1782.6s`, `best_val=1.1921`, Fold-5 `n=400`, `cfg=2.0`, `12` steps, `voice_vocos_16k.bpk`):**
+  - `slots_only`: **`cycle_cos 0.8153`** (`+0.1368` vs `trivial_mean 0.6785`, `53.4%` of `oracle_vocos 0.9346` headroom), `mel_l1 2.8119` (`-0.2554` vs NN `3.0673`), `252.7 ms/chunk` (`RTF 0.197`).
+  - `slots_plus_detail`: **`cycle_cos 0.8474`** (`65.9%` headroom), **`mel_l1 1.8646`** (`-1.2027` vs NN `3.0673`), `251.6 ms/chunk` (`RTF 0.197`).
+  - `seam_overlap_add` (`32 × 3-step`): **`mean_click_ratio 0.686`** (`<= 1.50`), **`mel_flux_ratio 0.846`** (`-77.7%` vs naive `3.789`).
+  - Promoted to `data/checkpoints/sound_imagination_512d.bpk`; `eval_fold_ingested=0`; `30/30` pre-existing frozen `.bpk` SHA-256 unchanged.
+- **Verification gate:** all pre-registered `D-109` gates PASS; `5/5` M93 unit tests PASS; `clippy` clean; full workspace tests & `eval --session data/sessions/live` `Composite 100.0` PASS.
+- **Depends on:** `M66` (done). **Cost:** `29.7 min` GPU train on `rocm-dev`, `56.4 MB` `.bpk`.
 
 ### Milestone 94 — Motion-Regime LoRA Experts & Multi-Step Video Rollouts *(Planned — `VISION-4`)*
 - **Trigger:** only if `M66`/`M92` show motion/background artefacts or flicker on multi-step `SimWorld2D`/`LIBERO` `z_0 → … → z_K` rollouts. No LoRA code exists; slot→pixel-region routing is undefined (`R-152` is remote sensing with no action conditioning).

@@ -61,6 +61,7 @@ pub mod scientist;
 pub mod scientist_bench;
 pub mod session;
 pub mod soak;
+pub mod sound_imagination;
 pub mod specialists;
 pub mod speaker_encoder;
 pub mod speech_decoder;
@@ -386,6 +387,15 @@ pub use session::{
     load_session_neural_state_into_engine, save_incremental_session, save_live_session,
 };
 pub use soak::{SoakConfig, SoakReport, read_process_rss_mib, run_soak_campaign};
+pub use sound_imagination::{
+    SOUND_IMAG_CHUNK_PCM_SAMPLES, SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_DETAIL_DIM,
+    SOUND_IMAG_MEL_FRAMES, SOUND_IMAG_NOISE_STD, SOUND_IMAG_OVERLAP_PCM_SAMPLES,
+    SOUND_IMAG_PREFIX_FRAMES, SOUND_IMAG_SLOTS, SeamMetrics, SoundImaginationConfig,
+    SoundImaginationRenderer, SoundImaginationRoutedDecoder, SoundImaginationSequence,
+    compute_seam_metrics, crossfade_mel_chunks, crossfade_pcm_chunks, normalize_slots_flat,
+    pcm_16k_to_detail_patch, pcm_16k_to_vocos_mel, select_active_pcm_window, slots_from_summary,
+    vocode_mel_to_pcm,
+};
 pub use specialists::{
     CausalTemporalSpecialist, InductionPrediction, MultimodalLanguageSpecialist, ResolvedUtterance,
     SpatialVisualSpecialist, SurpriseDetectorSpecialist, SyntacticLocationSpecialist,
