@@ -600,15 +600,18 @@ impl TextDetailBank {
     /// Entries are ranked by lexical/concept/key score. If byte trigrams pick another best entry, or
     /// `uncertain` is set, `zoom` re-reads the leading candidates (query, texts -> one score each)
     /// and the three rankings are fused. Without a zoom result the first ranking stands.
-    pub fn lookup_verbatim_for_query(
+    pub fn lookup_verbatim_for_query<F>(
         &self,
         query_text: &str,
         query_key: &[f32],
         active_concepts: &[ConceptId],
         wanted_kind: Option<VerbatimSpanKind>,
         uncertain: bool,
-        zoom: impl FnOnce(&str, &[&str]) -> Option<Vec<f32>>,
-    ) -> Option<(VerbatimSpan, String)> {
+        zoom: Option<F>,
+    ) -> Option<(VerbatimSpan, String)>
+    where
+        F: FnOnce(&str, &[&str]) -> Option<Vec<f32>>,
+    {
         if self.entries.is_empty() {
             return None;
         }
@@ -682,6 +685,23 @@ impl TextDetailBank {
             }
         }
 
+        let Some(zoom_fn) = zoom else {
+            // Default path (no SenseHead installed): zero trigram overhead and exact ±1e-5 tie-break.
+            let mut best: Option<(f32, &VerbatimSpan, &str)> = None;
+            for (score, span, raw) in found {
+                if best.is_none_or(|(bs, _, _)| score > bs + 1e-5) {
+                    best = Some((score, span, raw));
+                }
+            }
+            let (_, span, raw) = best?;
+            return Some((span.clone(), raw.to_string()));
+        };
+
+        if found.len() <= 1 {
+            let (_, span, raw) = found.first()?;
+            return Some(((*span).clone(), (*raw).to_string()));
+        }
+
         // shortcut: the trigram index is rebuilt per lookup, fine for a 512-entry bank; keep it
         // incrementally if DEFAULT_TEXT_DETAIL_CAPACITY grows.
         let index = ByteTrigramIndex::build(found.iter().map(|f| f.2));
@@ -690,11 +710,11 @@ impl TextDetailBank {
         let views = [base, index.scores(query_text)];
         let mut order = rrf_rank(&views[..1]);
         let confident = order.first() == rrf_rank(&views[1..]).first();
-        if order.len() > 1 && (uncertain || !confident) {
+        if uncertain || !confident {
             let mut leading = rrf_rank(&views);
             leading.truncate(ZOOM_CANDIDATES);
             let texts: Vec<&str> = leading.iter().map(|&i| found[i].2).collect();
-            if let Some(zoomed) = zoom(query_text, &texts).filter(|z| z.len() == texts.len()) {
+            if let Some(zoomed) = zoom_fn(query_text, &texts).filter(|z| z.len() == texts.len()) {
                 let pick = |v: &Vec<f32>| leading.iter().map(|&i| v[i]).collect();
                 let fused = [pick(&views[0]), pick(&views[1]), zoomed];
                 order = rrf_rank(&fused).into_iter().map(|r| leading[r]).collect();
@@ -764,12 +784,26 @@ mod tests {
         }));
 
         let (num_sp, _) = bank
-            .lookup_verbatim_for_query("what value for budget?", &k1, &[ConceptId(1)], Some(VerbatimSpanKind::Number), false, |_, _| None)
+            .lookup_verbatim_for_query(
+                "what value for budget?",
+                &k1,
+                &[ConceptId(1)],
+                Some(VerbatimSpanKind::Number),
+                false,
+                None::<fn(&str, &[&str]) -> Option<Vec<f32>>>,
+            )
             .expect("number recall");
         assert_eq!(num_sp.text, "$42.95");
 
         let (code_sp, _) = bank
-            .lookup_verbatim_for_query("what code identifier?", &k2, &[ConceptId(2)], Some(VerbatimSpanKind::CodeIdentifier), false, |_, _| None)
+            .lookup_verbatim_for_query(
+                "what code identifier?",
+                &k2,
+                &[ConceptId(2)],
+                Some(VerbatimSpanKind::CodeIdentifier),
+                false,
+                None::<fn(&str, &[&str]) -> Option<Vec<f32>>>,
+            )
             .expect("code recall");
         assert_eq!(code_sp.text, "VramMemoryIndex");
 
@@ -807,10 +841,10 @@ mod tests {
                     &[],
                     Some(VerbatimSpanKind::Number),
                     uncertain,
-                    |_, texts| {
+                    Some(|_: &str, texts: &[&str]| {
                         zoomed = true;
                         Some(texts.iter().map(|t| f32::from(t.contains(winner))).collect())
-                    },
+                    }),
                 )
                 .expect("a number is stored");
             (span.text, zoomed)

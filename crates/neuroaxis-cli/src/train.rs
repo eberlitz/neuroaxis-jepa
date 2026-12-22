@@ -2414,6 +2414,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
 
     let mut cfg = SenseHeadTrainConfig::default();
     cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
+    cfg.include_pt = !args.iter().any(|a| a == "--en-only");
     let data_root = parse_string_flag(args, "--data-root")?
         .map_or_else(default_data_root, PathBuf::from);
     let session_dir = data_root.join("sessions").join("live");
@@ -2429,18 +2430,22 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
     let wn = WordNetCorpus::load_from_dir(&wn_dir).map_err(|e| {
         format!("failed loading WordNet '{}' (fetched by `train grounding`): {e}", wn_dir.display())
     })?;
-    let pt_tab = data_root.join("cache/datasets/wordnet_pt/wn-data-por.tab");
-    let own_pt = OpenWordNetPt::load(&pt_tab).map_err(|e| {
-        format!("failed loading '{}' (run scripts/download_datasets.sh): {e}", pt_tab.display())
-    })?;
+    let own_pt = if cfg.include_pt {
+        let pt_tab = data_root.join("cache/datasets/wordnet_pt/wn-data-por.tab");
+        Some(OpenWordNetPt::load(&pt_tab).map_err(|e| {
+            format!("failed loading '{}' (run scripts/download_datasets.sh or pass --en-only): {e}", pt_tab.display())
+        })?)
+    } else {
+        None
+    };
     let out_dir = parse_string_flag(args, "--out-dir")?
         .map_or_else(|| data_root.join("checkpoints_m118"), PathBuf::from);
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
     let (device, adapter_desc) = init_strix_halo_gpu()?;
     print_hardware_report(&adapter_desc);
-    println!("=== M118: training {SENSE_HEAD_CKPT} ({} synsets) ===", wn.synsets.len());
-    let rep = train_sense_head(&memory, &wn, &own_pt, &data_root.join("checkpoints"), &out_dir, &cfg, &device)
+    println!("=== M118: training {SENSE_HEAD_CKPT} ({} synsets, include_pt={}) ===", wn.synsets.len(), cfg.include_pt);
+    let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &data_root.join("checkpoints"), &out_dir, &cfg, &device)
         .map_err(|e| format!("train sense-head failed: {e}"))?;
     println!(
         "Summary: train={} (pt={}) val={} | loss={:.4} ({:.1}s)",

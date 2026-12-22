@@ -197,8 +197,12 @@ pub(crate) fn build_word_embedding_lookup_for(
             continue;
         }
         for (lemma, conf) in memory.lexemes_for_concept(cid, lang) {
-            let low = lemma.trim().to_ascii_lowercase();
-            if low.len() < 3 || low.contains('_') || low.contains(' ') || is_stopword_en(&low) {
+            let low = lemma.trim().to_lowercase();
+            if low.len() < 3
+                || low.contains('_')
+                || low.contains(' ')
+                || (lang == &LanguageTag::en() && is_stopword_en(&low))
+            {
                 continue;
             }
             let replace = map.get(&low).is_none_or(|(_, c)| *conf > *c);

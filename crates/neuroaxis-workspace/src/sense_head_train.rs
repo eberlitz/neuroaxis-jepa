@@ -38,6 +38,8 @@ pub struct SenseHeadTrainConfig {
     pub batch_size: usize,
     pub lr: f64,
     pub seed: u64,
+    /// Include OpenWordNet-PT lemmas (disable via `--en-only` to omit the `CC BY-SA` OMW snapshot).
+    pub include_pt: bool,
 }
 
 impl Default for SenseHeadTrainConfig {
@@ -48,6 +50,7 @@ impl Default for SenseHeadTrainConfig {
             batch_size: 64,
             lr: 1e-3,
             seed: 118,
+            include_pt: true,
         }
     }
 }
@@ -107,19 +110,24 @@ fn relational_view<'a>(
 /// graph also carries share-alike ConceptNet edges. Every tenth synset (by key hash) is held out.
 fn collect_pairs(
     wn: &WordNetCorpus,
-    own_pt: &OpenWordNetPt,
+    own_pt: Option<&OpenWordNetPt>,
     seed: u64,
 ) -> (Vec<SensePair>, Vec<SensePair>, usize) {
     let en_lemmas = |key: SynsetKey| wn.synsets.get(&key).map_or(&[][..], |s| s.lemmas.as_slice());
-    let pt_lemmas =
-        |key: SynsetKey| own_pt.lemmas_for_synset_key(&key.to_string()).unwrap_or_default();
+    let pt_lemmas = |key: SynsetKey| {
+        own_pt
+            .and_then(|pt| pt.lemmas_for_synset_key(&key.to_string()))
+            .unwrap_or_default()
+    };
     let mut keys: Vec<SynsetKey> = wn.synsets.keys().copied().collect();
     keys.sort_unstable_by_key(|k| (k.pos_code, k.offset));
     deterministic_shuffle(&mut keys, seed);
 
     let (mut train, mut val, mut n_pt) = (Vec::new(), Vec::new(), 0);
     for key in keys {
-        let synset = &wn.synsets[&key];
+        let Some(synset) = wn.synsets.get(&key) else {
+            continue;
+        };
         let gloss = synset.gloss.split(';').next().unwrap_or("");
         let Some(lemma) = synset.lemmas.first() else {
             continue;
@@ -130,10 +138,14 @@ fn collect_pairs(
         if gloss.contains('"') || gloss_tokens.len() < 3 || relational.is_empty() {
             continue;
         }
-        let sibling = wn.lemma_index[lemma]
-            .iter()
+        let sibling = wn
+            .lemma_index
+            .get(lemma)
+            .into_iter()
+            .flatten()
             .filter(|k| **k != key)
-            .map(|k| relational_view(&wn.synsets[k], en_lemmas, &headword))
+            .filter_map(|k| wn.synsets.get(k))
+            .map(|s| relational_view(s, en_lemmas, &headword))
             .find(|view| !view.is_empty());
         let pair = SensePair {
             gloss: gloss_tokens,
@@ -146,14 +158,16 @@ fn collect_pairs(
             }
             continue;
         }
-        let pt = relational_view(synset, pt_lemmas, "");
-        if !pt.is_empty() {
-            n_pt += 1;
-            train.push(SensePair {
-                gloss: pair.gloss.clone(),
-                relational: pt,
-                sibling: None,
-            });
+        if own_pt.is_some() {
+            let pt = relational_view(synset, pt_lemmas, "");
+            if !pt.is_empty() {
+                n_pt += 1;
+                train.push(SensePair {
+                    gloss: pair.gloss.clone(),
+                    relational: pt,
+                    sibling: None,
+                });
+            }
         }
         train.push(pair);
     }
@@ -272,7 +286,7 @@ fn validate_mean_pooled(
 pub fn train_sense_head(
     memory: &AssociativeMemory,
     wn: &WordNetCorpus,
-    own_pt: &OpenWordNetPt,
+    own_pt: Option<&OpenWordNetPt>,
     ckpt_dir: &Path,
     out_dir: &Path,
     cfg: &SenseHeadTrainConfig,
@@ -287,11 +301,15 @@ pub fn train_sense_head(
     let encoder = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &infer_dev)
         .load_checkpoint(&ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim)))
         .map_err(store)?;
-    let mut words = build_word_embedding_lookup_for(memory, &LanguageTag::pt());
+    let mut words = if cfg.include_pt && own_pt.is_some() {
+        build_word_embedding_lookup_for(memory, &LanguageTag::pt())
+    } else {
+        HashMap::new()
+    };
     words.extend(build_word_embedding_lookup_for(memory, &LanguageTag::en()));
     let frozen = FrozenText { encoder, words, device: infer_dev };
 
-    let (mut train, val, pt_pairs) = collect_pairs(wn, own_pt, cfg.seed);
+    let (mut train, val, pt_pairs) = collect_pairs(wn, if cfg.include_pt { own_pt } else { None }, cfg.seed);
     if train.len() < cfg.batch_size || val.is_empty() {
         return Err(WorkspaceError::InvalidConfig(format!(
             "too few WordNet gloss pairs for train sense-head ({} train, {} val)",
@@ -374,7 +392,7 @@ mod tests {
 ";
         let wn = WordNetCorpus::from_data_chunks(&[(nouns, 'n')]).expect("wordnet");
         let own_pt = OpenWordNetPt::from_tab_str("00000001-n\tlemma\tbanco\n00000003-n\tlemma\tinstituição\n");
-        let (train, val, _) = collect_pairs(&wn, &own_pt, 1);
+        let (train, val, _) = collect_pairs(&wn, Some(&own_pt), 1);
         let find = |word: &str| {
             train.iter().chain(&val).filter(|p| p.relational.iter().any(|w| w == word)).collect::<Vec<_>>()
         };

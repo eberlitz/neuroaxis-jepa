@@ -2211,7 +2211,12 @@ pub fn evaluate_longmemeval(
         });
         if let Some(scores) = &trigram_scores {
             let top = rrf_rank(std::slice::from_ref(scores));
-            shortlist.extend(lex_rest.iter().filter(|(ti, _)| top[..lex_len].contains(ti)));
+            let top_nonzero: Vec<usize> = top
+                .into_iter()
+                .take(lex_len)
+                .filter(|&ti| scores[ti] > 0.0)
+                .collect();
+            shortlist.extend(lex_rest.iter().filter(|(ti, _)| top_nonzero.contains(ti)));
         }
         let shortlist_len = shortlist.len();
 
@@ -2967,8 +2972,13 @@ mod tests {
 
         let mem = AssociativeMemory::new(64);
         let device = Device::flex();
+        let lme_default =
+            evaluate_longmemeval(&mem, None, None, false, None, None, &tmp, &device, 64, 10)
+                .expect("lme eval default");
+        assert_eq!(lme_default.total_evaluated, 2);
+        assert_eq!(lme_default.answerable_count, 1);
         let lme = evaluate_longmemeval(&mem, None, None, true, None, None, &tmp, &device, 64, 10)
-            .expect("lme eval");
+            .expect("lme eval multiview");
         assert_eq!(lme.total_evaluated, 2);
         assert_eq!(lme.answerable_count, 1);
         assert_eq!(lme.abstention_count, 1);
@@ -3030,8 +3040,13 @@ mod tests {
 
         let mem = AssociativeMemory::new(64);
         let device = Device::flex();
+        let lme_default =
+            evaluate_longmemeval(&mem, None, None, false, None, None, &tmp, &device, 64, 10)
+                .expect("lme eval default");
+        assert_eq!(lme_default.recall_at_5, 1.0);
+        assert_eq!(lme_default.abstention_acc, Some(1.0));
         let lme = evaluate_longmemeval(&mem, None, None, true, None, None, &tmp, &device, 64, 10)
-            .expect("lme eval");
+            .expect("lme eval multiview");
         assert_eq!(lme.recall_at_5, 1.0);
         assert_eq!(lme.abstention_acc, Some(1.0));
         assert_eq!(lme.balanced_abstention_acc, Some(1.0));
@@ -3105,8 +3120,13 @@ mod tests {
         let concepts_before = mem.concept_count();
         let synapses_before = mem.total_synapse_count();
         let device = Device::flex();
+        let stats_default =
+            evaluate_locomo(&mem, None, None, false, None, None, &tmp, &device, 64, 100)
+                .expect("locomo eval default");
+        assert_eq!(stats_default.recall_at_1, 1.0);
+        assert_eq!(stats_default.recall_at_5, 1.0);
         let stats = evaluate_locomo(&mem, None, None, true, None, None, &tmp, &device, 64, 100)
-            .expect("locomo eval");
+            .expect("locomo eval multiview");
 
         assert_eq!(stats.conversations, 1);
         assert_eq!(stats.total_items, 3);

@@ -388,11 +388,9 @@ pub fn build_configured_engine_from_dir(
         }
         let sense_p = ckpt_dir.join(SENSE_HEAD_CKPT);
         if sense_p.is_file() {
-            engine = engine.with_sense_head(
-                SenseHead::new(dim, &infer_device)
-                    .load_checkpoint(&sense_p)
-                    .map_err(|e| WorkspaceError::Store(e.to_string()))?,
-            );
+            if let Ok(head) = SenseHead::new(dim, &infer_device).load_checkpoint(&sense_p) {
+                engine = engine.with_sense_head(head);
+            }
         }
         let wernicke_p = ckpt_dir.join(format!("wernicke_{dim}d.bpk"));
         if wernicke_p.is_file() {

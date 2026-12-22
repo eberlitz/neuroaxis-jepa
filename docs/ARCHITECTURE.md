@@ -122,7 +122,7 @@ Instead of predicting surface subword tokens in a stateless request/response pas
     3. `VisualSlotBinder`: `T = 3` competitive Slot Attention over `[320, 8, 8]` spatial features emitting `M = 8` object-centric `512d` slots + `(x, y)` centroids directly into `Core v3`'s `16` entity slots, plus residual-boosted compositional slot-caption scoring.
 - **Plane 2 Focus & Plane 3 Detached Detail + Zero-Retrain `swap-encoder`:**
   - Selective `audio_focus` beamforming (`+29.8 dB`) and `text_focus` span attention; detached `TextDetailBank` and `AcousticDetailBank` preserving exact verbatim names, numbers, and acoustic timbre outside JEPA's autodiff graph.
-  - Opt-in multi-view text (`M118`, `D-106`, gate failed, off by default): `sense_head.rs` (`512 -> 64` per-token MaxSim) and `text_multiview.rs` (byte-trigram BM25 + RRF). With the head installed, `SelfModel` uncertainty or disagreeing rankings make Plane 2 re-read candidates token by token.
+  - Opt-in multi-view text (`M118`, `D-111`, gate failed, off by default): `sense_head.rs` (`512 -> 64` per-token MaxSim) and `text_multiview.rs` (byte-trigram BM25 + RRF). With the head installed, `SelfModel` uncertainty or disagreeing rankings make Plane 2 re-read candidates token by token.
   - Closed-form ridge/relative alignment (`swap-encoder`, `M31`) migrates stored modality prototypes via Semantic Drift Compensation (`R-038`) without retraining `WorkspaceModel`.
 
 ---

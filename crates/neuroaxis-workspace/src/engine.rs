@@ -2854,18 +2854,19 @@ impl CognitiveEngine {
                                     .map(|&(c, _)| self.memory.canonical_id(c))
                             })
                             .collect();
-                        let zoom = |query: &str, texts: &[&str]| {
-                            let zoom = TextZoom {
-                                encoder: self.contextual_text.as_ref()?,
-                                head: self.sense_head.as_ref()?,
-                                device: &self.device,
-                            };
-                            let lookup = |w: &str| {
-                                let (cid, _) = *self.memory.resolve_lexeme(lang, w).first()?;
-                                self.memory.concept_embedding(self.memory.canonical_id(cid))
-                            };
-                            zoom.score_texts(query, texts, lookup).ok()
-                        };
+                        let zoom = (self.contextual_text.is_some() && self.sense_head.is_some())
+                            .then_some(|query: &str, texts: &[&str]| {
+                                let zoom = TextZoom {
+                                    encoder: self.contextual_text.as_ref()?,
+                                    head: self.sense_head.as_ref()?,
+                                    device: &self.device,
+                                };
+                                let lookup = |w: &str| {
+                                    let (cid, _) = *self.memory.resolve_lexeme(lang, w).first()?;
+                                    self.memory.concept_embedding(self.memory.canonical_id(cid))
+                                };
+                                zoom.score_texts(query, texts, lookup).ok()
+                            });
                         self.text_detail_bank
                             .lookup_verbatim_for_query(
                                 text,
@@ -3183,9 +3184,9 @@ impl CognitiveEngine {
                                 blend_unit_vecs(&[(&syntactic_vec, 0.75), (gist.as_slice(), 0.25)], dim);
                         }
                     }
-                    let uncertain = self.text_read_is_uncertain(unknown_ratio);
+                    let high_dispersion = self.text_read_is_uncertain(0.0);
                     if let Some(focus) =
-                        maybe_run_text_focus(text, uncertain, unknown_ratio, zoomed_polysemy)
+                        maybe_run_text_focus(text, high_dispersion, unknown_ratio, zoomed_polysemy)
                     {
                         self.text_focus_activations = self.text_focus_activations.saturating_add(1);
                         if !focus.exact_spans.is_empty() {

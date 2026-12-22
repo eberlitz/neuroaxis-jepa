@@ -1365,33 +1365,50 @@ impl SyntacticRelationalSpecialist {
                     }
                     // Embedding and gloss evidence pick different senses: zoom in (`M118`) and let
                     // token-level MaxSim cast the deciding vote.
-                    let disputed = ranked.first().is_some_and(|r| r.0 != top.concept_id);
+                    let disputed =
+                        allow_gloss_override && ranked.first().is_some_and(|r| r.0 != top.concept_id);
                     if let Some(zoom) = sense_zoom.filter(|_| disputed) {
                         let mem: &AssociativeMemory = memory;
-                        let senses: Vec<ConceptId> = ranked.iter().map(|r| r.0).collect();
-                        let lookup = |w: &str| {
-                            let (cid, _) = *mem.resolve_lexeme(lang, w).first()?;
-                            mem.concept_embedding(mem.canonical_id(cid))
-                        };
-                        let context = [(resolved.tokens.clone(), Some(i))];
-                        if let Some(token_view) = zoom
-                            .score_senses(mem, cur_tok, &context, &senses, lookup)
-                            .ok()
-                            .and_then(|mut rows| rows.pop())
-                        {
-                            let gloss_view = senses
-                                .iter()
-                                .map(|c| {
-                                    gloss_ranked
-                                        .iter()
-                                        .find(|g| g.concept_id == *c)
-                                        .map_or(f32::NEG_INFINITY, |g| g.score)
-                                })
-                                .collect();
-                            let topic_view = ranked.iter().map(|r| r.1).collect();
-                            let best = rrf_rank(&[topic_view, gloss_view, token_view])[0];
-                            chosen = Some((ranked[best].0, ranked[best].1));
-                            zoomed_polysemy = true;
+                        let valid_ranked: Vec<(ConceptId, f32)> = ranked
+                            .iter()
+                            .filter(|r| !mem.is_quarantined(r.0))
+                            .map(|r| (r.0, r.1))
+                            .collect();
+                        if !valid_ranked.is_empty() {
+                            let senses: Vec<ConceptId> = valid_ranked.iter().map(|r| r.0).collect();
+                            let lookup = |w: &str| {
+                                let (cid, _) = *mem.resolve_lexeme(lang, w).first()?;
+                                mem.concept_embedding(mem.canonical_id(cid))
+                            };
+                            let context = [(resolved.tokens.clone(), Some(i))];
+                            if let Some(token_view) = zoom
+                                .score_senses(mem, cur_tok, &context, &senses, lookup)
+                                .ok()
+                                .and_then(|mut rows| rows.pop())
+                            {
+                                let gloss_view = senses
+                                    .iter()
+                                    .map(|c| {
+                                        gloss_ranked
+                                            .iter()
+                                            .find(|g| g.concept_id == *c)
+                                            .map_or(f32::NEG_INFINITY, |g| g.score)
+                                    })
+                                    .collect();
+                                let topic_view = valid_ranked.iter().map(|r| r.1).collect();
+                                if let Some(&best) =
+                                    rrf_rank(&[topic_view, gloss_view, token_view]).first()
+                                {
+                                    let (best_cid, best_topic_score) = valid_ranked[best];
+                                    let conf = if best_cid == top.concept_id {
+                                        (0.75 + top.score).clamp(0.5, 1.0)
+                                    } else {
+                                        best_topic_score
+                                    };
+                                    chosen = Some((best_cid, conf));
+                                    zoomed_polysemy = true;
+                                }
+                            }
                         }
                     }
                 }
