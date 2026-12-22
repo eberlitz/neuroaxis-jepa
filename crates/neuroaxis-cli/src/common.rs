@@ -91,71 +91,139 @@ pub(crate) fn read_sysfs_gib(path: &str) -> Option<f64> {
     Some(bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
+/// Scans Linux DRM sysfs (`/sys/class/drm/card*/device/<attr>`) for the first GPU reporting
+/// `attr` (e.g. `mem_info_vram_total`, `mem_info_vram_used`, `mem_info_gtt_total`).
+/// Returns `None` cleanly on macOS and non-AMD GPUs.
+pub(crate) fn read_drm_sysfs_gib(attr: &str) -> Option<f64> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut cards: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("card") && !s.contains('-'))
+        })
+        .collect();
+    cards.sort();
+    for card in cards {
+        let p = card.join("device").join(attr);
+        if let Some(val) = p.to_str().and_then(read_sysfs_gib) {
+            return Some(val);
+        }
+    }
+    None
+}
 
-pub(crate) fn configure_training_dtype(
-    device: &mut Device,
-    requested_bf16: Option<bool>,
-    auto_bf16: bool,
-) -> Result<&'static str, String> {
-    let env_pref = std::env::var("NEUROAXIS_TRAIN_DTYPE")
-        .ok()
-        .and_then(|v| {
-            let trimmed = v.trim();
-            if trimmed.eq_ignore_ascii_case("bf16") {
-                Some(true)
-            } else if trimmed.eq_ignore_ascii_case("f32") {
-                Some(false)
-            } else {
-                None
-            }
-        });
-    match requested_bf16.or(env_pref) {
-        Some(true) => {
-            if !device.supports_dtype(burn::tensor::FloatDType::BF16) {
-                return Err(format!(
-                    "--bf16 requested, but active device {device:?} does not support BF16 (on AMD Strix Halo, build with `--features rocm` and run with `BURN_DEVICE=rocm` inside `rocm-dev` with `rocwmma-devel` installed)"
-                ));
-            }
-            device
-                .configure(burn::tensor::FloatDType::BF16)
-                .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
-            println!("Active Training DType:   BF16 (rocWMMA tensor cores enabled)");
-            Ok("bf16")
+/// Queries the active GPU's reported memory budget in GiB (via Burn 0.23 `device.description()`
+/// across ROCm, Vulkan, and macOS WGPU/Metal, with Linux DRM sysfs fallback).
+pub(crate) fn device_memory_gib(device: &Device) -> Option<f64> {
+    if let Some(bytes) = device.description().and_then(|d| d.max_memory) {
+        if bytes > 0 {
+            return Some((bytes as f64) / (1024.0 * 1024.0 * 1024.0));
         }
-        Some(false) => Ok("f32"),
-        None => {
-            if auto_bf16 && device.supports_dtype(burn::tensor::FloatDType::BF16) {
-                device
-                    .configure(burn::tensor::FloatDType::BF16)
-                    .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
-                println!("Active Training DType:   BF16 (auto-enabled; rocWMMA tensor cores)");
-                Ok("bf16")
-            } else {
-                Ok("f32")
-            }
-        }
+    }
+    read_drm_sysfs_gib("mem_info_vram_total")
+}
+
+/// Hardware-adaptive default batch size for `TextVocoder` / `CodeVocoder` training:
+/// - `>= 20 GiB` GPU memory (e.g. AMD Strix Halo `32 GiB` VRAM + GTT, or `32 GiB+` Apple Silicon):
+///   `128` (`+22.3%` samples/s on `Desktop60M`, `+9.6%` on `Compact19M`, `~9.5 GiB` peak VRAM).
+/// - Smaller GPUs (e.g. `16 GiB` MacBook M1 Pro `~10.7 GiB` working set):
+///   `64` (`~5.1 GiB` peak VRAM on `Desktop60M`, avoiding paging/OOM).
+pub(crate) fn recommended_vocoder_batch_size(device: &Device) -> usize {
+    match device_memory_gib(device) {
+        Some(gib) if gib >= 20.0 => 128,
+        _ => 64,
     }
 }
 
+fn describe_device(device: &Device, backend_tag: &str) -> String {
+    if let Some(info) = device.description() {
+        let mem = info
+            .max_memory
+            .map(|b| format!(" | mem={:.2} GiB", (b as f64) / (1024.0 * 1024.0 * 1024.0)))
+            .unwrap_or_default();
+        let arch = info
+            .architecture
+            .as_deref()
+            .map(|a| format!(" | arch={a}"))
+            .unwrap_or_default();
+        format!(
+            "{} | backend={backend_tag} | kind={:?}{arch}{mem}",
+            info.name, info.kind
+        )
+    } else {
+        format!("{backend_tag} | device={device:?}")
+    }
+}
 
-pub(crate) fn init_strix_halo_gpu() -> Result<(Device, String), String> {
+/// Automatically configures the fastest hardware-supported mixed-precision training dtype on
+/// `device` (`BF16` on ROCm/CUDA > `F16` on Vulkan/WGPU/Apple Silicon > `F32` fallback).
+///
+/// `NEUROAXIS_TRAIN_DTYPE=bf16|f16|f32` may still override the auto selection for diagnostics.
+pub(crate) fn configure_training_dtype(device: &mut Device) -> Result<&'static str, String> {
+    if let Ok(raw) = std::env::var("NEUROAXIS_TRAIN_DTYPE") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let (target, label) = match trimmed.as_str() {
+            "bf16" => (burn::tensor::FloatDType::BF16, "bf16"),
+            "f16" => (burn::tensor::FloatDType::F16, "f16"),
+            "f32" => return Ok("f32"),
+            other => {
+                return Err(format!(
+                    "invalid NEUROAXIS_TRAIN_DTYPE='{other}' (expected bf16|f16|f32)"
+                ));
+            }
+        };
+        if !device.supports_dtype(target) {
+            return Err(format!(
+                "NEUROAXIS_TRAIN_DTYPE={label} requested, but active device {device:?} does not support {label}"
+            ));
+        }
+        device
+            .configure(target)
+            .map_err(|e| format!("failed configuring {label} on {device:?}: {e}"))?;
+        return Ok(label);
+    }
+
+    if device.supports_dtype(burn::tensor::FloatDType::BF16) {
+        device
+            .configure(burn::tensor::FloatDType::BF16)
+            .map_err(|e| format!("failed configuring BF16 on {device:?}: {e}"))?;
+        Ok("bf16")
+    } else if device.supports_dtype(burn::tensor::FloatDType::F16) {
+        device
+            .configure(burn::tensor::FloatDType::F16)
+            .map_err(|e| format!("failed configuring F16 on {device:?}: {e}"))?;
+        Ok("f16")
+    } else {
+        Ok("f32")
+    }
+}
+
+/// Initializes the best available GPU device in canonical `FP32` (for inference, eval, runtime,
+/// and `FP32`-only trainers):
+/// - `BURN_DEVICE` env var takes explicit precedence when set.
+/// - Linux with `--features rocm`: `ROCm/HIP` automatically.
+/// - Linux host (default build): `Vulkan/SPIR-V` (`burn/vulkan`) automatically.
+/// - macOS / other OS (generic): `wgpu` (`IntegratedGpu(0)` → `DefaultDevice` fallback).
+pub(crate) fn init_gpu_device() -> Result<(Device, String), String> {
     let env_dev = std::env::var("BURN_DEVICE")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase());
-    let use_rocm = matches!(env_dev.as_deref(), Some("rocm"))
-        || (env_dev.is_none() && cfg!(feature = "rocm"));
-    if use_rocm {
-        let mut device = Device::default();
-        let dtype_label = configure_training_dtype(&mut device, None, false)?;
-        let desc = format!("ROCm/HIP | dtype={dtype_label} | device={device:?}");
+    if let Some(ref forced) = env_dev {
+        let device = Device::default();
+        let desc = describe_device(&device, forced);
         return Ok((device, desc));
     }
-    let use_vulkan_spirv = matches!(env_dev.as_deref(), Some("vulkan"))
-        || (env_dev.is_none() && cfg!(feature = "vulkan"));
-    if use_vulkan_spirv {
-        let mut device = Device::default();
-        let dtype_label = configure_training_dtype(&mut device, None, false)?;
-        let desc = format!("Vulkan/SPIR-V (CubeCL) | dtype={dtype_label} | device={device:?}");
+    if cfg!(feature = "rocm") {
+        let device = Device::default();
+        let desc = describe_device(&device, "ROCm/HIP");
+        return Ok((device, desc));
+    }
+    if cfg!(target_os = "linux") {
+        let device = Device::default();
+        let desc = describe_device(&device, "Vulkan/SPIR-V");
         return Ok((device, desc));
     }
     match Device::wgpu_options()
@@ -189,16 +257,25 @@ pub(crate) fn init_strix_halo_gpu() -> Result<(Device, String), String> {
     }
 }
 
+/// Initializes the best available GPU device with automatic fastest mixed-precision training dtype
+/// (`BF16` > `F16` > `F32`) for `Fp32Master*` / `BatchedHybridOptimizer` trainers.
+pub(crate) fn init_training_gpu() -> Result<(Device, &'static str, String), String> {
+    let (mut device, base_desc) = init_gpu_device()?;
+    let dtype_label = configure_training_dtype(&mut device)?;
+    let desc = format!("{base_desc} | train_dtype={dtype_label}");
+    Ok((device, dtype_label, desc))
+}
+
 
 pub(crate) fn print_hardware_report(adapter_desc: &str) {
-    println!("=== Hardware & WGPU/Vulkan Probe ===");
-    if let Some(vram_gib) = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_vram_total") {
-        println!("GPU VRAM (sysfs card1):  {vram_gib:.2} GiB");
+    println!("=== Hardware & GPU Probe ===");
+    if let Some(vram_gib) = read_drm_sysfs_gib("mem_info_vram_total") {
+        println!("GPU VRAM (DRM sysfs):    {vram_gib:.2} GiB");
     }
-    if let Some(gtt_gib) = read_sysfs_gib("/sys/class/drm/card1/device/mem_info_gtt_total") {
-        println!("GPU GTT  (sysfs card1):  {gtt_gib:.2} GiB");
+    if let Some(gtt_gib) = read_drm_sysfs_gib("mem_info_gtt_total") {
+        println!("GPU GTT  (DRM sysfs):    {gtt_gib:.2} GiB");
     }
-    println!("Active WGPU Adapter:     {adapter_desc}");
+    println!("Active GPU Adapter:      {adapter_desc}");
     println!();
 }
 
@@ -361,7 +438,7 @@ pub(crate) fn build_embodied_engine(
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     let infer_device = gpu_device.clone().without_autodiff();
     let t_boot = Instant::now();
     let (mem, cache_hit) =

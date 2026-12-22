@@ -419,8 +419,11 @@ impl SoundImaginationRenderer {
             device,
         );
 
-        let v_pred = self.predict_velocity(x_t, p_mel, p_mask, slots_t, detail_t, dp_t, ck_t, &t_vals);
-        let sq_err = (v_pred - v_star).powf_scalar(2.0) * w_t;
+        let v_pred = self
+            .predict_velocity(x_t, p_mel, p_mask, slots_t, detail_t, dp_t, ck_t, &t_vals)
+            .cast(burn::tensor::FloatDType::F32);
+        let diff = v_pred - v_star.cast(burn::tensor::FloatDType::F32);
+        let sq_err = diff.square() * w_t.cast(burn::tensor::FloatDType::F32);
         sq_err.mean().reshape([1])
     }
 

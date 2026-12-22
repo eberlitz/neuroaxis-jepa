@@ -31,7 +31,7 @@ use neuroaxis_workspace::{
 use crate::common::*;
 
 pub(crate) fn run_doctor() -> Result<(), String> {
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let config = WorkspaceConfig::default();
@@ -63,7 +63,7 @@ pub(crate) fn run_doctor() -> Result<(), String> {
             "expected GPU training loss to decrease (init={init_loss}, final={final_loss})"
         ));
     }
-    println!("Status: OK (Vulkan compute + Autodiff verified in GPU VRAM)");
+    println!("Status: OK (GPU compute + Autodiff verified in VRAM)");
     Ok(())
 }
 
@@ -814,7 +814,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
         });
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (engine, resumed) = load_engine_for_session_with_options(
         &session_dir,
@@ -1053,7 +1053,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join("sessions").join("live"));
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let (mut engine, _) = load_engine_for_session_with_options(
@@ -2494,7 +2494,7 @@ pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
     let label = if resumed {
@@ -2777,7 +2777,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     println!(
         "=== Milestone 46/61: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}, vocoder={enable_vocoder}, code_vocoder={enable_code_vocoder}, unthrottled={unthrottled}) ==="
     );
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
     let t_start = Instant::now();
@@ -3159,7 +3159,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     }
 
     // Post-soak cold WAL/CBOR reload verification on GPU.
-    let (dev2, _) = init_strix_halo_gpu()?;
+    let (dev2, _) = init_gpu_device()?;
     let (mut reloaded_engine, resumed) =
         load_engine_for_session(&session_dir, starter, max_concepts, dev2)?;
     let concepts_end = reloaded_engine.memory().concept_count();

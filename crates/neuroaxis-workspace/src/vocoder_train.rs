@@ -167,15 +167,217 @@ impl QuantizedSlots {
             if i < n {
                 let s = self.scales[i];
                 let row = &self.data[i * dim..(i + 1) * dim];
-                for &q in row {
-                    dst.push((q as f32) * s);
-                }
+                dst.extend(row.iter().map(|&q| (q as f32) * s));
                 mask.push(1.0);
             } else {
                 dst.extend(std::iter::repeat_n(0.0f32, dim));
                 mask.push(0.0);
             }
         }
+    }
+}
+
+struct PreparedVocoderBatch {
+    bi: usize,
+    total_len: usize,
+    seq_i32: Vec<i32>,
+    tgt_i32: Vec<i32>,
+    mask_w: Vec<f32>,
+    masked_idx: Vec<i32>,
+    masked_tgt: Vec<i32>,
+    masked_w: Vec<f32>,
+    n_masked: usize,
+    padded_m: usize,
+    total_masked_w: f32,
+    copy_gate_tgt: Vec<f32>,
+    valid_mask_f: Vec<f32>,
+    valid_cnt: f32,
+    copy_slot_tgt: Vec<i32>,
+    copy_slot_w: Vec<f32>,
+    total_copy_pos: f32,
+    noise_t_vals: Vec<f32>,
+    s_flat: Vec<f32>,
+    s_mask: Vec<f32>,
+    c_flat: Vec<f32>,
+    ck_flat: Vec<f32>,
+    ck_mask: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_vocoder_batch(
+    bi: usize,
+    slice: &[VocoderBlockSample],
+    slot_bank: &[QuantizedSlots],
+    copy_bank: &[QuantizedSlots],
+    blk: usize,
+    dim: usize,
+    p_uncond: f32,
+    rng: &mut u64,
+    valid_positions: &mut Vec<usize>,
+) -> PreparedVocoderBatch {
+    let bs = slice.len();
+    let pref_len = bi * blk;
+    let total_len = pref_len + blk;
+    let n_tok = bs * blk;
+
+    let mut seq_i32 = Vec::with_capacity(bs * total_len);
+    let mut tgt_i32 = Vec::with_capacity(n_tok);
+    let mut mask_w = vec![0.0f32; n_tok];
+    let mut copy_gate_tgt = vec![0.0f32; n_tok];
+    let mut copy_slot_tgt = vec![0i32; n_tok];
+    let mut copy_slot_w = vec![0.0f32; n_tok];
+    let mut noise_t_vals = Vec::with_capacity(bs);
+    let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * dim);
+    let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+    let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+    let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * dim);
+    let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
+
+    let mut total_masked_w = 0.0f32;
+    let mut total_copy_pos = 0.0f32;
+
+    let u0_t = ((splitmix64_next(rng) >> 33) as f32) / (u32::MAX as f32);
+    let inv_bs = 1.0f32 / (bs.max(1) as f32);
+    for (row, samp) in slice.iter().enumerate() {
+        let u = (u0_t + (row as f32) * inv_bs).fract();
+        let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
+        noise_t_vals.push(t);
+        let rb_w = (1.0 / t.clamp(0.18, 1.0)).min(5.5);
+
+        let is_uncond = if p_uncond > 0.0 {
+            let drop_r = ((splitmix64_next(rng) >> 33) as f32) / (u32::MAX as f32);
+            drop_r < p_uncond
+        } else {
+            false
+        };
+
+        for &pid in &samp.prefix {
+            seq_i32.push(pid as i32);
+        }
+
+        valid_positions.clear();
+        for (pos, &tok) in samp.target_block.iter().enumerate() {
+            if tok != BPE_PAD_ID {
+                valid_positions.push(pos);
+            }
+        }
+        let force_pos = if valid_positions.is_empty() {
+            0
+        } else {
+            let r_fp = splitmix64_next(rng);
+            valid_positions[(r_fp as usize) % valid_positions.len()]
+        };
+
+        for (pos, &tok) in samp.target_block.iter().enumerate() {
+            tgt_i32.push(tok as i32);
+            let r_p = splitmix64_next(rng);
+            let p_draw = ((r_p >> 33) as f32) / (u32::MAX as f32);
+            let is_m = (t >= 0.999 || p_draw < t) || pos == force_pos;
+            if is_m {
+                seq_i32.push(BPE_MASK_ID as i32);
+                let tok_w = if tok == BPE_PAD_ID {
+                    rb_w * 0.25
+                } else if tok == BPE_EOS_ID {
+                    rb_w * 2.0
+                } else {
+                    rb_w
+                };
+                mask_w[row * blk + pos] = tok_w;
+                total_masked_w += tok_w;
+                if !is_uncond
+                    && tok >= BPE_COPY_BASE_ID
+                    && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
+                {
+                    let cslot = (tok - BPE_COPY_BASE_ID) as i32;
+                    copy_gate_tgt[row * blk + pos] = 1.0;
+                    copy_slot_tgt[row * blk + pos] = cslot;
+                    copy_slot_w[row * blk + pos] = 1.0;
+                    total_copy_pos += 1.0;
+                }
+            } else {
+                seq_i32.push(tok as i32);
+            }
+        }
+
+        if is_uncond {
+            s_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS * dim));
+            s_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS));
+            c_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_COND_DIM));
+            ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * dim));
+            ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+        } else {
+            slot_bank[samp.slots_idx].dequantize_into(
+                VOCODER_MAX_SLOTS,
+                dim,
+                &mut s_flat,
+                &mut s_mask,
+            );
+            c_flat.extend_from_slice(&samp.cond);
+            if let Some(cidx) = samp.copy_keys_idx {
+                copy_bank[cidx].dequantize_into(
+                    VOCODER_MAX_COPY_SLOTS,
+                    dim,
+                    &mut ck_flat,
+                    &mut ck_mask,
+                );
+            } else {
+                ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * dim));
+                ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+            }
+        }
+    }
+
+    let mut masked_idx = Vec::with_capacity(n_tok);
+    let mut masked_tgt = Vec::with_capacity(n_tok);
+    let mut masked_w = Vec::with_capacity(n_tok);
+    let mut valid_mask_f = Vec::with_capacity(n_tok);
+    let mut valid_cnt = 0.0f32;
+    for (idx, &w) in mask_w.iter().enumerate() {
+        if w > 0.0 {
+            masked_idx.push(idx as i32);
+            masked_tgt.push(tgt_i32[idx]);
+            masked_w.push(w);
+            valid_mask_f.push(1.0);
+            valid_cnt += 1.0;
+        } else {
+            valid_mask_f.push(0.0);
+        }
+    }
+    let n_masked = masked_idx.len();
+    let padded_m = if n_masked > 0 {
+        let pm = (n_masked.div_ceil(64) * 64).max(64);
+        masked_idx.resize(pm, 0);
+        masked_tgt.resize(pm, 0);
+        masked_w.resize(pm, 0.0);
+        pm
+    } else {
+        0
+    };
+
+    PreparedVocoderBatch {
+        bi,
+        total_len,
+        seq_i32,
+        tgt_i32,
+        mask_w,
+        masked_idx,
+        masked_tgt,
+        masked_w,
+        n_masked,
+        padded_m,
+        total_masked_w,
+        copy_gate_tgt,
+        valid_mask_f,
+        valid_cnt: valid_cnt.max(1.0),
+        copy_slot_tgt,
+        copy_slot_w,
+        total_copy_pos,
+        noise_t_vals,
+        s_flat,
+        s_mask,
+        c_flat,
+        ck_flat,
+        ck_mask,
     }
 }
 
@@ -1315,260 +1517,202 @@ pub fn train_text_vocoder(
         let mut loss_sum = 0.0f32;
         let mut mdlm_sum = 0.0f32;
         let mut copy_sum = 0.0f32;
-        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-        let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-        let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-        let mut acc_steps = 0usize;
         let mut step_cnt = 0usize;
 
-        for &(bi, off) in &schedule {
-            global_step += 1;
-            let lr = if global_step <= warmup_steps {
-                cfg.lr * (global_step as f64 / warmup_steps as f64)
-            } else {
-                let prog = (global_step - warmup_steps) as f64
-                    / (total_steps.saturating_sub(warmup_steps).max(1)) as f64;
-                let min_lr = cfg.lr * 0.05;
-                min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
-            };
-
-            let slice = &buckets[bi][off..off + bs];
-            let pref_len = bi * blk;
-            let total_len = pref_len + blk;
-
-            let mut seq_i32 = Vec::with_capacity(bs * total_len);
-            let mut tgt_i32 = Vec::with_capacity(bs * blk);
-            let mut mask_w = vec![0.0f32; bs * blk];
-            let mut copy_gate_tgt = vec![0.0f32; bs * blk];
-            let mut copy_slot_tgt = vec![0i32; bs * blk];
-            let mut copy_slot_w = vec![0.0f32; bs * blk];
-            let mut noise_t_vals = Vec::with_capacity(bs);
-            let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
-            let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
-            let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
-            let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * cfg.dim);
-            let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
-
-            let mut total_masked_w = 0.0f32;
-            let mut total_copy_pos = 0.0f32;
-
-            let u0_t = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-            let inv_bs = 1.0f32 / (bs.max(1) as f32);
-            for (row, samp) in slice.iter().enumerate() {
-                // Stratified low-discrepancy diffusion noise level `t in [0.08, 1.0]`, with 15%
-                // full-block `t = 1.0` cold-start supervision matching inference step 0.
-                let u = (u0_t + (row as f32) * inv_bs).fract();
-                let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
-                noise_t_vals.push(t);
-                // Rao-Blackwellized MDLM ELBO weight `1 / t` (clamped for low variance).
-                let rb_w = (1.0 / t.clamp(0.18, 1.0)).min(5.5);
-
-                for &pid in &samp.prefix {
-                    seq_i32.push(pid as i32);
-                }
-
-                // Count valid (non-PAD) tokens in active block so we always mask >= 1 valid token.
+        let buckets_ref = &buckets;
+        let slot_bank_ref = &slot_bank;
+        let copy_bank_ref = &copy_bank;
+        let schedule_ref = &schedule;
+        let dim = cfg.dim;
+        let mut ep_err: Option<WorkspaceError> = None;
+        let (next_vocoder, next_rng) = std::thread::scope(|s| {
+            let mut vocoder = vocoder;
+            let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+            let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+            let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+            let mut acc_steps = 0usize;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PreparedVocoderBatch>(4);
+            let producer = s.spawn(move || {
+                let mut worker_rng = rng;
                 let mut valid_positions = Vec::with_capacity(blk);
-                for (pos, &tok) in samp.target_block.iter().enumerate() {
-                    if tok != BPE_PAD_ID {
-                        valid_positions.push(pos);
+                for &(bi, off) in schedule_ref {
+                    let batch = prepare_vocoder_batch(
+                        bi,
+                        &buckets_ref[bi][off..off + bs],
+                        slot_bank_ref,
+                        copy_bank_ref,
+                        blk,
+                        dim,
+                        0.0,
+                        &mut worker_rng,
+                        &mut valid_positions,
+                    );
+                    if tx.send(batch).is_err() {
+                        break;
                     }
                 }
-                let force_pos = if valid_positions.is_empty() {
-                    0
+                worker_rng
+            });
+
+            while let Ok(batch) = rx.recv() {
+                global_step += 1;
+                let lr = if global_step <= warmup_steps {
+                    cfg.lr * (global_step as f64 / warmup_steps as f64)
                 } else {
-                    let r_fp = splitmix64_next(&mut rng);
-                    valid_positions[(r_fp as usize) % valid_positions.len()]
+                    let prog = (global_step - warmup_steps) as f64
+                        / (total_steps.saturating_sub(warmup_steps).max(1)) as f64;
+                    let min_lr = cfg.lr * 0.05;
+                    min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
                 };
 
-                for (pos, &tok) in samp.target_block.iter().enumerate() {
-                    tgt_i32.push(tok as i32);
-                    let r_p = splitmix64_next(&mut rng);
-                    let p_draw = ((r_p >> 33) as f32) / (u32::MAX as f32);
-                    // Textbook LLaDA/BD3-LM masked-PAD: mask ALL 32 positions including BPE_PAD_ID
-                    // so the model learns exact length termination from (slots, cond) instead of
-                    // reading unmasked PAD boundaries.
-                    let is_m = (t >= 0.999 || p_draw < t) || pos == force_pos;
-                    if is_m {
-                        seq_i32.push(BPE_MASK_ID as i32);
-                        let tok_w = if tok == BPE_PAD_ID {
-                            rb_w * 0.25
-                        } else if tok == BPE_EOS_ID {
-                            rb_w * 2.0
-                        } else {
-                            rb_w
-                        };
-                        mask_w[row * blk + pos] = tok_w;
-                        total_masked_w += tok_w;
-                        if tok >= BPE_COPY_BASE_ID
-                            && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
-                        {
-                            let cslot = (tok - BPE_COPY_BASE_ID) as i32;
-                            copy_gate_tgt[row * blk + pos] = 1.0;
-                            copy_slot_tgt[row * blk + pos] = cslot;
-                            copy_slot_w[row * blk + pos] = 1.0;
-                            total_copy_pos += 1.0;
-                        }
-                    } else {
-                        seq_i32.push(tok as i32);
-                    }
-                }
-
-                slot_bank[samp.slots_idx].dequantize_into(
-                    VOCODER_MAX_SLOTS,
-                    cfg.dim,
-                    &mut s_flat,
-                    &mut s_mask,
+                let seq_t = Tensor::<2, Int>::from_data(
+                    TensorData::new(batch.seq_i32, [bs, batch.total_len]),
+                    &train_dev,
                 );
-                c_flat.extend_from_slice(&samp.cond);
-                if let Some(cidx) = samp.copy_keys_idx {
-                    copy_bank[cidx].dequantize_into(
-                        VOCODER_MAX_COPY_SLOTS,
-                        cfg.dim,
-                        &mut ck_flat,
-                        &mut ck_mask,
+                let slots_t = Tensor::<3>::from_data(
+                    TensorData::new(batch.s_flat, [bs, VOCODER_MAX_SLOTS, dim]),
+                    &train_dev,
+                );
+                let smask_t = Tensor::<2>::from_data(
+                    TensorData::new(batch.s_mask, [bs, VOCODER_MAX_SLOTS]),
+                    &train_dev,
+                );
+                let cond_t = Tensor::<2>::from_data(
+                    TensorData::new(batch.c_flat, [bs, VOCODER_COND_DIM]),
+                    &train_dev,
+                );
+                let ck_t = Tensor::<3>::from_data(
+                    TensorData::new(batch.ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, dim]),
+                    &train_dev,
+                );
+                let cmask_t = Tensor::<2>::from_data(
+                    TensorData::new(batch.ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
+                    &train_dev,
+                );
+
+                let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
+                    seq_t,
+                    &bucket_masks[batch.bi],
+                    slots_t,
+                    smask_t,
+                    cond_t,
+                    ck_t,
+                    cmask_t,
+                    &batch.noise_t_vals,
+                );
+
+                let n_tok = bs * blk;
+                let l_mdlm = if batch.n_masked > 0 {
+                    let d_model = voc_cfg.d_model;
+                    let idx_t = Tensor::<1, Int>::from_data(
+                        TensorData::new(batch.masked_idx, [batch.padded_m]),
+                        &train_dev,
                     );
+                    let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
+                    let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
+                    let tgt_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(batch.masked_tgt, [batch.padded_m, 1]),
+                        &train_dev,
+                    );
+                    let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
+                    let mw_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.masked_w, [batch.padded_m]),
+                        &train_dev,
+                    )
+                    .cast(FloatDType::F32);
+                    (nll * mw_t).sum().div_scalar(batch.total_masked_w.max(1.0))
                 } else {
-                    ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
-                    ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
-                }
-                let _ = samp.n_copy;
-            }
-
-            let seq_t =
-                Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, total_len]), &train_dev);
-            let slots_t = Tensor::<3>::from_data(
-                TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]),
-                &train_dev,
-            );
-            let smask_t =
-                Tensor::<2>::from_data(TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]), &train_dev);
-            let cond_t =
-                Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &train_dev);
-            let ck_t = Tensor::<3>::from_data(
-                TensorData::new(ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, cfg.dim]),
-                &train_dev,
-            );
-            let cmask_t = Tensor::<2>::from_data(
-                TensorData::new(ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
-                &train_dev,
-            );
-
-            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
-                seq_t,
-                &bucket_masks[bi],
-                slots_t,
-                smask_t,
-                cond_t,
-                ck_t,
-                cmask_t,
-                &noise_t_vals,
-            );
-
-            // 1. Rao-Blackwellized masked-token cross-entropy (`l_mdlm`), restricting the expensive
-            //    `[n_tok, d_model] -> [n_tok, vocab_size]` projection strictly to masked positions.
-            //    Zero-weight padding up to a multiple of 64 keeps exact identical loss & gradients
-            //    while guaranteeing aligned rocWMMA tensor-core tile sizes & CubeCL autotune hits.
-            let n_tok = bs * blk;
-            let mut masked_idx: Vec<i32> = Vec::with_capacity(n_tok);
-            let mut masked_tgt: Vec<i32> = Vec::with_capacity(n_tok);
-            let mut masked_w: Vec<f32> = Vec::with_capacity(n_tok);
-            for (idx, &w) in mask_w.iter().enumerate() {
-                if w > 0.0 {
-                    masked_idx.push(idx as i32);
-                    masked_tgt.push(tgt_i32[idx]);
-                    masked_w.push(w);
-                }
-            }
-            let n_masked = masked_idx.len();
-            let l_mdlm = if n_masked > 0 {
-                let d_model = voc_cfg.d_model;
-                let padded_m = (n_masked.div_ceil(64) * 64).max(64);
-                masked_idx.resize(padded_m, 0);
-                masked_tgt.resize(padded_m, 0);
-                masked_w.resize(padded_m, 0.0);
-                let idx_t = Tensor::<1, Int>::from_data(
-                    TensorData::new(masked_idx, [padded_m]),
-                    &train_dev,
-                );
-                let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
-                let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-                let tgt_t = Tensor::<2, Int>::from_data(
-                    TensorData::new(masked_tgt, [padded_m, 1]),
-                    &train_dev,
-                );
-                let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
-                let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev)
+                    let v_flat = vocoder
+                        .forward_lm_head(h_blk)
+                        .reshape([n_tok, v_size])
                         .cast(FloatDType::F32);
-                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
-            } else {
-                let v_flat = vocoder
-                    .forward_lm_head(h_blk)
-                    .reshape([n_tok, v_size])
+                    let tgt_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(batch.tgt_i32, [n_tok, 1]),
+                        &train_dev,
+                    );
+                    let nll = sparse_cross_entropy_nll(v_flat, tgt_t);
+                    let mw_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.mask_w, [n_tok]),
+                        &train_dev,
+                    )
                     .cast(FloatDType::F32);
-                let tgt_t =
-                    Tensor::<2, Int>::from_data(TensorData::new(tgt_i32, [n_tok, 1]), &train_dev);
-                let nll = sparse_cross_entropy_nll(v_flat, tgt_t);
-                let mw_t =
-                    Tensor::<1>::from_data(TensorData::new(mask_w.clone(), [n_tok]), &train_dev)
-                        .cast(FloatDType::F32);
-                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
-            };
+                    (nll * mw_t).sum().div_scalar(batch.total_masked_w.max(1.0))
+                };
 
-            // 2. Plane-3 Pointer-Copy gate BCE + slot CE (`l_copy`, computed in FP32 for BF16 parity)
-            let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
-            let cg_tgt_t = Tensor::<1>::from_data(
-                TensorData::new(copy_gate_tgt, [n_tok]),
-                &train_dev,
-            )
-            .cast(FloatDType::F32);
-            // Numerically stable BCE: max(x, 0) - x*y + log(1 + exp(-|x|))
-            let bce = activation::relu(cg_flat.clone())
-                - cg_flat.clone() * cg_tgt_t
-                + (cg_flat.abs().neg().exp() + 1.0).log();
-            let valid_mask_f: Vec<f32> = mask_w
-                .iter()
-                .map(|&w| if w > 0.0 { 1.0 } else { 0.0 })
-                .collect();
-            let valid_cnt = valid_mask_f.iter().sum::<f32>().max(1.0);
-            let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev)
+                let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
+                let cg_tgt_t = Tensor::<1>::from_data(
+                    TensorData::new(batch.copy_gate_tgt, [n_tok]),
+                    &train_dev,
+                )
                 .cast(FloatDType::F32);
-            let l_copy_gate = (bce * vm_t).sum().div_scalar(valid_cnt);
-
-            let l_copy = if total_copy_pos > 0.5 {
-                let cs_flat = cs_logits
-                    .reshape([n_tok, VOCODER_MAX_COPY_SLOTS])
-                    .cast(FloatDType::F32);
-                let cs_lp = activation::log_softmax(cs_flat, 1);
-                let cs_tgt_t = Tensor::<2, Int>::from_data(
-                    TensorData::new(copy_slot_tgt, [n_tok, 1]),
+                let bce = activation::relu(cg_flat.clone())
+                    - cg_flat.clone() * cg_tgt_t
+                    + (cg_flat.abs().neg().exp() + 1.0).log();
+                let vm_t = Tensor::<1>::from_data(
+                    TensorData::new(batch.valid_mask_f, [n_tok]),
                     &train_dev,
-                );
-                let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
-                let csw_t =
-                    Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev)
+                )
+                .cast(FloatDType::F32);
+                let l_copy_gate = (bce * vm_t).sum().div_scalar(batch.valid_cnt);
+
+                let l_copy = if batch.total_copy_pos > 0.5 {
+                    let cs_flat = cs_logits
+                        .reshape([n_tok, VOCODER_MAX_COPY_SLOTS])
                         .cast(FloatDType::F32);
-                let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(total_copy_pos);
-                l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.50)
-            } else {
-                l_copy_gate.mul_scalar(0.35)
-            };
+                    let cs_lp = activation::log_softmax(cs_flat, 1);
+                    let cs_tgt_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(batch.copy_slot_tgt, [n_tok, 1]),
+                        &train_dev,
+                    );
+                    let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
+                    let csw_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.copy_slot_w, [n_tok]),
+                        &train_dev,
+                    )
+                    .cast(FloatDType::F32);
+                    let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(batch.total_copy_pos);
+                    l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.50)
+                } else {
+                    l_copy_gate.mul_scalar(0.35)
+                };
 
-            let total_loss = l_mdlm.clone() + l_copy.clone();
-            loss_acc = loss_acc + total_loss.clone().detach();
-            mdlm_acc = mdlm_acc + l_mdlm.detach();
-            copy_acc = copy_acc + l_copy.detach();
-            acc_steps += 1;
-            step_cnt += 1;
+                let total_loss = l_mdlm.clone() + l_copy.clone();
+                loss_acc = loss_acc + total_loss.clone().detach();
+                mdlm_acc = mdlm_acc + l_mdlm.detach();
+                copy_acc = copy_acc + l_copy.detach();
+                acc_steps += 1;
+                step_cnt += 1;
 
-            let mut grads = total_loss.backward();
-            let gp = GradientsParams::from_module(&mut grads, &vocoder);
-            vocoder = opt.step(lr, vocoder, gp);
+                let mut grads = total_loss.backward();
+                let gp = GradientsParams::from_module(&mut grads, &vocoder);
+                vocoder = opt.step(lr, vocoder, gp);
 
-            // Periodic packed GPU→CPU readback (every 64 steps) preserves fast NaN detection
-            // while eliminating 192× synchronous GPU queue flushes before `.backward()`.
-            if acc_steps >= 64 {
+                if acc_steps >= 64 {
+                    let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                        .into_data()
+                        .convert::<f32>()
+                        .try_to_vec::<f32>()
+                        .unwrap_or_default();
+                    let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                    if !l_chunk.is_finite() {
+                        ep_err = Some(WorkspaceError::Store(format!(
+                            "non-finite loss ({l_chunk}) in M57 TextVocoder epoch {} step {}",
+                            ep + 1,
+                            step_cnt
+                        )));
+                        drop(rx);
+                        return (vocoder, producer.join().unwrap_or(rng));
+                    }
+                    loss_sum += l_chunk;
+                    mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                    copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                    loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                    mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                    copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                    acc_steps = 0;
+                }
+            }
+            if acc_steps > 0 && ep_err.is_none() {
                 let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
                     .into_data()
                     .convert::<f32>()
@@ -1576,38 +1720,23 @@ pub fn train_text_vocoder(
                     .unwrap_or_default();
                 let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
                 if !l_chunk.is_finite() {
-                    return Err(WorkspaceError::Store(format!(
+                    ep_err = Some(WorkspaceError::Store(format!(
                         "non-finite loss ({l_chunk}) in M57 TextVocoder epoch {} step {}",
                         ep + 1,
                         step_cnt
                     )));
+                } else {
+                    loss_sum += l_chunk;
+                    mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                    copy_sum += packed.get(2).copied().unwrap_or(0.0);
                 }
-                loss_sum += l_chunk;
-                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
-                copy_sum += packed.get(2).copied().unwrap_or(0.0);
-                loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                acc_steps = 0;
             }
-        }
-        if acc_steps > 0 {
-            let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .unwrap_or_default();
-            let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
-            if !l_chunk.is_finite() {
-                return Err(WorkspaceError::Store(format!(
-                    "non-finite loss ({l_chunk}) in M57 TextVocoder epoch {} step {}",
-                    ep + 1,
-                    step_cnt
-                )));
-            }
-            loss_sum += l_chunk;
-            mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
-            copy_sum += packed.get(2).copied().unwrap_or(0.0);
+            (vocoder, producer.join().unwrap_or(rng))
+        });
+        vocoder = next_vocoder;
+        rng = next_rng;
+        if let Some(err) = ep_err {
+            return Err(err);
         }
 
         let denom = step_cnt.max(1) as f32;
@@ -1617,6 +1746,9 @@ pub fn train_text_vocoder(
 
         // Strict held-out 5% validation pass split into grounded (`val_gnd`) vs open-domain prose (`val_prose`).
         let eval_voc = vocoder.valid();
+        let eval_bucket_masks: Vec<VocoderBucketMasks> = (0..n_buckets)
+            .map(|bi| VocoderBucketMasks::new(bi * blk + blk, bi * blk, &infer_dev))
+            .collect();
         let mut gnd_loss_sum = 0.0f32;
         let mut gnd_w_sum = 0.0f32;
         let mut prose_loss_sum = 0.0f32;
@@ -1730,9 +1862,9 @@ pub fn train_text_vocoder(
                     TensorData::new(vck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
                     &infer_dev,
                 );
-                let (h_blk, cg_logits, _) = eval_voc.forward_block_backbone(
+                let (h_blk, cg_logits, _) = eval_voc.forward_block_backbone_cached(
                     seq_t,
-                    vpref_len,
+                    &eval_bucket_masks[vbi],
                     slots_t,
                     smask_t,
                     cond_t,
@@ -2442,8 +2574,7 @@ pub fn train_vocoder_lang_adapters(
     cfg: &VocoderAdapterTrainConfig,
     device: &Device,
 ) -> Result<VocoderAdapterTrainReport, WorkspaceError> {
-    use burn::nn::loss::CrossEntropyLossConfig;
-    use burn::optim::{AdamWConfig, GradientsParams};
+    use burn::optim::GradientsParams;
     use neuroaxis_grounding::{TextVocoderConfig, TextVocoderLangAdapter, TextVocoderLangAdapterConfig};
     use crate::construction_bank::{DEFAULT_CONSTRUCTION_BANK_REL, EpisodicConstructionBank};
 
@@ -2654,8 +2785,10 @@ pub fn train_vocoder_lang_adapters(
         let adp_path = target_dir.join(format!("text_vocoder_adapter_{short}_{}d.bpk", cfg.dim));
         let mut adapter = TextVocoderLangAdapter::new(&adp_cfg, &train_dev);
         let params = adapter.param_count();
-        let mut optim = AdamWConfig::new().with_weight_decay(2e-2).init();
-        let ce = CrossEntropyLossConfig::new().init(&train_dev);
+        let mut optim = neuroaxis_grounding::init_fp32_master_adamw(
+            2e-2,
+            Some(GradientClippingConfig::Norm(1.0)),
+        );
 
         let mut rng = cfg.seed ^ ((lang_id as u64 + 1) * 0xA1B2_C3D4);
         let bs = cfg.batch_size.min(train_samps.len()).max(4);
@@ -2683,7 +2816,6 @@ pub fn train_vocoder_lang_adapters(
             deterministic_shuffle(&mut train_samps, rng ^ (ep as u64 * 997));
             let nb = train_samps.len() / bs;
             let mut ep_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-            let _ = &ce;
             for bidx in 0..nb {
                 global_step += 1;
                 let step_lr = if global_step <= warmup_steps {
@@ -2804,7 +2936,6 @@ pub fn train_vocoder_lang_adapters(
             last_loss = if nb > 0 { ep_sum / (nb as f32) } else { 0.0 };
             let val_loss = {
                 let eval_adp = adapter.valid().to_device(&infer_dev);
-                let _ = CrossEntropyLossConfig::new().init(&infer_dev);
                 let vbs = bs.min(val_samps.len()).max(1);
                 let vn = val_samps.len() / vbs;
                 let mut vs_acc = Tensor::<1>::zeros([1], &infer_dev).cast(FloatDType::F32);
@@ -3659,207 +3790,187 @@ fn train_text_vocoder_childhood(
             let mut loss_sum = 0.0f32;
             let mut mdlm_sum = 0.0f32;
             let mut copy_sum = 0.0f32;
-            let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-            let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-            let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-            let mut acc_steps = 0usize;
             let mut step_cnt = 0usize;
 
-            for &(bi, off) in &schedule {
-                global_step += 1;
-                let lr = if global_step <= warmup_steps {
-                    cfg.lr * (global_step as f64 / warmup_steps as f64)
-                } else {
-                    let prog = (global_step - warmup_steps) as f64
-                        / (est_total_steps.saturating_sub(warmup_steps).max(1)) as f64;
-                    let prog = prog.clamp(0.0, 1.0);
-                    let min_lr = cfg.lr * 0.05;
-                    min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
-                };
-
-                let slice = &buckets[bi][off..off + bs];
-                let pref_len = bi * blk;
-                let total_len = pref_len + blk;
-                let mut seq_i32 = Vec::with_capacity(bs * total_len);
-                let mut tgt_i32 = Vec::with_capacity(bs * blk);
-                let mut mask_w = vec![0.0f32; bs * blk];
-                let mut copy_gate_tgt = vec![0.0f32; bs * blk];
-                let mut copy_slot_tgt = vec![0i32; bs * blk];
-                let mut copy_slot_w = vec![0.0f32; bs * blk];
-                let mut noise_t_vals = Vec::with_capacity(bs);
-                let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
-                let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
-                let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
-                let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * cfg.dim);
-                let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
-                let mut total_masked_w = 0.0f32;
-                let mut total_copy_pos = 0.0f32;
-
-                let u0_t = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                let inv_bs = 1.0f32 / (bs.max(1) as f32);
-                for (row, samp) in slice.iter().enumerate() {
-                    let u = (u0_t + (row as f32) * inv_bs).fract();
-                    let t = if u < 0.15 { 1.0 } else { 0.08 + 0.92 * u };
-                    noise_t_vals.push(t);
-                    let rb_w = (1.0 / t.clamp(0.18, 1.0)).min(5.5);
-
-                    // Classifier-free conditioning dropout (`p_uncond`, R-267)
-                    let drop_r = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                    let is_uncond = drop_r < p_uncond;
-
-                    for &pid in &samp.prefix {
-                        seq_i32.push(pid as i32);
-                    }
+            let buckets_ref = &buckets;
+            let slot_bank_ref = &slot_bank;
+            let copy_bank_ref = &copy_bank;
+            let schedule_ref = &schedule;
+            let dim = cfg.dim;
+            let mut ch_err: Option<WorkspaceError> = None;
+            let (next_vocoder, next_rng) = std::thread::scope(|s| {
+                let mut vocoder = vocoder;
+                let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                let mut acc_steps = 0usize;
+                let (tx, rx) = std::sync::mpsc::sync_channel::<PreparedVocoderBatch>(4);
+                let producer = s.spawn(move || {
+                    let mut worker_rng = rng;
                     let mut valid_positions = Vec::with_capacity(blk);
-                    for (pos, &tok) in samp.target_block.iter().enumerate() {
-                        if tok != BPE_PAD_ID {
-                            valid_positions.push(pos);
-                        }
-                    }
-                    let force_pos = if valid_positions.is_empty() {
-                        0
-                    } else {
-                        valid_positions[(splitmix64_next(&mut rng) as usize) % valid_positions.len()]
-                    };
-                    for (pos, &tok) in samp.target_block.iter().enumerate() {
-                        tgt_i32.push(tok as i32);
-                        let p_draw = ((splitmix64_next(&mut rng) >> 33) as f32) / (u32::MAX as f32);
-                        let is_m = (t >= 0.999 || p_draw < t) || pos == force_pos;
-                        if is_m {
-                            seq_i32.push(BPE_MASK_ID as i32);
-                            let tok_w = if tok == BPE_PAD_ID {
-                                rb_w * 0.25
-                            } else if tok == BPE_EOS_ID {
-                                rb_w * 2.0
-                            } else {
-                                rb_w
-                            };
-                            mask_w[row * blk + pos] = tok_w;
-                            total_masked_w += tok_w;
-                            if !is_uncond
-                                && tok >= BPE_COPY_BASE_ID
-                                && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
-                            {
-                                let cslot = (tok - BPE_COPY_BASE_ID) as i32;
-                                copy_gate_tgt[row * blk + pos] = 1.0;
-                                copy_slot_tgt[row * blk + pos] = cslot;
-                                copy_slot_w[row * blk + pos] = 1.0;
-                                total_copy_pos += 1.0;
-                            }
-                        } else {
-                            seq_i32.push(tok as i32);
-                        }
-                    }
-
-                    if is_uncond {
-                        s_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS * cfg.dim));
-                        s_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_SLOTS));
-                        c_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_COND_DIM));
-                        ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
-                        ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
-                    } else {
-                        slot_bank[samp.slots_idx].dequantize_into(
-                            VOCODER_MAX_SLOTS,
-                            cfg.dim,
-                            &mut s_flat,
-                            &mut s_mask,
+                    for &(bi, off) in schedule_ref {
+                        let batch = prepare_vocoder_batch(
+                            bi,
+                            &buckets_ref[bi][off..off + bs],
+                            slot_bank_ref,
+                            copy_bank_ref,
+                            blk,
+                            dim,
+                            p_uncond,
+                            &mut worker_rng,
+                            &mut valid_positions,
                         );
-                        c_flat.extend_from_slice(&samp.cond);
-                        if let Some(cidx) = samp.copy_keys_idx {
-                            copy_bank[cidx].dequantize_into(
-                                VOCODER_MAX_COPY_SLOTS,
-                                cfg.dim,
-                                &mut ck_flat,
-                                &mut ck_mask,
-                            );
-                        } else {
-                            ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
-                            ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+                        if tx.send(batch).is_err() {
+                            break;
                         }
                     }
-                }
+                    worker_rng
+                });
 
-                let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, total_len]), &train_dev);
-                let slots_t = Tensor::<3>::from_data(TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]), &train_dev);
-                let smask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]), &train_dev);
-                let cond_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &train_dev);
-                let ck_t = Tensor::<3>::from_data(TensorData::new(ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, cfg.dim]), &train_dev);
-                let cmask_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]), &train_dev);
+                while let Ok(batch) = rx.recv() {
+                    global_step += 1;
+                    let lr = if global_step <= warmup_steps {
+                        cfg.lr * (global_step as f64 / warmup_steps as f64)
+                    } else {
+                        let prog = (global_step - warmup_steps) as f64
+                            / (est_total_steps.saturating_sub(warmup_steps).max(1)) as f64;
+                        let prog = prog.clamp(0.0, 1.0);
+                        let min_lr = cfg.lr * 0.05;
+                        min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
+                    };
 
-                let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
-                    seq_t,
-                    &bucket_masks[bi],
-                    slots_t,
-                    smask_t,
-                    cond_t,
-                    ck_t,
-                    cmask_t,
-                    &noise_t_vals,
-                );
-
-                let n_tok = bs * blk;
-                let mut masked_idx = Vec::with_capacity(n_tok);
-                let mut masked_tgt = Vec::with_capacity(n_tok);
-                let mut masked_w = Vec::with_capacity(n_tok);
-                for (idx, &w) in mask_w.iter().enumerate() {
-                    if w > 0.0 {
-                        masked_idx.push(idx as i32);
-                        masked_tgt.push(tgt_i32[idx]);
-                        masked_w.push(w);
+                    if batch.n_masked == 0 {
+                        continue;
                     }
-                }
-                let n_masked = masked_idx.len();
-                let d_model = voc_cfg.d_model;
-                let l_mdlm = if n_masked > 0 {
-                    let padded_m = (n_masked.div_ceil(64) * 64).max(64);
-                    masked_idx.resize(padded_m, 0);
-                    masked_tgt.resize(padded_m, 0);
-                    masked_w.resize(padded_m, 0.0);
-                    let idx_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [padded_m]), &train_dev);
+
+                    let seq_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(batch.seq_i32, [bs, batch.total_len]),
+                        &train_dev,
+                    );
+                    let slots_t = Tensor::<3>::from_data(
+                        TensorData::new(batch.s_flat, [bs, VOCODER_MAX_SLOTS, dim]),
+                        &train_dev,
+                    );
+                    let smask_t = Tensor::<2>::from_data(
+                        TensorData::new(batch.s_mask, [bs, VOCODER_MAX_SLOTS]),
+                        &train_dev,
+                    );
+                    let cond_t = Tensor::<2>::from_data(
+                        TensorData::new(batch.c_flat, [bs, VOCODER_COND_DIM]),
+                        &train_dev,
+                    );
+                    let ck_t = Tensor::<3>::from_data(
+                        TensorData::new(batch.ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, dim]),
+                        &train_dev,
+                    );
+                    let cmask_t = Tensor::<2>::from_data(
+                        TensorData::new(batch.ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]),
+                        &train_dev,
+                    );
+
+                    let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
+                        seq_t,
+                        &bucket_masks[batch.bi],
+                        slots_t,
+                        smask_t,
+                        cond_t,
+                        ck_t,
+                        cmask_t,
+                        &batch.noise_t_vals,
+                    );
+
+                    let n_tok = bs * blk;
+                    let d_model = voc_cfg.d_model;
+                    let idx_t = Tensor::<1, Int>::from_data(
+                        TensorData::new(batch.masked_idx, [batch.padded_m]),
+                        &train_dev,
+                    );
                     let h_sel = h_blk.reshape([n_tok, d_model]).select(0, idx_t);
                     let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
-                    let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt, [padded_m, 1]), &train_dev);
+                    let tgt_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(batch.masked_tgt, [batch.padded_m, 1]),
+                        &train_dev,
+                    );
                     let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
-                    let mw_t = Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev).cast(FloatDType::F32);
-                    (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
-                } else {
-                    continue;
-                };
+                    let mw_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.masked_w, [batch.padded_m]),
+                        &train_dev,
+                    )
+                    .cast(FloatDType::F32);
+                    let l_mdlm = (nll * mw_t).sum().div_scalar(batch.total_masked_w.max(1.0));
 
-                let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
-                let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(copy_gate_tgt, [n_tok]), &train_dev).cast(FloatDType::F32);
-                let bce = activation::relu(cg_flat.clone())
-                    - cg_flat.clone() * cg_tgt_t
-                    + (cg_flat.abs().neg().exp() + 1.0).log();
-                let valid_mask_f: Vec<f32> = mask_w.iter().map(|&w| if w > 0.0 { 1.0 } else { 0.0 }).collect();
-                let valid_cnt = valid_mask_f.iter().sum::<f32>().max(1.0);
-                let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev).cast(FloatDType::F32);
-                let l_copy_gate = (bce * vm_t).sum().div_scalar(valid_cnt);
+                    let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
+                    let cg_tgt_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.copy_gate_tgt, [n_tok]),
+                        &train_dev,
+                    )
+                    .cast(FloatDType::F32);
+                    let bce = activation::relu(cg_flat.clone())
+                        - cg_flat.clone() * cg_tgt_t
+                        + (cg_flat.abs().neg().exp() + 1.0).log();
+                    let vm_t = Tensor::<1>::from_data(
+                        TensorData::new(batch.valid_mask_f, [n_tok]),
+                        &train_dev,
+                    )
+                    .cast(FloatDType::F32);
+                    let l_copy_gate = (bce * vm_t).sum().div_scalar(batch.valid_cnt);
 
-                let l_copy = if total_copy_pos > 0.5 {
-                    let cs_flat = cs_logits.reshape([n_tok, VOCODER_MAX_COPY_SLOTS]).cast(FloatDType::F32);
-                    let cs_lp = activation::log_softmax(cs_flat, 1);
-                    let cs_tgt_t = Tensor::<2, Int>::from_data(TensorData::new(copy_slot_tgt, [n_tok, 1]), &train_dev);
-                    let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
-                    let csw_t = Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev).cast(FloatDType::F32);
-                    let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(total_copy_pos);
-                    l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.50)
-                } else {
-                    l_copy_gate.mul_scalar(0.35)
-                };
+                    let l_copy = if batch.total_copy_pos > 0.5 {
+                        let cs_flat = cs_logits
+                            .reshape([n_tok, VOCODER_MAX_COPY_SLOTS])
+                            .cast(FloatDType::F32);
+                        let cs_lp = activation::log_softmax(cs_flat, 1);
+                        let cs_tgt_t = Tensor::<2, Int>::from_data(
+                            TensorData::new(batch.copy_slot_tgt, [n_tok, 1]),
+                            &train_dev,
+                        );
+                        let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
+                        let csw_t = Tensor::<1>::from_data(
+                            TensorData::new(batch.copy_slot_w, [n_tok]),
+                            &train_dev,
+                        )
+                        .cast(FloatDType::F32);
+                        let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(batch.total_copy_pos);
+                        l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.50)
+                    } else {
+                        l_copy_gate.mul_scalar(0.35)
+                    };
 
-                let total_loss = l_mdlm.clone() + l_copy.clone();
-                loss_acc = loss_acc + total_loss.clone().detach();
-                mdlm_acc = mdlm_acc + l_mdlm.detach();
-                copy_acc = copy_acc + l_copy.detach();
-                acc_steps += 1;
-                step_cnt += 1;
+                    let total_loss = l_mdlm.clone() + l_copy.clone();
+                    loss_acc = loss_acc + total_loss.clone().detach();
+                    mdlm_acc = mdlm_acc + l_mdlm.detach();
+                    copy_acc = copy_acc + l_copy.detach();
+                    acc_steps += 1;
+                    step_cnt += 1;
 
-                let mut grads = total_loss.backward();
-                let gp = GradientsParams::from_module(&mut grads, &vocoder);
-                vocoder = opt.step(lr, vocoder, gp);
+                    let mut grads = total_loss.backward();
+                    let gp = GradientsParams::from_module(&mut grads, &vocoder);
+                    vocoder = opt.step(lr, vocoder, gp);
 
-                if acc_steps >= 64 {
+                    if acc_steps >= 64 {
+                        let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                            .into_data()
+                            .convert::<f32>()
+                            .try_to_vec::<f32>()
+                            .unwrap_or_default();
+                        let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                        if !l_chunk.is_finite() {
+                            ch_err = Some(WorkspaceError::Store(format!(
+                                "non-finite loss ({l_chunk}) in M110 chunk {chunk_global_idx} step {step_cnt}"
+                            )));
+                            drop(rx);
+                            return (vocoder, producer.join().unwrap_or(rng));
+                        }
+                        loss_sum += l_chunk;
+                        mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                        copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                        loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                        mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                        copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                        acc_steps = 0;
+                    }
+                }
+                if acc_steps > 0 && ch_err.is_none() {
                     let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
                         .into_data()
                         .convert::<f32>()
@@ -3867,34 +3978,21 @@ fn train_text_vocoder_childhood(
                         .unwrap_or_default();
                     let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
                     if !l_chunk.is_finite() {
-                        return Err(WorkspaceError::Store(format!(
-                            "non-finite loss ({l_chunk}) in M110 chunk {chunk_global_idx} step {step_cnt}"
+                        ch_err = Some(WorkspaceError::Store(format!(
+                            "non-finite loss ({l_chunk}) in M110 chunk {chunk_global_idx}"
                         )));
+                    } else {
+                        loss_sum += l_chunk;
+                        mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                        copy_sum += packed.get(2).copied().unwrap_or(0.0);
                     }
-                    loss_sum += l_chunk;
-                    mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
-                    copy_sum += packed.get(2).copied().unwrap_or(0.0);
-                    loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                    mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                    copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
-                    acc_steps = 0;
                 }
-            }
-            if acc_steps > 0 {
-                let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
-                    .into_data()
-                    .convert::<f32>()
-                    .try_to_vec::<f32>()
-                    .unwrap_or_default();
-                let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
-                if !l_chunk.is_finite() {
-                    return Err(WorkspaceError::Store(format!(
-                        "non-finite loss ({l_chunk}) in M110 chunk {chunk_global_idx}"
-                    )));
-                }
-                loss_sum += l_chunk;
-                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
-                copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                (vocoder, producer.join().unwrap_or(rng))
+            });
+            vocoder = next_vocoder;
+            rng = next_rng;
+            if let Some(err) = ch_err {
+                return Err(err);
             }
             let denom = step_cnt.max(1) as f32;
             final_loss = loss_sum / denom;
@@ -4643,6 +4741,10 @@ pub fn train_text_vocoder_m111_frame_calibrate(
         let mut loss_sum = 0.0f32;
         let mut mdlm_sum = 0.0f32;
         let mut copy_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut acc_steps = 0usize;
         let mut step_cnt = 0usize;
         let total_steps = schedule.len().max(1);
 
@@ -4786,7 +4888,7 @@ pub fn train_text_vocoder_m111_frame_calibrate(
                 continue;
             }
             let raw_m = masked_idx.len();
-            let padded_m = (raw_m.div_ceil(16) * 16).max(16);
+            let padded_m = (raw_m.div_ceil(64) * 64).max(64);
             while masked_idx.len() < padded_m {
                 masked_idx.push(masked_idx[0]);
                 masked_tgt.push(tgt_i32[masked_idx[0] as usize]);
@@ -4825,43 +4927,55 @@ pub fn train_text_vocoder_m111_frame_calibrate(
             };
 
             let total_loss = l_mdlm.clone() + l_copy.clone();
+            loss_acc = loss_acc + total_loss.clone().detach();
+            mdlm_acc = mdlm_acc + l_mdlm.detach();
+            copy_acc = copy_acc + l_copy.detach();
+            acc_steps += 1;
+            step_cnt += 1;
+
             let mut grads = total_loss.backward();
             let gp = GradientsParams::from_module(&mut grads, &vocoder);
             vocoder = opt.step(lr, vocoder, gp);
 
-            let lv = total_loss
-                .detach()
+            if acc_steps >= 64 {
+                let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap_or_default();
+                let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                if !l_chunk.is_finite() {
+                    return Err(WorkspaceError::Store(format!(
+                        "non-finite loss ({l_chunk}) in M111 calibrate ep {} step {}",
+                        ep + 1,
+                        si + 1
+                    )));
+                }
+                loss_sum += l_chunk;
+                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                acc_steps = 0;
+            }
+        }
+        if acc_steps > 0 {
+            let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
                 .into_data()
                 .convert::<f32>()
                 .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(f32::NAN);
-            if !lv.is_finite() {
+                .unwrap_or_default();
+            let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+            if !l_chunk.is_finite() {
                 return Err(WorkspaceError::Store(format!(
-                    "non-finite loss ({lv}) in M111 calibrate ep {} step {}",
-                    ep + 1,
-                    si + 1
+                    "non-finite loss ({l_chunk}) in M111 calibrate ep {}",
+                    ep + 1
                 )));
             }
-            loss_sum += lv;
-            mdlm_sum += l_mdlm
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            copy_sum += l_copy
-                .detach()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .ok()
-                .and_then(|v| v.first().copied())
-                .unwrap_or(0.0);
-            step_cnt += 1;
+            loss_sum += l_chunk;
+            mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+            copy_sum += packed.get(2).copied().unwrap_or(0.0);
         }
         let d = step_cnt.max(1) as f32;
         final_loss = loss_sum / d;

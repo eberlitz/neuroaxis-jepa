@@ -89,7 +89,7 @@ pub(crate) fn run_shadow_read(args: &[String]) -> Result<(), String> {
     }
     let read_secs = t_read.elapsed().as_secs_f64();
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, _resumed) = load_engine_for_session(&session_dir, starter, max_concepts, device)?;
     engine.set_host_fast_path(true);
@@ -202,7 +202,7 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     let wn = WordNetCorpus::load_from_dir(&wordnet_dir)
         .map_err(|e| format!("failed loading WordNet '{}': {e}", wordnet_dir.display()))?;
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, resumed) =
         load_engine_for_session(&session_dir, starter, max_concepts, device.clone())?;
@@ -368,7 +368,7 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| data_root.join("sessions").join("live"));
     let modality = ModalityId::new(&modality_str);
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let (mut engine, _) =
         load_engine_for_session(&session_dir, false, DEFAULT_INTERACTIVE_CONCEPTS, device)?;
@@ -515,7 +515,7 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let (device, adapter_desc) = init_strix_halo_gpu()?;
+    let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");

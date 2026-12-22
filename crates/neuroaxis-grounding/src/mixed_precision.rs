@@ -1,6 +1,6 @@
-//! Mixed-precision `FP32` master-weight optimizer wrapper for Burn `0.22.1`.
+//! Mixed-precision `FP32` master-weight optimizer wrapper for Burn `0.23`.
 //!
-//! Burn `0.22.1`'s built-in [`AdamW`] updates parameters and exponential moving averages in the
+//! Burn's built-in [`AdamW`] updates parameters and exponential moving averages in the
 //! parameter tensor's native dtype. Under `BF16` (`ROCm + rocWMMA`), three numerical failures
 //! stall multi-epoch convergence:
 //! 1. `beta_2 = 0.999` rounds to `1.0` in `BF16` (the largest `BF16 < 1.0` is `0.99609375`),

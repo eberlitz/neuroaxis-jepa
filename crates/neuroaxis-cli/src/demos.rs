@@ -57,7 +57,7 @@ fn load_pretrained_discourse_engine(
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_strix_halo_gpu()?;
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
     let t_boot = Instant::now();
@@ -895,7 +895,7 @@ pub(crate) fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
     let sock_path = root.join("neuroaxis.sock");
     fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir error: {e}"))?;
 
-    let (device1, adapter_desc) = init_strix_halo_gpu()?;
+    let (device1, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let t_boot = Instant::now();
     let (engine1, _) = load_engine_for_session(&session_dir, starter, max_concepts, device1)?;
@@ -961,7 +961,7 @@ pub(crate) fn run_curriculum_demo(args: &[String]) -> Result<(), String> {
     }
 
     // Phase B: reload WAL session without re-passing jobs -> must resume from persisted cursors & complete.
-    let (device2, _) = init_strix_halo_gpu()?;
+    let (device2, _) = init_gpu_device()?;
     let (engine2, resumed2) = load_engine_for_session(&session_dir, starter, max_concepts, device2)?;
     if !resumed2 {
         let _ = fs::remove_dir_all(&root);
