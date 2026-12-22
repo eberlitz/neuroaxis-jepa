@@ -138,6 +138,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
+        "thought" => bench::run_thought_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
         "episodic" => bench::run_episodic_mem_bench_cli(rest),
         "vision-bind" => bench::run_vision_bind_bench_cli(rest),
@@ -282,6 +283,7 @@ fn print_bench_usage() {
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
+    println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
     println!("  episodic      M61 hierarchical episodic compression & eviction-cliff recall");
     println!("  vision-bind   M60 active foveated vision, SR-RoPE & slot binding");

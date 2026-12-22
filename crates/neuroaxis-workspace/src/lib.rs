@@ -73,6 +73,7 @@ pub mod system1;
 pub mod text_multiview;
 pub mod text_planes;
 pub mod text_train;
+pub mod thought_bench;
 pub mod tom;
 pub mod tom_bench;
 pub mod vision_bind;
@@ -413,6 +414,7 @@ pub use specialists::{
     evaluate_zero_shot_generalization, evaluate_zero_shot_with_learner,
     zero_shot_unseen_test_frames,
 };
+pub use thought_bench::{ThoughtBenchReport, run_thought_bench};
 pub use tom::{
     BtomInference, TomQueryAnswer, ensure_epistemic_concept, infer_agent_belief_from_trajectory,
     ingest_epistemic_sentence, try_answer_tom_query,

@@ -120,7 +120,7 @@ fn atom(p: ConceptId, args: &[ConceptId]) -> GroundedAtom {
 /// Builds a parameterized multi-stage robotic/lab task with `num_stages` (1..=3) independent
 /// 3-step pipelines (`pick -> unlock -> inspect/deliver/calibrate`) plus branching distractor ops
 /// so primitive-only search explodes exponentially while compiled 3-step skills solve in 2–3 nodes!
-fn build_compositional_domain(
+pub(crate) fn build_compositional_domain(
     base_id: u32,
     num_stages: usize,
 ) -> (BTreeSet<GroundedAtom>, Vec<GroundedAtom>, Vec<PrimitiveOp>) {
@@ -221,7 +221,7 @@ fn build_compositional_domain(
 }
 
 /// Compiles reusable 3-step skills from short 1-stage training episodes (strictly disjoint IDs).
-fn build_trained_skill_library() -> ProceduralSkillLibrary {
+pub(crate) fn build_trained_skill_library() -> ProceduralSkillLibrary {
     let mut lib = ProceduralSkillLibrary::default();
     let (init1, _, ops1) = build_compositional_domain(1000, 1);
 

@@ -3105,6 +3105,20 @@ pub(crate) fn run_scientist_bench_cli(args: &[String]) -> Result<(), String> {
 }
 
 
+pub(crate) fn run_thought_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let report = neuroaxis_workspace::run_thought_bench().map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("failed to serialize report: {e}"))?;
+    println!("{body}");
+    if let Some(out_path) = json_out {
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+    }
+    Ok(())
+}
+
+
 pub(crate) fn run_m64_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

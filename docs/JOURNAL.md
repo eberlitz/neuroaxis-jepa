@@ -1567,3 +1567,16 @@
 
 - **Read-only recall (`n=16`, zero oracle leakage, `z_ambig` only):** Visual `raw_t1=81.2% / raw_t4=93.8%`, `sketch_t1=81.2% / sketch_t4=93.8%` (`acc=0, rej=16, mut=0, rollout_decodes=0`); Audio `raw_t1=75.0% / raw_t4=100.0%`, `sketch_t1=56.2% / sketch_t4=87.5%` (`acc=14, rej=2, mut=0, rollout_decodes=0`).
 - **Status:** Promoted directly as default in `MultimodalMonitorConfig::default()` (`min_vis=0.55, fast_vis=0.70, min_aud=0.70, fast_aud=0.80, max_audio_peak=100.0`), wired into `ImaginationRoutedDecoder`, `SoundImaginationRoutedDecoder`, `daemon.rs`, and `CognitiveEngine::trigger_read_only_mental_sketch`. `3/3` M113 unit/1,000-epoch quarantine soak tests PASS. Zero new `.bpk` weights; zero frozen `.bpk` writes (`32/32` OK).
+
+### D-113 — Milestone 114 (`BRAIN-7`): Source-Monitored Learning from Thought — Step 0 & Pre-Registered Gate *(2026-12-21)*
+- **Step 0 Baseline** (`bench thought`, thought still fully quarantined, Apple M1 CPU, `0.4 s`):
+
+  | Channel | Baseline | Pre-registered margin |
+  |---|---|---|
+  | 1. Multi-hop derivation recall (`60` chains with a competing edge per hop) | `0.0%` | `>= 60%`, `0` false derivations on `60` non-composable chains |
+  | 2. Oracle graduation recall / precision (causal lab, code sandbox, human, deduction) | `0.0%` / n/a | `>= 85%` / `>= 95%`, `0` refuted hypotheses staged again |
+  | 3. Rehearsal: mean nodes on `80` unseen 3-stage tasks (two real skills) | `6.0`, `100%` solved | `<= 4.5` nodes, `100%` solved, rehearsed skills `<= 50%` of the library |
+  | 4. Epistemic gaps: recall / asked on first mention after a restart (`8` nonce words) | `0.0%` / `12.5%` | `>= 90%` / `>= 75%`, `0` false gaps |
+  | Adversarial: `1,000`-epoch soak with imagined frames | `0` leaks | `0` new episodes, concepts or synapses; hypothesis count stops growing; no thought rests on another thought |
+
+- Margins were committed before any learning code was written. Also required: `0` frozen `.bpk` writes, the 4 invariant tests, no `eval` regression, `Composite 100.0`.
