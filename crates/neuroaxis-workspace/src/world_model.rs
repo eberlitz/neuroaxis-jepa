@@ -1275,8 +1275,8 @@ pub fn train_jepa_bptt(
 
     let mut optimizer = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let mut order: Vec<usize> = (0..train_episodes.len()).collect();
     let mut rng = 0x9e37_79b9_feed_faceu64;

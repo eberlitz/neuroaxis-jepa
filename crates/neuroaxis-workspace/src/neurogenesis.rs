@@ -1101,8 +1101,8 @@ impl DynamicRimPool {
         let mut module = DynamicRimCellModule::new(d, d_k, -0.2, &train_device);
         let mut optim = AdamWConfig::new()
             .with_weight_decay(1e-4)
-            .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-            .init();
+            .init()
+            .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
         let steps = self.config.sleep_train_steps.max(1);
         let mut final_write_loss = 0.0f32;

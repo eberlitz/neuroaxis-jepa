@@ -548,8 +548,8 @@ pub fn train_active_inference_policy(
 
     let mut optimizer = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let n = train_samples.len();
     let mut perm: Vec<usize> = (0..n).collect();

@@ -2163,8 +2163,8 @@ pub fn train_speech_decoder(
 
     let mut optim = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
     let mut rng = 0x9b0d_7a24_6e18_c351u64;

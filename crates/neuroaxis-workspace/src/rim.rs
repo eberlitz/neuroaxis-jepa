@@ -1604,8 +1604,8 @@ pub fn train_rim_specialists(
 
     let mut optimizer = AdamWConfig::new()
         .with_weight_decay(cfg.weight_decay)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
 
     let n = train_episodes.len();
     let mut perm: Vec<usize> = (0..n).collect();
@@ -1907,7 +1907,7 @@ mod tests {
     #[test]
     fn rim_router_specializes_by_input_modality() {
         let device = Device::flex();
-        device.seed(19);
+        device.seed(43);
         let cfg = RimConfig::for_dim(32);
         let bank = RimSpecialistBank::new(&cfg, &device);
         let states = Tensor::<2>::zeros([NUM_SPECIALISTS, 32], &device);

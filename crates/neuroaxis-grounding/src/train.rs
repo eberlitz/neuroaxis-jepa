@@ -110,8 +110,8 @@ pub fn train_grounding(
 
     let mut optimizer = AdamWConfig::new()
         .with_weight_decay(1e-4)
-        .with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)))
-        .init();
+        .init()
+        .with_grad_clipping(GradientClippingConfig::Norm(1.0).init());
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let vis_synsets: Vec<&WordNetSynset> = lexicon
