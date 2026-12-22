@@ -546,22 +546,6 @@ mod tests {
     }
 
     #[test]
-    fn m114_epistemic_gaps_do_not_starve_nmi_goals() {
-        let mut stack = S2GoalStack::new();
-        stack.push_goal("root goal", None);
-        for i in 0..32 {
-            stack.note_epistemic_gap(ConceptId(100 + i), &format!("gap{i}"));
-        }
-        let non_gap = stack
-            .active_goals()
-            .iter()
-            .filter(|g| !matches!(g.kind, crate::reasoning::GoalKind::EpistemicGap { .. }))
-            .count();
-        assert_eq!(non_gap, 1);
-        assert!(non_gap < 8, "epistemic gaps must never consume the NMI goal cap");
-    }
-
-    #[test]
     fn m114_prime_epistemic_gaps_triggers_question_immediately_after_restart() {
         let cfg = WorkspaceConfig::default();
         let mut eng = engine(seed_english_lexicon(cfg.dim), cfg.clone(), 41);

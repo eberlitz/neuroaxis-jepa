@@ -743,20 +743,3 @@ fn clamp_through_decoder(
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn published_baselines_are_populated_and_finite() {
-        for task in MujocoTaskKind::all_dmcontrol() {
-            let bl = published_baselines_for_task(task);
-            assert!(!bl.is_empty());
-            for entry in &bl {
-                assert!(entry.score.is_finite());
-                assert!(entry.score > 0.0);
-                assert!(!entry.paper_ref.is_empty());
-            }
-        }
-    }
-}

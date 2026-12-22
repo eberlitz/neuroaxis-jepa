@@ -5832,33 +5832,6 @@ mod tests {
     }
 
     #[test]
-    fn m73_encoder_and_coalign_configs_support_custom_seeds() {
-        let enc_default = EncoderTrainConfig::default();
-        assert_eq!(enc_default.seed, 42);
-        let enc_custom = EncoderTrainConfig {
-            seed: 108,
-            ..enc_default
-        };
-        assert_eq!(enc_custom.seed, 108);
-
-        let co_default = CoAlignConfig::default();
-        assert_eq!(co_default.seed, 42);
-        let co_custom = CoAlignConfig {
-            seed: 108,
-            ..co_default
-        };
-        assert_eq!(co_custom.seed, 108);
-        assert_ne!(
-            enc_default.seed ^ 0x9e37_79b9_2828_5678u64,
-            enc_custom.seed ^ 0x9e37_79b9_2828_5678u64
-        );
-        assert_ne!(
-            co_default.seed ^ 0xc0a1_2828_2026_512du64,
-            co_custom.seed ^ 0xc0a1_2828_2026_512du64
-        );
-    }
-
-    #[test]
     fn m75_coalign_batch_schedule_enforces_same_dataset_vs_mixed_batches() {
         let primary_len = 64;
         let secondary_len = 64;

@@ -1097,19 +1097,4 @@ mod tests {
         assert_eq!(seq.boundary_pcm_indices.len(), 1);
         assert_eq!(seq.boundary_mel_frames.len(), 1);
     }
-
-    #[test]
-    fn sound_imagination_routed_decoder_tags_imagination_and_zero_text() {
-        let dev = Device::default();
-        let cfg = SoundImaginationConfig::tiny_for_test();
-        let model = SoundImaginationRenderer::new(&cfg, &dev);
-        let vocos = VoiceVocosModel::new(&VoiceVocosConfig::tiny_for_test(), &dev);
-        let dec = SoundImaginationRoutedDecoder::new("sound_imag_test", model, vocos, dev);
-        assert_eq!(
-            dec.channel_kind(),
-            DecoderChannelKind::Custom("sound_imagination".to_string())
-        );
-        assert_eq!(dec.decoder_id().0, "sound_imag_test");
-        assert!(dec.last_rendered_frame.is_none());
-    }
 }

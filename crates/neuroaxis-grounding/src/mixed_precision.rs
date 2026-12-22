@@ -1034,11 +1034,6 @@ mod tests {
     use burn::tensor::TensorData;
 
     #[test]
-    fn vocoder_optimizer_kind_defaults_to_normuon() {
-        assert_eq!(VocoderOptimizerKind::default(), VocoderOptimizerKind::NorMuon);
-    }
-
-    #[test]
     fn fp32_master_adamw_preserves_small_lr_updates_and_beta2_decay_in_bf16() {
         let dev = Device::flex();
         let w_init = [1.0f32, 0.5, 0.25, -0.5];

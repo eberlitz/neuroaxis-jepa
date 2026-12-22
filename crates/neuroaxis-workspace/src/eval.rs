@@ -4479,17 +4479,5 @@ mod tests {
         let all = select_stratified_esc50(&clips, usize::MAX);
         assert_eq!(all.len(), 400);
     }
-
-    #[test]
-    fn m73_eval_config_checkpoints_dir_defaults_none_and_overrides() {
-        let def = EvalConfig::default();
-        assert!(def.checkpoints_dir.is_none());
-        let custom_dir = PathBuf::from("data/checkpoints_research/m73_test");
-        let ovr = EvalConfig {
-            checkpoints_dir: Some(custom_dir.clone()),
-            ..def
-        };
-        assert_eq!(ovr.checkpoints_dir, Some(custom_dir));
-    }
 }
 

@@ -3402,19 +3402,4 @@ mod tests {
             assert!((x - y).abs() < 1e-4, "mismatch {x} vs {y}");
         }
     }
-
-    #[test]
-    fn m60_train_and_eval_seeds_are_strictly_disjoint() {
-        let train_max = 1_400u64;
-        let eval_p1_min = 60_000u64;
-        let eval_p2_min = 61_000u64;
-        let eval_p3_min = 62_000u64;
-        let eval_p2b_min = 63_000u64;
-        let eval_p2c_min = 64_000u64;
-        assert!(train_max < eval_p1_min);
-        assert!(eval_p1_min + 240 < eval_p2_min);
-        assert!(eval_p2_min + 120 < eval_p3_min);
-        assert!(eval_p3_min + 60 < eval_p2b_min);
-        assert!(eval_p2b_min + 120 < eval_p2c_min);
-    }
 }

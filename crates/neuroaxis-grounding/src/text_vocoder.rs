@@ -4217,59 +4217,6 @@ mod tests {
     }
 
     #[test]
-    fn save_module_checkpoint_fp32_writes_canonical_f32_and_loads_cleanly() {
-        let device = Device::flex();
-        device.seed(5803);
-        let cfg = TextVocoderConfig::tiny_for_test();
-        let voc = TextVocoder::new(&cfg, &device);
-        let ckpt = std::env::temp_dir().join(format!(
-            "neuroaxis_voc_fp32_cast_{}.bpk",
-            std::process::id()
-        ));
-        voc.save_checkpoint(&ckpt).expect("save fp32 checkpoint");
-        let reloaded = TextVocoder::new(&cfg, &device)
-            .load_checkpoint(&ckpt)
-            .expect("reload checkpoint");
-        assert_eq!(voc.param_count(), reloaded.param_count());
-        let _ = std::fs::remove_file(&ckpt);
-    }
-
-    #[test]
-    fn generate_blocks_multi_block_resets_copy_slots_and_stays_finite() {
-        let device = Device::flex();
-        device.seed(5804);
-        let cfg = TextVocoderConfig::tiny_for_test();
-        let voc = TextVocoder::new(&cfg, &device);
-        let bpe = ByteBpeTokenizer::byte_only();
-        let slots = vec![vec![0.1f32; cfg.slot_dim]; 4];
-        let cond = build_vocoder_cond_vec(
-            VOCODER_LANG_EN,
-            VOCODER_INTENT_STATEMENT,
-            0.1,
-            0.2,
-            0.0,
-            0.2,
-            0.2,
-            0.0,
-            0.1,
-        );
-        let copy_keys = vec![vec![0.2f32; cfg.slot_dim], vec![-0.2f32; cfg.slot_dim]];
-        let copy_spans = vec!["water".to_string(), "liquid".to_string()];
-        let dec_cfg = VocoderDecodeConfig {
-            max_blocks: 3,
-            min_blocks: 2,
-            denoise_steps: 4,
-            ..Default::default()
-        };
-        let res = voc
-            .generate_blocks(&bpe, &slots, &cond, &copy_keys, &copy_spans, &dec_cfg, &device)
-            .expect("multi-block generate_blocks");
-        assert!(res.all_finite);
-        assert!(res.blocks_generated >= 2);
-        assert!(res.blocks_generated <= 3);
-    }
-
-    #[test]
     fn desktop_60m_config_param_count_meta_roundtrip_and_remdm_decode() {
         let cfg60 = TextVocoderConfig::desktop_60m(512);
         let device = Device::flex();

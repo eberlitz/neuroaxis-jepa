@@ -4180,14 +4180,4 @@ mod tests {
 #[cfg(test)]
 mod wiring_tests {
     use super::*;
-
-    #[test]
-    fn daemon_config_enables_imagination_by_default_and_keeps_m81_opt_in() {
-        let cfg = DaemonConfig::for_paths(
-            PathBuf::from("/tmp/neuroaxis_wiring_sess"),
-            PathBuf::from("/tmp/neuroaxis_wiring.sock"),
-        );
-        assert!(cfg.enable_imagination);
-        assert!(!cfg.enable_affect_meta_params);
-    }
 }

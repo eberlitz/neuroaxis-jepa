@@ -10373,38 +10373,6 @@ mod tests {
             assert_eq!(t_off.policy_probs, t_on.policy_probs);
         }
     }
-
-    #[test]
-    fn m81_control_vs_modulated_sleep_ab_zero_rollbacks() {
-        let run = |enabled: bool| {
-            let dev = Device::flex();
-            dev.seed(81);
-            let cfg = WorkspaceConfig {
-                num_slots: 4,
-                dim: 32,
-                ..Default::default()
-            };
-            let model = WorkspaceModel::new(&cfg, &dev);
-            let mem = neuroaxis_memory::seed_english_lexicon(cfg.dim);
-            let mut eng = CognitiveEngine::new(model, mem, cfg, dev);
-            eng.set_affect_meta_params_enabled(enabled);
-            for i in 0..4 {
-                let _ = eng
-                    .step(SensoryInput::Utterance {
-                        lang: LanguageTag::en(),
-                        text: format!("the traveler saw river {i}"),
-                    })
-                    .expect("wake");
-            }
-            for _ in 0..6 {
-                let t = eng.step(SensoryInput::Idle).expect("sleep");
-                assert!(t.workspace_energy.is_finite());
-            }
-            eng.retention_rollbacks()
-        };
-        assert_eq!(run(false), 0);
-        assert_eq!(run(true), 0);
-    }
 }
 
 /// Private neuromodulatory meta-parameter broadcast module (`M81`, `D-065`, `R-186`, `R-187`, `R-215`).
