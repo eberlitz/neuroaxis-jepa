@@ -128,6 +128,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m66" => bench::run_m66_bench_cli(rest),
         "m85" => bench::run_m85_bench_cli(rest),
         "m86" => bench::run_m86_bench_cli(rest),
+        "m115" => bench::run_m115_bench_cli(rest),
         "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
         "m92" => bench::run_m92_bench_cli(rest),
@@ -273,6 +274,7 @@ fn print_bench_usage() {
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
     println!("  m85           M85 210-task (30/lang x 7) held-out polyglot CodeVocoder benchmark");
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
+    println!("  m115          M115 35-task (5/lang x 7) from-scratch multi-block CodeVocoder benchmark [--baseline] [--ckpt-dir PATH] [--dump-dedup PATH] [--json PATH]");
     println!("  m88           M88 speaker-conditioned SECS (indep+M79), persona stability & consent-gate bench [--baseline|--speaker] [--ckpt-dir PATH] [--json PATH]");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");

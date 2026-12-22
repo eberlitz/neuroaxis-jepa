@@ -25,9 +25,9 @@ use neuroaxis_core::{DEFAULT_CONCEPT_DIM, l2_normalize};
 use neuroaxis_grounding::{
     BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOS_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
     BPE_PAD_ID, ByteBpeTokenizer, ContextualTextConfig, ContextualTextEncoder, TextVocoder,
-    TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_CODE,
-    VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS,
-    VocoderBucketMasks, VocoderOptimizerKind, build_vocoder_cond_vec,
+    TextVocoderConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE, VOCODER_COND_DIM,
+    VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SEQ_LEN,
+    VOCODER_MAX_SLOTS, VocoderBucketMasks, VocoderOptimizerKind, build_vocoder_cond_vec,
     canonicalize_code_goal_for_lang, sparse_cross_entropy_nll,
 };
 use neuroaxis_memory::AssociativeMemory;
@@ -60,6 +60,20 @@ pub struct CodeVocoderTrainConfig {
     pub rosetta_path: Option<PathBuf>,
     /// Number of procedural polyglot `ExprBody` samples per language when `polyglot = true`.
     pub polyglot_samples_per_lang: usize,
+    /// Milestone 115: model size profile (`Compact19M` default for legacy, `Desktop60M` for M115).
+    pub profile: TextVocoderProfile,
+    /// Milestone 115: free-generation `BD3-LM` block size (`32` legacy, `8` for M115).
+    pub block_size: usize,
+    /// Milestone 115: max free-generation blocks per doc (`<= max_seq_len / block_size`).
+    pub max_blocks: usize,
+    /// Milestone 115: classifier-free guidance conditioning dropout probability (`0.12` for M115).
+    pub p_uncond: f32,
+    /// Milestone 115: path to permissive JSONL corpus directory (e.g. `data/train/permissive_code_m115`).
+    pub permissive_code_dir: Option<PathBuf>,
+    /// Milestone 115: approximate target training token budget across streamed chunks.
+    pub target_tokens: usize,
+    /// Milestone 115: max permissive docs per RAM-bounded streaming chunk.
+    pub chunk_docs: usize,
 }
 
 impl Default for CodeVocoderTrainConfig {
@@ -78,6 +92,13 @@ impl Default for CodeVocoderTrainConfig {
             out_dir: None,
             rosetta_path: None,
             polyglot_samples_per_lang: 4_000,
+            profile: TextVocoderProfile::Compact19M,
+            block_size: VOCODER_BLOCK_SIZE,
+            max_blocks: 16,
+            p_uncond: 0.0,
+            permissive_code_dir: None,
+            target_tokens: 30_000_000,
+            chunk_docs: 8_000,
         }
     }
 }
@@ -1048,6 +1069,18 @@ pub fn train_code_vocoder(
         WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
     };
 
+    // If M115 permissive corpus directory is provided, run the chunked streaming Desktop60M B=8 + CFG trainer.
+    if let Some(ref perm_dir) = cfg.permissive_code_dir {
+        return train_code_vocoder_permissive_streaming(
+            memory,
+            workspace_root,
+            ckpt_dir,
+            perm_dir,
+            cfg,
+            device,
+        );
+    }
+
     // 2. Assemble leak-free training corpus (Rust/Python control OR M85 polyglot + replay).
     let out_dir = cfg.out_dir.as_deref().unwrap_or(ckpt_dir);
     let _ = fs::create_dir_all(out_dir);
@@ -1784,6 +1817,954 @@ pub fn train_code_vocoder(
     })
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PermissiveJsonlRow {
+    lang: String,
+    goal: String,
+    code: String,
+    #[serde(default)]
+    symbols: Vec<String>,
+}
+
+/// Loads up to `per_lang_cap` records per language from `dir/{prefix}{lang}.jsonl` starting at
+/// line offset `line_offset`, applying `EvalDedupIndex` defense-in-depth.
+fn load_permissive_code_chunk(
+    dir: &Path,
+    prefix: &str,
+    line_offset: usize,
+    per_lang_cap: usize,
+    dedup: &crate::code_vocoder_polyglot::EvalDedupIndex,
+) -> (Vec<RawCodeDoc>, usize) {
+    use std::io::{BufRead, BufReader};
+    let code_cond = build_vocoder_cond_vec(
+        VOCODER_LANG_CODE,
+        VOCODER_INTENT_CODE,
+        0.05,
+        0.20,
+        0.0,
+        0.15,
+        0.30,
+        0.0,
+        0.05,
+    );
+    let mut out = Vec::new();
+    let mut est_tokens = 0usize;
+    for lang in crate::code_vocoder_polyglot::M85_LANGUAGES {
+        let p = dir.join(format!("{prefix}{lang}.jsonl"));
+        let Ok(file) = fs::File::open(&p) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        let mut taken = 0usize;
+        for line in reader.lines().skip(line_offset) {
+            if taken >= per_lang_cap {
+                break;
+            }
+            let Ok(raw) = line else {
+                continue;
+            };
+            let Ok(row) = serde_json::from_str::<PermissiveJsonlRow>(&raw) else {
+                continue;
+            };
+            if row.code.trim().len() < 16 {
+                continue;
+            }
+            let name_hint = row.symbols.first().map(String::as_str).unwrap_or("");
+            if dedup.is_leaked(name_hint, &row.code) {
+                continue;
+            }
+            est_tokens += row.code.len().div_ceil(4);
+            out.push(RawCodeDoc {
+                lang_id: row.lang,
+                goal: row.goal,
+                code: row.code,
+                body_parts: None,
+                symbols: row.symbols.into_iter().take(BPE_MAX_COPY_SLOTS).collect(),
+                cond: code_cond,
+            });
+            taken += 1;
+        }
+    }
+    (out, est_tokens)
+}
+
+/// Applies CFG conditioning dropout to a single sample's slot row (`M115`, `p_uncond`).
+fn apply_cfg_dropout_to_slot_row(
+    s_flat: &mut [f32],
+    s_mask: &mut [f32],
+    row_slot_off: usize,
+    row_flat_off: usize,
+    dim: usize,
+    drop_uncond: bool,
+) {
+    if drop_uncond {
+        let flat_end = (row_flat_off + VOCODER_MAX_SLOTS * dim).min(s_flat.len());
+        let mask_end = (row_slot_off + VOCODER_MAX_SLOTS).min(s_mask.len());
+        s_flat[row_flat_off..flat_end].fill(0.0);
+        s_mask[row_slot_off..mask_end].fill(0.0);
+        // Keep slot 0 mask = 1.0 over zeroed vector to avoid NaN softmax rows.
+        if row_slot_off < s_mask.len() {
+            s_mask[row_slot_off] = 1.0;
+        }
+    }
+}
+
+/// Variable-block-length training sample used by M115 streaming trainer so a single model trains
+/// jointly on `B=8` free multi-block docs AND `32`-token `ExprBody` AST edit-in-place canvases.
+struct FlexCodeSample {
+    prefix: Vec<u16>,
+    target: Vec<u16>,
+    fixed_hole: Option<(usize, usize)>,
+    slots_idx: usize,
+    cond: [f32; VOCODER_COND_DIM],
+    copy_keys_idx: Option<usize>,
+}
+
+/// Milestone 115 (`CODE-4`): Chunked streaming `Desktop60M` `B=8` + `p_uncond` CFG + `32`-token
+/// `ExprBody` AST canvas replay trainer on strictly permissive code (`zero GFDL-1.2`).
+fn train_code_vocoder_permissive_streaming(
+    memory: &AssociativeMemory,
+    workspace_root: &Path,
+    ckpt_dir: &Path,
+    perm_dir: &Path,
+    cfg: &CodeVocoderTrainConfig,
+    device: &Device,
+) -> Result<CodeVocoderTrainReport, WorkspaceError> {
+    let t0 = Instant::now();
+    let train_dev = device.clone().autodiff();
+    let infer_dev = device.clone().without_autodiff();
+    let out_dir = cfg.out_dir.as_deref().unwrap_or(ckpt_dir);
+    let _ = fs::create_dir_all(out_dir);
+
+    let ctx_path = ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| WorkspaceError::Store(format!("failed loading frozen ContextualTextEncoder: {e}")))?;
+
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{}d.bpk", cfg.dim));
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
+            .load_checkpoint(&ws_v3_path)?
+    } else {
+        WorkspaceModel::new(&WorkspaceConfig::core_v3(cfg.dim), &infer_dev)
+    };
+
+    let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_and_m115_eval();
+    let bpe_path = out_dir.join("code_vocoder_bpe.json");
+    let ckpt_path = out_dir.join(format!("code_vocoder_{}d.bpk", cfg.dim));
+    let can_warm_start = cfg.warm_start && bpe_path.is_file() && ckpt_path.is_file();
+
+    // 1. Prepare permissive replay pool (`ExprBody` 32-tok canvases + diverse free multi-block docs).
+    let mut replay_expr_docs = harvest_local_code_shards(workspace_root);
+    replay_expr_docs.extend(build_procedural_code_docs(
+        cfg.num_procedural_samples.min(10_000),
+        cfg.seed,
+    ));
+    replay_expr_docs.extend(crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
+        cfg.polyglot_samples_per_lang.min(2_000),
+        cfg.seed,
+        &dedup,
+    ));
+    deterministic_shuffle(&mut replay_expr_docs, cfg.seed ^ 0x115E_0001);
+
+    let free_poly_docs = crate::code_vocoder_polyglot::build_polyglot_free_multiblock_docs(
+        500,
+        cfg.seed ^ 0x115F_0002,
+        &dedup,
+    );
+
+    // 2. Load held-out validation docs (zero train overlap).
+    let (val_free_docs, _) = load_permissive_code_chunk(perm_dir, "val_", 0, 200, &dedup);
+    if val_free_docs.is_empty() {
+        return Err(WorkspaceError::Store(format!(
+            "no held-out val_*.jsonl found under {}",
+            perm_dir.display()
+        )));
+    }
+
+    // 3. Train fresh 16k BPE tokenizer (or load on warm-start).
+    let bpe = if can_warm_start {
+        ByteBpeTokenizer::load_json(&bpe_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?
+    } else {
+        let bpe_t0 = Instant::now();
+        let (sample_docs, _) = load_permissive_code_chunk(perm_dir, "", 0, 2_500, &dedup);
+        let mut bpe_texts: Vec<String> = Vec::with_capacity(sample_docs.len() + 2_000);
+        for d in &sample_docs {
+            bpe_texts.push(d.code.clone());
+        }
+        for d in free_poly_docs.iter().take(1_200) {
+            bpe_texts.push(d.code.clone());
+        }
+        for d in replay_expr_docs.iter().take(2_000) {
+            if let Some((_, ref body, _)) = d.body_parts {
+                bpe_texts.push(body.clone());
+            } else {
+                bpe_texts.push(d.code.clone());
+            }
+        }
+        let grammar_seed = " + - * / % < <= > >= == != === && || and or not abs min max i32 i64 usize f32 f64 bool int float str number boolean string 0 1 2 3 10 100 0.0 1.0 true false True False -> : ; ? { } ( ) , . \" return if else elif for while def pub fn func function export const let div span p section article header footer nav button li ul h1 h2 h3 class id color background display padding margin width height gap position overflow flex grid block auto hidden relative absolute red blue white black px rem \n    ";
+        for _ in 0..240 {
+            bpe_texts.push(grammar_seed.to_string());
+        }
+        let target_vocab = cfg.vocab_size.max(16_384);
+        let trained = ByteBpeTokenizer::train_from_texts(&bpe_texts, target_vocab);
+        trained
+            .save_json(&bpe_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        println!(
+            "[M115 BPE] trained vocab={} (merges={}) -> {} ({:.1}s)",
+            trained.vocab_size(),
+            trained.num_merges(),
+            bpe_path.display(),
+            bpe_t0.elapsed().as_secs_f64()
+        );
+        trained
+    };
+
+    // 4. Construct Desktop60M B=8 config and persist sidecar `.meta.json`.
+    let free_blk = cfg.block_size.clamp(4, VOCODER_BLOCK_SIZE);
+    let mut voc_cfg = cfg.profile.config_for_dim(cfg.dim);
+    voc_cfg.vocab_size = bpe.vocab_size();
+    voc_cfg.block_size = free_blk;
+    voc_cfg.max_seq_len = 256;
+    voc_cfg
+        .save_meta_for_ckpt(&ckpt_path)
+        .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+
+    let mut vocoder = if can_warm_start {
+        println!("[M115 Model] warm-starting from {}", ckpt_path.display());
+        TextVocoder::new(&voc_cfg, &train_dev)
+            .load_checkpoint(&ckpt_path)
+            .map_err(|e| WorkspaceError::Store(format!("warm-start load failed: {e}")))?
+    } else {
+        TextVocoder::new(&voc_cfg, &train_dev)
+    };
+    let param_count = vocoder.param_count();
+    println!(
+        "[M115 Model] profile={} params={} ({:.2} MiB FP32) | block_size={} max_seq={} max_blocks={} p_uncond={:.2} bs={} lr={:.1e} optim={}",
+        cfg.profile.as_str(),
+        param_count,
+        (param_count as f64) * 4.0 / (1024.0 * 1024.0),
+        voc_cfg.block_size,
+        voc_cfg.max_seq_len,
+        cfg.max_blocks,
+        cfg.p_uncond,
+        cfg.batch_size,
+        cfg.lr,
+        cfg.optimizer.as_str()
+    );
+
+    // Helper: encode a batch of RawCodeDoc into quantized slot_bank + copy_bank.
+    let word_lookup = build_word_embedding_lookup(memory);
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    type EncodedDocBanks = (Vec<QuantizedSlots>, Vec<QuantizedSlots>, Vec<Option<usize>>);
+    let encode_doc_banks = |docs: &[RawCodeDoc]| -> Result<EncodedDocBanks, WorkspaceError> {
+        let canon_goals: Vec<String> = docs
+            .iter()
+            .map(|d| canonicalize_code_goal_for_lang(&d.lang_id, &d.goal, &d.symbols))
+            .collect();
+        let slot_items: Vec<(&str, Option<&[Vec<f32>]>)> =
+            canon_goals.iter().map(|g| (g.as_str(), None)).collect();
+        let raw_slots = build_vocoder_slots_batch(
+            &slot_items,
+            &ctx_enc,
+            lookup_fn,
+            &ws_model,
+            cfg.dim,
+            &infer_dev,
+        )?;
+        let sbank = raw_slots
+            .iter()
+            .map(|s| QuantizedSlots::from_vecs(s, VOCODER_MAX_SLOTS, cfg.dim))
+            .collect();
+        let mut cbank = Vec::new();
+        let mut cidx = vec![None; docs.len()];
+        let mut sym_texts = Vec::new();
+        let mut sym_owners = Vec::new();
+        for (di, d) in docs.iter().enumerate() {
+            if !d.symbols.is_empty() {
+                let cnt = d.symbols.len().min(BPE_MAX_COPY_SLOTS);
+                sym_owners.push((di, cnt));
+                for s in d.symbols.iter().take(cnt) {
+                    sym_texts.push(s.clone());
+                }
+            }
+        }
+        if !sym_texts.is_empty() {
+            let sym_vecs = ctx_enc
+                .encode_sentences_with_lookup(&sym_texts, lookup_fn, &infer_dev)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            let mut cursor = 0usize;
+            for (di, cnt) in sym_owners {
+                let slice: Vec<Vec<f32>> = sym_vecs[cursor..cursor + cnt]
+                    .iter()
+                    .map(|v| l2_normalize(v))
+                    .collect();
+                cursor += cnt;
+                cidx[di] = Some(cbank.len());
+                cbank.push(QuantizedSlots::from_vecs(&slice, VOCODER_MAX_COPY_SLOTS, cfg.dim));
+            }
+        }
+        Ok((sbank, cbank, cidx))
+    };
+
+    // Build fixed held-out validation sets (`val_free` at B=free_blk and `val_expr` at 32-tok).
+    let (val_free_slots, val_free_copies, val_free_cidx) = encode_doc_banks(&val_free_docs)?;
+    let mut val_free_samples = Vec::new();
+    for (di, doc) in val_free_docs.iter().enumerate() {
+        let mut ids = bpe.encode_with_copy_spans(&doc.code, &doc.symbols);
+        ids.push(BPE_EOS_ID);
+        ids.truncate(voc_cfg.max_seq_len);
+        let nb = ids.len().div_ceil(free_blk).min(4);
+        for bi in 0..nb {
+            let pref_len = bi * free_blk;
+            let end = (pref_len + free_blk).min(ids.len());
+            let mut target = vec![BPE_PAD_ID; free_blk];
+            target[..(end - pref_len)].copy_from_slice(&ids[pref_len..end]);
+            val_free_samples.push(FlexCodeSample {
+                prefix: ids[..pref_len].to_vec(),
+                target,
+                fixed_hole: None,
+                slots_idx: di,
+                cond: doc.cond,
+                copy_keys_idx: val_free_cidx[di],
+            });
+        }
+    }
+
+    // Split 8% of replay_expr_docs as held-out ExprBody validation.
+    let n_val_expr_docs = (replay_expr_docs.len() / 12).clamp(256, 1_000);
+    let expr_split = replay_expr_docs.len().saturating_sub(n_val_expr_docs);
+    let val_expr_docs = replay_expr_docs.split_off(expr_split);
+    let (val_expr_slots, val_expr_copies, val_expr_cidx) = encode_doc_banks(&val_expr_docs)?;
+    let mut val_expr_samples = Vec::new();
+    for (di, doc) in val_expr_docs.iter().enumerate() {
+        if let Some((_, s)) = build_expr_body_sample(&bpe, doc, di, val_expr_cidx[di]) {
+            val_expr_samples.push(FlexCodeSample {
+                prefix: s.prefix,
+                target: s.target_block.to_vec(),
+                fixed_hole: s.fixed_hole,
+                slots_idx: s.slots_idx,
+                cond: s.cond,
+                copy_keys_idx: s.copy_keys_idx,
+            });
+        }
+    }
+
+    // Pre-encode replay banks once (bounded RAM, reused across chunks).
+    let (expr_slots, expr_copies, expr_cidx) = encode_doc_banks(&replay_expr_docs)?;
+    let (poly_slots, poly_copies, poly_cidx) = encode_doc_banks(&free_poly_docs)?;
+
+    let mut opt = cfg
+        .optimizer
+        .init_optimizer(1.0e-2, Some(GradientClippingConfig::Norm(1.0)));
+
+    let bs = cfg.batch_size.max(8);
+    let per_lang_cap = (cfg.chunk_docs / crate::code_vocoder_polyglot::M85_LANGUAGES.len()).max(200);
+    let max_chunks = 20usize;
+    let mut total_tokens_seen = 0usize;
+    let mut total_blocks = 0usize;
+    let mut copy_annotated_blocks = 0usize;
+    let mut global_step = 0usize;
+    let mut rng = cfg.seed ^ 0x1150_CAFE_BABE;
+    let mut best_val_score = f32::INFINITY;
+    let mut best_val_mdlm = f32::INFINITY;
+    let mut best_val_body_acc = 0.0f32;
+    let mut best_val_copy = 0.0f32;
+    let mut final_loss = 0.0f32;
+    let mut final_mdlm_loss = 0.0f32;
+    let mut final_copy_loss = 0.0f32;
+    let mut bucket_masks_cache: std::collections::HashMap<(usize, usize), VocoderBucketMasks> =
+        std::collections::HashMap::new();
+
+    let eval_flex_set = |model: &TextVocoder,
+                         samples: &[FlexCodeSample],
+                         sbank: &[QuantizedSlots],
+                         cbank: &[QuantizedSlots],
+                         is_expr: bool|
+     -> (f32, f32, f32) {
+        let mut nll_sum = 0.0f64;
+        let mut nll_cnt = 0usize;
+        let mut correct = 0usize;
+        let mut total = 0usize;
+        let mut copy_sum = 0.0f64;
+        let mut copy_cnt = 0usize;
+        let mut grouped: std::collections::BTreeMap<(usize, usize), Vec<&FlexCodeSample>> =
+            std::collections::BTreeMap::new();
+        for s in samples {
+            grouped.entry((s.prefix.len(), s.target.len())).or_default().push(s);
+        }
+        for ((pref_len, blk_len), group) in grouped {
+            for batch in group.chunks(32).take(4) {
+                let b = batch.len();
+                let total_len = pref_len + blk_len;
+                let mut seq_i32 = Vec::with_capacity(b * total_len);
+                let mut masked_idx = Vec::new();
+                let mut masked_tgt = Vec::new();
+                let mut copy_tgts = Vec::new();
+                let mut s_flat = Vec::with_capacity(b * VOCODER_MAX_SLOTS * cfg.dim);
+                let mut s_mask = Vec::with_capacity(b * VOCODER_MAX_SLOTS);
+                let mut c_flat = Vec::with_capacity(b * VOCODER_COND_DIM);
+                let mut ck_flat = Vec::with_capacity(b * VOCODER_MAX_COPY_SLOTS * cfg.dim);
+                let mut ck_mask = Vec::with_capacity(b * VOCODER_MAX_COPY_SLOTS);
+                let noise_t = vec![0.5f32; b];
+                for (row, samp) in batch.iter().enumerate() {
+                    for &pid in &samp.prefix {
+                        seq_i32.push(pid as i32);
+                    }
+                    for (pos, &tok) in samp.target.iter().enumerate() {
+                        let is_m = if let Some((hs, he)) = samp.fixed_hole {
+                            pos >= hs && pos < he
+                        } else {
+                            tok != BPE_PAD_ID && (pos % 2 == 0)
+                        };
+                        if is_m {
+                            seq_i32.push(BPE_MASK_ID as i32);
+                            masked_idx.push((row * blk_len + pos) as i32);
+                            masked_tgt.push(tok as i32);
+                            if tok >= BPE_COPY_BASE_ID
+                                && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
+                            {
+                                copy_tgts.push((row * blk_len + pos, (tok - BPE_COPY_BASE_ID) as usize));
+                            }
+                        } else {
+                            seq_i32.push(tok as i32);
+                        }
+                    }
+                    sbank[samp.slots_idx].dequantize_into(VOCODER_MAX_SLOTS, cfg.dim, &mut s_flat, &mut s_mask);
+                    c_flat.extend_from_slice(&samp.cond);
+                    if let Some(cidx) = samp.copy_keys_idx {
+                        cbank[cidx].dequantize_into(VOCODER_MAX_COPY_SLOTS, cfg.dim, &mut ck_flat, &mut ck_mask);
+                    } else {
+                        ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
+                        ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+                    }
+                }
+                if masked_idx.is_empty() {
+                    continue;
+                }
+                let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [b, total_len]), &infer_dev);
+                let slots_t = Tensor::<3>::from_data(TensorData::new(s_flat, [b, VOCODER_MAX_SLOTS, cfg.dim]), &infer_dev);
+                let smask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [b, VOCODER_MAX_SLOTS]), &infer_dev);
+                let cond_t = Tensor::<2>::from_data(TensorData::new(c_flat, [b, VOCODER_COND_DIM]), &infer_dev);
+                let ck_t = Tensor::<3>::from_data(TensorData::new(ck_flat, [b, VOCODER_MAX_COPY_SLOTS, cfg.dim]), &infer_dev);
+                let cmask_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [b, VOCODER_MAX_COPY_SLOTS]), &infer_dev);
+                let (h_blk, _cg, cs_logits) = model.forward_block_backbone(
+                    seq_t, pref_len, slots_t, smask_t, cond_t, ck_t, cmask_t, &noise_t,
+                );
+                let n_m = masked_idx.len();
+                let idx_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [n_m]), &infer_dev);
+                let h_sel = h_blk.reshape([b * blk_len, voc_cfg.d_model]).select(0, idx_t);
+                let v_sel = model.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
+                let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt.clone(), [n_m, 1]), &infer_dev);
+                if let Ok(vals) = sparse_cross_entropy_nll(v_sel.clone(), tgt_t)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                {
+                    for v in vals {
+                        if v.is_finite() {
+                            nll_sum += v as f64;
+                            nll_cnt += 1;
+                        }
+                    }
+                }
+                if is_expr {
+                    if let Ok(preds) = v_sel
+                        .argmax(1)
+                        .reshape([n_m])
+                        .into_data()
+                        .convert::<i32>()
+                        .try_to_vec::<i32>()
+                    {
+                        for (&p, &t) in preds.iter().zip(masked_tgt.iter()) {
+                            total += 1;
+                            if p == t {
+                                correct += 1;
+                            }
+                        }
+                    }
+                }
+                if !copy_tgts.is_empty() {
+                    if let Ok(cs_vec) = activation::log_softmax(
+                        cs_logits.reshape([b * blk_len, VOCODER_MAX_COPY_SLOTS]).cast(FloatDType::F32),
+                        1,
+                    )
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    {
+                        for &(flat_i, cslot) in &copy_tgts {
+                            if let Some(&val) = cs_vec.get(flat_i * VOCODER_MAX_COPY_SLOTS + cslot) {
+                                if val.is_finite() {
+                                    copy_sum += (-val) as f64;
+                                    copy_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let nll = if nll_cnt > 0 { (nll_sum / nll_cnt as f64) as f32 } else { f32::INFINITY };
+        let acc = if total > 0 { correct as f32 / total as f32 } else { 0.0 };
+        let copy = if copy_cnt > 0 { (copy_sum / copy_cnt as f64) as f32 } else { 0.0 };
+        (nll, acc, copy)
+    };
+
+    let mut line_cursor = 0usize;
+    let est_total_steps = (cfg.target_tokens / (bs * free_blk * 2).max(1)).max(100);
+    let warmup_steps = (est_total_steps / 15).clamp(10, 200);
+
+    for chunk_idx in 0..max_chunks {
+        if total_tokens_seen >= cfg.target_tokens {
+            break;
+        }
+        let ch_t0 = Instant::now();
+        let (mut chunk_docs, ch_toks) =
+            load_permissive_code_chunk(perm_dir, "", line_cursor, per_lang_cap, &dedup);
+        if chunk_docs.is_empty() {
+            if chunk_idx == 0 {
+                return Err(WorkspaceError::Store("permissive code corpus is empty".to_string()));
+            }
+            line_cursor = 0;
+            let (wrapped, w_toks) =
+                load_permissive_code_chunk(perm_dir, "", line_cursor, per_lang_cap, &dedup);
+            chunk_docs = wrapped;
+            total_tokens_seen += w_toks;
+        } else {
+            total_tokens_seen += ch_toks;
+        }
+        line_cursor += per_lang_cap;
+        deterministic_shuffle(&mut chunk_docs, cfg.seed.wrapping_add((chunk_idx as u64) * 7919));
+        let (ch_slots, ch_copies, ch_cidx) = encode_doc_banks(&chunk_docs)?;
+
+        let mut buckets: std::collections::BTreeMap<(usize, usize), Vec<(u8, FlexCodeSample)>> =
+            std::collections::BTreeMap::new();
+
+        // A. Streamed permissive real code blocks (B = free_blk).
+        for (di, doc) in chunk_docs.iter().enumerate() {
+            let mut ids = bpe.encode_with_copy_spans(&doc.code, &doc.symbols);
+            ids.push(BPE_EOS_ID);
+            ids.truncate(voc_cfg.max_seq_len);
+            let n_blocks = ids.len().div_ceil(free_blk).min(cfg.max_blocks);
+            for bi in 0..n_blocks {
+                let pref_len = bi * free_blk;
+                let end = (pref_len + free_blk).min(ids.len());
+                let mut target = vec![BPE_PAD_ID; free_blk];
+                target[..(end - pref_len)].copy_from_slice(&ids[pref_len..end]);
+                if target.iter().any(|&t| t >= BPE_COPY_BASE_ID && t < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)) {
+                    copy_annotated_blocks += 1;
+                }
+                buckets.entry((pref_len, free_blk)).or_default().push((
+                    0,
+                    FlexCodeSample {
+                        prefix: ids[..pref_len].to_vec(),
+                        target,
+                        fixed_hole: None,
+                        slots_idx: di,
+                        cond: doc.cond,
+                        copy_keys_idx: ch_cidx[di],
+                    },
+                ));
+            }
+        }
+
+        // B. Diverse permissive multi-block procedural docs (B = free_blk).
+        let poly_take = (chunk_docs.len() / 5).min(free_poly_docs.len());
+        let poly_off = (chunk_idx * poly_take) % free_poly_docs.len().max(1);
+        for k in 0..poly_take {
+            let di = (poly_off + k) % free_poly_docs.len();
+            let doc = &free_poly_docs[di];
+            let mut ids = bpe.encode_with_copy_spans(&doc.code, &doc.symbols);
+            ids.push(BPE_EOS_ID);
+            ids.truncate(voc_cfg.max_seq_len);
+            let n_blocks = ids.len().div_ceil(free_blk).min(cfg.max_blocks);
+            for bi in 0..n_blocks {
+                let pref_len = bi * free_blk;
+                let end = (pref_len + free_blk).min(ids.len());
+                let mut target = vec![BPE_PAD_ID; free_blk];
+                target[..(end - pref_len)].copy_from_slice(&ids[pref_len..end]);
+                buckets.entry((pref_len, free_blk)).or_default().push((
+                    2,
+                    FlexCodeSample {
+                        prefix: ids[..pref_len].to_vec(),
+                        target,
+                        fixed_hole: None,
+                        slots_idx: di,
+                        cond: doc.cond,
+                        copy_keys_idx: poly_cidx[di],
+                    },
+                ));
+            }
+        }
+
+        // C. 32-token `ExprBody` + Rust return-type AST canvas replay (`demo code-synth` + `bench m85`).
+        let expr_take = (chunk_docs.len() / 2).min(replay_expr_docs.len());
+        let expr_off = (chunk_idx * expr_take) % replay_expr_docs.len().max(1);
+        for k in 0..expr_take {
+            let di = (expr_off + k) % replay_expr_docs.len();
+            let doc = &replay_expr_docs[di];
+            if let Some((_, s)) = build_expr_body_sample(&bpe, doc, di, expr_cidx[di]) {
+                copy_annotated_blocks += 1;
+                buckets.entry((s.prefix.len(), s.target_block.len())).or_default().push((
+                    1,
+                    FlexCodeSample {
+                        prefix: s.prefix,
+                        target: s.target_block.to_vec(),
+                        fixed_hole: s.fixed_hole,
+                        slots_idx: s.slots_idx,
+                        cond: s.cond,
+                        copy_keys_idx: s.copy_keys_idx,
+                    },
+                ));
+            }
+            if di.is_multiple_of(3) && doc.code.starts_with("pub fn ") {
+                if let Some((_, s)) = build_rust_return_type_sample(&bpe, doc, di, expr_cidx[di]) {
+                    buckets.entry((s.prefix.len(), s.target_block.len())).or_default().push((
+                        1,
+                        FlexCodeSample {
+                            prefix: s.prefix,
+                            target: s.target_block.to_vec(),
+                            fixed_hole: s.fixed_hole,
+                            slots_idx: s.slots_idx,
+                            cond: s.cond,
+                            copy_keys_idx: s.copy_keys_idx,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut schedule: Vec<((usize, usize), usize)> = Vec::new();
+        for (key, vec) in &mut buckets {
+            deterministic_shuffle(vec, cfg.seed.wrapping_add((chunk_idx as u64) * 997 + (key.0 as u64) * 31));
+            total_blocks += vec.len();
+            for off in (0..vec.len()).step_by(bs) {
+                if off + bs <= vec.len() {
+                    schedule.push((*key, off));
+                }
+            }
+        }
+        deterministic_shuffle(&mut schedule, cfg.seed.wrapping_add((chunk_idx as u64) * 4099));
+
+        let mut loss_sum = 0.0f32;
+        let mut mdlm_sum = 0.0f32;
+        let mut copy_sum = 0.0f32;
+        let mut loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+        let mut acc_steps = 0usize;
+        let mut step_cnt = 0usize;
+
+        for (key, off) in schedule {
+            global_step += 1;
+            let lr = if global_step <= warmup_steps {
+                cfg.lr * (global_step as f64 / warmup_steps as f64)
+            } else {
+                let prog = ((global_step - warmup_steps) as f64
+                    / (est_total_steps.saturating_sub(warmup_steps).max(1)) as f64)
+                    .clamp(0.0, 1.0);
+                let min_lr = cfg.lr * 0.08;
+                min_lr + 0.5 * (cfg.lr - min_lr) * (1.0 + (std::f64::consts::PI * prog).cos())
+            };
+
+            let (pref_len, blk_len) = key;
+            let total_len = pref_len + blk_len;
+            let slice = &buckets[&key][off..off + bs];
+
+            let mut seq_i32 = Vec::with_capacity(bs * total_len);
+            let mut tgt_i32 = Vec::with_capacity(bs * blk_len);
+            let mut mask_w = vec![0.0f32; bs * blk_len];
+            let mut copy_gate_tgt = vec![0.0f32; bs * blk_len];
+            let mut copy_slot_tgt = vec![0i32; bs * blk_len];
+            let mut copy_slot_w = vec![0.0f32; bs * blk_len];
+            let mut noise_t_vals = Vec::with_capacity(bs);
+            let mut s_flat = Vec::with_capacity(bs * VOCODER_MAX_SLOTS * cfg.dim);
+            let mut s_mask = Vec::with_capacity(bs * VOCODER_MAX_SLOTS);
+            let mut c_flat = Vec::with_capacity(bs * VOCODER_COND_DIM);
+            let mut ck_flat = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS * cfg.dim);
+            let mut ck_mask = Vec::with_capacity(bs * VOCODER_MAX_COPY_SLOTS);
+
+            let mut total_masked_w = 0.0f32;
+            let mut total_copy_pos = 0.0f32;
+            let u0_t = splitmix64_unit_f32(&mut rng);
+            let inv_bs = 1.0f32 / (bs.max(1) as f32);
+
+            for (row, (bank_id, samp)) in slice.iter().enumerate() {
+                let (t, rb_w) = if let Some((hs, he)) = samp.fixed_hole {
+                    let hlen = he.saturating_sub(hs).max(1);
+                    ((hlen as f32 / blk_len as f32).clamp(0.10, 1.0), 1.0f32)
+                } else {
+                    let u = (u0_t + (row as f32) * inv_bs).fract();
+                    let t_val = 0.08 + 0.92 * u;
+                    (t_val, (1.0 / t_val.clamp(0.18, 1.0)).min(5.5))
+                };
+                let partial_hole_ratio = if samp.fixed_hole.is_some() && (splitmix64_next(&mut rng) % 100) < 45 {
+                    0.08 + 0.90 * splitmix64_unit_f32(&mut rng)
+                } else {
+                    1.0
+                };
+                noise_t_vals.push((t * partial_hole_ratio).clamp(0.08, 1.0));
+                for &pid in &samp.prefix {
+                    seq_i32.push(pid as i32);
+                }
+                let valid_len = samp
+                    .target
+                    .iter()
+                    .rposition(|&tok| tok != BPE_PAD_ID)
+                    .map(|p| p + 1)
+                    .unwrap_or(1);
+                let force_draw = splitmix64_next(&mut rng) as usize;
+                let force_pos = if let Some((hs, he)) = samp.fixed_hole {
+                    hs + (force_draw % he.saturating_sub(hs).max(1))
+                } else {
+                    force_draw % valid_len
+                };
+                for (pos, &tok) in samp.target.iter().enumerate() {
+                    tgt_i32.push(tok as i32);
+                    let is_m = if let Some((hs, he)) = samp.fixed_hole {
+                        pos >= hs
+                            && pos < he
+                            && (partial_hole_ratio >= 0.999
+                                || pos == force_pos
+                                || splitmix64_unit_f32(&mut rng) < partial_hole_ratio)
+                    } else {
+                        splitmix64_unit_f32(&mut rng) < t || pos == force_pos
+                    };
+                    if is_m {
+                        seq_i32.push(BPE_MASK_ID as i32);
+                        let tok_w = if tok == BPE_PAD_ID {
+                            if samp.fixed_hole.is_some() { rb_w * 0.45 } else { rb_w * 0.25 }
+                        } else if tok == BPE_EOS_ID {
+                            rb_w * 1.5
+                        } else {
+                            rb_w
+                        };
+                        mask_w[row * blk_len + pos] = tok_w;
+                        total_masked_w += tok_w;
+                        if tok >= BPE_COPY_BASE_ID
+                            && tok < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16)
+                        {
+                            copy_gate_tgt[row * blk_len + pos] = 1.0;
+                            copy_slot_tgt[row * blk_len + pos] = (tok - BPE_COPY_BASE_ID) as i32;
+                            copy_slot_w[row * blk_len + pos] = 1.0;
+                            total_copy_pos += 1.0;
+                        }
+                    } else {
+                        seq_i32.push(tok as i32);
+                    }
+                }
+                let (sbank, cbank) = match bank_id {
+                    1 => (&expr_slots, &expr_copies),
+                    2 => (&poly_slots, &poly_copies),
+                    _ => (&ch_slots, &ch_copies),
+                };
+                let row_slot_off = s_mask.len();
+                let row_flat_off = s_flat.len();
+                sbank[samp.slots_idx].dequantize_into(VOCODER_MAX_SLOTS, cfg.dim, &mut s_flat, &mut s_mask);
+                if samp.fixed_hole.is_none() && cfg.p_uncond > 0.0 {
+                    let drop_uncond = splitmix64_unit_f32(&mut rng) < cfg.p_uncond;
+                    apply_cfg_dropout_to_slot_row(
+                        &mut s_flat,
+                        &mut s_mask,
+                        row_slot_off,
+                        row_flat_off,
+                        cfg.dim,
+                        drop_uncond,
+                    );
+                }
+                c_flat.extend_from_slice(&samp.cond);
+                if let Some(cidx) = samp.copy_keys_idx {
+                    cbank[cidx].dequantize_into(VOCODER_MAX_COPY_SLOTS, cfg.dim, &mut ck_flat, &mut ck_mask);
+                } else {
+                    ck_flat.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS * cfg.dim));
+                    ck_mask.extend(std::iter::repeat_n(0.0f32, VOCODER_MAX_COPY_SLOTS));
+                }
+            }
+
+            let seq_t = Tensor::<2, Int>::from_data(TensorData::new(seq_i32, [bs, total_len]), &train_dev);
+            let slots_t = Tensor::<3>::from_data(TensorData::new(s_flat, [bs, VOCODER_MAX_SLOTS, cfg.dim]), &train_dev);
+            let smask_t = Tensor::<2>::from_data(TensorData::new(s_mask, [bs, VOCODER_MAX_SLOTS]), &train_dev);
+            let cond_t = Tensor::<2>::from_data(TensorData::new(c_flat, [bs, VOCODER_COND_DIM]), &train_dev);
+            let ck_t = Tensor::<3>::from_data(TensorData::new(ck_flat, [bs, VOCODER_MAX_COPY_SLOTS, cfg.dim]), &train_dev);
+            let cmask_t = Tensor::<2>::from_data(TensorData::new(ck_mask, [bs, VOCODER_MAX_COPY_SLOTS]), &train_dev);
+
+            let masks = bucket_masks_cache
+                .entry((total_len, pref_len))
+                .or_insert_with(|| VocoderBucketMasks::new(total_len, pref_len, &train_dev));
+            let (h_blk, cg_logits, cs_logits) = vocoder.forward_block_backbone_cached(
+                seq_t, masks, slots_t, smask_t, cond_t, ck_t, cmask_t, &noise_t_vals,
+            );
+
+            let n_tok = bs * blk_len;
+            let mut masked_idx = Vec::with_capacity(n_tok);
+            let mut masked_tgt = Vec::with_capacity(n_tok);
+            let mut masked_w = Vec::with_capacity(n_tok);
+            for (idx, &w) in mask_w.iter().enumerate() {
+                if w > 0.0 {
+                    masked_idx.push(idx as i32);
+                    masked_tgt.push(tgt_i32[idx]);
+                    masked_w.push(w);
+                }
+            }
+            let n_masked = masked_idx.len();
+            let l_mdlm = if n_masked > 0 {
+                let padded_m = (n_masked.div_ceil(64) * 64).max(64);
+                masked_idx.resize(padded_m, 0);
+                masked_tgt.resize(padded_m, 0);
+                masked_w.resize(padded_m, 0.0);
+                let idx_t = Tensor::<1, Int>::from_data(TensorData::new(masked_idx, [padded_m]), &train_dev);
+                let h_sel = h_blk.reshape([n_tok, voc_cfg.d_model]).select(0, idx_t);
+                let v_sel = vocoder.forward_lm_head_2d(h_sel).cast(FloatDType::F32);
+                let tgt_t = Tensor::<2, Int>::from_data(TensorData::new(masked_tgt, [padded_m, 1]), &train_dev);
+                let nll = sparse_cross_entropy_nll(v_sel, tgt_t);
+                let mw_t = Tensor::<1>::from_data(TensorData::new(masked_w, [padded_m]), &train_dev).cast(FloatDType::F32);
+                (nll * mw_t).sum().div_scalar(total_masked_w.max(1.0))
+            } else {
+                Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32)
+            };
+
+            let cg_flat = cg_logits.reshape([n_tok]).cast(FloatDType::F32);
+            let cg_tgt_t = Tensor::<1>::from_data(TensorData::new(copy_gate_tgt, [n_tok]), &train_dev).cast(FloatDType::F32);
+            let bce = activation::relu(cg_flat.clone()) - cg_flat.clone() * cg_tgt_t
+                + (cg_flat.abs().neg().exp() + 1.0).log();
+            let valid_mask_f: Vec<f32> = mask_w.iter().map(|&w| if w > 0.0 { 1.0 } else { 0.0 }).collect();
+            let valid_cnt = valid_mask_f.iter().sum::<f32>().max(1.0);
+            let vm_t = Tensor::<1>::from_data(TensorData::new(valid_mask_f, [n_tok]), &train_dev).cast(FloatDType::F32);
+            let l_copy_gate = (bce * vm_t).sum().div_scalar(valid_cnt);
+
+            let l_copy = if total_copy_pos > 0.5 {
+                let cs_flat = cs_logits.reshape([n_tok, VOCODER_MAX_COPY_SLOTS]).cast(FloatDType::F32);
+                let cs_lp = activation::log_softmax(cs_flat, 1);
+                let cs_tgt_t = Tensor::<2, Int>::from_data(TensorData::new(copy_slot_tgt, [n_tok, 1]), &train_dev);
+                let cs_nll = -cs_lp.gather(1, cs_tgt_t).reshape([n_tok]);
+                let csw_t = Tensor::<1>::from_data(TensorData::new(copy_slot_w, [n_tok]), &train_dev).cast(FloatDType::F32);
+                let l_copy_slot = (cs_nll * csw_t).sum().div_scalar(total_copy_pos);
+                l_copy_gate.mul_scalar(0.35) + l_copy_slot.mul_scalar(0.55)
+            } else {
+                l_copy_gate.mul_scalar(0.35)
+            };
+
+            let total_loss = l_mdlm.clone() + l_copy.clone();
+            loss_acc = loss_acc + total_loss.clone().detach();
+            mdlm_acc = mdlm_acc + l_mdlm.detach();
+            copy_acc = copy_acc + l_copy.detach();
+            acc_steps += 1;
+            step_cnt += 1;
+
+            let mut grads = total_loss.backward();
+            let gp = GradientsParams::from_module(&mut grads, &vocoder);
+            vocoder = opt.step(lr, vocoder, gp);
+
+            if acc_steps >= 64 {
+                let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .unwrap_or_default();
+                let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+                if !l_chunk.is_finite() {
+                    return Err(WorkspaceError::Store(format!(
+                        "non-finite loss ({l_chunk}) in M115 chunk {} step {}",
+                        chunk_idx + 1,
+                        step_cnt
+                    )));
+                }
+                loss_sum += l_chunk;
+                mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+                copy_sum += packed.get(2).copied().unwrap_or(0.0);
+                loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                mdlm_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                copy_acc = Tensor::<1>::zeros([1], &train_dev).cast(FloatDType::F32);
+                acc_steps = 0;
+            }
+        }
+        if acc_steps > 0 {
+            let packed = Tensor::cat(vec![loss_acc, mdlm_acc, copy_acc], 0)
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap_or_default();
+            let l_chunk = packed.first().copied().unwrap_or(f32::NAN);
+            if !l_chunk.is_finite() {
+                return Err(WorkspaceError::Store(format!(
+                    "non-finite loss ({l_chunk}) in M115 chunk {}",
+                    chunk_idx + 1
+                )));
+            }
+            loss_sum += l_chunk;
+            mdlm_sum += packed.get(1).copied().unwrap_or(0.0);
+            copy_sum += packed.get(2).copied().unwrap_or(0.0);
+        }
+
+        let valid_model = vocoder.valid().to_device(&infer_dev);
+        let (val_free_mdlm, _, val_free_copy) =
+            eval_flex_set(&valid_model, &val_free_samples, &val_free_slots, &val_free_copies, false);
+        let (val_expr_mdlm, val_expr_acc, _) =
+            eval_flex_set(&valid_model, &val_expr_samples, &val_expr_slots, &val_expr_copies, true);
+
+        let denom = step_cnt.max(1) as f32;
+        final_loss = loss_sum / denom;
+        final_mdlm_loss = mdlm_sum / denom;
+        final_copy_loss = copy_sum / denom;
+
+        let score = val_free_mdlm + (1.0 - val_expr_acc) * 3.0;
+        let improved = score < best_val_score || !best_val_score.is_finite();
+        if improved {
+            best_val_score = score;
+            best_val_mdlm = val_free_mdlm;
+            best_val_body_acc = val_expr_acc;
+            best_val_copy = val_free_copy;
+            valid_model
+                .save_checkpoint(&ckpt_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        }
+        println!(
+            "  [M115 ch {}/{} toks={:.2}M] steps={} train={:.4} (mdlm={:.4}, copy={:.4}) | val_free={:.4} (ppl={:.2}) val_expr={:.4} acc={:.1}% val_copy={:.4}{} ({:.1}s)",
+            chunk_idx + 1,
+            max_chunks,
+            total_tokens_seen as f64 / 1e6,
+            step_cnt,
+            final_loss,
+            final_mdlm_loss,
+            final_copy_loss,
+            val_free_mdlm,
+            val_free_mdlm.exp().min(9999.0),
+            val_expr_mdlm,
+            val_expr_acc * 100.0,
+            val_free_copy,
+            if improved { " *best*" } else { "" },
+            ch_t0.elapsed().as_secs_f64()
+        );
+    }
+
+    println!(
+        "[M115] saved best {} (val_free_mdlm={:.4}, val_expr_acc={:.1}%, toks={:.2}M, {:.1}s total)",
+        ckpt_path.display(),
+        best_val_mdlm,
+        best_val_body_acc * 100.0,
+        total_tokens_seen as f64 / 1e6,
+        t0.elapsed().as_secs_f64()
+    );
+
+    Ok(CodeVocoderTrainReport {
+        vocab_size: bpe.vocab_size(),
+        bpe_merges: bpe.num_merges(),
+        param_count,
+        total_blocks,
+        copy_annotated_blocks,
+        final_loss,
+        final_mdlm_loss,
+        final_copy_loss,
+        best_val_mdlm,
+        val_body_tok_acc: best_val_body_acc,
+        val_copy_loss: best_val_copy,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn evaluate_code_vocoder_val(
     vocoder: &TextVocoder,
@@ -2025,5 +3006,43 @@ mod tests {
         }
         assert!(rust_has_x_in && rust_has_lhs, "Rust must sample both even and odd var_a_pool entries");
         assert!(py_has_x_in && py_has_lhs, "Python must sample both even and odd var_a_pool entries");
+    }
+
+    #[test]
+    fn m115_cfg_dropout_and_permissive_chunk_loader_are_finite_and_leak_free() {
+        // 1. CFG conditioning dropout zeroes slots and preserves finite softmax mask[0] = 1.0.
+        let dim = 8usize;
+        let mut s_flat = vec![0.5f32; 2 * VOCODER_MAX_SLOTS * dim];
+        let mut s_mask = vec![1.0f32; 2 * VOCODER_MAX_SLOTS];
+        apply_cfg_dropout_to_slot_row(
+            &mut s_flat,
+            &mut s_mask,
+            VOCODER_MAX_SLOTS,
+            VOCODER_MAX_SLOTS * dim,
+            dim,
+            true,
+        );
+        assert!(s_flat[..VOCODER_MAX_SLOTS * dim].iter().all(|&x| (x - 0.5).abs() < 1e-6));
+        assert!(s_flat[VOCODER_MAX_SLOTS * dim..].iter().all(|&x| x == 0.0));
+        assert_eq!(s_mask[VOCODER_MAX_SLOTS], 1.0);
+        assert!(s_mask[VOCODER_MAX_SLOTS + 1..].iter().all(|&x| x == 0.0));
+
+        // 2. Permissive JSONL chunk loader enforces EvalDedupIndex (blocks M115 ref code).
+        let tmp_dir = std::env::temp_dir().join(format!("m115_chunk_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_and_m115_eval();
+        let leaked = crate::code_vocoder_polyglot::build_m115_heldout_eval_tasks()[0].ref_code.clone();
+        let clean = "pub fn safe_unique_helper_771(v: i32) -> i32 {\n    let out = v + 19;\n    out * 3\n}";
+        let jsonl = format!(
+            "{}\n{}\n",
+            serde_json::json!({"lang": "rust", "goal": "leaked", "code": leaked, "symbols": ["clamp_band"]}),
+            serde_json::json!({"lang": "rust", "goal": "clean helper", "code": clean, "symbols": ["safe_unique_helper_771", "out"]})
+        );
+        fs::write(tmp_dir.join("rust.jsonl"), jsonl).expect("write test jsonl");
+        let (docs, toks) = load_permissive_code_chunk(&tmp_dir, "", 0, 10, &dedup);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(docs.len(), 1);
+        assert!(toks > 0);
+        assert!(docs[0].code.contains("safe_unique_helper_771"));
     }
 }

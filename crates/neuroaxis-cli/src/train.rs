@@ -2951,6 +2951,58 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                         .map_err(|_| format!("invalid --polyglot-per-lang '{v}'"))?;
                 }
             }
+            "--profile" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.profile = neuroaxis_grounding::TextVocoderProfile::parse_name(v)?;
+                }
+            }
+            "--block-size" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.block_size = v
+                        .parse()
+                        .map_err(|_| format!("invalid --block-size '{v}'"))?;
+                }
+            }
+            "--max-blocks" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.max_blocks = v
+                        .parse()
+                        .map_err(|_| format!("invalid --max-blocks '{v}'"))?;
+                }
+            }
+            "--p-uncond" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.p_uncond = v
+                        .parse()
+                        .map_err(|_| format!("invalid --p-uncond '{v}'"))?;
+                }
+            }
+            "--permissive-code-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.permissive_code_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--target-tokens" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.target_tokens = v
+                        .parse()
+                        .map_err(|_| format!("invalid --target-tokens '{v}'"))?;
+                }
+            }
+            "--chunk-docs" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    cfg.chunk_docs = v
+                        .parse()
+                        .map_err(|_| format!("invalid --chunk-docs '{v}'"))?;
+                }
+            }
             other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
         }
         i += 1;

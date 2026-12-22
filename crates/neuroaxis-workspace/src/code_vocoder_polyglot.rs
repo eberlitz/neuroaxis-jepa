@@ -205,11 +205,38 @@ pub fn is_humaneval_or_multiple_name(name: &str) -> bool {
     HUMANEVAL_MULTIPLE_BLOCKLIST.contains(&norm.as_str())
 }
 
-/// Leakage-prevention index blocking held-out M85 eval tasks and HumanEval/MultiPL-E names.
+/// Computes normalized whitespace-token 13-gram FNV-1a hashes for strict eval dedup (`M115`).
+fn collect_13gram_hashes(text: &str, out: &mut HashSet<u64>) {
+    let toks: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if toks.len() < 13 {
+        return;
+    }
+    for win in toks.windows(13) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for (i, t) in win.iter().enumerate() {
+            if i > 0 {
+                h ^= 0x20;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            for b in t.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        out.insert(h);
+    }
+}
+
+/// Leakage-prevention index blocking held-out M85/M115 eval tasks and HumanEval/MultiPL-E names.
 #[derive(Debug, Clone, Default)]
 pub struct EvalDedupIndex {
     blocked_names: HashSet<String>,
     blocked_body_hashes: HashSet<u64>,
+    blocked_13grams: HashSet<u64>,
 }
 
 impl EvalDedupIndex {
@@ -220,6 +247,20 @@ impl EvalDedupIndex {
             idx.blocked_names.insert(normalize_name(&task.name));
             idx.blocked_body_hashes
                 .insert(fnv1a_64_normalized(&task.ref_body));
+            collect_13gram_hashes(&task.ref_body, &mut idx.blocked_13grams);
+        }
+        idx
+    }
+
+    /// Builds a combined dedup index covering HumanEval/MultiPL-E, all 210 M85 tasks,
+    /// and all 35 M115 from-scratch multi-block held-out tasks.
+    pub fn from_m85_and_m115_eval() -> Self {
+        let mut idx = Self::from_m85_eval();
+        for task in build_m115_heldout_eval_tasks() {
+            idx.blocked_names.insert(normalize_name(&task.name));
+            idx.blocked_body_hashes
+                .insert(fnv1a_64_normalized(&task.ref_code));
+            collect_13gram_hashes(&task.ref_code, &mut idx.blocked_13grams);
         }
         idx
     }
@@ -232,12 +273,60 @@ impl EvalDedupIndex {
         if self.blocked_names.contains(&norm) {
             return true;
         }
-        self.blocked_body_hashes.contains(&fnv1a_64_normalized(body))
+        if self.blocked_body_hashes.contains(&fnv1a_64_normalized(body)) {
+            return true;
+        }
+        if !self.blocked_13grams.is_empty() {
+            let mut tmp = HashSet::new();
+            collect_13gram_hashes(body, &mut tmp);
+            if tmp.iter().any(|h| self.blocked_13grams.contains(h)) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn eval_task_count(&self) -> usize {
         self.blocked_names.len()
     }
+
+    /// Exports all blocked names & normalized reference texts as JSON for offline shell scripts.
+    pub fn dump_eval_dedup_json() -> serde_json::Value {
+        let mut names: Vec<String> = HUMANEVAL_MULTIPLE_BLOCKLIST
+            .iter()
+            .map(|s| normalize_name(s))
+            .collect();
+        let mut texts: Vec<String> = Vec::new();
+        for t in build_m85_heldout_eval_tasks() {
+            names.push(normalize_name(&t.name));
+            texts.push(t.ref_body);
+        }
+        for t in build_m115_heldout_eval_tasks() {
+            names.push(normalize_name(&t.name));
+            texts.push(t.ref_code);
+        }
+        names.sort();
+        names.dedup();
+        serde_json::json!({
+            "blocked_names": names,
+            "blocked_texts": texts,
+        })
+    }
+}
+
+/// A single strictly held-out from-scratch multi-block evaluation task (`M115`, `CODE-4`).
+/// Unlike `PolyglotEvalTask`, there is ZERO pre-written AST-hole template.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FreeCodeEvalTask {
+    pub name: String,
+    pub lang_id: String,
+    pub goal: String,
+    pub symbol_table: Vec<String>,
+    pub test_harness: String,
+    /// Reference multi-line / multi-function solution used ONLY for self-test & eval dedup.
+    pub ref_code: String,
+    /// Optional structural/semantic substrings required for parse-only (`go`/`html`/`css`) checks.
+    pub required_substrings: Vec<String>,
 }
 
 /// A single strictly held-out multilingual evaluation task (`M85`).
@@ -719,6 +808,311 @@ pub fn build_m85_heldout_eval_tasks() -> Vec<PolyglotEvalTask> {
     tasks
 }
 
+/// Generates strictly permissive, eval-deduped multi-line / multi-function free-generation docs
+/// across all 7 languages (`M115`, `CODE-4`) — zero `GFDL-1.2` Rosetta Code.
+/// Teaches `(goal + Plane-3 symbols) → complete multi-block code` (conditionals, loops,
+/// helper+caller pairs, HTML components, and CSS rules).
+pub fn build_polyglot_free_multiblock_docs(
+    samples_per_lang: usize,
+    seed: u64,
+    dedup: &EvalDedupIndex,
+) -> Vec<RawCodeDoc> {
+    let mut out = Vec::with_capacity(samples_per_lang * M85_LANGUAGES.len());
+    let mut rng = seed ^ 0x115F_BEEF_CAFE_0042;
+    let next_u64 = |s: &mut u64| -> u64 {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+    let code_cond = build_vocoder_cond_vec(
+        VOCODER_LANG_CODE,
+        VOCODER_INTENT_CODE,
+        0.05,
+        0.20,
+        0.0,
+        0.15,
+        0.30,
+        0.0,
+        0.05,
+    );
+    let nouns = [
+        "node", "item", "rate", "temp", "volt", "gain", "bias", "edge", "span", "slot",
+        "step", "cost", "mass", "load", "flux", "band", "peak", "drop", "rank", "mark",
+        "unit", "term", "cell", "tick", "zone", "port", "lane", "page", "card", "chip",
+    ];
+    let params_a = ["a", "x", "p", "v", "val", "cur", "lhs", "num", "raw", "src", "first"];
+    let params_b = ["b", "y", "q", "w", "lim", "ref_v", "rhs", "off", "alt", "dst", "second"];
+    let params_lo = ["lo", "min_v", "low", "floor_x", "start_v"];
+    let params_hi = ["hi", "max_v", "high", "ceil_x", "end_v"];
+    let acc_names = ["acc", "total", "sum_v", "res", "count"];
+    let helper_verbs = ["double", "square", "bump", "half", "negate", "inc"];
+
+    for _ in 0..samples_per_lang {
+        let noun = nouns[(next_u64(&mut rng) as usize) % nouns.len()];
+        let pa = params_a[(next_u64(&mut rng) as usize) % params_a.len()];
+        let pb = params_b[(next_u64(&mut rng) as usize) % params_b.len()];
+        let plo = params_lo[(next_u64(&mut rng) as usize) % params_lo.len()];
+        let phi = params_hi[(next_u64(&mut rng) as usize) % params_hi.len()];
+        let acc = acc_names[(next_u64(&mut rng) as usize) % acc_names.len()];
+        let hv = helper_verbs[(next_u64(&mut rng) as usize) % helper_verbs.len()];
+        let kind = (next_u64(&mut rng) as usize) % 5;
+        let suffix = (next_u64(&mut rng) as usize) % 97;
+
+        let mut push_if_clean = |lang: &str, goal: String, code: String, syms: Vec<String>| {
+            if !dedup.is_leaked(&syms.first().cloned().unwrap_or_default(), &code) {
+                out.push(RawCodeDoc {
+                    lang_id: lang.to_string(),
+                    goal,
+                    code,
+                    body_parts: None,
+                    symbols: syms,
+                    cond: code_cond,
+                });
+            }
+        };
+
+        // --- Rust (diverse multi-line & helper+caller families, disjoint from bench m115) ---
+        {
+            let fn_name = format!("{noun}_rs_{suffix}");
+            let h_name = format!("{hv}_rs_{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write rust fn {fn_name}({pa}: i32) -> i32 returning signum (-1, 0, or 1)"),
+                    format!("pub fn {fn_name}({pa}: i32) -> i32 {{\n    if {pa} < 0 {{\n        -1\n    }} else if {pa} > 0 {{\n        1\n    }} else {{\n        0\n    }}\n}}"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                1 => (
+                    format!("write rust fn {fn_name}({pa}: i32, {pb}: i32) -> i32 computing repeated addition product with a loop"),
+                    format!("pub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    let mut {acc} = 0;\n    let mut k = 0;\n    while k < {pb} {{\n        {acc} += {pa};\n        k += 1;\n    }}\n    {acc}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string(), acc.to_string()],
+                ),
+                2 => (
+                    format!("write rust helper {h_name}(x: i32) -> i32 and {fn_name}({pa}: i32, {pb}: i32) -> i32"),
+                    format!("fn {h_name}(x: i32) -> i32 {{\n    x + 1\n}}\n\npub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    {h_name}({pa}) * {pb}\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                3 => (
+                    format!("write rust fn {fn_name}({pa}: i32, {plo}: i32, {phi}: i32) -> i32 returning minimum of three values"),
+                    format!("pub fn {fn_name}({pa}: i32, {plo}: i32, {phi}: i32) -> i32 {{\n    let mut m = {pa};\n    if {plo} < m {{\n        m = {plo};\n    }}\n    if {phi} < m {{\n        m = {phi};\n    }}\n    m\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                _ => (
+                    format!("write rust helper {h_name}(v: i32) -> i32 and {fn_name}({pa}: i32, {pb}: i32) -> i32"),
+                    format!("fn {h_name}(v: i32) -> i32 {{\n    v - 1\n}}\n\npub fn {fn_name}({pa}: i32, {pb}: i32) -> i32 {{\n    {h_name}({pa}) - {pb}\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+            };
+            push_if_clean("rust", goal, code, syms);
+        }
+
+        // --- Python (diverse multi-line & helper+caller families, disjoint from bench m115) ---
+        {
+            let fn_name = format!("{noun}_py_{suffix}");
+            let h_name = format!("{hv}_py_{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write python def {fn_name}({pa}) returning signum -1, 0, or 1"),
+                    format!("def {fn_name}({pa}):\n    if {pa} < 0:\n        return -1\n    if {pa} > 0:\n        return 1\n    return 0"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                1 => (
+                    format!("write python def {fn_name}({pa}, {pb}) counting items strictly below {pb}"),
+                    format!("def {fn_name}({pa}, {pb}):\n    {acc} = 0\n    for x in {pa}:\n        if x < {pb}:\n            {acc} += 1\n    return {acc}"),
+                    vec![fn_name, pa.to_string(), pb.to_string(), acc.to_string()],
+                ),
+                2 => (
+                    format!("write python helper {h_name}(n) and {fn_name}({pa}, {pb}) returning {h_name}({pa}) - {pb}"),
+                    format!("def {h_name}(n):\n    return n + 3\n\ndef {fn_name}({pa}, {pb}):\n    return {h_name}({pa}) - {pb}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                3 => (
+                    format!("write python def {fn_name}({pa}) computing product of items in {pa}"),
+                    format!("def {fn_name}({pa}):\n    {acc} = 1\n    for v in {pa}:\n        {acc} *= v\n    return {acc}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                _ => (
+                    format!("write python def {fn_name}({pa}, {plo}, {phi}) returning maximum of three values"),
+                    format!("def {fn_name}({pa}, {plo}, {phi}):\n    best = {pa}\n    if {plo} > best:\n        best = {plo}\n    if {phi} > best:\n        best = {phi}\n    return best"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+            };
+            push_if_clean("python", goal, code, syms);
+        }
+
+        // --- TypeScript (diverse multi-line & helper+caller families) ---
+        {
+            let fn_name = format!("{noun}Ts{suffix}");
+            let h_name = format!("{hv}Ts{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write typescript function {fn_name}({pa}: number): number returning sign"),
+                    format!("export function {fn_name}({pa}: number): number {{\n  if ({pa} < 0) return -1;\n  if ({pa} > 0) return 1;\n  return 0;\n}}"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                1 => (
+                    format!("write typescript function {fn_name}({pa}: number, {pb}: number): number computing power loop"),
+                    format!("export function {fn_name}({pa}: number, {pb}: number): number {{\n  let {acc} = 1;\n  for (let i = 0; i < {pb}; i++) {{\n    {acc} *= {pa};\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string(), acc.to_string()],
+                ),
+                2 => (
+                    format!("write typescript helper {h_name}(x: number): number and {fn_name}({pa}: number, {pb}: number): number"),
+                    format!("function {h_name}(x: number): number {{\n  return x + 1;\n}}\n\nexport function {fn_name}({pa}: number, {pb}: number): number {{\n  return {h_name}({pa}) * {pb};\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                3 => (
+                    format!("write typescript function {fn_name}({pa}: number, {plo}: number, {phi}: number): number returning min of three"),
+                    format!("export function {fn_name}({pa}: number, {plo}: number, {phi}: number): number {{\n  return Math.min({pa}, Math.min({plo}, {phi}));\n}}"),
+                    vec![fn_name, pa.to_string(), plo.to_string(), phi.to_string()],
+                ),
+                _ => (
+                    format!("write typescript helper {h_name}(n: number): number and {fn_name}({pa}: number, {pb}: number): number"),
+                    format!("function {h_name}(n: number): number {{\n  return n - 1;\n}}\n\nexport function {fn_name}({pa}: number, {pb}: number): number {{\n  return {h_name}({pa}) + {pb};\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+            };
+            push_if_clean("typescript", goal, code, syms);
+        }
+
+        // --- JavaScript (diverse multi-line & helper+caller families) ---
+        {
+            let fn_name = format!("{noun}Js{suffix}");
+            let h_name = format!("{hv}Js{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write javascript function {fn_name}({pa}) returning step indicator 1 if positive else 0"),
+                    format!("function {fn_name}({pa}) {{\n  if ({pa} > 0) return 1;\n  return 0;\n}}"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                1 => (
+                    format!("write javascript function {fn_name}({pa}, {pb}) summing values strictly below {pb}"),
+                    format!("function {fn_name}({pa}, {pb}) {{\n  let {acc} = 0;\n  for (const item of {pa}) {{\n    if (item < {pb}) {acc} += item;\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string(), acc.to_string()],
+                ),
+                2 => (
+                    format!("write javascript helper {h_name}(v) and {fn_name}({pa}, {pb})"),
+                    format!("function {h_name}(v) {{\n  return v + 2;\n}}\n\nfunction {fn_name}({pa}, {pb}) {{\n  return {h_name}({pa}) - {pb};\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                3 => (
+                    format!("write javascript function {fn_name}({pa}) computing product of all values"),
+                    format!("function {fn_name}({pa}) {{\n  let {acc} = 1;\n  for (const n of {pa}) {{\n    {acc} *= n;\n  }}\n  return {acc};\n}}"),
+                    vec![fn_name, pa.to_string(), acc.to_string()],
+                ),
+                _ => (
+                    format!("write javascript function {fn_name}({pa}, {pb}) returning smaller value"),
+                    format!("function {fn_name}({pa}, {pb}) {{\n  if ({pa} <= {pb}) {{\n    return {pa};\n  }}\n  return {pb};\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+            };
+            push_if_clean("javascript", goal, code, syms);
+        }
+
+        // --- Go (diverse multi-line & helper+caller families) ---
+        {
+            let fn_name = format!("{noun}Go{suffix}");
+            let h_name = format!("{hv}Go{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write go func {fn_name}({pa} int) int returning sign"),
+                    format!("package main\n\nfunc {fn_name}({pa} int) int {{\n\tif {pa} < 0 {{\n\t\treturn -1\n\t}}\n\tif {pa} > 0 {{\n\t\treturn 1\n\t}}\n\treturn 0\n}}"),
+                    vec![fn_name, pa.to_string()],
+                ),
+                1 => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int computing repeated addition"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\t{acc} := 0\n\tfor i := 0; i < {pb}; i++ {{\n\t\t{acc} += {pa}\n\t}}\n\treturn {acc}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string(), acc.to_string()],
+                ),
+                2 => (
+                    format!("write go helper {h_name}(x int) int and {fn_name}({pa} int, {pb} int) int"),
+                    format!("package main\n\nfunc {h_name}(x int) int {{\n\treturn x + 1\n}}\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\treturn {h_name}({pa}) * {pb}\n}}"),
+                    vec![h_name, fn_name, pa.to_string(), pb.to_string()],
+                ),
+                3 => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int returning minimum"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\tif {pa} < {pb} {{\n\t\treturn {pa}\n\t}}\n\treturn {pb}\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+                _ => (
+                    format!("write go func {fn_name}({pa} int, {pb} int) int returning {pa} + {pb}*3"),
+                    format!("package main\n\nfunc {fn_name}({pa} int, {pb} int) int {{\n\ttrip := {pb} * 3\n\treturn {pa} + trip\n}}"),
+                    vec![fn_name, pa.to_string(), pb.to_string()],
+                ),
+            };
+            push_if_clean("go", goal, code, syms);
+        }
+
+        // --- HTML (varied containers: div, main, aside, form, figure) ---
+        {
+            let cls = format!("{noun}_box_{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write html main container with class {cls} containing h1 and paragraph"),
+                    format!("<main class=\"{cls}\">\n  <h1>Overview</h1>\n  <p>Summary</p>\n</main>"),
+                    vec![cls],
+                ),
+                1 => (
+                    format!("write html div with class {cls} containing label and input"),
+                    format!("<div class=\"{cls}\">\n  <label>Name</label>\n  <input type=\"text\" />\n</div>"),
+                    vec![cls],
+                ),
+                2 => (
+                    format!("write html aside with class {cls} containing h4 and list"),
+                    format!("<aside class=\"{cls}\">\n  <h4>Links</h4>\n  <ul><li>One</li></ul>\n</aside>"),
+                    vec![cls],
+                ),
+                3 => (
+                    format!("write html form with id {cls} containing input and submit button"),
+                    format!("<form id=\"{cls}\">\n  <input type=\"text\" />\n  <button type=\"submit\">Send</button>\n</form>"),
+                    vec![cls],
+                ),
+                _ => (
+                    format!("write html figure with class {cls} containing figcaption"),
+                    format!("<figure class=\"{cls}\">\n  <figcaption>Caption</figcaption>\n</figure>"),
+                    vec![cls],
+                ),
+            };
+            push_if_clean("html", goal, code, syms);
+        }
+
+        // --- CSS (varied properties: border, opacity, align-items, justify-content) ---
+        {
+            let cls = format!("{noun}_css_{suffix}");
+            let (goal, code, syms) = match kind {
+                0 => (
+                    format!("write css rule for .{cls} with align-items center, justify-content space-between, and border"),
+                    format!(".{cls} {{\n  align-items: center;\n  justify-content: space-between;\n  border: 1px solid #ccc;\n}}"),
+                    vec![cls],
+                ),
+                1 => (
+                    format!("write css rule for .{cls} with opacity, border-radius, and font-size"),
+                    format!(".{cls} {{\n  opacity: 0.9;\n  border-radius: 6px;\n  font-size: 14px;\n}}"),
+                    vec![cls],
+                ),
+                2 => (
+                    format!("write css rule for .{cls} with text-align center, min-height, and line-height"),
+                    format!(".{cls} {{\n  text-align: center;\n  min-height: 40px;\n  line-height: 1.4;\n}}"),
+                    vec![cls],
+                ),
+                3 => (
+                    format!("write css rule for .{cls} with box-sizing border-box, max-width, and cursor pointer"),
+                    format!(".{cls} {{\n  box-sizing: border-box;\n  max-width: 640px;\n  cursor: pointer;\n}}"),
+                    vec![cls],
+                ),
+                _ => (
+                    format!("write css rule for .{cls} with font-weight bold, letter-spacing, and border-bottom"),
+                    format!(".{cls} {{\n  font-weight: bold;\n  letter-spacing: 0.02em;\n  border-bottom: 1px solid #222;\n}}"),
+                    vec![cls],
+                ),
+            };
+            push_if_clean("css", goal, code, syms);
+        }
+    }
+
+    out
+}
+
 /// Generates `SplitMix64`-shuffled polyglot procedural `ExprBody` docs for all 7 languages,
 /// strictly filtered through `EvalDedupIndex`.
 pub fn build_polyglot_procedural_docs(
@@ -949,6 +1343,7 @@ pub fn build_polyglot_procedural_docs(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
     use neuroaxis_grounding::canonicalize_code_goal_for_lang;
@@ -1098,4 +1493,420 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn m115_dedup_rejects_m115_and_m85_overlaps() {
+        let dedup = EvalDedupIndex::from_m85_and_m115_eval();
+        let m85 = build_m85_heldout_eval_tasks();
+        let m115 = build_m115_heldout_eval_tasks();
+        assert_eq!(m115.len(), 35);
+        for t in &m85 {
+            assert!(dedup.is_leaked(&t.name, "unrelated"), "missed m85 name {}", t.name);
+        }
+        for t in &m115 {
+            assert!(dedup.is_leaked(&t.name, "unrelated"), "missed m115 name {}", t.name);
+            assert!(dedup.is_leaked("fresh_unrelated_fn", &t.ref_code), "missed m115 body {}", t.name);
+        }
+        assert!(!dedup.is_leaked("totally_unique_helper_991", "let z = 42; z + 1"));
+    }
+
+    #[test]
+    fn m115_heldout_eval_suite_reference_solutions_all_pass() {
+        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/code_langs.json");
+        let reg = neuroaxis_grounding::CodeLangRegistry::from_json_file(&cfg_path)
+            .expect("load config/code_langs.json");
+        let verifier = crate::code_vocoder_pipeline::SandboxedCodeVerifier::new_from_specs(reg.specs());
+        let ts = neuroaxis_grounding::default_proposal_validator(reg);
+        let tasks = build_m115_heldout_eval_tasks();
+        assert_eq!(tasks.len(), 35);
+        for t in &tasks {
+            let syn = ts
+                .validate_proposal(&t.lang_id, &t.ref_code)
+                .map(|s| s.is_empty())
+                .unwrap_or(false);
+            let ver = verifier.verify_lang_id(&t.lang_id, &t.ref_code, &t.test_harness);
+            assert!(
+                ver.syntax_valid && syn,
+                "m115 ref {} ({}) syntax failed: {}",
+                t.name,
+                t.lang_id,
+                ver.stderr
+            );
+            match t.lang_id.as_str() {
+                "rust" | "python" | "typescript" | "javascript" => assert!(
+                    ver.tests_passed,
+                    "m115 ref {} ({}) tests failed: {} {}",
+                    t.name,
+                    t.lang_id,
+                    ver.stdout,
+                    ver.stderr
+                ),
+                _ => {
+                    for req in &t.required_substrings {
+                        assert!(
+                            t.ref_code.contains(req),
+                            "m115 ref {} missing required substring {:?}",
+                            t.name,
+                            req
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds the 35 strictly held-out from-scratch multi-block evaluation tasks (`5/lang × 7`, `M115`).
+/// ZERO pre-written AST-hole templates; disjoint from `HumanEval`/`MultiPL-E` and all 210 `M85` tasks.
+pub fn build_m115_heldout_eval_tasks() -> Vec<FreeCodeEvalTask> {
+    let mut tasks = Vec::with_capacity(35);
+    let mut push = |name: &str,
+                    lang: &str,
+                    goal: &str,
+                    syms: &[&str],
+                    harness: &str,
+                    ref_code: &str,
+                    reqs: &[&str]| {
+        tasks.push(FreeCodeEvalTask {
+            name: name.to_string(),
+            lang_id: lang.to_string(),
+            goal: goal.to_string(),
+            symbol_table: syms.iter().map(|s| s.to_string()).collect(),
+            test_harness: harness.to_string(),
+            ref_code: ref_code.to_string(),
+            required_substrings: reqs.iter().map(|s| s.to_string()).collect(),
+        });
+    };
+
+    // --- Rust (5 executable multi-line / multi-function tasks) ---
+    push(
+        "m115_rs_clamp_band",
+        "rust",
+        "write rust fn clamp_band(val: i32, lo: i32, hi: i32) -> i32 clamping val into [lo, hi]",
+        &["clamp_band", "val", "lo", "hi"],
+        "fn main() { assert_eq!(clamp_band(-5, 0, 10), 0); assert_eq!(clamp_band(4, 0, 10), 4); assert_eq!(clamp_band(25, 0, 10), 10); }",
+        "pub fn clamp_band(val: i32, lo: i32, hi: i32) -> i32 {\n    if val < lo {\n        lo\n    } else if val > hi {\n        hi\n    } else {\n        val\n    }\n}",
+        &["fn clamp_band"],
+    );
+    push(
+        "m115_rs_sum_upto",
+        "rust",
+        "write rust fn sum_upto(n: i32) -> i32 summing integers 1 through n using a loop",
+        &["sum_upto", "n", "acc"],
+        "fn main() { assert_eq!(sum_upto(0), 0); assert_eq!(sum_upto(5), 15); assert_eq!(sum_upto(10), 55); }",
+        "pub fn sum_upto(n: i32) -> i32 {\n    let mut acc = 0;\n    let mut k = 1;\n    while k <= n {\n        acc += k;\n        k += 1;\n    }\n    acc\n}",
+        &["fn sum_upto"],
+    );
+    push(
+        "m115_rs_pair_diff_sq",
+        "rust",
+        "write rust helper square_i32(x: i32) -> i32 and pair_diff_sq(a: i32, b: i32) -> i32 returning (a - b)^2",
+        &["square_i32", "pair_diff_sq", "a", "b"],
+        "fn main() { assert_eq!(pair_diff_sq(7, 3), 16); assert_eq!(pair_diff_sq(2, 5), 9); }",
+        "fn square_i32(x: i32) -> i32 {\n    x * x\n}\n\npub fn pair_diff_sq(a: i32, b: i32) -> i32 {\n    square_i32(a - b)\n}",
+        &["fn square_i32", "fn pair_diff_sq"],
+    );
+    push(
+        "m115_rs_abs_delta",
+        "rust",
+        "write rust fn abs_delta(left: i32, right: i32) -> i32 returning absolute difference",
+        &["abs_delta", "left", "right"],
+        "fn main() { assert_eq!(abs_delta(9, 4), 5); assert_eq!(abs_delta(4, 9), 5); assert_eq!(abs_delta(-3, 2), 5); }",
+        "pub fn abs_delta(left: i32, right: i32) -> i32 {\n    let d = left - right;\n    if d < 0 {\n        -d\n    } else {\n        d\n    }\n}",
+        &["fn abs_delta"],
+    );
+    push(
+        "m115_rs_weighted_step",
+        "rust",
+        "write rust helper scale_two(v: i32) -> i32 and weighted_step(a: i32, b: i32) -> i32 returning scale_two(a) + b",
+        &["scale_two", "weighted_step", "a", "b"],
+        "fn main() { assert_eq!(weighted_step(3, 4), 10); assert_eq!(weighted_step(-1, 5), 3); }",
+        "fn scale_two(v: i32) -> i32 {\n    v * 2\n}\n\npub fn weighted_step(a: i32, b: i32) -> i32 {\n    scale_two(a) + b\n}",
+        &["fn scale_two", "fn weighted_step"],
+    );
+
+    // --- Python (5 executable multi-line / multi-function tasks) ---
+    push(
+        "m115_py_clip_value",
+        "python",
+        "write python def clip_value(v, low, high) clamping v between low and high",
+        &["clip_value", "v", "low", "high"],
+        "assert clip_value(-2, 0, 5) == 0\nassert clip_value(3, 0, 5) == 3\nassert clip_value(9, 0, 5) == 5",
+        "def clip_value(v, low, high):\n    if v < low:\n        return low\n    if v > high:\n        return high\n    return v",
+        &["def clip_value"],
+    );
+    push(
+        "m115_py_count_pos",
+        "python",
+        "write python def count_pos(items) counting strictly positive numbers in items",
+        &["count_pos", "items", "total"],
+        "assert count_pos([-1, 0, 2, 5, -3, 1]) == 3\nassert count_pos([]) == 0",
+        "def count_pos(items):\n    total = 0\n    for x in items:\n        if x > 0:\n            total += 1\n    return total",
+        &["def count_pos"],
+    );
+    push(
+        "m115_py_norm_sum_pair",
+        "python",
+        "write python helper dbl_val(n) and norm_sum_pair(x, y) returning dbl_val(x) + y",
+        &["dbl_val", "norm_sum_pair", "x", "y"],
+        "assert norm_sum_pair(4, 3) == 11\nassert norm_sum_pair(0, 5) == 5",
+        "def dbl_val(n):\n    return n * 2\n\ndef norm_sum_pair(x, y):\n    return dbl_val(x) + y",
+        &["def dbl_val", "def norm_sum_pair"],
+    );
+    push(
+        "m115_py_sum_evens",
+        "python",
+        "write python def sum_evens(nums) returning the sum of even numbers in nums",
+        &["sum_evens", "nums", "acc"],
+        "assert sum_evens([1, 2, 3, 4, 5, 6]) == 12\nassert sum_evens([1, 3]) == 0",
+        "def sum_evens(nums):\n    acc = 0\n    for v in nums:\n        if v % 2 == 0:\n            acc += v\n    return acc",
+        &["def sum_evens"],
+    );
+    push(
+        "m115_py_gap_mag",
+        "python",
+        "write python def gap_mag(a, b) returning absolute difference between a and b",
+        &["gap_mag", "a", "b"],
+        "assert gap_mag(10, 3) == 7\nassert gap_mag(3, 10) == 7",
+        "def gap_mag(a, b):\n    diff = a - b\n    if diff < 0:\n        return -diff\n    return diff",
+        &["def gap_mag"],
+    );
+
+    // --- TypeScript (5 executable multi-line / multi-function tasks) ---
+    push(
+        "m115_ts_bound_num",
+        "typescript",
+        "write typescript function boundNum(v: number, lo: number, hi: number): number clamping v into [lo, hi]",
+        &["boundNum", "v", "lo", "hi"],
+        "if (boundNum(-4, 0, 8) !== 0 || boundNum(5, 0, 8) !== 5 || boundNum(20, 0, 8) !== 8) { throw new Error('fail'); }",
+        "export function boundNum(v: number, lo: number, hi: number): number {\n  if (v < lo) return lo;\n  if (v > hi) return hi;\n  return v;\n}",
+        &["function boundNum"],
+    );
+    push(
+        "m115_ts_sum_range",
+        "typescript",
+        "write typescript function sumRange(n: number): number summing 1 to n with a for loop",
+        &["sumRange", "n", "acc"],
+        "if (sumRange(0) !== 0 || sumRange(4) !== 10 || sumRange(6) !== 21) { throw new Error('fail'); }",
+        "export function sumRange(n: number): number {\n  let acc = 0;\n  for (let i = 1; i <= n; i++) {\n    acc += i;\n  }\n  return acc;\n}",
+        &["function sumRange"],
+    );
+    push(
+        "m115_ts_diff_sq",
+        "typescript",
+        "write typescript helper sqVal(x: number): number and diffSq(a: number, b: number): number",
+        &["sqVal", "diffSq", "a", "b"],
+        "if (diffSq(6, 2) !== 16 || diffSq(1, 4) !== 9) { throw new Error('fail'); }",
+        "function sqVal(x: number): number {\n  return x * x;\n}\n\nexport function diffSq(a: number, b: number): number {\n  return sqVal(a - b);\n}",
+        &["function sqVal", "function diffSq"],
+    );
+    push(
+        "m115_ts_abs_gap",
+        "typescript",
+        "write typescript function absGap(x: number, y: number): number returning absolute difference",
+        &["absGap", "x", "y"],
+        "if (absGap(9, 2) !== 7 || absGap(2, 9) !== 7) { throw new Error('fail'); }",
+        "export function absGap(x: number, y: number): number {\n  const d = x - y;\n  return d < 0 ? -d : d;\n}",
+        &["function absGap"],
+    );
+    push(
+        "m115_ts_blend_pair",
+        "typescript",
+        "write typescript helper twiceNum(n: number): number and blendPair(a: number, b: number): number returning twiceNum(a) + b",
+        &["twiceNum", "blendPair", "a", "b"],
+        "if (blendPair(3, 5) !== 11 || blendPair(0, 7) !== 7) { throw new Error('fail'); }",
+        "function twiceNum(n: number): number {\n  return n * 2;\n}\n\nexport function blendPair(a: number, b: number): number {\n  return twiceNum(a) + b;\n}",
+        &["function twiceNum", "function blendPair"],
+    );
+
+    // --- JavaScript (5 executable multi-line / multi-function tasks) ---
+    push(
+        "m115_js_clamp_val",
+        "javascript",
+        "write javascript function clampVal(x, lo, hi) clamping x between lo and hi",
+        &["clampVal", "x", "lo", "hi"],
+        "if (clampVal(-1, 0, 5) !== 0 || clampVal(3, 0, 5) !== 3 || clampVal(9, 0, 5) !== 5) { throw new Error('fail'); }",
+        "function clampVal(x, lo, hi) {\n  if (x < lo) return lo;\n  if (x > hi) return hi;\n  return x;\n}",
+        &["function clampVal"],
+    );
+    push(
+        "m115_js_count_gt",
+        "javascript",
+        "write javascript function countGt(arr, limit) counting elements strictly greater than limit",
+        &["countGt", "arr", "limit"],
+        "if (countGt([1, 5, 2, 8, 3], 3) !== 2 || countGt([], 0) !== 0) { throw new Error('fail'); }",
+        "function countGt(arr, limit) {\n  let count = 0;\n  for (const item of arr) {\n    if (item > limit) count += 1;\n  }\n  return count;\n}",
+        &["function countGt"],
+    );
+    push(
+        "m115_js_sq_diff",
+        "javascript",
+        "write javascript helper sqItem(v) and sqDiff(a, b) returning (a - b) * (a - b)",
+        &["sqItem", "sqDiff", "a", "b"],
+        "if (sqDiff(5, 2) !== 9 || sqDiff(2, 6) !== 16) { throw new Error('fail'); }",
+        "function sqItem(v) {\n  return v * v;\n}\n\nfunction sqDiff(a, b) {\n  return sqItem(a - b);\n}",
+        &["function sqItem", "function sqDiff"],
+    );
+    push(
+        "m115_js_sum_odd",
+        "javascript",
+        "write javascript function sumOdd(nums) summing all odd integers in nums",
+        &["sumOdd", "nums", "total"],
+        "if (sumOdd([1, 2, 3, 4, 5]) !== 9 || sumOdd([2, 4]) !== 0) { throw new Error('fail'); }",
+        "function sumOdd(nums) {\n  let total = 0;\n  for (const n of nums) {\n    if (n % 2 !== 0) total += n;\n  }\n  return total;\n}",
+        &["function sumOdd"],
+    );
+    push(
+        "m115_js_max_pair",
+        "javascript",
+        "write javascript function maxPair(a, b) returning the larger of a and b",
+        &["maxPair", "a", "b"],
+        "if (maxPair(3, 8) !== 8 || maxPair(10, 4) !== 10) { throw new Error('fail'); }",
+        "function maxPair(a, b) {\n  if (a >= b) {\n    return a;\n  }\n  return b;\n}",
+        &["function maxPair"],
+    );
+
+    // --- Go (5 tree-sitter + structural oracle tasks) ---
+    push(
+        "m115_go_clamp_int",
+        "go",
+        "write go func clampInt(v int, lo int, hi int) int clamping v into [lo, hi]",
+        &["clampInt", "v", "lo", "hi"],
+        "",
+        "package main\n\nfunc clampInt(v int, lo int, hi int) int {\n\tif v < lo {\n\t\treturn lo\n\t}\n\tif v > hi {\n\t\treturn hi\n\t}\n\treturn v\n}",
+        &["func clampInt", "if", "return"],
+    );
+    push(
+        "m115_go_sum_to",
+        "go",
+        "write go func sumTo(n int) int summing 1 through n using a for loop",
+        &["sumTo", "n", "acc"],
+        "",
+        "package main\n\nfunc sumTo(n int) int {\n\tacc := 0\n\tfor i := 1; i <= n; i++ {\n\t\tacc += i\n\t}\n\treturn acc\n}",
+        &["func sumTo", "for", "return"],
+    );
+    push(
+        "m115_go_pair_sq",
+        "go",
+        "write go helper sqGo(x int) int and pairSq(a int, b int) int",
+        &["sqGo", "pairSq", "a", "b"],
+        "",
+        "package main\n\nfunc sqGo(x int) int {\n\treturn x * x\n}\n\nfunc pairSq(a int, b int) int {\n\treturn sqGo(a - b)\n}",
+        &["func sqGo", "func pairSq", "return"],
+    );
+    push(
+        "m115_go_abs_int",
+        "go",
+        "write go func absInt(x int) int returning absolute value",
+        &["absInt", "x"],
+        "",
+        "package main\n\nfunc absInt(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}",
+        &["func absInt", "if", "return"],
+    );
+    push(
+        "m115_go_blend_int",
+        "go",
+        "write go func blendInt(a int, b int) int returning a*2 + b",
+        &["blendInt", "a", "b"],
+        "",
+        "package main\n\nfunc blendInt(a int, b int) int {\n\tscaled := a * 2\n\treturn scaled + b\n}",
+        &["func blendInt", "return"],
+    );
+
+    // --- HTML (5 parse-only structural oracle tasks) ---
+    push(
+        "m115_html_card_box",
+        "html",
+        "write html section with class card_box containing heading and paragraph",
+        &["card_box"],
+        "",
+        "<section class=\"card_box\">\n  <h2>Status</h2>\n  <p>Ready</p>\n</section>",
+        &["<section", "card_box", "<h2>", "<p>", "</section>"],
+    );
+    push(
+        "m115_html_nav_bar",
+        "html",
+        "write html nav with class nav_bar containing two links inside ul",
+        &["nav_bar"],
+        "",
+        "<nav class=\"nav_bar\">\n  <ul>\n    <li><a href=\"#home\">Home</a></li>\n    <li><a href=\"#docs\">Docs</a></li>\n  </ul>\n</nav>",
+        &["<nav", "nav_bar", "<ul>", "<li", "</nav>"],
+    );
+    push(
+        "m115_html_hero_panel",
+        "html",
+        "write html header with class hero_panel containing h1 and button",
+        &["hero_panel"],
+        "",
+        "<header class=\"hero_panel\">\n  <h1>Welcome</h1>\n  <button type=\"button\">Start</button>\n</header>",
+        &["<header", "hero_panel", "<h1>", "<button", "</header>"],
+    );
+    push(
+        "m115_html_info_article",
+        "html",
+        "write html article with id info_article containing h3 and span",
+        &["info_article"],
+        "",
+        "<article id=\"info_article\">\n  <h3>Note</h3>\n  <span>Active</span>\n</article>",
+        &["<article", "info_article", "<h3>", "<span>", "</article>"],
+    );
+    push(
+        "m115_html_foot_meta",
+        "html",
+        "write html footer with class foot_meta containing small copyright text",
+        &["foot_meta"],
+        "",
+        "<footer class=\"foot_meta\">\n  <small>Neuroaxis</small>\n</footer>",
+        &["<footer", "foot_meta", "<small>", "</footer>"],
+    );
+
+    // --- CSS (5 parse-only structural oracle tasks) ---
+    push(
+        "m115_css_panel_card",
+        "css",
+        "write css rule for .panel_card with flex column display, padding, and gap",
+        &["panel_card"],
+        "",
+        ".panel_card {\n  display: flex;\n  flex-direction: column;\n  padding: 16px;\n  gap: 8px;\n}",
+        &[".panel_card", "display:", "padding:", "gap:"],
+    );
+    push(
+        "m115_css_btn_primary",
+        "css",
+        "write css rule for .btn_primary with color, background, and padding",
+        &["btn_primary"],
+        "",
+        ".btn_primary {\n  color: #ffffff;\n  background: #1d4ed8;\n  padding: 8px 16px;\n}",
+        &[".btn_primary", "color:", "background:", "padding:"],
+    );
+    push(
+        "m115_css_grid_shell",
+        "css",
+        "write css rule for .grid_shell with grid display, width, and gap",
+        &["grid_shell"],
+        "",
+        ".grid_shell {\n  display: grid;\n  width: 100%;\n  gap: 12px;\n}",
+        &[".grid_shell", "display:", "width:", "gap:"],
+    );
+    push(
+        "m115_css_badge_pill",
+        "css",
+        "write css rule for .badge_pill with inline-block display, padding, and margin",
+        &["badge_pill"],
+        "",
+        ".badge_pill {\n  display: inline-block;\n  padding: 4px 8px;\n  margin: 2px;\n}",
+        &[".badge_pill", "display:", "padding:", "margin:"],
+    );
+    push(
+        "m115_css_header_row",
+        "css",
+        "write css rule for .header_row with flex display, position relative, and overflow hidden",
+        &["header_row"],
+        "",
+        ".header_row {\n  display: flex;\n  position: relative;\n  overflow: hidden;\n}",
+        &[".header_row", "display:", "position:", "overflow:"],
+    );
+
+    tasks
 }

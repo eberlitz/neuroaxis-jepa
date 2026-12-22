@@ -24,13 +24,13 @@ use neuroaxis_core::{
     l2_normalize,
 };
 use neuroaxis_grounding::{
-    BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang, CodeLangRegistry,
-    CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, ProposalValidator, TextVocoder,
-    TextVocoderConfig, VOCODER_INTENT_CODE, VOCODER_LANG_CODE, VOCODER_MAX_SLOTS,
-    VocoderDecodeConfig, auto_mask_failing_line, build_vocoder_cond_vec,
-    canonicalize_code_goal_for_lang,
-    compile_ast_template, compile_ast_template_with_spec, default_proposal_validator,
-    materialize_full_code, validate_scoped_syntax_with_spec,
+    BPE_COPY_BASE_ID, BPE_MAX_COPY_SLOTS, ByteBpeTokenizer, CodeLang,
+    CodeLangRegistry, CodeLangSpec, CompiledAstTemplate, ContextualTextEncoder, ProposalValidator,
+    TextVocoder, TextVocoderConfig, VOCODER_BLOCK_SIZE, VOCODER_INTENT_CODE, VOCODER_LANG_CODE,
+    VOCODER_MAX_SLOTS, VocoderDecodeConfig, auto_mask_failing_line, auto_mask_failing_line_with_spec,
+    build_vocoder_cond_vec, canonicalize_code_goal_for_lang, compile_ast_template,
+    compile_ast_template_with_spec, default_proposal_validator, materialize_full_code,
+    validate_scoped_syntax_with_spec,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -588,8 +588,7 @@ impl CodeVocoderPipeline {
         let ckpt_path = ckpt_dir.join(format!("code_vocoder_{dim}d.bpk"));
         let bpe = ByteBpeTokenizer::load_json(&bpe_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        let mut voc_cfg = TextVocoderConfig::for_dim(dim);
-        voc_cfg.vocab_size = bpe.vocab_size();
+        let voc_cfg = TextVocoderConfig::load_or_default_for_ckpt(&ckpt_path, dim, bpe.vocab_size());
         let vocoder = TextVocoder::new(&voc_cfg, &infer_dev)
             .load_checkpoint(&ckpt_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -640,7 +639,7 @@ impl CodeVocoderPipeline {
             lang,
             template_src,
             symbol_table,
-            self.vocoder.block_size(),
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
         )
         .map_err(WorkspaceError::Store)?;
         self.run_compiled_template(
@@ -684,7 +683,7 @@ impl CodeVocoderPipeline {
             &spec,
             template_src,
             symbol_table,
-            self.vocoder.block_size(),
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
         )
         .map_err(WorkspaceError::Store)?;
         let lang_alias = CodeLang::from_id_lossy(&spec.id);
@@ -760,7 +759,7 @@ impl CodeVocoderPipeline {
             &initial_diag,
             symbol_table,
             &self.bpe,
-            self.vocoder.block_size(),
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
             16,
         )
         .map_err(WorkspaceError::Store)?;
@@ -778,6 +777,333 @@ impl CodeVocoderPipeline {
             ctx_enc,
             ws_model,
         )
+    }
+
+    /// Free multi-block `BD3-LM` code synthesis from scratch (`M115`, `CODE-4`):
+    /// generates complete code directly from `(goal, symbol_table)` without any pre-written
+    /// AST-hole template using `B=8` blocks + `ReMDM` + adaptive CFG + `M86` localized proposal
+    /// remasking + `SandboxedCodeVerifier` repair/resample loop (`<= max_repair_rounds`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_free_blocks(
+        &mut self,
+        task_name: &str,
+        lang: CodeLang,
+        goal: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        max_tokens: usize,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        self.synthesize_free_blocks_with_spec(
+            task_name,
+            lang.id(),
+            goal,
+            symbol_table,
+            test_harness,
+            max_tokens,
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
+    /// Data-driven multilingual free multi-block synthesis (`M115`, `CODE-4`) for any language
+    /// registered in `self.verifier.registry()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_free_blocks_with_spec(
+        &mut self,
+        task_name: &str,
+        lang_id: &str,
+        goal: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        max_tokens: usize,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let spec = self
+            .verifier
+            .registry()
+            .get(lang_id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::Store(format!("unknown language spec '{lang_id}'")))?;
+        let lang = CodeLang::from_id_lossy(&spec.id);
+        self.stats.syntheses_attempted = self.stats.syntheses_attempted.saturating_add(1);
+
+        let dim = self.vocoder.slot_dim();
+        let word_lookup = build_word_embedding_lookup(memory);
+        let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+        let canon_goal = canonicalize_code_goal_for_lang(&spec.id, goal, symbol_table);
+        let cur_slots = build_vocoder_slots_for_text(
+            &canon_goal,
+            None,
+            ctx_enc,
+            lookup_fn,
+            ws_model,
+            dim,
+            &self.device,
+        )?;
+        let copy_keys = if symbol_table.is_empty() {
+            Vec::new()
+        } else {
+            ctx_enc
+                .encode_sentences_with_lookup(symbol_table, lookup_fn, &self.device)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?
+                .into_iter()
+                .map(|v| l2_normalize(&v))
+                .collect()
+        };
+        let cond = build_vocoder_cond_vec(
+            VOCODER_LANG_CODE,
+            VOCODER_INTENT_CODE,
+            0.05,
+            0.20,
+            0.0,
+            0.15,
+            0.30,
+            0.0,
+            0.05,
+        );
+
+        let blk_sz = self.vocoder.block_size().max(1);
+        let max_allowed_blocks = (self.vocoder.max_seq_len() / blk_sz).max(1);
+        let target_blocks = max_tokens.div_ceil(blk_sz).clamp(1, max_allowed_blocks);
+        let use_cfg = self.vocoder.block_size() < VOCODER_BLOCK_SIZE;
+        let max_rounds = self.config.max_repair_rounds.max(1);
+        let ast_blk = self.vocoder.block_size().max(VOCODER_BLOCK_SIZE);
+
+        let mut total_ms = 0.0f32;
+        let mut total_blocks = 0usize;
+        let mut rounds_used = 0usize;
+        let mut round1_passed = false;
+        let mut final_code = String::new();
+        let mut round1_code = String::new();
+        let mut final_syntax = false;
+        let mut final_passed = false;
+        let mut final_copy_fidelity = 0.0f32;
+        let mut final_copy_emitted = 0usize;
+        let mut last_diag = String::new();
+        let mut total_proposal_remask_rounds = 0usize;
+        let mut total_proposal_remasked_tokens = 0usize;
+        let mut final_proposal_valid = true;
+
+        for round in 0..max_rounds {
+            rounds_used = round + 1;
+            let mut free_cfg = self.config.decode.clone();
+            free_cfg.max_blocks = target_blocks;
+            free_cfg.min_blocks = 1.min(target_blocks);
+            free_cfg.denoise_steps = free_cfg.denoise_steps.max(8);
+            free_cfg.remask_passes = free_cfg.remask_passes.max(2);
+            free_cfg.remask_conf_threshold = 0.55;
+            free_cfg.remask_allow_unemitted_copy = true;
+            free_cfg.cfg_scale = if use_cfg {
+                if round == 0 { 1.5 } else { 1.25 }
+            } else {
+                0.0
+            };
+            free_cfg.temperature = if round == 0 {
+                0.0
+            } else {
+                0.35 + 0.15 * ((round - 1) as f32)
+            };
+            free_cfg.sample_seed = 0x1150_0000_u64.wrapping_add((round as u64) * 997);
+
+            let res = self
+                .vocoder
+                .generate_blocks(
+                    &self.bpe,
+                    &cur_slots,
+                    &cond,
+                    &copy_keys,
+                    symbol_table,
+                    &free_cfg,
+                    &self.device,
+                )
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            total_ms += res.total_ms;
+            total_blocks += res.blocks_generated.max(1);
+            let mut candidate = res.text.trim().to_string();
+            let mut copy_cnt = res.copy_hits;
+
+            // M86 localized proposal remasking pass on tree-sitter invalid spans.
+            let mut proposal_ok = true;
+            if let Some(val) = self.proposal_validator.as_deref() {
+                if let Ok(spans) = val.validate_proposal(&spec.id, &candidate) {
+                    if !spans.is_empty() {
+                        proposal_ok = false;
+                        let byte_pos = spans[0].start_byte.min(candidate.len());
+                        let span_line = candidate.as_bytes()[..byte_pos]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                            + 1;
+                        let diag_hint = format!("line {span_line}: {}", spans[0].reason);
+                        if let Ok(auto) = auto_mask_failing_line_with_spec(
+                            &candidate,
+                            &spec,
+                            &diag_hint,
+                            symbol_table,
+                            &self.bpe,
+                            ast_blk,
+                            16,
+                        ) {
+                            let mut repair_cfg = free_cfg.clone();
+                            repair_cfg.cfg_scale = 0.0;
+                            repair_cfg.temperature = 0.0;
+                            repair_cfg.proposal_remask_rounds = 2;
+                            if let Ok(rep) = self.vocoder.inpaint_block_with_proposal_remask(
+                                &self.bpe,
+                                &auto.template.prefix_ids,
+                                &auto.template.template_block,
+                                &auto.template.hole_mask,
+                                &auto.template.allowed_per_pos,
+                                &[],
+                                &[],
+                                &cur_slots,
+                                &cond,
+                                &copy_keys,
+                                symbol_table,
+                                &repair_cfg,
+                                &spec.id,
+                                &auto.template.locked_head,
+                                &auto.template.locked_tail,
+                                Some(val),
+                                &self.device,
+                            ) {
+                                total_ms += rep.total_ms;
+                                total_proposal_remask_rounds += rep.proposal_remask_rounds_used;
+                                total_proposal_remasked_tokens += rep.proposal_remasked_tokens;
+                                copy_cnt = copy_cnt.max(rep.copy_hits);
+                                let repaired =
+                                    materialize_full_code(&self.bpe, &auto.template, &rep.token_ids);
+                                if !repaired.trim().is_empty() {
+                                    candidate = repaired.trim().to_string();
+                                }
+                                proposal_ok = rep.proposal_valid;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut ver = self.verifier.verify_with_spec(&spec, &candidate, test_harness);
+
+            // If execution/compiler fails with a localized diagnostic, run one targeted line repair.
+            if !ver.tests_passed && round + 1 < max_rounds {
+                let diag = if !ver.stderr.trim().is_empty() {
+                    ver.stderr.trim().to_string()
+                } else {
+                    ver.stdout.trim().to_string()
+                };
+                if !diag.is_empty() {
+                    if let Ok(auto) = auto_mask_failing_line_with_spec(
+                        &candidate,
+                        &spec,
+                        &diag,
+                        symbol_table,
+                        &self.bpe,
+                        ast_blk,
+                        16,
+                    ) {
+                        let mut repair_cfg = free_cfg.clone();
+                        repair_cfg.cfg_scale = 0.0;
+                        repair_cfg.temperature = 0.0;
+                        if let Ok(rep) = self.vocoder.inpaint_block_with_proposal_remask(
+                            &self.bpe,
+                            &auto.template.prefix_ids,
+                            &auto.template.template_block,
+                            &auto.template.hole_mask,
+                            &auto.template.allowed_per_pos,
+                            &[],
+                            &[],
+                            &cur_slots,
+                            &cond,
+                            &copy_keys,
+                            symbol_table,
+                            &repair_cfg,
+                            &spec.id,
+                            &auto.template.locked_head,
+                            &auto.template.locked_tail,
+                            self.proposal_validator.as_deref(),
+                            &self.device,
+                        ) {
+                            let repaired =
+                                materialize_full_code(&self.bpe, &auto.template, &rep.token_ids);
+                            let ver2 =
+                                self.verifier.verify_with_spec(&spec, &repaired, test_harness);
+                            total_ms += rep.total_ms;
+                            total_proposal_remask_rounds += rep.proposal_remask_rounds_used;
+                            total_proposal_remasked_tokens += rep.proposal_remasked_tokens;
+                            if ver2.tests_passed || (!ver.syntax_valid && ver2.syntax_valid) {
+                                candidate = repaired.trim().to_string();
+                                ver = ver2;
+                                copy_cnt = copy_cnt.max(rep.copy_hits);
+                                proposal_ok = ver.syntax_valid;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let copy_fid = if symbol_table.is_empty() {
+                1.0
+            } else {
+                let hits = symbol_table
+                    .iter()
+                    .filter(|sym| candidate.contains(sym.as_str()))
+                    .count();
+                hits as f32 / symbol_table.len() as f32
+            };
+            if round == 0 {
+                round1_code = candidate.clone();
+            }
+            final_code = candidate;
+            final_syntax = ver.syntax_valid;
+            final_passed = ver.tests_passed;
+            final_copy_fidelity = copy_fid;
+            final_copy_emitted = copy_cnt;
+            final_proposal_valid = proposal_ok && ver.syntax_valid;
+            last_diag = if ver.stderr.trim().is_empty() {
+                ver.stdout.trim().to_string()
+            } else {
+                ver.stderr.trim().to_string()
+            };
+            if ver.tests_passed {
+                if round == 0 {
+                    round1_passed = true;
+                }
+                self.stats.syntheses_passed = self.stats.syntheses_passed.saturating_add(1);
+                break;
+            }
+            self.stats.total_repair_rounds = self.stats.total_repair_rounds.saturating_add(1);
+        }
+
+        let outcome = CodeSynthesisOutcome {
+            task_name: task_name.to_string(),
+            lang,
+            synthesized_hole: final_code.clone(),
+            round1_hole: round1_code,
+            final_code,
+            syntax_valid: final_syntax,
+            compiled_and_passed: final_passed,
+            round1_passed,
+            exact_symbol_copy_fidelity: final_copy_fidelity,
+            hole_copy_tokens_emitted: final_copy_emitted,
+            locked_surrounding_preserved: true,
+            repair_rounds: rounds_used,
+            localized_line: None,
+            mean_block_ms: total_ms / (total_blocks.max(1) as f32),
+            jepa_surprise_delta: 0.0,
+            last_diagnostic: last_diag,
+            proposal_remask_rounds_used: total_proposal_remask_rounds,
+            proposal_remasked_tokens: total_proposal_remasked_tokens,
+            proposal_valid: final_proposal_valid,
+        };
+        self.last_outcome = Some(outcome.clone());
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1064,7 +1390,7 @@ impl RoutedDecoder for CodeVocoderPipeline {
             task.lang,
             &task.template_src,
             &task.symbol_table,
-            self.vocoder.block_size(),
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
         ) else {
             return;
         };
@@ -1501,5 +1827,69 @@ mod tests {
         assert!(css_ok.syntax_valid && css_ok.compiled && css_ok.tests_passed);
         let css_bad = ver.verify_lang_id("css", "body { margin: 0;", "");
         assert!(!css_bad.syntax_valid && !css_bad.tests_passed);
+    }
+
+    #[test]
+    fn m115_b8_model_supports_both_free_multi_block_and_32_tok_ast_canvas_inpaint() {
+        let dev = Device::default().without_autodiff();
+        let bpe = ByteBpeTokenizer::train_from_texts(
+            &["pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n".repeat(40)],
+            512,
+        );
+        let mut cfg = TextVocoderConfig::tiny_for_test();
+        cfg.vocab_size = bpe.vocab_size();
+        cfg.slot_dim = 16;
+        cfg.block_size = 8;
+        cfg.max_seq_len = 96;
+        let vocoder = TextVocoder::new(&cfg, &dev);
+
+        let slots = vec![vec![0.1f32; 16]; 4];
+        let cond = build_vocoder_cond_vec(VOCODER_LANG_CODE, VOCODER_INTENT_CODE, 0.0, 0.2, 0.0, 0.0, 0.1, 0.0, 0.0);
+
+        // 1. Free multi-block B=8 generation.
+        let free_cfg = VocoderDecodeConfig {
+            max_blocks: 4,
+            denoise_steps: 2,
+            remask_passes: 1,
+            cfg_scale: 1.5,
+            ..Default::default()
+        };
+        let free_res = vocoder
+            .generate_blocks(&bpe, &slots, &cond, &[], &[], &free_cfg, &dev)
+            .expect("free B=8 generation");
+        assert!(free_res.all_finite);
+        assert!(free_res.blocks_generated >= 1);
+
+        // 2. 32-token canonical AST canvas inpainting on the SAME B=8 model.
+        let template_block = vec![neuroaxis_grounding::BPE_MASK_ID; 32];
+        let mut hole_mask = vec![false; 32];
+        hole_mask[14..30].fill(true);
+        let allowed = vec![None; 32];
+        let inp_res = vocoder
+            .inpaint_block_with_proposal_remask(
+                &bpe,
+                &[],
+                &template_block,
+                &hole_mask,
+                &allowed,
+                &[],
+                &[],
+                &slots,
+                &cond,
+                &[],
+                &[],
+                &VocoderDecodeConfig {
+                    denoise_steps: 2,
+                    ..Default::default()
+                },
+                "rust",
+                "",
+                "",
+                None,
+                &dev,
+            )
+            .expect("32-tok canvas inpaint on B=8 model");
+        assert!(inp_res.all_finite);
+        assert!(inp_res.token_ids.len() <= 32);
     }
 }

@@ -361,9 +361,9 @@ pub use code_vocoder_pipeline::{
 };
 pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
 pub use code_vocoder_polyglot::{
-    EvalDedupIndex, M85_LANGUAGES, PolyglotEvalTask, RosettaLoadStats,
-    build_m85_heldout_eval_tasks, build_polyglot_procedural_docs, is_humaneval_or_multiple_name,
-    load_rosetta_code_docs,
+    EvalDedupIndex, FreeCodeEvalTask, M85_LANGUAGES, PolyglotEvalTask, RosettaLoadStats,
+    build_m115_heldout_eval_tasks, build_m85_heldout_eval_tasks, build_polyglot_procedural_docs,
+    is_humaneval_or_multiple_name, load_rosetta_code_docs,
 };
 pub use code_vocoder_train::{
     CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,

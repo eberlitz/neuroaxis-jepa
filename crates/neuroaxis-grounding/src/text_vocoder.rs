@@ -824,6 +824,10 @@ impl TextVocoder {
         self.block_size
     }
 
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
     pub fn slot_dim(&self) -> usize {
         self.slot_dim
     }
@@ -2248,7 +2252,11 @@ impl TextVocoder {
         let infer_dev = device.clone().without_autodiff();
         let k_slots = self.max_slots;
         let c_slots = self.max_copy_slots;
-        let blk = self.block_size;
+        let blk = if template_block.is_empty() {
+            self.block_size
+        } else {
+            template_block.len().min(self.max_seq_len)
+        };
         let v_size = self.vocab_size;
 
         // Pack slots, cond, copy_keys, and precompute per-layer Cross-KV once.
