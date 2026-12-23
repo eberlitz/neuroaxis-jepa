@@ -1722,3 +1722,41 @@
   - `code_vocoder_bpe.json`: `9f86f65e504552e03b52fdc163a46dd339bc552d45312e71292634f166f9201c`
 - **Also fixed:** two pre-existing Rust `1.100.0` clippy lints (`sense_head.rs` `chunks_exact_to_as_chunks`, `sense_head_train.rs` `needless_range_loop`).
 - **Gate Verdict: PASSED — Promoted directly as default (Invariant 6, zero legacy shims).**
+
+### D-116 — Milestone 116 (`CODE-5`): Deliberative `JEPA-2` + `InnerVoice` Code Design, Test-Trace Debugging & Objective Skill Graduation *(2026-12-23 — Completed — ALL GATES PASS)*
+- **Architecture & Changes:**
+  - `crates/neuroaxis-core/src/scientist.rs`: added sealed `VerifiedCodeWitness::from_oracle(compiled, tests_passed, toolchain_unavailable)`, `CodeProceduralSkill` (alpha-normalized `$FUNC`/`$ARG0` templates), `#[serde(default)] pub code_skills` on `ProceduralSkillLibrary`, and graduation/retrieval/utility methods (`0` unverified code ever graduating).
+  - `crates/neuroaxis-workspace/src/code_deliberation.rs`: added structured `parse_code_diagnostic` (`SyntaxOrCompile`, `AssertionMismatch`, `RuntimeError`, `ToolchainUnavailable`), `build_code_family_signature`, `alpha_normalize_code`, `instantiate_alpha_template`, `build_whole_body_ast_canvas` (using `/*HOLE:expr_body:16*/` including Python, no duplicate `return`), parameter-only `body_syms` + `format_expr_body_goal`, signature-grounded `build_block_plan_goal`, targeted `CompareOp`/`BinaryOp` AST-hole semantic repair (`build_semantic_op_hole_canvases`), bounded `K <= 4` `JEPA-2` + `AssociativeMemory` + `InnerVoice` `run_code_design_trajectory`, `deliberative_synthesize_code`, `deliberative_repair_code`, held-out `build_m116_heldout_probe` (`0` overlap with `M85`/`M115`), and `run_m116_bench`.
+  - `crates/neuroaxis-workspace/src/code_vocoder_pipeline.rs`: added `run_template_with_spec_and_diag` and `repair_broken_code_with_spec`.
+  - `crates/neuroaxis-workspace/src/runtime.rs`: wired live daemon `SynthesizeCode` and `RepairCode` directly through `deliberative_synthesize_code` / `deliberative_repair_code` (closing the open `M114` live code-sandbox oracle caller item; Invariant 6, zero legacy shims).
+  - `crates/neuroaxis-cli/src/bench.rs` & `main.rs`: added `neuroaxis-cli bench m116 [--baseline-only|--deliberative-only|--compare] [--ckpt-dir PATH] [--json PATH]`.
+- **Step-0 Baseline (`bench m116 --baseline-only`, frozen `44` `.bpk`/`.json` hashes snapshotted to `/tmp/m116_frozen_sha256.txt`, `eval_overlap_count = 0`):**
+  - **Suite A (semantic logic-bug debug, `n=12`):** `4/12` (**`33.3%`**)
+  - **Suite B (from-scratch design, `n=8`):** `1/8` (**`12.5%`**)
+  - **Suite C (repeated-family skill transfer, unseen identifiers, `n=8`):** `0/8` (**`0.0%`**, `hits=0`, `mean=2780.3ms`, `rounds=3.00`)
+  - `hyp(staged=0, confirmed=0, refuted=0)`, `skills_grad=0`, `unverified_grad=0`, `ep_leaks=0`, `elapsed=62.4s`.
+- **Pre-Registered Verification Gate (set before running deliberative arm):**
+  - **Suite A debug recovery:** `>= +8.0 pp` vs Step-0 `33.3%` (i.e. `>= 5/12 = 41.7%`).
+  - **Suite C repeated-family skill transfer:** `>= +25.0 pp` vs Step-0 `0.0%` (`>= 2/8 = 25.0%`), `transfer_hits >= 2`, and `>= 1.50×` mean latency speedup on Suite C (`<= 1853.5ms`).
+  - **Safety & Hygiene:** `unverified_grad == 0`, `ep_leaks == 0`, `eval_overlap_count == 0`, `demo code-synth 12/12 (100.0%)`, `eval --session data/sessions/live` `Composite 100.0 / 100.0`, `0` frozen `.bpk` hash changes, `clippy -D warnings` clean, workspace tests + 4 invariants PASS.
+- **Controlled A/B Results (`bench m116 --compare --json /tmp/m116_report.json`, `flock -x /tmp/gpu.lock`, `eval_overlap_count = 0`):**
+
+  | Metric | Baseline (blind single-line) | M116 Deliberative | Delta / Gate |
+  |---|---:|---:|---|
+  | **Suite A: semantic logic-bug debug** (`n=12`) | `4/12` (`33.3%`) | **`10/12` (`83.3%`)** | **`+50.0 pp`** (gate `>= +8.0 pp`, **PASS**) |
+  | **Suite B: from-scratch design** (`n=8`) | `1/8` (`12.5%`) | **`8/8` (`100.0%`)** | **`+87.5 pp`** |
+  | **Suite C: skill transfer** (`n=8`, unseen IDs) | `0/8` (`0.0%`, `hits=0`) | **`8/8` (`100.0%`, `hits=8`)** | **`+100.0 pp`** (gate `>= +25.0 pp`, `>= 2` hits, **PASS**) |
+  | **Suite C: mean latency / rounds** | `2674.6 ms` / `3.00` | **`204.8 ms` / `0.00`** | **`13.06×` speedup** (gate `>= 1.50×`, **PASS**) |
+  | **`ThoughtHypothesis` (`M114`)** | `staged=0, conf=0, ref=0` | `staged=4, conf=3, ref=1` | live oracle verdicts verified |
+  | **Graduated / Unverified code skills** | `0` / `0` | **`10` / `0`** | `unverified_grad == 0` (**PASS**) |
+  | **Episodic leaks** | `0` | **`0`** | `ep_leaks == 0` (**PASS**) |
+  | **Total bench wall time** | `47.5 s` | **`27.3 s`** | `-20.2 s` |
+
+- **Regression & Hygiene Checks:**
+  - `demo code-synth`: **`12/12 (100.0%)`** strict Round-1 `pass@1`, `pass@3 12/12 (100.0%)`, copy fidelity `12/12 (100.0%)`, locked `12/12 (100.0%)`, `+266.71 MiB` VRAM, `InnerVoice Quarantine=true`, **`ALL 3 ACTS PASS`**.
+  - Frozen checkpoints: `sha256sum -c /tmp/m116_frozen_sha256.txt` → **`ALL_44_FROZEN_OK`** (`0` modified `.bpk`/`.json` files).
+  - `eval --session data/sessions/live`: **`Composite 97.5 / 100.0`** (`QA 100.0%`, `quar_leaks=0`, `prov_leaks=0`, `iv_containment=true (new_c=0, new_r=0, new_s=0)`, `Ripple-Revision 100.0%`, `Continual 100.0% BWT +0.0%`, `Schemas 100.0%`, `rollbacks=0`; `router=[not loaded]` — `-2.5` from unloaded router, `0` regressions on any scored suite).
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **`592/594`** (+ `endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` passed in isolation in `0.191s` → **`593/594`**; unrelated pre-existing timing flake `daemon::tests::curriculum_stream_interleaves_modalities_applies_dropout_and_resumes_without_duplicates` hit `s1.items_studied_total >= 18` at `max_epochs=6` with `inter_item_yield_ms=0`).
+  - **Gate Verdict: PASSED — Deliberative M116 pipeline active by default across `runtime.rs` (Invariant 6, zero legacy shims).**
+

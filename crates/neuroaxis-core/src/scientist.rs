@@ -421,11 +421,61 @@ pub struct SkillInstantiation {
     pub grounded_steps: Vec<(ConceptId, Vec<ConceptId>)>,
 }
 
+/// Unforgeable witness attesting that a candidate code solution passed a real
+/// compiler/interpreter toolchain AND unit tests (`M116`, `CODE-5`).
+///
+/// The inner field is private so external callers cannot fabricate a witness
+/// without going through [`VerifiedCodeWitness::from_oracle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedCodeWitness {
+    _sealed: (),
+}
+
+impl VerifiedCodeWitness {
+    /// Returns `Some(VerifiedCodeWitness)` strictly iff `compiled && tests_passed && !toolchain_unavailable`.
+    pub fn from_oracle(
+        compiled: bool,
+        tests_passed: bool,
+        toolchain_unavailable: bool,
+    ) -> Option<Self> {
+        if compiled && tests_passed && !toolchain_unavailable {
+            Some(Self { _sealed: () })
+        } else {
+            None
+        }
+    }
+}
+
+/// Objective, oracle-verified reusable code skill (`M116`, `CODE-5`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeProceduralSkill {
+    pub id: u64,
+    pub lang_id: String,
+    /// Canonical language-agnostic structural signature built from goal keywords + arity.
+    pub family_signature: String,
+    /// Verified code alpha-normalized with `$FUNC`, `$ARG0`, `$ARG1`, ... placeholders.
+    pub alpha_template: String,
+    #[serde(default)]
+    pub param_count: usize,
+    #[serde(default)]
+    pub edge_cases: Vec<String>,
+    #[serde(default)]
+    pub verified_epoch: u64,
+    /// Invariant: always `true` for graduated skills.
+    #[serde(default)]
+    pub oracle_verified: bool,
+    #[serde(default)]
+    pub stats: SkillUtilityStats,
+}
+
 /// Bounded, utility-pruned procedural skill library (`R-046`, `R-098`, `R-128`–`R-131`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProceduralSkillLibrary {
     #[serde(default)]
     pub skills: Vec<ProceduralSkill>,
+    /// Oracle-verified alpha-normalized code skills (`M116`, `CODE-5`).
+    #[serde(default)]
+    pub code_skills: Vec<CodeProceduralSkill>,
     #[serde(default = "default_next_skill_id")]
     pub next_skill_id: u64,
     #[serde(default = "default_max_skills")]
@@ -451,6 +501,7 @@ impl Default for ProceduralSkillLibrary {
     fn default() -> Self {
         Self {
             skills: Vec::new(),
+            code_skills: Vec::new(),
             next_skill_id: default_next_skill_id(),
             max_skills: default_max_skills(),
             deliberation_cost_eta: default_deliberation_cost_eta(),
@@ -749,6 +800,163 @@ impl ProceduralSkillLibrary {
             }
             sk.stats.last_used_epoch = sk.stats.last_used_epoch.max(epoch);
         }
+    }
+
+    /// Records execution outcome of a code skill for utility tracking (`M116`).
+    pub fn record_code_skill_outcome(
+        &mut self,
+        skill_id: u64,
+        succeeded: bool,
+        rounds_saved: u64,
+        epoch: u64,
+    ) {
+        if let Some(sk) = self.code_skills.iter_mut().find(|s| s.id == skill_id) {
+            sk.stats.uses = sk.stats.uses.saturating_add(1);
+            sk.stats.match_attempts = sk.stats.match_attempts.saturating_add(1);
+            if succeeded {
+                sk.stats.successes = sk.stats.successes.saturating_add(1);
+                sk.stats.total_steps_saved =
+                    sk.stats.total_steps_saved.saturating_add(rounds_saved);
+            }
+            sk.stats.last_used_epoch = sk.stats.last_used_epoch.max(epoch);
+        }
+    }
+
+    /// Graduates an oracle-verified code solution into [`ProceduralSkillLibrary::code_skills`] (`M116`).
+    ///
+    /// Requires a [`VerifiedCodeWitness`] that can only be minted when a real toolchain compiled
+    /// the code and all unit tests passed. Deduplicates by `(lang_id, family_signature)` and
+    /// enforces `max_skills`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn graduate_verified_code_skill(
+        &mut self,
+        _witness: VerifiedCodeWitness,
+        lang_id: &str,
+        family_signature: &str,
+        alpha_template: &str,
+        param_count: usize,
+        edge_cases: Vec<String>,
+        epoch: u64,
+    ) -> Option<u64> {
+        let lang = lang_id.trim().to_ascii_lowercase();
+        let sig = family_signature.trim().to_ascii_lowercase();
+        let tmpl = alpha_template.trim();
+        if lang.is_empty() || sig.is_empty() || tmpl.is_empty() {
+            return None;
+        }
+        if let Some(existing) = self
+            .code_skills
+            .iter_mut()
+            .find(|s| s.lang_id == lang && s.family_signature == sig)
+        {
+            existing.alpha_template = tmpl.to_string();
+            existing.param_count = param_count;
+            existing.edge_cases = edge_cases;
+            existing.verified_epoch = epoch;
+            existing.oracle_verified = true;
+            existing.stats.uses = existing.stats.uses.saturating_add(1);
+            existing.stats.successes = existing.stats.successes.saturating_add(1);
+            existing.stats.last_used_epoch = existing.stats.last_used_epoch.max(epoch);
+            return Some(existing.id);
+        }
+        let cap = self.max_skills.max(1);
+        if self.code_skills.len() >= cap {
+            if let Some((drop_idx, _)) = self
+                .code_skills
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let rate_a = a.stats.successes as f32 / a.stats.uses.max(1) as f32;
+                    let rate_b = b.stats.successes as f32 / b.stats.uses.max(1) as f32;
+                    rate_a
+                        .partial_cmp(&rate_b)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.stats.last_used_epoch.cmp(&b.stats.last_used_epoch))
+                })
+            {
+                self.code_skills.remove(drop_idx);
+            }
+        }
+        let id = self.next_skill_id;
+        self.next_skill_id = self.next_skill_id.saturating_add(1);
+        self.code_skills.push(CodeProceduralSkill {
+            id,
+            lang_id: lang,
+            family_signature: sig,
+            alpha_template: tmpl.to_string(),
+            param_count,
+            edge_cases,
+            verified_epoch: epoch,
+            oracle_verified: true,
+            stats: SkillUtilityStats {
+                uses: 1,
+                successes: 1,
+                total_steps_saved: 1,
+                match_attempts: 1,
+                last_used_epoch: epoch,
+            },
+        });
+        Some(id)
+    }
+
+    /// Retrieves the best oracle-verified code skill matching `lang_id`, `param_count`, and
+    /// canonical `family_signature` (token Jaccard similarity `>= 0.45`).
+    pub fn retrieve_matching_code_skill(
+        &self,
+        lang_id: &str,
+        query_signature: &str,
+        param_count: usize,
+    ) -> Option<&CodeProceduralSkill> {
+        let lang = lang_id.trim().to_ascii_lowercase();
+        let q_tokens: BTreeSet<&str> = query_signature
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .collect();
+        if q_tokens.is_empty() {
+            return None;
+        }
+        let mut best: Option<(&CodeProceduralSkill, f32, f32)> = None;
+        for sk in &self.code_skills {
+            if !sk.oracle_verified || sk.lang_id != lang || sk.param_count != param_count {
+                continue;
+            }
+            let s_tokens: BTreeSet<&str> = sk
+                .family_signature
+                .split_whitespace()
+                .filter(|t| !t.is_empty())
+                .collect();
+            if s_tokens.is_empty() {
+                continue;
+            }
+            let inter = q_tokens.intersection(&s_tokens).count() as f32;
+            let union = q_tokens.union(&s_tokens).count() as f32;
+            let jaccard = if union > 0.0 { inter / union } else { 0.0 };
+            if jaccard < 0.45 {
+                continue;
+            }
+            let rate = sk.stats.successes as f32 / sk.stats.uses.max(1) as f32;
+            let replace = match best {
+                None => true,
+                Some((_, best_j, best_r)) => {
+                    jaccard > best_j + 1e-6 || ((jaccard - best_j).abs() <= 1e-6 && rate > best_r)
+                }
+            };
+            if replace {
+                best = Some((sk, jaccard, rate));
+            }
+        }
+        best.map(|(sk, _, _)| sk)
+    }
+
+    pub fn verified_code_skill_count(&self) -> usize {
+        self.code_skills.iter().filter(|s| s.oracle_verified).count()
+    }
+
+    pub fn unverified_code_skill_count(&self) -> usize {
+        self.code_skills
+            .iter()
+            .filter(|s| !s.oracle_verified)
+            .count()
     }
 
     /// Instantiates all applicable compiled skills whose preconditions unify with `state`,
@@ -1078,5 +1286,71 @@ mod tests {
         let real = lib.skills.iter().filter(|s| !s.rehearsed).count();
         let rehearsed = lib.skills.iter().filter(|s| s.rehearsed).count();
         assert_eq!((real, rehearsed), (1, 1));
+    }
+
+    #[test]
+    fn m116_verified_code_witness_rejects_uncompiled_failed_or_missing_toolchain() {
+        assert!(VerifiedCodeWitness::from_oracle(false, false, false).is_none());
+        assert!(VerifiedCodeWitness::from_oracle(true, false, false).is_none());
+        assert!(VerifiedCodeWitness::from_oracle(false, true, false).is_none());
+        assert!(VerifiedCodeWitness::from_oracle(true, true, true).is_none());
+        assert!(VerifiedCodeWitness::from_oracle(true, true, false).is_some());
+    }
+
+    #[test]
+    fn m116_code_skill_graduates_retrieves_for_unseen_family_and_serde_defaults() {
+        // Legacy serialized ProceduralSkillLibrary without `code_skills` deserializes cleanly.
+        let legacy_json = r#"{"skills":[],"next_skill_id":1,"max_skills":64,"deliberation_cost_eta":0.45}"#;
+        let mut lib: ProceduralSkillLibrary =
+            serde_json::from_str(legacy_json).expect("legacy serde default");
+        assert_eq!(lib.verified_code_skill_count(), 0);
+        assert_eq!(lib.unverified_code_skill_count(), 0);
+
+        let witness = VerifiedCodeWitness::from_oracle(true, true, false).expect("valid witness");
+        let id1 = lib
+            .graduate_verified_code_skill(
+                witness,
+                "rust",
+                "arity:3 clamp range between lower upper bounds",
+                "pub fn $FUNC($ARG0: i32, $ARG1: i32, $ARG2: i32) -> i32 { $ARG0.clamp($ARG1, $ARG2) }",
+                3,
+                vec!["lower_bound".to_string(), "upper_bound".to_string()],
+                10,
+            )
+            .expect("graduated");
+        assert_eq!(lib.verified_code_skill_count(), 1);
+        assert_eq!(lib.unverified_code_skill_count(), 0);
+
+        // Deduplicates exact same (lang, family_signature).
+        let id1_dup = lib
+            .graduate_verified_code_skill(
+                witness,
+                "rust",
+                "arity:3 clamp range between lower upper bounds",
+                "pub fn $FUNC($ARG0: i32, $ARG1: i32, $ARG2: i32) -> i32 { if $ARG0 < $ARG1 { $ARG1 } else if $ARG0 > $ARG2 { $ARG2 } else { $ARG0 } }",
+                3,
+                vec!["lower_bound".to_string()],
+                11,
+            )
+            .expect("dedup");
+        assert_eq!(id1, id1_dup);
+        assert_eq!(lib.code_skills.len(), 1);
+        assert_eq!(lib.code_skills[0].stats.successes, 2);
+
+        // Retrieves for a related query in the same language & arity, rejects wrong lang or arity.
+        let hit = lib
+            .retrieve_matching_code_skill("rust", "arity:3 clamp value range lower upper", 3)
+            .expect("should match family");
+        assert_eq!(hit.id, id1);
+        assert!(lib
+            .retrieve_matching_code_skill("python", "arity:3 clamp value range lower upper", 3)
+            .is_none());
+        assert!(lib
+            .retrieve_matching_code_skill("rust", "arity:3 clamp value range lower upper", 2)
+            .is_none());
+
+        lib.record_code_skill_outcome(id1, true, 2, 12);
+        assert_eq!(lib.code_skills[0].stats.uses, 3);
+        assert_eq!(lib.code_skills[0].stats.total_steps_saved, 3);
     }
 }

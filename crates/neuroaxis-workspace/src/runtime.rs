@@ -1471,28 +1471,23 @@ impl RuntimeWorkerState {
                 test_harness,
                 reply,
             } => {
-                let res = match (
-                    self.code_vocoder.as_mut(),
-                    engine.contextual_text_encoder(),
-                ) {
-                    (None, _) => Err(WorkspaceError::InvalidConfig(
+                let res = match self.code_vocoder.as_mut() {
+                    None => Err(WorkspaceError::InvalidConfig(
                         "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
                             .to_string(),
                     )),
-                    (_, None) => Err(WorkspaceError::InvalidConfig(
-                        "ContextualTextEncoder is not attached to daemon engine".to_string(),
-                    )),
-                    (Some(pipe), Some(ctx_enc)) => pipe.synthesize_and_repair(
+                    Some(pipe) => crate::code_deliberation::deliberative_synthesize_code(
+                        pipe,
+                        engine,
                         &task_name,
-                        lang,
+                        lang.id(),
                         &goal,
                         &template_src,
                         &symbol_table,
                         &test_harness,
-                        engine.memory(),
-                        ctx_enc,
-                        engine.model(),
-                    ),
+                        96,
+                    )
+                    .map(|o| o.synthesis),
                 };
                 let _ = reply.send(res);
             }
@@ -1505,28 +1500,23 @@ impl RuntimeWorkerState {
                 test_harness,
                 reply,
             } => {
-                let res = match (
-                    self.code_vocoder.as_mut(),
-                    engine.contextual_text_encoder(),
-                ) {
-                    (None, _) => Err(WorkspaceError::InvalidConfig(
+                let res = match self.code_vocoder.as_mut() {
+                    None => Err(WorkspaceError::InvalidConfig(
                         "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
                             .to_string(),
                     )),
-                    (_, None) => Err(WorkspaceError::InvalidConfig(
-                        "ContextualTextEncoder is not attached to daemon engine".to_string(),
-                    )),
-                    (Some(pipe), Some(ctx_enc)) => pipe.repair_broken_code(
+                    Some(pipe) => crate::code_deliberation::deliberative_repair_code(
+                        pipe,
+                        engine,
                         &task_name,
-                        lang,
+                        lang.id(),
                         &goal,
                         &broken_code,
                         &symbol_table,
                         &test_harness,
-                        engine.memory(),
-                        ctx_enc,
-                        engine.model(),
-                    ),
+                        96,
+                    )
+                    .map(|o| o.synthesis),
                 };
                 let _ = reply.send(res);
             }

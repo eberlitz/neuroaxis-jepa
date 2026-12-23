@@ -5797,6 +5797,173 @@ pub(crate) fn run_m85_bench_cli(args: &[String]) -> Result<(), String> {
 
 /// Milestone 115 (`CODE-4`): 35-task (`5/lang × 7`) strictly held-out from-scratch multi-block
 /// `CodeVocoder` benchmark (ZERO pre-written AST-hole templates).
+pub(crate) fn run_m116_bench_cli(args: &[String]) -> Result<(), String> {
+    use std::sync::Arc;
+    use neuroaxis_workspace::{M116BenchMode, run_m116_bench};
+
+    let mut data_root = default_data_root();
+    let mut ckpt_dir_override: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut mode = M116BenchMode::Compare;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-root" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    data_root = PathBuf::from(v);
+                }
+            }
+            "--ckpt-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    ckpt_dir_override = Some(PathBuf::from(v));
+                }
+            }
+            "--baseline-only" => mode = M116BenchMode::BaselineOnly,
+            "--deliberative-only" => mode = M116BenchMode::DeliberativeOnly,
+            "--compare" => mode = M116BenchMode::Compare,
+            "--json" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    json_out = Some(PathBuf::from(v));
+                }
+            }
+            other => return Err(format!("unknown option for bench m116: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let ckpt_dir = data_root.join("checkpoints");
+    let voc_ckpt_dir = ckpt_dir_override.as_deref().unwrap_or(&ckpt_dir);
+    let infer_dev = Device::default().without_autodiff();
+
+    println!(
+        "=== Milestone 116 (CODE-5): Deliberative JEPA-2 + InnerVoice Code Design & Test-Trace Debug (mode={mode:?}) ==="
+    );
+    println!("  voc_ckpt_dir: {}", voc_ckpt_dir.display());
+
+    let session_dir = data_root.join("sessions").join("live");
+    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
+        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
+    {
+        mem
+    } else {
+        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", dim));
+        let (mem, _) = load_or_hydrate_cached_memory(
+            &data_root.join("cache"),
+            &grounding_ckpt,
+            DEFAULT_INTERACTIVE_CONCEPTS,
+            &infer_dev,
+        )
+        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
+        mem
+    };
+
+    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+    let ws_cfg = if ws_v3_path.is_file() {
+        WorkspaceConfig::core_v3(dim)
+    } else {
+        WorkspaceConfig::compact(dim)
+    };
+    let ws_model = if ws_v3_path.is_file() {
+        WorkspaceModel::new(&ws_cfg, &infer_dev)
+            .load_checkpoint(&ws_v3_path)
+            .map_err(|e| format!("failed loading Core v3: {e}"))?
+    } else {
+        WorkspaceModel::new(&ws_cfg, &infer_dev)
+    };
+
+    let mut engine = CognitiveEngine::new(ws_model, memory, ws_cfg, infer_dev.clone())
+        .with_contextual_text_encoder(ctx_enc);
+
+    let cfg_path = PathBuf::from("config/code_langs.json");
+    let registry = if cfg_path.is_file() {
+        neuroaxis_grounding::CodeLangRegistry::from_json_file(&cfg_path)
+            .map_err(|e| format!("failed loading {}: {e}", cfg_path.display()))?
+    } else {
+        neuroaxis_grounding::CodeLangRegistry::bootstrap()
+    };
+    let ts_val: Arc<dyn neuroaxis_grounding::ProposalValidator> =
+        Arc::new(neuroaxis_treesitter::TreeSitterValidator::new());
+    let verifier = neuroaxis_workspace::SandboxedCodeVerifier::new_from_specs(registry.specs());
+    let mut pipe = neuroaxis_workspace::CodeVocoderPipeline::load_from_dir(
+        neuroaxis_workspace::CodeVocoderPipelineConfig::default(),
+        voc_ckpt_dir,
+        dim,
+        infer_dev,
+    )
+    .map_err(|e| format!("failed loading CodeVocoder from {}: {e}", voc_ckpt_dir.display()))?
+    .with_verifier(verifier)
+    .with_proposal_validator(Some(Arc::clone(&ts_val)));
+
+    let report = run_m116_bench(&mut pipe, &mut engine, mode)
+        .map_err(|e| format!("bench m116 failed: {e}"))?;
+    println!("  eval_overlap_count: {}", report.eval_overlap_count);
+
+    let print_arm = |a: &neuroaxis_workspace::M116ArmSummary| {
+        println!(
+            "  [{}] debug={}/{} ({:.1}%) | design={}/{} ({:.1}%) | transfer={}/{} ({:.1}%, hits={}, mean={:.1}ms, rounds={:.2}) | hyp(staged={}, confirmed={}, refuted={}) | skills_grad={} unverified_grad={} ep_leaks={} | {:.1}s",
+            a.arm,
+            a.debug_pass,
+            a.debug_total,
+            a.debug_pass_rate,
+            a.design_pass,
+            a.design_total,
+            a.design_pass_rate,
+            a.transfer_pass,
+            a.transfer_total,
+            a.transfer_pass_rate,
+            a.transfer_hits,
+            a.transfer_mean_ms,
+            a.transfer_mean_rounds,
+            a.hypotheses_staged,
+            a.hypotheses_confirmed,
+            a.hypotheses_refuted,
+            a.skills_graduated,
+            a.unverified_graduated,
+            a.episodic_leaks,
+            a.elapsed_secs
+        );
+    };
+    if let Some(ref b) = report.baseline {
+        print_arm(b);
+    }
+    if let Some(ref d) = report.deliberative {
+        print_arm(d);
+    }
+    if let (Some(b), Some(d)) = (&report.baseline, &report.deliberative) {
+        let speedup = if d.transfer_mean_ms > 0.01 {
+            b.transfer_mean_ms / d.transfer_mean_ms
+        } else {
+            1.0
+        };
+        println!(
+            "  [DELTA] debug={:+.1} pp | design={:+.1} pp | transfer={:+.1} pp | transfer_speedup={:.2}x",
+            d.debug_pass_rate - b.debug_pass_rate,
+            d.design_pass_rate - b.design_pass_rate,
+            d.transfer_pass_rate - b.transfer_pass_rate,
+            speedup
+        );
+    }
+
+    if let Some(path) = json_out {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize m116 report: {e}"))?;
+        fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+        println!("  wrote json: {}", path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_m115_bench_cli(args: &[String]) -> Result<(), String> {
     use std::collections::BTreeMap;
     use std::sync::Arc;

@@ -3,6 +3,7 @@
 
 pub mod audio_spatial;
 pub mod camera;
+pub mod code_deliberation;
 pub mod code_vocoder_pipeline;
 pub mod code_vocoder_polyglot;
 pub mod code_vocoder_train;
@@ -354,6 +355,14 @@ pub use vocoder_pipeline::{
 pub use vocoder_train::{
     TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder,
     train_text_vocoder_m111_frame_calibrate,
+};
+pub use code_deliberation::{
+    CodeDesignTrajectory, CodeFailureKind, DeliberativeCodeOutcome, M116AdversarialTask,
+    M116ArmSummary, M116BenchMode, M116BenchReport, M116DebugTask, M116DesignTask,
+    M116ProbeSuite, ParsedCodeDiagnostic, alpha_normalize_code, build_code_family_signature,
+    build_m116_heldout_probe, build_whole_body_ast_canvas, deliberative_repair_code,
+    deliberative_synthesize_code, instantiate_alpha_template, parse_code_diagnostic,
+    run_code_design_trajectory, run_m116_bench,
 };
 pub use code_vocoder_pipeline::{
     CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,

@@ -797,6 +797,132 @@ impl CodeVocoderPipeline {
         )
     }
 
+    /// Spec-driven AST-template synthesis/repair accepting an optional localized line and
+    /// compiler/test diagnostic (`M116`, `CODE-5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_template_with_spec_and_diag(
+        &mut self,
+        task_name: &str,
+        lang_id: &str,
+        goal: &str,
+        template_src: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        localized_line: Option<usize>,
+        initial_diag: Option<&str>,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let spec = self
+            .verifier
+            .registry()
+            .get(lang_id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::Store(format!("unknown language spec '{lang_id}'")))?;
+        let tmpl = compile_ast_template_with_spec(
+            &self.bpe,
+            &spec,
+            template_src,
+            symbol_table,
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
+        )
+        .map_err(WorkspaceError::Store)?;
+        let lang_alias = CodeLang::from_id_lossy(&spec.id);
+        self.run_compiled_template(
+            task_name,
+            lang_alias,
+            goal,
+            &tmpl,
+            symbol_table,
+            test_harness,
+            localized_line,
+            initial_diag,
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
+    /// Spec-driven single-line auto-masking repair (`M116` baseline / compiler-error path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn repair_broken_code_with_spec(
+        &mut self,
+        task_name: &str,
+        lang_id: &str,
+        goal: &str,
+        broken_code: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        let spec = self
+            .verifier
+            .registry()
+            .get(lang_id)
+            .cloned()
+            .ok_or_else(|| WorkspaceError::Store(format!("unknown language spec '{lang_id}'")))?;
+        let lang = CodeLang::from_id_lossy(&spec.id);
+        let initial_ver = self.verifier.verify_with_spec(&spec, broken_code, test_harness);
+        if initial_ver.tests_passed {
+            let outcome = CodeSynthesisOutcome {
+                task_name: task_name.to_string(),
+                lang,
+                final_code: broken_code.to_string(),
+                synthesized_hole: String::new(),
+                round1_hole: String::new(),
+                syntax_valid: initial_ver.syntax_valid,
+                compiled_and_passed: true,
+                round1_passed: true,
+                exact_symbol_copy_fidelity: 1.0,
+                hole_copy_tokens_emitted: 0,
+                locked_surrounding_preserved: true,
+                repair_rounds: 0,
+                localized_line: None,
+                mean_block_ms: 0.0,
+                jepa_surprise_delta: 0.0,
+                last_diagnostic: String::new(),
+                proposal_remask_rounds_used: 0,
+                proposal_remasked_tokens: 0,
+                proposal_valid: initial_ver.syntax_valid,
+            };
+            self.last_outcome = Some(outcome.clone());
+            return Ok(outcome);
+        }
+
+        let initial_diag = if !initial_ver.stderr.trim().is_empty() {
+            initial_ver.stderr.trim().to_string()
+        } else {
+            initial_ver.stdout.trim().to_string()
+        };
+        let auto = auto_mask_failing_line_with_spec(
+            broken_code,
+            &spec,
+            &initial_diag,
+            symbol_table,
+            &self.bpe,
+            self.vocoder.block_size().max(VOCODER_BLOCK_SIZE),
+            16,
+        )
+        .map_err(WorkspaceError::Store)?;
+
+        self.run_compiled_template(
+            task_name,
+            lang,
+            goal,
+            &auto.template,
+            symbol_table,
+            test_harness,
+            Some(auto.failing_line),
+            Some(&initial_diag),
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
     /// Free multi-block `BD3-LM` code synthesis from scratch (`M115`, `CODE-4`):
     /// generates complete code directly from `(goal, symbol_table)` without any pre-written
     /// AST-hole template using `B=8` blocks + `ReMDM` + adaptive CFG + `M86` localized proposal
