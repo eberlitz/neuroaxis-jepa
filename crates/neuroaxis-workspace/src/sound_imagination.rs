@@ -954,6 +954,50 @@ impl RoutedDecoder for SoundImaginationRoutedDecoder {
             );
         }
     }
+
+    fn render_mental_sketch(
+        &mut self,
+        modality: crate::multimodal_monitor::SketchModality,
+        slots_flat: &[f32],
+        target_z: &[f32],
+        seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        if modality != crate::multimodal_monitor::SketchModality::Audio {
+            return None;
+        }
+        let (audio_enc, monitor) = (self.audio_encoder.as_ref()?, self.monitor.as_ref()?);
+        if target_z.len() != self.renderer.latent_dim() {
+            return None;
+        }
+        let slots = normalize_slots_flat(
+            slots_flat,
+            self.renderer.num_slots(),
+            self.renderer.latent_dim(),
+        );
+        let dec = monitor.monitor_audio(
+            target_z,
+            seed,
+            audio_enc,
+            &self.device,
+            |cand_seed| {
+                let mel = self
+                    .renderer
+                    .sample_mel(
+                        &slots,
+                        None,
+                        None,
+                        SOUND_IMAG_MEL_FRAMES,
+                        self.steps,
+                        self.cfg_scale,
+                        cand_seed,
+                        &self.device,
+                    )
+                    .ok()?;
+                vocode_mel_to_pcm(&self.vocos, &mel, SOUND_IMAG_MEL_FRAMES, &self.device).ok()
+            },
+        );
+        Some(dec)
+    }
 }
 
 #[cfg(test)]

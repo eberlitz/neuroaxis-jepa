@@ -1619,8 +1619,9 @@ impl RuntimeWorkerState {
                 target_z,
                 reply,
             } => {
-                let z_valid = neuroaxis_core::l2_norm(&target_z) > 1e-6;
-                let z_clone = target_z.clone();
+                let slots_flat = engine.cached_slots_flat().to_vec();
+                let target_z_clone = target_z.clone();
+                let subscribers = &mut self.subscribers;
                 let outcome = engine.trigger_read_only_mental_sketch(
                     turn_id,
                     modality,
@@ -1628,30 +1629,32 @@ impl RuntimeWorkerState {
                     false,
                     &target_z,
                     move || {
-                        if z_valid {
-                            let score = crate::multimodal_monitor::MultimodalCandidateScore {
-                                index: 0,
-                                seed: turn_id,
-                                cycle_cosine: 1.0,
-                                signal_quality_ok: true,
-                                rejected_reason: None,
-                            };
-                            crate::multimodal_monitor::MultimodalMonitorDecision {
-                                winner: Some(((z_clone.clone(), z_clone), score.clone())),
-                                scores: vec![score],
-                                candidates_evaluated: 1,
-                                rejected: false,
-                                elapsed_ms: 0.0,
-                            }
-                        } else {
-                            crate::multimodal_monitor::MultimodalMonitorDecision {
+                        if neuroaxis_core::l2_norm(&target_z_clone) <= 1e-6 {
+                            return crate::multimodal_monitor::MultimodalMonitorDecision {
                                 winner: None,
                                 scores: Vec::new(),
                                 candidates_evaluated: 0,
                                 rejected: true,
                                 elapsed_ms: 0.0,
-                            }
+                            };
                         }
+                        subscribers
+                            .iter_mut()
+                            .find_map(|sub| {
+                                sub.render_mental_sketch(
+                                    modality,
+                                    &slots_flat,
+                                    &target_z_clone,
+                                    turn_id,
+                                )
+                            })
+                            .unwrap_or(crate::multimodal_monitor::MultimodalMonitorDecision {
+                                winner: None,
+                                scores: Vec::new(),
+                                candidates_evaluated: 0,
+                                rejected: true,
+                                elapsed_ms: 0.0,
+                            })
                     },
                 );
                 let recalled = matches!(

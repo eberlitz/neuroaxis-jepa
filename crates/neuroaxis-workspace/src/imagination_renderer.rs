@@ -2022,6 +2022,60 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
             );
         }
     }
+
+    fn render_mental_sketch(
+        &mut self,
+        modality: crate::multimodal_monitor::SketchModality,
+        _slots_flat: &[f32],
+        target_z: &[f32],
+        seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        if modality != crate::multimodal_monitor::SketchModality::Visual {
+            return None;
+        }
+        let (vis_enc, monitor) = (self.vision_encoder.as_ref()?, self.monitor.as_ref()?);
+        if target_z.len() != self.renderer.latent_dim() {
+            return None;
+        }
+        let expected_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let dec = monitor.monitor_visual(
+            target_z,
+            seed,
+            vis_enc,
+            &self.device,
+            |cand_seed| {
+                if let Some(ref_ren) = &self.ref_renderer {
+                    let eps = deterministic_randn(expected_px, cand_seed);
+                    ref_ren
+                        .sample_euler_with_ref_and_lora(
+                            None,
+                            target_z,
+                            None,
+                            None,
+                            self.motion_lora.as_ref(),
+                            Some(&eps),
+                            VISION_INPUT_SIZE,
+                            self.steps,
+                            cand_seed,
+                            &self.device,
+                        )
+                        .ok()
+                } else {
+                    self.renderer
+                        .sample_euler(
+                            target_z,
+                            None,
+                            VISION_INPUT_SIZE,
+                            self.steps,
+                            cand_seed,
+                            &self.device,
+                        )
+                        .ok()
+                }
+            },
+        );
+        Some(dec)
+    }
 }
 
 #[cfg(test)]

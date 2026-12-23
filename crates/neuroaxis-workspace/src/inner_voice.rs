@@ -266,10 +266,12 @@ impl InnerVoiceOutputPipeline {
                 self.stats.inhibited_max_consecutive.saturating_add(1);
             return None;
         }
-        if let Some(prev_ep) = self.last_emit_epoch {
-            if thought.epoch.saturating_sub(prev_ep) < self.config.cooldown_epochs {
-                self.stats.inhibited_cooldown = self.stats.inhibited_cooldown.saturating_add(1);
-                return None;
+        if !thought.telemetry.is_inner_voice {
+            if let Some(prev_ep) = self.last_emit_epoch {
+                if thought.epoch.saturating_sub(prev_ep) < self.config.cooldown_epochs {
+                    self.stats.inhibited_cooldown = self.stats.inhibited_cooldown.saturating_add(1);
+                    return None;
+                }
             }
         }
 
@@ -1444,6 +1446,31 @@ mod tests {
         let t_echo = make_thought(10, false, true, 0.4, 0.5, v1.clone(), "echo thought");
         assert!(pipe.evaluate_thought(&t_echo, &v1).is_none());
         assert_eq!(pipe.stats().inhibited_echo, 1);
+    }
+
+    #[test]
+    fn m111_default_cooldown_allows_consecutive_inner_voice_chain_but_blocks_external_spam() {
+        let cfg = InnerVoiceConfig::default();
+        assert_eq!(cfg.cooldown_epochs, 3);
+        let mut pipe = InnerVoiceOutputPipeline::with_native_fallback(cfg);
+        let v1 = deterministic_unit_vec(71, 64);
+        let v2 = deterministic_unit_vec(72, 64);
+        let v3 = deterministic_unit_vec(73, 64);
+        let v4 = deterministic_unit_vec(74, 64);
+
+        // External trigger emits at epoch 1.
+        let t0 = make_thought(1, false, false, 0.4, 0.5, v1.clone(), "external trigger");
+        assert!(pipe.evaluate_thought(&t0, &v1).is_some());
+        // Consecutive inner-voice steps 1 & 2 succeed despite default cooldown_epochs=3.
+        let t1 = make_thought(2, false, true, 0.4, 0.5, v2.clone(), "inner step one");
+        assert!(pipe.evaluate_thought(&t1, &v2).is_some());
+        let t2 = make_thought(3, false, true, 0.4, 0.5, v3.clone(), "inner step two");
+        assert!(pipe.evaluate_thought(&t2, &v3).is_some());
+        // External trigger immediately after (epoch 4, delta=1 < cooldown=3) is still throttled.
+        pipe.observe_external_stimulus();
+        let t_ext_spam = make_thought(4, false, false, 0.4, 0.5, v4.clone(), "external too soon");
+        assert!(pipe.evaluate_thought(&t_ext_spam, &v4).is_none());
+        assert_eq!(pipe.stats().inhibited_cooldown, 1);
     }
 
     #[test]

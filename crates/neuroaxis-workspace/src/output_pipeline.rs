@@ -34,6 +34,17 @@ pub trait OutputSubscriber: Send {
     fn name(&self) -> &'static str;
 
     fn on_epoch(&mut self, thought: &ThoughtState, engine: &CognitiveEngine);
+
+    /// Optional read-only hook for `M113` mental sketching via registered imagination decoders.
+    fn render_mental_sketch(
+        &mut self,
+        _modality: crate::multimodal_monitor::SketchModality,
+        _slots_flat: &[f32],
+        _target_z: &[f32],
+        _seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        None
+    }
 }
 
 /// Generic subscriber forwarding outputs from any [`OutputPipeline`] into an `mpsc::Sender`.
@@ -693,6 +704,17 @@ pub trait RoutedDecoder: Send {
 
     /// Optional lightweight hook called when this channel is dormant/silent (zero-cost default).
     fn on_dormant(&mut self, _epoch: u64) {}
+
+    /// Optional read-only hook for `M113` mental sketching (used by visual/audio imagination decoders).
+    fn render_mental_sketch(
+        &mut self,
+        _modality: crate::multimodal_monitor::SketchModality,
+        _slots_flat: &[f32],
+        _target_z: &[f32],
+        _seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        None
+    }
 }
 
 /// Public metadata snapshot for one decoder registered inside [`DecoderRegistry`].
@@ -954,6 +976,27 @@ impl OutputSubscriber for DecoderRegistry {
                 entry.decoder.on_dormant(thought.epoch);
             }
         }
+    }
+
+    fn render_mental_sketch(
+        &mut self,
+        modality: crate::multimodal_monitor::SketchModality,
+        slots_flat: &[f32],
+        target_z: &[f32],
+        seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        for entry in &mut self.decoders {
+            if !entry.enabled {
+                continue;
+            }
+            if let Some(dec) = entry
+                .decoder
+                .render_mental_sketch(modality, slots_flat, target_z, seed)
+            {
+                return Some(dec);
+            }
+        }
+        None
     }
 }
 

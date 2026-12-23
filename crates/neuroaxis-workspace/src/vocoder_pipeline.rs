@@ -1888,8 +1888,10 @@ impl TextVocoderPipeline {
                 }
 
                 if !clause_specs.is_empty() {
-                    let effective_clause_cap = active_halting_prefs
-                        .effective_max_clauses(lang_str, clause_specs.len());
+                    let effective_clause_cap = active_halting_prefs.effective_max_clauses(
+                        lang_str,
+                        self.config.max_discourse_blocks.max(clause_specs.len()).max(1),
+                    );
                     let mut active_clause_specs: Vec<ClauseSpec> = clause_specs
                         .into_iter()
                         .take(effective_clause_cap)
@@ -2343,11 +2345,6 @@ impl TextVocoderPipeline {
                             ReplyGenerationMode::FreeNeural
                         } else if free_clause_count > 0 {
                             ReplyGenerationMode::MixedFreeAndFallback
-                        } else if frame_opt
-                            .as_ref()
-                            .is_some_and(|f| f.is_specialized_move())
-                        {
-                            ReplyGenerationMode::DirectAnchor
                         } else {
                             ReplyGenerationMode::TemplateFallback
                         };
@@ -3251,5 +3248,21 @@ mod tests {
         );
         pipe.record_generation_mode(ReplyGenerationMode::MixedFreeAndFallback);
         assert_eq!(pipe.stats().mixed_free_and_fallback_count, 1);
+    }
+
+    #[test]
+    fn m109_think_more_cap_allows_expansion_within_max_discourse_blocks() {
+        let mut prefs = crate::style_consolidation::DiscourseDirectorHaltingPrefs::default();
+        // With 1 pre-built clause and max_discourse_blocks=3, cap must exceed 1 so ThinkMore can append.
+        let initial_clauses = 1usize;
+        let max_discourse_blocks = 3usize;
+        let cap_default = prefs.effective_max_clauses("en", max_discourse_blocks.max(initial_clauses).max(1));
+        assert_eq!(cap_default, 3);
+        assert!(initial_clauses < cap_default);
+
+        // Concise M112 halting feedback still clamps the cap.
+        prefs.per_lang_max_clauses.insert("en".to_string(), 1);
+        let cap_concise = prefs.effective_max_clauses("en", max_discourse_blocks.max(initial_clauses).max(1));
+        assert_eq!(cap_concise, 1);
     }
 }

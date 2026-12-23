@@ -821,11 +821,7 @@ pub fn spawn_async_inner_voice_worker(
                             let Some(utt) = output.evaluate_thought(&curr_thought, &curr_ws) else {
                                 break;
                             };
-                            let frame = input.encode_clause_imagination(
-                                utt.language.clone(),
-                                utt.text.clone(),
-                                concept_dim,
-                            );
+                            let frame = input.encode_utterance(&utt, concept_dim);
                             if step + 1 < max_chain {
                                 match handle.step_and_wait(frame) {
                                     Ok(next_thought) => {
@@ -4385,6 +4381,18 @@ mod wiring_tests {
             )
             .expect("try mental sketch");
         assert!(!sketched);
+
+        // 4. High-uncertainty mental sketch with no registered imagination decoder rejects cleanly
+        // (never fakes `cycle_cosine: 1.0`).
+        let sketched_no_dec = handle
+            .try_mental_sketch(
+                2,
+                crate::multimodal_monitor::SketchModality::Visual,
+                0.95,
+                vec![0.1; dim],
+            )
+            .expect("try mental sketch without decoder");
+        assert!(!sketched_no_dec);
 
         let after = handle.engine_snapshot().expect("snapshot after");
         assert_eq!(after.concepts, before.concepts, "0 spurious concept mints");
