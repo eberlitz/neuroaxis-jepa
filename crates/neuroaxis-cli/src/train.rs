@@ -5265,8 +5265,9 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         Esc50SourceFilter, Fsd50kManifest, load_fsd50k_vocabulary, normalize_fsd50k_label,
     };
     use neuroaxis_workspace::{
-        AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGateConfig, EnvAudioTrainConfig,
-        EnvironmentalAudioEncoder, load_fsd50k_labeled_mels, train_environmental_audio_encoder,
+        AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGate, EnvAudioTrainConfig,
+        EnvironmentalAudioEncoder, Esc50Dataset, Fsd50kLabeledSample, SpeechCommandsDataset,
+        load_fsd50k_labeled_mels, mix_log_mels_0db, train_environmental_audio_encoder,
     };
 
     let mut epochs = 35usize;
@@ -5276,6 +5277,7 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     let mut max_clips = 0usize;
     let mut out_dir = PathBuf::from("data/checkpoints_m117_candidate");
     let mut warm_start: Option<PathBuf> = None;
+    let mut esc50_calibrate = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -5330,6 +5332,7 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("missing value for --warm-start")?,
                 ));
             }
+            "--esc50-calibrate" => esc50_calibrate = true,
             other => return Err(format!("unknown flag for `train audio-env`: {other}")),
         }
         i += 1;
@@ -5395,7 +5398,7 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
 
     let cache_path = data_root.join("cache/fsd50k_permissive_mels_40x64.bin");
     let t_load = std::time::Instant::now();
-    let train_samples = load_fsd50k_labeled_mels(
+    let mut train_samples = load_fsd50k_labeled_mels(
         &fsd_audio_dir,
         &train_entries,
         &vocab,
@@ -5419,6 +5422,18 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         cache_path.display()
     );
 
+    // Load SpeechCommands v2 train split strictly (no val/test) for gate calibration & overlap aug.
+    let sc_tv = SpeechCommandsDataset::load_train_val(&datasets_dir, 12, 0)
+        .map_err(|e| format!("SpeechCmd train load for gate calibration failed: {e}"))?;
+    let speech_gate_mels: Vec<Vec<f32>> =
+        sc_tv.train.iter().map(|r| r.mel_40x64.clone()).collect();
+    if speech_gate_mels.is_empty() {
+        return Err(format!(
+            "SpeechCmd train split under '{}' yielded 0 clips for gate calibration",
+            datasets_dir.join("speech_commands_v2").display()
+        ));
+    }
+
     let (train_device, train_dtype_label, adapter_desc) = init_training_gpu()?;
     let infer_device = train_device.clone().without_autodiff();
     print_hardware_report(&adapter_desc);
@@ -5429,12 +5444,42 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("load grounding failed: {e}"))?;
 
-    let glosses: Vec<String> = vocab
+    let mut glosses: Vec<String> = vocab
         .iter()
         .map(|l| format!("{} sound acoustic audio", normalize_fsd50k_label(l)))
         .collect();
+    let fsd_class_count = glosses.len();
+    if esc50_calibrate {
+        // Strictly Folds 1..=4 (Esc50Dataset::load_train_val always skips Fold 5!).
+        let esc_tv = Esc50Dataset::load_train_val(&datasets_dir)
+            .map_err(|e| format!("ESC-50 Folds 1-4 load failed: {e}"))?;
+        let esc_total = esc_tv.train.len() + esc_tv.test.len();
+        if esc_total != 1600 {
+            return Err(format!(
+                "ESC-50 Folds 1-4 leakage/count guard failed: expected 1600 clips, got {esc_total}"
+            ));
+        }
+        for c in &esc_tv.categories {
+            glosses.push(format!("{c} sound acoustic audio"));
+        }
+        let mut added = 0usize;
+        for _rep in 0..5 {
+            for rec in esc_tv.train.iter().chain(esc_tv.test.iter()) {
+                train_samples.push(Fsd50kLabeledSample {
+                    freesound_id: format!("esc50_f14_{}", rec.filename),
+                    mel_40x64: rec.mel_40x64.clone(),
+                    class_indices: vec![fsd_class_count + rec.target],
+                });
+                added += 1;
+            }
+        }
+        println!(
+            "=== --esc50-calibrate enabled (NON-COMMERCIAL tier: permissive_only=false) ===\n  appended {added} ESC-50 Folds 1-4 clips (0 Fold 5 clips), {} classes total, 0 dB speech-overlap aug p=0.25",
+            glosses.len()
+        );
+    }
     let flat_embs = encode_raw_glosses_matrix(&grounding_model, &glosses, &infer_device)
-        .map_err(|e| format!("encode FSD50K vocabulary failed: {e}"))?;
+        .map_err(|e| format!("encode audio vocabulary failed: {e}"))?;
     let class_embs: Vec<Vec<f32>> = flat_embs
         .as_chunks::<DEFAULT_CONCEPT_DIM>()
         .0
@@ -5468,6 +5513,14 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         max_lr,
         min_lr,
         save_best_path: Some(out_ckpt.clone()),
+        overlap_speech_mels: if esc50_calibrate {
+            speech_gate_mels.clone()
+        } else {
+            Vec::new()
+        },
+        overlap_speech_prob: 0.25,
+        eval_class_limit: esc50_calibrate.then_some(fsd_class_count),
+        keep_final_epoch: esc50_calibrate,
         ..EnvAudioTrainConfig::default()
     };
 
@@ -5510,19 +5563,44 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         .map(|r| (r.val_top1, r.val_top5))
         .unwrap_or((0.0, 0.0));
 
+    // Calibrate AudioStreamGate strictly on SpeechCommands train + env train + 0 dB mixes.
+    let env_gate_mels: Vec<Vec<f32>> = train_samples
+        .iter()
+        .take(speech_gate_mels.len().max(256))
+        .map(|s| s.mel_40x64.clone())
+        .collect();
+    let n_ov = speech_gate_mels.len().min(env_gate_mels.len()).min(256);
+    let overlap_gate_mels: Vec<Vec<f32>> = (0..n_ov)
+        .map(|k| {
+            mix_log_mels_0db(
+                &speech_gate_mels[k % speech_gate_mels.len()],
+                &env_gate_mels[(k * 7) % env_gate_mels.len()],
+            )
+        })
+        .collect();
+    let calibrated_gate =
+        AudioStreamGate::calibrate(&speech_gate_mels, &env_gate_mels, &overlap_gate_mels);
+    println!(
+        "Calibrated AudioStreamGate (train-only speech={} env={} overlap={}): {:?}",
+        speech_gate_mels.len(),
+        env_gate_mels.len(),
+        overlap_gate_mels.len(),
+        calibrated_gate
+    );
+
     trained
         .save_checkpoint(&out_ckpt)
         .map_err(|e| format!("save checkpoint '{}' failed: {e}", out_ckpt.display()))?;
     let meta = AudioEnvEncoderMeta {
         param_count,
         dim: DEFAULT_CONCEPT_DIM,
-        gate: AudioStreamGateConfig::default(),
+        gate: calibrated_gate,
         best_val_top1,
         best_val_top5,
         fsd50k_train_clips: train_samples.len(),
         fsd50k_val_clips: val_samples.len(),
         shared_esc50_ids: manifest.report.shared_ids_in_kept,
-        permissive_only: true,
+        permissive_only: !esc50_calibrate,
     };
     meta.save_for_ckpt(&out_ckpt)
         .map_err(|e| format!("save meta failed: {e}"))?;

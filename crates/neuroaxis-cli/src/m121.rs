@@ -133,21 +133,59 @@ fn load_coco_val_hashes_safe(data_root: &Path) -> HashSet<u64> {
     compute_coco_val_dhashes(&coco_val_dir)
 }
 
-fn load_speech_gate_mels_train_only(data_root: &Path, max_clips: usize) -> Vec<Vec<f32>> {
-    let dir = resolve_train_dir(data_root).join("speech_commands_v2");
-    if !dir.is_dir() {
-        return Vec::new();
+fn load_speech_gate_mels_train_only(
+    data_root: &Path,
+    max_clips: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let train_dir = resolve_train_dir(data_root);
+    let sc_dir = train_dir.join("speech_commands_v2");
+    if !sc_dir.is_dir() {
+        return Err(format!(
+            "missing Speech Commands v2 directory '{}' for train-only gate calibration",
+            sc_dir.display()
+        ));
     }
-    match neuroaxis_workspace::SpeechCommandsDataset::load(&dir, max_clips.max(16), 0) {
-        Ok(ds) => ds
-            .train
-            .into_iter()
-            .take(max_clips)
-            .filter(|r| r.mel_40x64.len() == AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES)
-            .map(|r| r.mel_40x64)
-            .collect(),
-        Err(_) => Vec::new(),
+    let per_class = max_clips.div_ceil(35).max(4);
+    let ds = neuroaxis_workspace::SpeechCommandsDataset::load_train_val(&train_dir, per_class, 0)
+        .map_err(|e| {
+            format!(
+                "failed loading Speech Commands v2 train split from '{}': {e}",
+                sc_dir.display()
+            )
+        })?;
+    let expected = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+    let mut by_class: std::collections::BTreeMap<usize, Vec<Vec<f32>>> =
+        std::collections::BTreeMap::new();
+    for rec in ds.train {
+        if rec.mel_40x64.len() == expected {
+            by_class.entry(rec.target).or_default().push(rec.mel_40x64);
+        }
     }
+    let mut out = Vec::with_capacity(max_clips);
+    let mut round = 0usize;
+    while out.len() < max_clips {
+        let mut added = false;
+        for mels in by_class.values() {
+            if let Some(m) = mels.get(round) {
+                out.push(m.clone());
+                added = true;
+                if out.len() >= max_clips {
+                    break;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+        round += 1;
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "Speech Commands v2 train split under '{}' yielded 0 valid mel clips",
+            sc_dir.display()
+        ));
+    }
+    Ok(out)
 }
 
 pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
@@ -343,7 +381,7 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&ckpt_dir.join(ckpt_name("audio_encoder", dim)))
         .ok();
 
-    let speech_gate_mels = load_speech_gate_mels_train_only(&data_root, 120);
+    let speech_gate_mels = load_speech_gate_mels_train_only(&data_root, 120)?;
     let env_gate_mels: Vec<Vec<f32>> = ds
         .train
         .iter()

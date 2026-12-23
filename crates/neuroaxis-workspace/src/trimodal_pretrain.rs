@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio_dual_stream::{
     AudioEnvEncoderMeta, AudioStreamGate, AudioStreamGateConfig, EnvironmentalAudioEncoder,
+    mix_log_mels_0db,
 };
 use crate::fusion_hygiene::{
     FusionHygieneAdapter, FusionHygieneConfig, compute_fusion_hygiene_loss,
@@ -232,56 +233,14 @@ pub fn calibrate_audio_gate_from_train_splits(
     speech_mels: &[Vec<f32>],
     env_mels: &[Vec<f32>],
 ) -> AudioStreamGateConfig {
-    let default_gate = AudioStreamGate::default();
     if speech_mels.is_empty() || env_mels.is_empty() {
-        return default_gate.config;
+        return AudioStreamGate::default().config;
     }
-
-    let mut sp_margins: Vec<f32> = speech_mels
-        .iter()
-        .map(|m| {
-            let d = default_gate.decide(m);
-            d.speech_activity - d.env_activity
-        })
+    let n_ov = speech_mels.len().min(env_mels.len()).min(256);
+    let overlap_mels: Vec<Vec<f32>> = (0..n_ov)
+        .map(|k| mix_log_mels_0db(&speech_mels[k % speech_mels.len()], &env_mels[(k * 7) % env_mels.len()]))
         .collect();
-    let mut env_margins: Vec<f32> = env_mels
-        .iter()
-        .map(|m| {
-            let d = default_gate.decide(m);
-            d.speech_activity - d.env_activity
-        })
-        .collect();
-
-    sp_margins.sort_by(|a, b| a.total_cmp(b));
-    env_margins.sort_by(|a, b| a.total_cmp(b));
-
-    let q = |xs: &[f32], p: f32| -> f32 {
-        let idx = ((xs.len().saturating_sub(1) as f32) * p).round() as usize;
-        xs[idx.min(xs.len() - 1)]
-    };
-
-    let sp_q10 = q(&sp_margins, 0.10);
-    let env_q75 = q(&env_margins, 0.75);
-    let margin = ((sp_q10 + env_q75) * 0.5).clamp(0.02, 0.45);
-
-    let mut sp_acts: Vec<f32> = speech_mels
-        .iter()
-        .map(|m| default_gate.decide(m).speech_activity)
-        .collect();
-    let mut env_acts: Vec<f32> = env_mels
-        .iter()
-        .map(|m| default_gate.decide(m).env_activity)
-        .collect();
-    sp_acts.sort_by(|a, b| a.total_cmp(b));
-    env_acts.sort_by(|a, b| a.total_cmp(b));
-
-    AudioStreamGateConfig {
-        speech_threshold: q(&sp_acts, 0.05).clamp(0.15, 0.65),
-        env_threshold: q(&env_acts, 0.20).clamp(0.15, 0.65),
-        pure_speech_margin: margin,
-        env_only_weight: 0.75,
-        overlap_env_weight: 0.35,
-    }
+    AudioStreamGate::calibrate(speech_mels, env_mels, &overlap_mels)
 }
 
 /// Helper to prepare a `TriModalClip` using a pre-encoded frozen 512d text target.
@@ -933,8 +892,18 @@ mod tests {
         let sp: Vec<Vec<f32>> = (0..10).map(|i| make_speech(i as f32 * 0.05)).collect();
         let ev: Vec<Vec<f32>> = (0..10).map(|i| make_env(0.2 + i as f32 * 0.03)).collect();
         let cfg = calibrate_audio_gate_from_train_splits(&sp, &ev);
-        assert!(cfg.pure_speech_margin >= 0.02 && cfg.pure_speech_margin <= 0.45);
+        assert_eq!(
+            cfg.speech_head.as_ref().map(Vec::len),
+            Some(crate::audio_dual_stream::AUDIO_GATE_FEATURE_DIM + 1)
+        );
+        assert_eq!(
+            cfg.env_head.as_ref().map(Vec::len),
+            Some(crate::audio_dual_stream::AUDIO_GATE_FEATURE_DIM + 1)
+        );
         assert!(cfg.env_only_weight > cfg.overlap_env_weight);
+        let gate = AudioStreamGate::new(cfg);
+        assert!(gate.decide(&sp[0]).env_weight <= 1e-6);
+        assert!(gate.decide(&ev[0]).env_active);
     }
 
     #[test]

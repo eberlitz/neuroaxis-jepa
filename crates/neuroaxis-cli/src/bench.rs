@@ -8158,23 +8158,178 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
         .map(|row| neuroaxis_core::l2_normalize(row))
         .collect();
 
-    // Optional NON-EVAL gate calibration on ESC-50 Fold 4 + SpeechCmd val (NEVER Fold 5 / test).
+    // Optional NON-EVAL gate calibration on train splits + ESC-50 Fold 4 + SpeechCmd val + FSD50K val
+    // (NEVER ESC-50 Fold 5 / SpeechCmd test).
     let mut active_gate = initial_gate;
     if calibrate_gate {
         if let (Some(env_ref), Some(env_path)) = (env_enc.as_ref(), active_env_path.as_ref()) {
-            println!("=== Non-Eval Gate Calibration (ESC-50 Fold 4 + SpeechCmd val) ===");
+            println!("=== Non-Eval Gate Calibration (SpeechCmd train/val + FSD50K train/val + ESC-50 Fold 4) ===");
             let esc_tv = Esc50Dataset::load_train_val(&train_dir)
                 .map_err(|e| format!("ESC-50 train_val load failed: {e}"))?;
-            let sc_tv = SpeechCommandsDataset::load_train_val(&train_dir, 0, 20)
+            let sc_tv = SpeechCommandsDataset::load_train_val(&train_dir, 12, 20)
                 .map_err(|e| format!("SpeechCmd train_val load failed: {e}"))?;
+            if sc_tv.train.is_empty() {
+                return Err(format!(
+                    "SpeechCmd train split under '{}' yielded 0 clips for gate calibration",
+                    train_dir.join("speech_commands_v2").display()
+                ));
+            }
             let esc_val_mels: Vec<Vec<f32>> =
                 esc_tv.test.iter().map(|r| r.mel_40x64.clone()).collect();
             let esc_val_tgts: Vec<usize> = esc_tv.test.iter().map(|r| r.target).collect();
+            let sc_train_mels: Vec<Vec<f32>> =
+                sc_tv.train.iter().map(|r| r.mel_40x64.clone()).collect();
             let sc_val_mels: Vec<Vec<f32>> =
                 sc_tv.test.iter().map(|r| r.mel_40x64.clone()).collect();
             let sc_val_tgts: Vec<usize> = sc_tv.test.iter().map(|r| r.target).collect();
 
-            // Precompute Encoder A and Encoder B embeddings once for fast grid search.
+            // Load FSD50K train & val mels strictly from ESC-50-safe permissive cache (never Fold 5).
+            let fsd_dev_csv = train_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+            let fsd_vocab_csv = train_dir.join("fsd50k/FSD50K.ground_truth/vocabulary.csv");
+            let fsd_info = train_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+            let fsd_audio_dir = train_dir.join("fsd50k/FSD50K.dev_audio");
+            let cache_path = data_root.join("cache/fsd50k_permissive_mels_40x64.bin");
+            let mut env_train_mels: Vec<Vec<f32>> = Vec::new();
+            let mut fsd_cal_val_samples = Vec::new();
+            let mut fsd_cal_embs: Vec<Vec<f32>> = Vec::new();
+            if fsd_dev_csv.is_file() && fsd_vocab_csv.is_file() {
+                let filter = Esc50SourceFilter::from_csv_paths(&[
+                    train_dir.join("esc50/meta/esc50.csv"),
+                    eval_dir.join("esc50/meta/esc50.csv"),
+                ])
+                .map_err(|e| e.to_string())?;
+                let vocab = load_fsd50k_vocabulary(&fsd_vocab_csv).map_err(|e| e.to_string())?;
+                let manifest = Fsd50kManifest::load_safe(
+                    &fsd_dev_csv,
+                    if fsd_info.exists() {
+                        Some(&fsd_info)
+                    } else {
+                        None
+                    },
+                    &filter,
+                    true,
+                )
+                .map_err(|e| e.to_string())?;
+                if manifest.report.shared_ids_in_kept != 0 {
+                    return Err("ESC-50 leakage guard failed during gate calibration".to_string());
+                }
+                let tr_entries: Vec<_> = manifest
+                    .entries
+                    .iter()
+                    .filter(|e| e.split == "train")
+                    .cloned()
+                    .collect();
+                let va_entries: Vec<_> = manifest
+                    .entries
+                    .iter()
+                    .filter(|e| e.split == "val")
+                    .cloned()
+                    .collect();
+                let tr_samples = load_fsd50k_labeled_mels(
+                    &fsd_audio_dir,
+                    &tr_entries,
+                    &vocab,
+                    400,
+                    Some(&cache_path),
+                )
+                .map_err(|e| e.to_string())?;
+                env_train_mels = tr_samples.into_iter().map(|s| s.mel_40x64).collect();
+                fsd_cal_val_samples = load_fsd50k_labeled_mels(
+                    &fsd_audio_dir,
+                    &va_entries,
+                    &vocab,
+                    300,
+                    Some(&cache_path),
+                )
+                .map_err(|e| e.to_string())?;
+                let fsd_glosses: Vec<String> = vocab
+                    .iter()
+                    .map(|l| format!("{} sound acoustic audio", normalize_fsd50k_label(l)))
+                    .collect();
+                let fsd_flat = neuroaxis_grounding::encode_raw_glosses_matrix(
+                    &grounding_model,
+                    &fsd_glosses,
+                    &infer_device,
+                )
+                .map_err(|e| e.to_string())?;
+                fsd_cal_embs = fsd_flat
+                    .as_chunks::<DEFAULT_CONCEPT_DIM>()
+                    .0
+                    .iter()
+                    .map(|row| neuroaxis_core::l2_normalize(row))
+                    .collect();
+            }
+            // Combine FSD50K train + ESC-50 Folds 1-3 (never Fold 5!) for environmental gate fitting.
+            let esc_train_mels: Vec<Vec<f32>> =
+                esc_tv.train.iter().take(400).map(|r| r.mel_40x64.clone()).collect();
+            env_train_mels.extend(esc_train_mels);
+
+            // Stage 1: Calibrate 2-head logistic gate on train splits using waveform-domain 0 dB mixes
+            // (exact same signal pipeline as the Overlap Probe, strictly zero Fold 5 / test files).
+            let train_sc_dir = train_dir.join("speech_commands_v2");
+            let n_ov_cal = sc_tv.train.len().min(esc_tv.train.len()).min(300);
+            let mut ov_cal_mels: Vec<Vec<f32>> = Vec::with_capacity(n_ov_cal);
+            for k in 0..n_ov_cal {
+                let sp_rec = &sc_tv.train[k % sc_tv.train.len()];
+                let env_rec = &esc_tv.train[(k * 7) % esc_tv.train.len()];
+                let sp_path = train_sc_dir.join(&sp_rec.rel_path);
+                if let (Ok((sp_pcm, sp_sr)), Ok((env_pcm, env_sr))) =
+                    (read_wav_mono(&sp_path), read_wav_mono(&env_rec.audio_path))
+                {
+                    let sp_16 = resample_linear_16k(&sp_pcm, sp_sr, 16_000);
+                    let env_16 = resample_linear_16k(&env_pcm, env_sr, 16_000);
+                    let mix = mix_waveforms_0db(&sp_16, &env_16, 16_000 * 2);
+                    ov_cal_mels.push(waveform_to_log_mel_40x64(&mix, 16_000));
+                }
+            }
+            if ov_cal_mels.is_empty() {
+                let n_fb = sc_train_mels.len().min(env_train_mels.len()).min(300);
+                ov_cal_mels = (0..n_fb)
+                    .map(|k| {
+                        neuroaxis_workspace::mix_log_mels_0db(
+                            &sc_train_mels[k % sc_train_mels.len()],
+                            &env_train_mels[(k * 7) % env_train_mels.len()],
+                        )
+                    })
+                    .collect();
+            }
+            let base_cfg = neuroaxis_workspace::AudioStreamGate::calibrate(
+                &sc_train_mels,
+                &env_train_mels,
+                &ov_cal_mels,
+            );
+            let base_gate = neuroaxis_workspace::AudioStreamGate::new(base_cfg.clone());
+            let sp_bypass_rate = sc_train_mels
+                .iter()
+                .filter(|m| base_gate.decide(m).env_weight <= 1e-6)
+                .count() as f32
+                / sc_train_mels.len().max(1) as f32;
+            let env_act_rate = env_train_mels
+                .iter()
+                .filter(|m| base_gate.decide(m).env_active)
+                .count() as f32
+                / env_train_mels.len().max(1) as f32;
+            let ov_both_rate = ov_cal_mels
+                .iter()
+                .filter(|m| {
+                    let d = base_gate.decide(m);
+                    d.speech_active && d.env_active
+                })
+                .count() as f32
+                / ov_cal_mels.len().max(1) as f32;
+            println!(
+                "  Train logistic gate (n_sp={} n_env={} n_ov={}): sp_bypass={:.2}% env_active={:.2}% overlap_both={:.2}% | sp_th={:.2} en_th={:.2}",
+                sc_train_mels.len(),
+                env_train_mels.len(),
+                ov_cal_mels.len(),
+                sp_bypass_rate * 100.0,
+                env_act_rate * 100.0,
+                ov_both_rate * 100.0,
+                base_cfg.speech_threshold,
+                base_cfg.env_threshold,
+            );
+
+            // Precompute Encoder A and Encoder B embeddings once for fast fusion-weight search.
             let encs_a = NeuralPerceptualEncoders::from_encoders(
                 None,
                 Some(audio_a.clone()),
@@ -8183,9 +8338,9 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
             );
             let a_esc = encode_batched(&encs_a, &esc_val_mels)?;
             let a_sc = encode_batched(&encs_a, &sc_val_mels)?;
-            let b_esc: Vec<Vec<f32>> = {
-                let mut v = Vec::with_capacity(esc_val_mels.len());
-                for chunk in esc_val_mels.chunks(64) {
+            let run_env = |mels: &[Vec<f32>]| -> Result<Vec<Vec<f32>>, String> {
+                let mut v = Vec::with_capacity(mels.len());
+                for chunk in mels.chunks(64) {
                     let mut flat = Vec::new();
                     for m in chunk {
                         flat.extend_from_slice(m);
@@ -8195,74 +8350,111 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                         .map_err(|e| e.to_string())?;
                     v.extend(out.chunks(DEFAULT_CONCEPT_DIM).map(|c| c.to_vec()));
                 }
-                v
+                Ok(v)
             };
-            let b_sc: Vec<Vec<f32>> = {
-                let mut v = Vec::with_capacity(sc_val_mels.len());
-                for chunk in sc_val_mels.chunks(64) {
-                    let mut flat = Vec::new();
-                    for m in chunk {
-                        flat.extend_from_slice(m);
-                    }
-                    let out = env_ref
-                        .forward_mel_valid(&flat, chunk.len(), &infer_device)
-                        .map_err(|e| e.to_string())?;
-                    v.extend(out.chunks(DEFAULT_CONCEPT_DIM).map(|c| c.to_vec()));
-                }
-                v
-            };
+            let b_esc = run_env(&esc_val_mels)?;
+            let b_sc = run_env(&sc_val_mels)?;
             let (base_sc_t1, _, _) = score_cls(&a_sc, &sc_val_tgts, &sc_class_embs);
-            let (base_esc_t1, _, _) = score_cls(&a_esc, &esc_val_tgts, &esc_class_embs);
+            let (base_esc_t1, _, base_esc_cos) = score_cls(&a_esc, &esc_val_tgts, &esc_class_embs);
             println!(
-                "  Val baselines: ESC-50 Fold4 Top1={:.2}% | SpeechCmd val Top1={:.2}%",
+                "  Val baselines: ESC-50 Fold4 Top1={:.2}% cos={:.3} | SpeechCmd val Top1={:.2}%",
                 base_esc_t1 * 100.0,
+                base_esc_cos,
                 base_sc_t1 * 100.0
             );
 
-            let mut best_cfg = active_gate.clone();
+            let (a_fsd, b_fsd) = if !fsd_cal_val_samples.is_empty() && !fsd_cal_embs.is_empty() {
+                let fm: Vec<Vec<f32>> = fsd_cal_val_samples
+                    .iter()
+                    .map(|s| s.mel_40x64.clone())
+                    .collect();
+                (encode_batched(&encs_a, &fm)?, run_env(&fm)?)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let score_fsd = |embs: &[Vec<f32>]| -> f32 {
+                if embs.is_empty() || fsd_cal_embs.is_empty() {
+                    return 0.0;
+                }
+                let mut hit = 0usize;
+                for (e, s) in embs.iter().zip(fsd_cal_val_samples.iter()) {
+                    let best_c = fsd_cal_embs
+                        .iter()
+                        .enumerate()
+                        .max_by(|(_, c1), (_, c2)| {
+                            neuroaxis_core::cosine_similarity(e, c1)
+                                .total_cmp(&neuroaxis_core::cosine_similarity(e, c2))
+                        })
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(usize::MAX);
+                    if s.class_indices.contains(&best_c) {
+                        hit += 1;
+                    }
+                }
+                hit as f32 / embs.len() as f32
+            };
+
+            // Stage 2: Search (env_only_weight, overlap_env_weight) breaking Fold-4 ties with cos + FSD50K.
+            let mut best_cfg = base_cfg.clone();
+            let mut best_obj = f32::NEG_INFINITY;
             let mut best_esc = base_esc_t1;
+            let mut best_esc_cos = base_esc_cos;
+            let mut best_fsd = 0.0_f32;
             let mut best_sc = base_sc_t1;
-            for &env_only_w in &[0.20_f32, 0.35, 0.50, 0.65, 0.80, 0.90, 1.0] {
-                for &ov_w in &[0.25_f32, 0.40, 0.55] {
-                    for &sp_th in &[0.35_f32, 0.42, 0.50] {
-                        for &en_th in &[0.25_f32, 0.35, 0.45] {
-                            let cfg = AudioStreamGateConfig {
-                                speech_threshold: sp_th,
-                                env_threshold: en_th,
-                                pure_speech_margin: 0.08,
-                                env_only_weight: env_only_w,
-                                overlap_env_weight: ov_w,
-                            };
-                            let gate = neuroaxis_workspace::AudioStreamGate::new(cfg.clone());
-                            let fused_sc: Vec<Vec<f32>> = sc_val_mels
-                                .iter()
-                                .zip(a_sc.iter().zip(b_sc.iter()))
-                                .map(|(m, (a, b))| gate.fuse(Some(a), Some(b), gate.decide(m)))
-                                .collect();
-                            let (sc_t1, _, _) = score_cls(&fused_sc, &sc_val_tgts, &sc_class_embs);
-                            if sc_t1 + 1e-6 < base_sc_t1 {
-                                continue;
-                            }
-                            let fused_esc: Vec<Vec<f32>> = esc_val_mels
-                                .iter()
-                                .zip(a_esc.iter().zip(b_esc.iter()))
-                                .map(|(m, (a, b))| gate.fuse(Some(a), Some(b), gate.decide(m)))
-                                .collect();
-                            let (esc_t1, _, _) =
-                                score_cls(&fused_esc, &esc_val_tgts, &esc_class_embs);
-                            if esc_t1 > best_esc + 1e-6 {
-                                best_esc = esc_t1;
-                                best_sc = sc_t1;
-                                best_cfg = cfg;
-                            }
-                        }
+            for &env_only_w in &[0.10_f32, 0.15, 0.20, 0.25, 0.30, 0.35, 0.45, 0.55, 0.70, 0.85, 1.0]
+            {
+                for &ov_w in &[0.10_f32, 0.15, 0.20, 0.35] {
+                    let cfg = AudioStreamGateConfig {
+                        env_only_weight: env_only_w,
+                        overlap_env_weight: ov_w,
+                        ..base_cfg.clone()
+                    };
+                    let gate = neuroaxis_workspace::AudioStreamGate::new(cfg.clone());
+                    let fused_sc: Vec<Vec<f32>> = sc_val_mels
+                        .iter()
+                        .zip(a_sc.iter().zip(b_sc.iter()))
+                        .map(|(m, (a, b))| gate.fuse(Some(a), Some(b), gate.decide(m)))
+                        .collect();
+                    let (sc_t1, _, _) = score_cls(&fused_sc, &sc_val_tgts, &sc_class_embs);
+                    if sc_t1 + 1e-6 < base_sc_t1 {
+                        continue;
+                    }
+                    let fused_esc: Vec<Vec<f32>> = esc_val_mels
+                        .iter()
+                        .zip(a_esc.iter().zip(b_esc.iter()))
+                        .map(|(m, (a, b))| gate.fuse(Some(a), Some(b), gate.decide(m)))
+                        .collect();
+                    let (esc_t1, _, esc_cos) =
+                        score_cls(&fused_esc, &esc_val_tgts, &esc_class_embs);
+                    let fsd_t1 = if !a_fsd.is_empty() {
+                        let fused_fsd: Vec<Vec<f32>> = fsd_cal_val_samples
+                            .iter()
+                            .zip(a_fsd.iter().zip(b_fsd.iter()))
+                            .map(|(s, (a, b))| {
+                                gate.fuse(Some(a), Some(b), gate.decide(&s.mel_40x64))
+                            })
+                            .collect();
+                        score_fsd(&fused_fsd)
+                    } else {
+                        0.0
+                    };
+                    let obj = esc_t1 + 0.25 * esc_cos + 0.15 * fsd_t1;
+                    if obj > best_obj + 1e-6 {
+                        best_obj = obj;
+                        best_esc = esc_t1;
+                        best_esc_cos = esc_cos;
+                        best_fsd = fsd_t1;
+                        best_sc = sc_t1;
+                        best_cfg = cfg;
                     }
                 }
             }
             println!(
-                "  Calibrated gate (zero SpeechCmd val regression): esc_fold4={:.2}% ({:+.2} pp) sc_val={:.2}% ({:+.2} pp) cfg={:?}",
+                "  Calibrated gate (zero SpeechCmd val regression): esc_fold4={:.2}% ({:+.2} pp, cos={:.3}) fsd_val={:.2}% sc_val={:.2}% ({:+.2} pp) cfg={:?}",
                 best_esc * 100.0,
                 (best_esc - base_esc_t1) * 100.0,
+                best_esc_cos,
+                best_fsd * 100.0,
                 best_sc * 100.0,
                 (best_sc - base_sc_t1) * 100.0,
                 best_cfg
@@ -8289,6 +8481,27 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
     let esc_embs = encode_batched(&encs, &esc_mels)?;
     let (esc_full_t1, esc_full_t5, esc_full_cos) =
         score_cls(&esc_embs, &esc_tgts, &esc_class_embs);
+    if let Some(ref env_ref) = env_enc {
+        let mut env_esc_embs = Vec::with_capacity(esc_mels.len());
+        for chunk in esc_mels.chunks(64) {
+            let mut flat = Vec::new();
+            for m in chunk {
+                flat.extend_from_slice(m);
+            }
+            let out = env_ref
+                .forward_mel_valid(&flat, chunk.len(), &infer_device)
+                .map_err(|e| e.to_string())?;
+            env_esc_embs.extend(out.chunks(DEFAULT_CONCEPT_DIM).map(|c| c.to_vec()));
+        }
+        let (eb_t1, eb_t5, eb_cos) = score_cls(&env_esc_embs, &esc_tgts, &esc_class_embs);
+        println!(
+            "  [diag] Encoder B standalone ESC-50 Fold 5 (full n={}): Top-1={:.2}% Top-5={:.2}% cos={:.3}",
+            esc_eval.test.len(),
+            eb_t1 * 100.0,
+            eb_t5 * 100.0,
+            eb_cos
+        );
+    }
 
     let esc_100_idx: Vec<usize> = (0..esc_eval.test.len()).step_by(4).take(100).collect();
     let esc_100_embs: Vec<Vec<f32>> = esc_100_idx.iter().map(|&k| esc_embs[k].clone()).collect();

@@ -111,7 +111,7 @@ All benchmarks below are **strictly leak-free**: `neuroaxis eval` snapshots and 
 
 ### Highlights
 
-- **Health:** `Composite 100.0 / 100.0`, `428/428` default workspace tests passing (`23/23` for `neuroaxis-mujoco --features mujoco`), `0` regressions.
+- **Health:** `Composite 100.0 / 100.0`, `590+` workspace tests passing (`cargo nextest run --offline --workspace`; `23/23` for `neuroaxis-mujoco --features mujoco`), `0` regressions.
 - **Stability:** `50,173`-epoch autonomous live soak with `0` rollbacks, `0` NaN/Inf, flat RSS/VRAM and a `0.20 s` cold reload.
 - **Episodic QA:** FAIR bAbI All-20 `99.67%`.
 - **Long-term memory:** LongMemEval `R@5 81.7%` (`n=500` full).
@@ -128,7 +128,7 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 | Category | Benchmark | **neuroaxis-jepa** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
 |---|---|---|---|---|---|
 | **Vision-Text** | COCO R@10 (`n=1,000` full, unseen) | **11.7%** (`R@1 1.7%`, `R@5 7.4%`) | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
-| **Env. Audio** | ESC-50 Top-1 (eval / full Fold-5) | **56.0% / 64.5%** | EfficientAT mn05/10 (`~92.0%`) | PANNs CNN14 (`83.3–93.0%`); AST (`95.6%`) | BEATs Iter3+ (`98.1%`) |
+| **Env. Audio** | ESC-50 Top-1 (eval / full Fold-5) | **68.0% / 66.5%** | EfficientAT mn05/10 (`~92.0%`) | PANNs CNN14 (`83.3–93.0%`); AST (`95.6%`) | BEATs Iter3+ (`98.1%`) |
 | **Spoken Cmd** | SpeechCmd v2 (eval / full test) | **91.1% / 93.1%** | BC-ResNet-1 (`96.9%`) | MatchboxNet (`97.6%`); AST (`98.1%`) | BC-ResNet-8 (`98.7%`) |
 | **V-L Compos.** | SugarCrepe (`n=1,424` unseen) | **61.2%** | OpenCLIP ViT-B/32 (`81.4%`) | CLIP ViT-B/32 (`~73.0%`) | EVA02-CLIP-bigE-14+ (`86%+`) |
 | **Lexical Sim** | SimLex-999 EN / PT $\rho$ | **0.512 / 0.488** | Attract-Repel (`0.710–0.730`) | Word2Vec (`0.410`); GloVe (`0.410`) | Lexicon-Hybrid (`0.760`) |
@@ -163,12 +163,19 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 | `M64` | Natural multimodal interface, `60M` `TextVocoder` | `m64-bench 42.9% -> 73.1%` |
 | `M65`/`M65b` | Unsupervised L3 immersion, physical train/eval split | `l3-immersion-bench 23.1% -> 95.0%` |
 | `M114` | Learning from thought, verified before use | `bench thought`: derivation `0% -> 85%`, gap recall `0% -> 100%`, `0` false memories |
+| `M93` | Detached non-speech sound imagination | `sound_imagination_512d.bpk` (`56.4 MB`), `cycle_cos 0.815 / 0.847`, seam flux `-77.7%` |
+| `M94` | Multi-step video motion LoRA | `453 KiB` LoRA, `flick_l1 -60.0% / -57.4%`, `cyc_cos 2.73× / 3.09×` |
+| `M108`–`M112` | Native open dialogue & sleep style adapters | `M108` `move 39.3% -> 100%`, `M109` `3.55M` pure-`512d` Discourse Director, `M110` `32.8M`-tok `BD3-LM` (`val_ppl 1668 -> 255`), `M111` re-entrant LLM-free `InnerVoice`, `M112` `200`-turn `EN+PT` soak `100%` retention (`4.69 MiB` adapters) |
+| `M113` | Selective Mind's Eye / Ear monitor | `low_cycle`: `COCO 10.9% -> 0.0%`, `ESC-50 14.1% -> 0.0%`, `0` leaks |
+| `M115` | `Desktop60M` permissive `CodeVocoder` (`B=8`) | `demo 12/12`, `bench m85 210/210 (100%)` zero `GFDL-1.2`, `bench m115 Pass@1 60.0%` |
+| `M116` | Deliberative code design, debug & skill transfer | Suite A `33.3% -> 83.3%`, Suite B `12.5% -> 100%`, Suite C `0% -> 100%` (`13.06×` speedup) |
+| `M119` | Multi-encoder fusion hygiene & multi-slot Plane-1 | `RMSNorm + α_k`, `mean_abs_corr -49.7%` (`0.0792`), `private_recon_r2 0.836` |
 
 <details>
 <summary>Full system-health metrics</summary>
 
 - `Composite 100.0 / 100.0`
-- `428/428` default workspace tests passing (`23/23` for `neuroaxis-mujoco --features mujoco`)
+- `590+` workspace tests passing (`cargo nextest run --offline --workspace`; `23/23` for `neuroaxis-mujoco --features mujoco`)
 - `0` regressions
 - **`50,173`-epoch autonomous live soak** (`222.75 s`, `3.51 ms` steady step, `109` sleeps, `67` episodic chapters, live `TextVocoder` + `CodeVocoder` + `JEPA-1` + `50 Hz` S1 + zero-GPU `ui` + WAL compaction, `0` rollbacks, `0` NaN/Inf, flat RSS/VRAM, `0.20 s` cold reload)
 - `JEPA-1` Nervous System `0.36–0.56 ms/tick` (`857K` active Top-2 CPU params, `0` GPU contention, `-100%` post-sleep crosswind NMIs)
@@ -196,14 +203,17 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 ## Roadmap at a glance
 
-Active work in [ROADMAP.md](ROADMAP.md) (`M66`–`M96`) follows six tracks:
+Active work in [ROADMAP.md](ROADMAP.md) (`M66`–`M122`) and [docs/ROADMAP_DIALOGUE.md](docs/ROADMAP_DIALOGUE.md) (`M108`–`M112`) follows these tracks:
 
 1. **Permissive starter pack (`M76a`–`M76c`):** Retrain blocked checkpoints on permissive/distillable data (see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)) and ship a reproducible, checksummed pack so others can run `neuroaxis-jepa` without multi-day GPU bootstrapping.
 2. **Edge & distributed deployment (`M77`, `M78`, `M90`):** CPU-only Reactive System 1 mode, Split S1↔S2 over a transport bus, and eventually multi-agent filtered discovery sharing.
-3. **Visual & audio imagination with quarantine (`M66`, `M67`, `M92`, `M93`):** Detached visual/video and non-speech sound imagination tagged `is_imagination` so dreamed or imagined states never corrupt real memory.
+3. **Visual & audio imagination with quarantine (`M66`, `M67`, `M92`–`M94`):** Detached visual/video motion-LoRA and non-speech sound imagination tagged `is_imagination` so dreamed or imagined states never corrupt real memory.
 4. **Social, expressive & embodied cognition (`M68`, `M79`–`M83`, `M87`–`M88`):** Speaker identity memory, heard and expressive prosody, compute interoception, one-way affect-modulated meta-parameters, latent sleep "dreaming", and learning-progress exploration.
-5. **Polyglot non-AR code synthesis (`M70`, `M85`, `M86`):** Data-driven multi-language `CodeVocoder` (Rust, Python, Go, TypeScript/JS, HTML/CSS) with localized remasking.
-6. **LLM delegation harness (`M89`):** Measure `neuroaxis-jepa` as a lightweight front-end and amplifier for external local LLMs.
+5. **Native open dialogue & sleep style adaptation (`M108`–`M112`):** Open-vocabulary `EventPragmaticFrame`, pure-`512d` `JEPA-2` Discourse Director, childhood-scale `BD3-LM` thought-to-speech, re-entrant LLM-free `InnerVoice`, and gated per-session style adapters (`docs/ROADMAP_DIALOGUE.md`).
+6. **Mind's Eye/Ear & thought learning (`M113`–`M114`):** Selective cycle-consistent self-monitoring and source-monitored learning from silent thought (`0` unverified leaks).
+7. **Polyglot non-AR & deliberative code synthesis (`M70`, `M85`, `M86`, `M115`–`M116`):** Permissive `Desktop60M` `CodeVocoder`, localized `tree-sitter` remasking, test-trace debugging, and alpha-normalized verified skill transfer.
+8. **3-plane / tri-modal perceptual upgrades (`M117`–`M121`) & v1.0 reboot (`M122`):** `M119` fusion hygiene is promoted; `M117` dual-stream audio, `M118` multi-view text, `M120` compact `I-JEPA + SigLIP` vision, and `M121` tri-modal pre-training remain opt-in pending `docs/PLAN_PRE_M122.md` before the single clean permissive `M122` reboot.
+9. **LLM delegation harness (`M89`):** Measure `neuroaxis-jepa` as a lightweight front-end and amplifier for external local LLMs.
 
 ---
 
@@ -225,44 +235,41 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 rustup update stable
 curl -LsSf https://astral.sh/uv/install.sh | sh
 . "$HOME/.local/bin/env"
-alias scargo='systemd-run --user --scope -p MemoryHigh=14G -p MemoryMax=18G -p CPUWeight=50 nice -n 10 cargo'
 ```
-
-`scargo` caps Cargo's memory so builds don't freeze the desktop. Redefine it in each new shell, or add the `alias` line to `~/.bashrc`.
 
 **2. Verify tests & GPU compute**
 
 ```bash
-scargo test --workspace -- --test-threads=1
-scargo run --release -p neuroaxis-cli -- doctor
+cargo nextest run --offline --workspace
+cargo run --release -p neuroaxis-cli -- doctor
 ```
 
 **3. Download held-out eval data & run the leak-free scorecard.** The first run also fetches the full dataset cache (COCO, Wikipedia, Flickr30k, …): many GB.
 
 ```bash
 bash scripts/download_eval_data.sh
-scargo run --release -p neuroaxis-cli -- eval --session data/sessions/live
+cargo run --release -p neuroaxis-cli -- eval --session data/sessions/live
 ```
 
 **4. Chat, daemon, web cockpit and inspector.** `--help` lists the grouped CLI (`train` / `bench` / `memory` / `demo`). The `ui` endpoint also serves OpenAI-compatible `POST /v1/chat/completions` and `POST /v1/embeddings`.
 
 ```bash
-scargo run --release -p neuroaxis-cli -- --help
-scargo run --release -p neuroaxis-cli -- chat
+cargo run --release -p neuroaxis-cli -- --help
+cargo run --release -p neuroaxis-cli -- chat
 ```
 
 Daemon, then (in two more terminals) the web cockpit at <http://127.0.0.1:7878> and the visual EEG inspector:
 
 ```bash
-scargo run --release -p neuroaxis-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/neuroaxis.sock
+cargo run --release -p neuroaxis-cli -- daemon --curriculum --session data/sessions/live --socket data/sessions/live/neuroaxis.sock
 ```
 
 ```bash
-scargo run --release -p neuroaxis-cli -- ui --socket data/sessions/live/neuroaxis.sock --bind 127.0.0.1:7878
+cargo run --release -p neuroaxis-cli -- ui --socket data/sessions/live/neuroaxis.sock --bind 127.0.0.1:7878
 ```
 
 ```bash
-scargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuroaxis.sock
+cargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuroaxis.sock
 ```
 
 **5. Optional: 3D MuJoCo physics-to-language playground** (x86_64 only)
@@ -271,7 +278,7 @@ scargo run --release -p neuroaxis-inspector -- --attach data/sessions/live/neuro
 bash scripts/download_mujoco.sh
 export MUJOCO_DYNAMIC_LINK_DIR="$PWD/data/cache/mujoco/mujoco-3.17.0/lib"
 export LD_LIBRARY_PATH="$MUJOCO_DYNAMIC_LINK_DIR:${LD_LIBRARY_PATH:-}"
-scargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
+cargo run --release -p neuroaxis-mujoco --features mujoco -- playground-demo
 ```
 
 ### macOS (Apple Silicon)
@@ -346,9 +353,9 @@ The repository contains code only. To reproduce the results:
 To share trained checkpoints and a live session between machines without git:
 
 ```bash
-scargo run --release -p neuroaxis-cli -- pack                 # writes neuroaxis-pack.tar.gz + SHA-256 manifest
-scargo run --release -p neuroaxis-cli -- pack inspect neuroaxis-pack.tar.gz
-scargo run --release -p neuroaxis-cli -- pack unpack neuroaxis-pack.tar.gz
+cargo run --release -p neuroaxis-cli -- pack                 # writes neuroaxis-pack.tar.gz + SHA-256 manifest
+cargo run --release -p neuroaxis-cli -- pack inspect neuroaxis-pack.tar.gz
+cargo run --release -p neuroaxis-cli -- pack unpack neuroaxis-pack.tar.gz
 ```
 
 ---
@@ -382,7 +389,8 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 
 ## Further reading
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living Phase 13 (`M65c`) technical architecture, checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-068`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
-- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-204`, including counterpoints).
-- [ROADMAP.md](ROADMAP.md) — Active milestones `M66`–`M96` (Phases 13–16) with a dependency DAG (Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living technical architecture, checkpoint inventory, and ADR index.
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Active Phase 12+ lab notebook (`D-056`–`D-120`; Phases 0–11 archived in [docs/archive/JOURNAL_PHASES_0_11.md](docs/archive/JOURNAL_PHASES_0_11.md)).
+- [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry (`R-001`–`R-282`, including counterpoints).
+- [docs/ROADMAP_DIALOGUE.md](docs/ROADMAP_DIALOGUE.md) — Native open dialogue track (`M108`–`M112`).
+- [ROADMAP.md](ROADMAP.md) — Active milestones `M66`–`M122` with a dependency DAG (Phases 0–11 archived in [docs/archive/ROADMAP_PHASES_0_11.md](docs/archive/ROADMAP_PHASES_0_11.md)).

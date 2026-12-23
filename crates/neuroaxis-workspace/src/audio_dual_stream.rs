@@ -308,7 +308,10 @@ impl EnvironmentalAudioEncoder {
     }
 }
 
-/// Calibratable thresholds for the deterministic VAD / spectral-entropy dual-stream gate.
+/// Number of deterministic acoustic features consumed by the learned 2-head logistic gate.
+pub const AUDIO_GATE_FEATURE_DIM: usize = 12;
+
+/// Calibratable thresholds and optional learned 2-head logistic weights for the dual-stream gate.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioStreamGateConfig {
     /// Minimum `speech_activity` to mark the speech stream (Encoder A) active.
@@ -322,6 +325,12 @@ pub struct AudioStreamGateConfig {
     pub env_only_weight: f32,
     /// Fusion weight on Encoder B when both streams are active (simultaneous overlap).
     pub overlap_env_weight: f32,
+    /// Optional learned logistic speech head (`[w0..w11, bias]`, feature standardization folded in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_head: Option<Vec<f32>>,
+    /// Optional learned logistic environmental head (`[w0..w11, bias]`, feature standardization folded in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_head: Option<Vec<f32>>,
 }
 
 impl Default for AudioStreamGateConfig {
@@ -332,8 +341,236 @@ impl Default for AudioStreamGateConfig {
             pure_speech_margin: 0.14,
             env_only_weight: 0.80,
             overlap_env_weight: 0.50,
+            speech_head: None,
+            env_head: None,
         }
     }
+}
+
+/// Extracts 12 deterministic CPU acoustic features from a z-normalized `[40, 64]` log-mel.
+pub fn extract_audio_gate_features(mel_40x64: &[f32]) -> [f32; AUDIO_GATE_FEATURE_DIM] {
+    let n_mels = AUDIO_MEL_BANDS;
+    let n_frames = AUDIO_TIME_FRAMES;
+    if mel_40x64.len() != n_mels * n_frames {
+        return [0.0; AUDIO_GATE_FEATURE_DIM];
+    }
+    let ln_mels = (n_mels as f32).ln().max(1e-6);
+    let mut e_low = 0.0_f32;
+    let mut e_form = 0.0_f32;
+    let mut e_sib = 0.0_f32;
+    let mut e_high = 0.0_f32;
+    let mut e_tot = 0.0_f32;
+
+    let mut entropies = Vec::with_capacity(n_frames);
+    let mut frame_speech = [0.0_f32; AUDIO_TIME_FRAMES];
+    let mut frame_total = [0.0_f32; AUDIO_TIME_FRAMES];
+    let mut active_frames = 0usize;
+    let mut quarter_e = [0.0_f32; 4];
+    let mut band_sum = [0.0_f32; AUDIO_MEL_BANDS];
+    let mut flux_sum = 0.0_f32;
+    let mut flux_max = 0.0_f32;
+
+    for t in 0..n_frames {
+        let mut sum_p = 0.0_f32;
+        let mut sum_sp = 0.0_f32;
+        let mut frame_z_sum = 0.0_f32;
+        let mut col = [0.0_f32; AUDIO_MEL_BANDS];
+        let mut flux_t = 0.0_f32;
+        for m in 0..n_mels {
+            let raw = mel_40x64[m * n_frames + t];
+            frame_z_sum += raw;
+            band_sum[m] += raw;
+            if t > 0 {
+                flux_t += (raw - mel_40x64[m * n_frames + (t - 1)]).abs();
+            }
+            let p = raw.clamp(-4.0, 6.0).exp();
+            col[m] = p;
+            sum_p += p;
+            if m < 4 {
+                e_low += p;
+            } else if m < 18 {
+                e_form += p;
+            } else if m < 30 {
+                e_sib += p;
+            } else {
+                e_high += p;
+            }
+            if (4..28).contains(&m) {
+                sum_sp += p;
+            }
+        }
+        if t > 0 {
+            let fn_t = flux_t / (n_mels as f32);
+            flux_sum += fn_t;
+            if fn_t > flux_max {
+                flux_max = fn_t;
+            }
+        }
+        if frame_z_sum / (n_mels as f32) > 0.0 {
+            active_frames += 1;
+        }
+        frame_speech[t] = sum_sp;
+        frame_total[t] = sum_p;
+        quarter_e[t / (n_frames / 4)] += sum_p;
+        e_tot += sum_p;
+        if sum_p > 1e-6 {
+            let inv = 1.0 / sum_p;
+            let mut h = 0.0_f32;
+            for &p in &col {
+                let q = p * inv;
+                if q > 1e-9 {
+                    h -= q * q.ln();
+                }
+            }
+            entropies.push((h / ln_mels).clamp(0.0, 1.0));
+        }
+    }
+
+    let inv_tot = 1.0 / e_tot.max(1e-6);
+    let h_mean = if entropies.is_empty() {
+        0.5
+    } else {
+        entropies.iter().sum::<f32>() / (entropies.len() as f32)
+    };
+    let h_var = if entropies.is_empty() {
+        0.0
+    } else {
+        entropies
+            .iter()
+            .map(|&h| {
+                let d = h - h_mean;
+                d * d
+            })
+            .sum::<f32>()
+            / (entropies.len() as f32)
+    };
+    let h_std = h_var.sqrt();
+
+    let mean_fs = frame_speech.iter().sum::<f32>() / (n_frames as f32);
+    let var_fs = frame_speech
+        .iter()
+        .map(|&v| {
+            let d = v - mean_fs;
+            d * d
+        })
+        .sum::<f32>()
+        / (n_frames as f32);
+    let syllabic_cv = (var_fs.sqrt() / (mean_fs + 1e-6)).clamp(0.0, 3.0) / 1.5;
+
+    let flux_mean = flux_sum / ((n_frames - 1).max(1) as f32);
+    let active_frame_frac = (active_frames as f32) / (n_frames as f32);
+
+    let q_norm: [f32; 4] = [
+        quarter_e[0] * inv_tot,
+        quarter_e[1] * inv_tot,
+        quarter_e[2] * inv_tot,
+        quarter_e[3] * inv_tot,
+    ];
+    let q_mean = 0.25_f32;
+    let q_std = (q_norm
+        .iter()
+        .map(|&q| {
+            let d = q - q_mean;
+            d * d
+        })
+        .sum::<f32>()
+        / 4.0)
+        .sqrt();
+
+    let mut band_means: [f32; AUDIO_MEL_BANDS] = [0.0; AUDIO_MEL_BANDS];
+    for m in 0..n_mels {
+        band_means[m] = band_sum[m] / (n_frames as f32);
+    }
+    band_means.sort_by(|a, b| a.total_cmp(b));
+    let median = 0.5 * (band_means[n_mels / 2 - 1] + band_means[n_mels / 2]);
+    let band_peakiness = ((band_means[n_mels - 1] - median) / 4.0).clamp(0.0, 3.0);
+
+    let _ = frame_total;
+    [
+        (e_low * inv_tot).clamp(0.0, 1.0),
+        (e_form * inv_tot).clamp(0.0, 1.0),
+        (e_sib * inv_tot).clamp(0.0, 1.0),
+        (e_high * inv_tot).clamp(0.0, 1.0),
+        h_mean,
+        h_std,
+        syllabic_cv,
+        flux_mean.clamp(0.0, 3.0),
+        flux_max.clamp(0.0, 5.0),
+        active_frame_frac,
+        q_std.clamp(0.0, 1.0),
+        band_peakiness,
+    ]
+}
+
+fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0 {
+        let e = (-x).exp();
+        1.0 / (1.0 + e)
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn eval_logistic_head(head: &[f32], feat: &[f32; AUDIO_GATE_FEATURE_DIM]) -> f32 {
+    let mut z = head[AUDIO_GATE_FEATURE_DIM];
+    for j in 0..AUDIO_GATE_FEATURE_DIM {
+        z += head[j] * feat[j];
+    }
+    sigmoid_f32(z)
+}
+
+/// Fits a class-balanced L2-regularized binary logistic regression on standardized features
+/// and folds `(mean, std)` back into a 13-element `[w0..w11, bias]` vector.
+fn fit_logistic_head(
+    x_std: &[[f32; AUDIO_GATE_FEATURE_DIM]],
+    y: &[f32],
+    mean: &[f32; AUDIO_GATE_FEATURE_DIM],
+    std: &[f32; AUDIO_GATE_FEATURE_DIM],
+) -> Vec<f32> {
+    let n = x_std.len();
+    let pos_count = y.iter().filter(|&&v| v > 0.5).count().max(1) as f32;
+    let neg_count = y.iter().filter(|&&v| v <= 0.5).count().max(1) as f32;
+    let w_pos = (n as f32) / (2.0 * pos_count);
+    let w_neg = (n as f32) / (2.0 * neg_count);
+
+    let mut w = [0.0_f32; AUDIO_GATE_FEATURE_DIM];
+    let mut b = 0.0_f32;
+    let lr = 0.3_f32;
+    let l2 = 1e-3_f32;
+    let inv_n = 1.0 / (n.max(1) as f32);
+
+    for _ in 0..500 {
+        let mut grad_w = [0.0_f32; AUDIO_GATE_FEATURE_DIM];
+        let mut grad_b = 0.0_f32;
+        for (xi, &yi) in x_std.iter().zip(y.iter()) {
+            let mut z = b;
+            for j in 0..AUDIO_GATE_FEATURE_DIM {
+                z += w[j] * xi[j];
+            }
+            let sw = if yi > 0.5 { w_pos } else { w_neg };
+            let err = (sigmoid_f32(z) - yi) * sw;
+            grad_b += err;
+            for j in 0..AUDIO_GATE_FEATURE_DIM {
+                grad_w[j] += err * xi[j];
+            }
+        }
+        b -= lr * grad_b * inv_n;
+        for j in 0..AUDIO_GATE_FEATURE_DIM {
+            w[j] -= lr * (grad_w[j] * inv_n + l2 * w[j]);
+        }
+    }
+
+    // Fold standardization back into raw feature space.
+    let mut out = vec![0.0_f32; AUDIO_GATE_FEATURE_DIM + 1];
+    let mut b_raw = b;
+    for j in 0..AUDIO_GATE_FEATURE_DIM {
+        let wj = w[j] / std[j];
+        out[j] = wj;
+        b_raw -= wj * mean[j];
+    }
+    out[AUDIO_GATE_FEATURE_DIM] = b_raw;
+    out
 }
 
 /// Metadata persisted next to `audio_env_encoder_512d.bpk` (`audio_env_encoder_512d.meta.json`).
@@ -442,7 +679,8 @@ impl AudioStreamGate {
                 let p = v.exp();
                 *col_m = p;
                 sum_p += p;
-                if (4..24).contains(&m) {
+                // Mel bands 4..28 cover speech fundamentals through sibilants (s, sh, f, ch).
+                if (4..28).contains(&m) {
                     sum_sp += p;
                 }
             }
@@ -484,13 +722,17 @@ impl AudioStreamGate {
         let cv_speech = (var_fs.sqrt() / (mean_fs + 1e-6)).clamp(0.0, 3.0);
         let syllabic_mod = (cv_speech / 1.5).clamp(0.0, 1.0);
 
-        // High-frequency / sub-bass environmental spread.
+        // High-frequency / sub-bass environmental spread outside bands 4..28.
         let extreme_band_ratio = (1.0 - speech_band_ratio).clamp(0.0, 1.0);
 
-        // Frame-level burstiness (impulsive events like glass breaking / clapping / dog bark).
+        // Background-fill / sustained energy floor: environmental beds fill most frames,
+        // whereas isolated 1s spoken words are surrounded by low-energy silence frames.
         let mean_ft = frame_total.iter().sum::<f32>() / (n_frames as f32);
-        let max_ft = frame_total.iter().copied().fold(0.0_f32, f32::max);
-        let crest = ((max_ft / (mean_ft + 1e-6)) - 1.0).clamp(0.0, 6.0) / 6.0;
+        let filled_frames = frame_total
+            .iter()
+            .filter(|&&ft| ft > 0.15 * mean_ft)
+            .count();
+        let bg_fill = (filled_frames as f32 / (n_frames as f32)).clamp(0.0, 1.0);
 
         // Combine cues into bounded [0, 1] stream activity scores.
         // Speech favors mid-band concentration + syllabic modulation + moderate entropy.
@@ -499,14 +741,49 @@ impl AudioStreamGate {
         let speech_activity =
             (0.45 * mid_focus + 0.35 * syllabic_mod + 0.20 * speech_entropy_fit).clamp(0.0, 1.0);
 
-        // Environmental sounds cover broader bands, higher or very low entropy, or sharp bursts.
+        // Environmental sounds cover broader/extreme bands, broadband or tonal entropy,
+        // or sustained background fill across frames.
         let env_spread = ((extreme_band_ratio - 0.12) / 0.50).clamp(0.0, 1.0);
-        let env_entropy = ((spectral_entropy - 0.62) / 0.35).clamp(0.0, 1.0)
+        let env_entropy = ((spectral_entropy - 0.62) / 0.35)
+            .clamp(0.0, 1.0)
             .max(((0.42 - spectral_entropy) / 0.32).clamp(0.0, 1.0));
         let env_activity =
-            (0.48 * env_spread + 0.30 * env_entropy + 0.22 * crest).clamp(0.0, 1.0);
+            (0.48 * env_spread + 0.30 * env_entropy + 0.22 * bg_fill).clamp(0.0, 1.0);
 
         let cfg = &self.config;
+        if let (Some(sh), Some(eh)) = (cfg.speech_head.as_deref(), cfg.env_head.as_deref()) {
+            if sh.len() == AUDIO_GATE_FEATURE_DIM + 1 && eh.len() == AUDIO_GATE_FEATURE_DIM + 1 {
+                let feats = extract_audio_gate_features(mel_40x64);
+                let sp_prob = eval_logistic_head(sh, &feats);
+                let env_prob = eval_logistic_head(eh, &feats);
+                let s_act = sp_prob >= cfg.speech_threshold;
+                let e_act = env_prob >= cfg.env_threshold;
+                let (speech_active, env_active, speech_weight, env_weight) = match (s_act, e_act) {
+                    (true, false) => (true, false, 1.0, 0.0),
+                    (true, true) => {
+                        let ew = cfg.overlap_env_weight.clamp(0.0, 1.0);
+                        (true, true, 1.0 - ew, ew)
+                    }
+                    (false, true) => {
+                        let ew = cfg.env_only_weight.clamp(0.0, 1.0);
+                        (false, true, 1.0 - ew, ew)
+                    }
+                    (false, false) => (true, false, 1.0, 0.0),
+                };
+                return AudioGateDecision {
+                    speech_activity: sp_prob,
+                    env_activity: env_prob,
+                    spectral_entropy: feats[4],
+                    speech_band_ratio: (feats[1] + feats[2]).clamp(0.0, 1.0),
+                    syllabic_mod: feats[6].clamp(0.0, 1.0),
+                    speech_active,
+                    env_active,
+                    speech_weight,
+                    env_weight,
+                };
+            }
+        }
+
         let pure_speech = speech_activity >= cfg.speech_threshold
             && (speech_activity - env_activity) >= cfg.pure_speech_margin
             && env_activity < cfg.env_threshold;
@@ -543,8 +820,163 @@ impl AudioStreamGate {
         }
     }
 
+    /// Calibrates a 12-feature learned 2-head binary logistic gate on train-only
+    /// speech, environmental, and synthetic 0 dB overlap log-mels.
+    ///
+    /// Prioritizes pure-speech bypass (`env_weight == 0.0` on `>= 98%` of speech train clips)
+    /// and overlap detection (`speech_active && env_active` on `>= 88%` of 0 dB mixes).
+    pub fn calibrate(
+        speech_train_mels: &[Vec<f32>],
+        env_train_mels: &[Vec<f32>],
+        overlap_mix_mels: &[Vec<f32>],
+    ) -> AudioStreamGateConfig {
+        let default_gate = Self::default();
+        if speech_train_mels.is_empty() || env_train_mels.is_empty() {
+            return default_gate.config;
+        }
+
+        let sp_feats: Vec<[f32; AUDIO_GATE_FEATURE_DIM]> = speech_train_mels
+            .iter()
+            .map(|m| extract_audio_gate_features(m))
+            .collect();
+        let env_feats: Vec<[f32; AUDIO_GATE_FEATURE_DIM]> = env_train_mels
+            .iter()
+            .map(|m| extract_audio_gate_features(m))
+            .collect();
+        let ov_feats: Vec<[f32; AUDIO_GATE_FEATURE_DIM]> = overlap_mix_mels
+            .iter()
+            .map(|m| extract_audio_gate_features(m))
+            .collect();
+
+        let total_n = sp_feats.len() + env_feats.len() + ov_feats.len();
+        let mut x_raw = Vec::with_capacity(total_n);
+        let mut y_sp = Vec::with_capacity(total_n);
+        let mut y_env = Vec::with_capacity(total_n);
+        for f in &sp_feats {
+            x_raw.push(*f);
+            y_sp.push(1.0);
+            y_env.push(0.0);
+        }
+        for f in &env_feats {
+            x_raw.push(*f);
+            y_sp.push(0.0);
+            y_env.push(1.0);
+        }
+        for f in &ov_feats {
+            x_raw.push(*f);
+            y_sp.push(1.0);
+            y_env.push(1.0);
+        }
+
+        let mut mean = [0.0_f32; AUDIO_GATE_FEATURE_DIM];
+        let inv_n = 1.0 / (total_n.max(1) as f32);
+        for row in &x_raw {
+            for j in 0..AUDIO_GATE_FEATURE_DIM {
+                mean[j] += row[j];
+            }
+        }
+        for m in &mut mean {
+            *m *= inv_n;
+        }
+        let mut std = [0.0_f32; AUDIO_GATE_FEATURE_DIM];
+        for row in &x_raw {
+            for j in 0..AUDIO_GATE_FEATURE_DIM {
+                let d = row[j] - mean[j];
+                std[j] += d * d;
+            }
+        }
+        for s in &mut std {
+            *s = (*s * inv_n).sqrt().max(1e-4);
+        }
+        let x_std: Vec<[f32; AUDIO_GATE_FEATURE_DIM]> = x_raw
+            .iter()
+            .map(|row| {
+                let mut r = [0.0_f32; AUDIO_GATE_FEATURE_DIM];
+                for j in 0..AUDIO_GATE_FEATURE_DIM {
+                    r[j] = (row[j] - mean[j]) / std[j];
+                }
+                r
+            })
+            .collect();
+
+        let speech_head = fit_logistic_head(&x_std, &y_sp, &mean, &std);
+        let env_head = fit_logistic_head(&x_std, &y_env, &mean, &std);
+
+        let sp_probs: Vec<(f32, f32)> = sp_feats
+            .iter()
+            .map(|f| (eval_logistic_head(&speech_head, f), eval_logistic_head(&env_head, f)))
+            .collect();
+        let env_probs: Vec<(f32, f32)> = env_feats
+            .iter()
+            .map(|f| (eval_logistic_head(&speech_head, f), eval_logistic_head(&env_head, f)))
+            .collect();
+        let ov_probs: Vec<(f32, f32)> = ov_feats
+            .iter()
+            .map(|f| (eval_logistic_head(&speech_head, f), eval_logistic_head(&env_head, f)))
+            .collect();
+
+        let sp_n = sp_probs.len() as f32;
+        let env_n = env_probs.len() as f32;
+        let ov_n = ov_probs.len().max(1) as f32;
+
+        let mut best_feasible: Option<(f32, f32, f32)> = None;
+        let mut best_fallback: Option<(f32, f32, f32)> = None;
+
+        for s_i in 0..=40 {
+            let sp_th = 0.10 + (s_i as f32) * 0.02;
+            for e_i in 0..=40 {
+                let en_th = 0.10 + (e_i as f32) * 0.02;
+                let sp_bypass = sp_probs
+                    .iter()
+                    .filter(|&&(_p_sp, p_env)| p_env < en_th)
+                    .count() as f32
+                    / sp_n;
+                let env_act = env_probs
+                    .iter()
+                    .filter(|&&(_p_sp, p_env)| p_env >= en_th)
+                    .count() as f32
+                    / env_n;
+                let ov_both = if ov_probs.is_empty() {
+                    env_act
+                } else {
+                    ov_probs
+                        .iter()
+                        .filter(|&&(p_sp, p_env)| p_sp >= sp_th && p_env >= en_th)
+                        .count() as f32
+                        / ov_n
+                };
+                if sp_bypass >= 0.992 && ov_both >= 0.85 {
+                    let score = env_act + ov_both + sp_bypass;
+                    if best_feasible.is_none_or(|(bs, _, _)| score > bs) {
+                        best_feasible = Some((score, sp_th, en_th));
+                    }
+                } else {
+                    let score = 4.0 * sp_bypass.min(0.995) + 3.0 * ov_both.min(0.88) + env_act;
+                    if best_fallback.is_none_or(|(bs, _, _)| score > bs) {
+                        best_fallback = Some((score, sp_th, en_th));
+                    }
+                }
+            }
+        }
+
+        let (_, speech_threshold, env_threshold) = best_feasible
+            .or(best_fallback)
+            .unwrap_or((0.0, 0.5, 0.5));
+
+        AudioStreamGateConfig {
+            speech_threshold,
+            env_threshold,
+            pure_speech_margin: 0.0,
+            env_only_weight: 0.25,
+            overlap_env_weight: 0.20,
+            speech_head: Some(speech_head),
+            env_head: Some(env_head),
+        }
+    }
+
     /// Fuses optional Encoder A (speech) and Encoder B (environmental) vectors according to `gate`.
     /// When `gate.env_weight == 0.0`, returns Encoder A verbatim (zero regression on pure speech).
+    /// When blending both streams, applies `M119` `RMSNorm` to each stream prior to weighting.
     pub fn fuse(
         &self,
         speech_emb: Option<&[f32]>,
@@ -558,9 +990,11 @@ impl AudioStreamGate {
                 } else if gate.speech_weight <= 1e-6 {
                     e.to_vec()
                 } else {
-                    let mixed: Vec<f32> = s
+                    let s_norm = crate::fusion_hygiene::rms_normalize_slice(s, 1e-6);
+                    let e_norm = crate::fusion_hygiene::rms_normalize_slice(e, 1e-6);
+                    let mixed: Vec<f32> = s_norm
                         .iter()
-                        .zip(e.iter())
+                        .zip(e_norm.iter())
                         .map(|(&sv, &ev)| gate.speech_weight * sv + gate.env_weight * ev)
                         .collect();
                     l2_normalize(&mixed)
@@ -571,6 +1005,35 @@ impl AudioStreamGate {
             (None, None) => Vec::new(),
         }
     }
+}
+
+/// Mixes two z-normalized `[40, 64]` log-mel spectrograms at ~0 dB in the pseudo-power domain
+/// and re-normalizes per clip (matching `waveform_to_log_mel_40x64` scale).
+pub fn mix_log_mels_0db(mel_a: &[f32], mel_b: &[f32]) -> Vec<f32> {
+    let n = mel_a.len().min(mel_b.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut mixed = Vec::with_capacity(n);
+    for i in 0..n {
+        let pa = mel_a[i].clamp(-4.0, 6.0).exp();
+        let pb = mel_b[i].clamp(-4.0, 6.0).exp();
+        mixed.push((pa + pb).max(1e-9).ln());
+    }
+    let mean = mixed.iter().sum::<f32>() / (n as f32);
+    let var = mixed
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f32>()
+        / (n as f32);
+    let std = var.sqrt().max(1e-5);
+    for v in &mut mixed {
+        *v = (*v - mean) / std;
+    }
+    mixed
 }
 
 /// A labeled FSD50K sample with precomputed `40×64` log-mel and multi-label class indices.
@@ -769,6 +1232,18 @@ pub struct EnvAudioTrainConfig {
     pub seed: u64,
     /// Optional path to persist the best-scoring checkpoint immediately after each improving epoch.
     pub save_best_path: Option<std::path::PathBuf>,
+    /// Optional train-only speech log-mels mixed at 0 dB into environmental training views
+    /// to harden Encoder B against simultaneous speech overlap.
+    pub overlap_speech_mels: Vec<Vec<f32>>,
+    /// Probability of applying 0 dB speech-overlap mixing to a training sample when
+    /// `overlap_speech_mels` is non-empty.
+    pub overlap_speech_prob: f32,
+    /// Optional cap on the number of class prototypes used when scoring `val_samples`
+    /// (e.g. score `FSD50K val` strictly against the first 200 FSD50K classes when calibrating
+    /// with extra classes appended).
+    pub eval_class_limit: Option<usize>,
+    /// When true, return the final cosine-annealed epoch instead of early-stopping on `val_top1`.
+    pub keep_final_epoch: bool,
 }
 
 impl Default for EnvAudioTrainConfig {
@@ -785,6 +1260,10 @@ impl Default for EnvAudioTrainConfig {
             sigreg_weight: 0.05,
             seed: 0x0117_a0d1_0001_2026,
             save_best_path: None,
+            overlap_speech_mels: Vec::new(),
+            overlap_speech_prob: 0.25,
+            eval_class_limit: None,
+            keep_final_epoch: false,
         }
     }
 }
@@ -1013,6 +1492,17 @@ pub fn train_environmental_audio_encoder(
                 }
                 let _ = &mut c_vec;
 
+                if !cfg.overlap_speech_mels.is_empty()
+                    && rand_f32(&mut rng) < cfg.overlap_speech_prob
+                {
+                    // Mix environmental views with a random train-only speech clip at 0 dB while
+                    // keeping only the environmental target (teaches speech-overlap invariance).
+                    let sp_idx = (next_u64(&mut rng) as usize) % cfg.overlap_speech_mels.len();
+                    let sp_mel = &cfg.overlap_speech_mels[sp_idx];
+                    v1 = mix_log_mels_0db(&v1, sp_mel);
+                    v2 = mix_log_mels_0db(&v2, sp_mel);
+                }
+
                 mel1_flat.extend_from_slice(&v1);
                 mel2_flat.extend_from_slice(&v2);
             }
@@ -1105,13 +1595,19 @@ pub fn train_environmental_audio_encoder(
         let inv_steps = 1.0 / (steps.max(1) as f32);
         let (val_top1, val_top5, val_cos) = if !val_samples.is_empty() {
             let val_slice = &val_samples[..val_samples.len().min(600)];
-            evaluate_fsd50k_multilabel(&model, val_slice, class_embs, train_device)?
+            let eval_classes = &class_embs[..cfg
+                .eval_class_limit
+                .unwrap_or(class_embs.len())
+                .min(class_embs.len())];
+            evaluate_fsd50k_multilabel(&model, val_slice, eval_classes, train_device)?
         } else {
             (0.0, 0.0, 0.0)
         };
         let score = val_top1 + 0.25 * val_top5;
-        if score >= best_score {
-            best_score = score;
+        if cfg.keep_final_epoch || score >= best_score {
+            if score >= best_score {
+                best_score = score;
+            }
             let valid_snap = model.clone().valid();
             if let Some(ref p) = cfg.save_best_path {
                 let _ = valid_snap.save_checkpoint(p);
@@ -1135,9 +1631,12 @@ pub fn train_environmental_audio_encoder(
         reports.push(report);
     }
 
-    let winner = best_model
-        .unwrap_or_else(|| model.valid())
-        .to_device(&train_device.clone().without_autodiff());
+    let winner = if cfg.keep_final_epoch {
+        model.valid()
+    } else {
+        best_model.unwrap_or_else(|| model.valid())
+    }
+    .to_device(&train_device.clone().without_autodiff());
     Ok((winner, reports))
 }
 
@@ -1259,6 +1758,71 @@ mod tests {
             ..d_sp
         };
         assert_eq!(gate.fuse(Some(&a), Some(&b), pure_gate), a);
+    }
+
+    #[test]
+    fn p0a_audio_gate_calibrate_and_rmsnorm_fuse() {
+        let speech_mels: Vec<Vec<f32>> = (0..12)
+            .map(|_| waveform_to_log_mel_40x64(&make_speech_like_wave(), AUDIO_TARGET_SR))
+            .collect();
+        let env_mels: Vec<Vec<f32>> = (0..12)
+            .map(|i| waveform_to_log_mel_40x64(&make_broadband_noise_wave(40 + i), AUDIO_TARGET_SR))
+            .collect();
+        let overlap_mels: Vec<Vec<f32>> = speech_mels
+            .iter()
+            .zip(env_mels.iter())
+            .map(|(s, e)| mix_log_mels_0db(s, e))
+            .collect();
+
+        let cfg = AudioStreamGate::calibrate(&speech_mels, &env_mels, &overlap_mels);
+        let gate = AudioStreamGate::new(cfg);
+
+        let sp_bypass = speech_mels
+            .iter()
+            .filter(|m| gate.decide(m).env_weight <= 1e-6)
+            .count() as f32
+            / (speech_mels.len() as f32);
+        let env_act = env_mels
+            .iter()
+            .filter(|m| gate.decide(m).env_active)
+            .count() as f32
+            / (env_mels.len() as f32);
+        let ov_both = overlap_mels
+            .iter()
+            .filter(|m| {
+                let d = gate.decide(m);
+                d.speech_active && d.env_active
+            })
+            .count() as f32
+            / (overlap_mels.len() as f32);
+
+        assert!(sp_bypass >= 0.98, "expected sp_bypass >= 0.98, got {sp_bypass}");
+        assert!(env_act >= 0.85, "expected env_act >= 0.85, got {env_act}");
+        assert!(ov_both >= 0.85, "expected ov_both >= 0.85, got {ov_both}");
+
+        // RMSNorm scale-skew invariance on blended fusion.
+        let a = vec![0.3_f32, -0.5, 0.7, 0.1];
+        let b = vec![-0.2_f32, 0.8, 0.2, -0.4];
+        let b_scaled: Vec<f32> = b.iter().map(|v| v * 10.0).collect();
+        let blend_gate = AudioGateDecision {
+            speech_activity: 0.6,
+            env_activity: 0.6,
+            spectral_entropy: 0.6,
+            speech_band_ratio: 0.5,
+            syllabic_mod: 0.5,
+            speech_active: true,
+            env_active: true,
+            speech_weight: 0.7,
+            env_weight: 0.3,
+        };
+        let f1 = gate.fuse(Some(&a), Some(&b), blend_gate);
+        let f2 = gate.fuse(Some(&a), Some(&b_scaled), blend_gate);
+        let max_diff = f1
+            .iter()
+            .zip(f2.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-5, "expected RMSNorm scale invariance, max_diff={max_diff}");
     }
 
     #[test]

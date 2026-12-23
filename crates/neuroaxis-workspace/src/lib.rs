@@ -97,10 +97,11 @@ pub use trimodal_pretrain::{
     prepare_trimodal_clip, rgb_u8_to_chw_norm, train_trimodal_sync,
 };
 pub use audio_dual_stream::{
-    AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioGateDecision, AudioStreamGate,
-    AudioStreamGateConfig, DualStreamAudioOutput, EnvAudioEpochReport, EnvAudioTrainConfig,
-    EnvironmentalAudioEncoder, Fsd50kLabeledSample, evaluate_fsd50k_multilabel,
-    load_fsd50k_labeled_mels, train_environmental_audio_encoder,
+    AUDIO_ENV_CKPT_BASENAME, AUDIO_GATE_FEATURE_DIM, AudioEnvEncoderMeta, AudioGateDecision,
+    AudioStreamGate, AudioStreamGateConfig, DualStreamAudioOutput, EnvAudioEpochReport,
+    EnvAudioTrainConfig, EnvironmentalAudioEncoder, Fsd50kLabeledSample,
+    evaluate_fsd50k_multilabel, extract_audio_gate_features, load_fsd50k_labeled_mels,
+    mix_log_mels_0db, train_environmental_audio_encoder,
 };
 pub use audio_spatial::{
     ACOUSTIC_DETAIL_MAX_PCM, ACOUSTIC_DETAIL_MEL_BANDS, ACOUSTIC_DETAIL_TIME_FRAMES,
