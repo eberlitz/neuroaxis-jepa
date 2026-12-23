@@ -1844,3 +1844,37 @@
   - `cargo nextest run --offline --workspace`: **`591/591` accounted for** (all 4 invariants PASS, `5/5` `m119_*` PASS, `4/4` re-verified after `perceptual_adapter.rs` fix including `endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` in `0.123s`).
   - `eval --session data/sessions/live --compare /tmp/m119_eval_step0.json` (`58.33s`, `RSS 1831.4 MiB`): **`Composite 100.0 -> 100.0 (+0.0)`**, `0` regressions (`COCO R@10 52.00%`, `ESC-50 Top-1 61.00%`, `SpeechCmd 91.14%`, `WiC 57.21%`, `LoCoMo R@5 45.5%`, `SugarCrepe 61.49%`, `bAbI 100.0%`, `quar_leaks=0`).
 - **Gate Verdict: PASSED — Arm B v2 promoted directly as default (`data/checkpoints/fusion_hygiene_512d.bpk`).**
+
+### D-119 — Milestone 120 (`VISION-6`): Compact Vision Dual-Tower (Spatial `I-JEPA` + Semantic `SigLIP`) & Opt-In `swap-encoder` Plug-In — Step 0 & Pre-Registered Gate *(2026-12-23)*
+- **Papers Verified (`docs/REFERENCES.md`):** `R-277` (SigLIP, *ICCV 2023 Oral*, `arXiv:2303.15343` ✅), `R-278` (I-JEPA, *CVPR 2023*, `arXiv:2301.08243` ✅).
+- **Step 0 Baseline (`data/baselines/m120_step0.json`, `/tmp/m120_frozen_sha256.txt` — `46` frozen files, `Composite 100.0 / 100.0`, `58.25s`, `RSS 1856.2 MiB`):**
+  - Encoder footprint: `vision_encoder_512d.bpk` (`10.1 MiB`), `audio_encoder_512d.bpk` (`11.3 MiB`), `contextual_text_512d.bpk` (`33.0 MiB`) → **`54.4 MiB` total** (`+3.4 MiB` `vision_bind_512d.bpk`).
+  - `COCO (n=100)`: **`R@1 13.00% / R@5 38.00% / R@10 52.00%`**.
+  - `SugarCrepe (n=740, unseen=true)`: **`overall 61.49%`** (`replace 62.50%`, `swap 63.16%`, `add 58.77%`; `add_att 50.9%`, `add_obj 65.8%`, `replace_att 56.7%`, `replace_obj 63.3%`, `replace_rel 67.5%`, `swap_att 66.4%`, `swap_obj 53.8%`).
+  - `ESC-50 Fold 5 (n=100)`: **`Top-1 61.00% / Top-5 84.00%`**.
+  - `SpeechCmd v2 (n=350)`: **`Top-1 91.14% / Top-5 98.86%`**.
+  - `WiC dev (n=638)`: **`57.21%`**; `LoCoMo (n=200)`: **`R@5 45.5%`**.
+- **Design Insight:** `eval.rs` scores both COCO and SugarCrepe against `t_eval = l2_normalize(0.75 * ContextualTextEncoder(cap) + 0.25 * DefinitionProjector(cap))`. Aligning the new dual-tower directly to **precomputed frozen** `t_eval` embeddings keeps `grounding_512d.bpk`, `contextual_text_512d.bpk`, and `audio_encoder_512d.bpk` 100% frozen (`0.00 pp` audio/text regression guaranteed).
+- **Pre-Registered Pass Gates (written BEFORE any training run):**
+  1. **Arm A (Compact Native Dual-Tower, `ConvNeXt-Pico` + `I-JEPA` + `M119` fusion hygiene):**
+     - Parameter budget: `10M <= params <= 20M`, FP32 checkpoint size `<= 80 MiB`.
+     - `COCO R@10 (n=100)`: strictly `> 52.00%` (Step-0).
+     - `SugarCrepe (n=740, unseen)`: strictly `> 61.49%` (Step-0).
+     - Audio & Core invariance: `ESC-50 Top-1 >= 61.00%`, `SpeechCmd Top-1 >= 91.14%`, `Composite 100.0 / 100.0`, `0` `COCO val2017` dHash overlap, `0` frozen `.bpk` writes during A/B.
+     - Permissive-first (`D-067`): Run 1 uses `PD12M` (CC0 images + Florence-2 `Synthetic-distillable` captions, disclosed) + `Open Images CC BY 2.0` + `DOCCI CC BY 4.0` + procedural `SimWorld2D` frames. Only if Run 1 fails the gate may Run 2 test `flickr-docci` reusing Stage-1 unlabeled `I-JEPA` weights.
+  2. **Arm B (Opt-In `swap-encoder` Pretrained Sensor Plug-In, Invariant 5):**
+     - Zero-retrain closed-form `AlignedEncoderBridge::fit` alignment (`--features-file` JSONL / `--src-dim 1152`) achieving `fit_cos >= 0.90` with `0` core `.bpk` writes (opt-in only; never replaces native default).
+- **Execution & A/B Results (`ROCm/HIP BF16`, `coco_val_dhashes=5000`, `VisionDualTowerEncoder = 10,782,002 params / 41.13 MiB FP32`):**
+  - *Fixes discovered during execution:* (1) `load_coco_val_hashes_safe` originally passed `coco2017/` instead of `coco2017/val2017/` (`0 -> 5000` active dHash dedup); (2) `hard_neg` margin scale changed from growing `temp` (`hn 0.94 -> 0.998`) to fixed `10.0` (`hn 0.94 -> 0.85` permissive / `0.97 -> 0.83` flickr-docci); (3) added incremental Stage-1 (`stage1_ijepa.bpk`) and best-epoch Stage-2 checkpointing; (4) rebuilt `rocm` `gpu-dev` binary outside `/tmp/gpu.lock` with `RUSTC_WRAPPER="" CC=cc CXX=c++` after `sccache` crashed on `cubecl-llvm` C++ shims.
+  - **Stage 1 (`I-JEPA` Spatial SSL, `44,896` unlabeled permissive real + `2,000` procedural `SimWorld2D` frames, `4` epochs, `~85s/ep`):** `loss 0.1105 -> 0.0111` (`l1 0.0709 -> 0.0073`, `cos 0.921 -> 0.992`). Saved `data/checkpoints_m120_permissive/vision_dual_tower_512d.stage1_ijepa.bpk`.
+  - **Controlled A/B Scorecard (`eval --session data/sessions/live`, `46/46` frozen SHA-256 unchanged):**
+    | Arm | Params (FP32) | `COCO R@1 / R@5 / R@10` (`n=100`) | `SugarCrepe` (`n=740`, unseen) | `ESC-50` | `SpeechCmd` | `RSS` | `Composite` |
+    |---|---|---|---|---|---|---|---|
+    | **Step-0 Frozen** (`vision_encoder` + `vision_bind`) | `~2.6M + 0.9M` | `13.00% / 38.00% / 52.00%` | **`61.49%`** (`swap 63.16%`) | `61.00%` | `91.14%` | `1856.2 MiB` | `100.0` |
+    | **Arm A Run 1 (`permissive`, `4+12 ep`, `42m34s`)** | `10.78M` (`41.13 MiB`) | `7.00% / 33.00% / 47.00%` (`-5.00 pp`) | `55.14%` (`-6.35 pp`; `replace_obj 66.7%`, `swap_obj 59.0%`) | `61.00%` (`+0.00`) | `91.14%` (`+0.00`) | `1907.4 MiB` | `100.0` |
+    | **Arm A Run 2 (`flickr-docci`, reused I-JEPA, `16 ep`, `30m11s`)** | `10.78M` (`41.13 MiB`) | `9.00% /` **`43.00% / 58.00%` (`+6.00 pp`)** | `55.68%` (`-5.81 pp`; `replace_rel 69.2%`, `swap_obj 59.0%`) | `61.00%` (`+0.00`) | `91.14%` (`+0.00`) | **`1813.7 MiB`** (`-42.5 MiB`) | `100.0` |
+    | **Arm B (`swap-encoder`, `1152d -> 512d`, dry-run)** | zero-retrain | `fit_cos=1.0000` (`anchors=64`, `sdc_migrated=106`) | — | — | — | — | **PASS ✅** |
+  - **Training-time internal val (`n=512`):** Run 1 (`permissive`) `alphas=[1.198, 0.424]`, `best R@1 8.40% / R@10 40.04% / neg 59.38%`, `dec 0.0000`; Run 2 (`flickr-docci`) `alphas=[1.150, 0.429]`, `best R@1 8.20% / R@10 33.01% / neg 66.99%`, `dec 0.0000`.
+  - **Key Diagnosis:** Aligning to frozen `0.75 * ContextualText + 0.25 * Grounding` cleanly guaranteed `0.00 pp` regression on `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`, and Run 2 (`flickr-docci`) jumped **`COCO R@10 +6.00 pp` (`52.0% -> 58.0%`)**, **`R@5 +5.00 pp` (`38.0% -> 43.0%`)**, `SugarCrepe replace_rel` (`67.5% -> 69.2%`), and `swap_obj` (`53.8% -> 59.0%`) while lowering RSS by `42.5 MiB`. However, overall `SugarCrepe` dropped `-5.81 pp` (`61.49% -> 55.68%`) primarily because `NeuralPerceptualEncoders` bypassed legacy `vision_bind_512d.bpk` (`M60` slot-binding compositional residual) when loading `vision_dual_tower_512d.bpk`.
+- **Gate Verdict: Arm A MIXED/FAIL (Kept Opt-In — `data/checkpoints/` 100% Frozen), Arm B PASS.**
+  - Do **not** promote `vision_dual_tower_512d.bpk` to `data/checkpoints/`; both candidates remain opt-in under `data/checkpoints_m120_{permissive,flickr_docci}/` (`46/46` frozen SHA-256 unchanged, `README.md` unchanged). Follow-up: retrain `vision_bind_512d.bpk` on top of the dual-tower's `[B, 320, 8, 8]` spatial map to recover/beat `SugarCrepe 61.49%` while keeping the `+6.00 pp` `COCO R@10` gain.

@@ -80,6 +80,7 @@ pub mod thought_bench;
 pub mod tom;
 pub mod tom_bench;
 pub mod vision_bind;
+pub mod vision_dual_tower;
 pub mod vocoder_pipeline;
 pub mod vocoder_train;
 pub mod vram_memory;
@@ -222,6 +223,16 @@ pub use model::{
     CoreV3RecurrentCore, HostProgressHeadCache, RecurrentSlotBlock, WorkspaceConfig,
     WorkspaceError, WorkspaceModel, WorkspaceProfile, WorkspaceStepOutput, load_workspace_auto,
     quasimetric_from_coords, train_jepa_steps,
+};
+pub use vision_dual_tower::{
+    ConvNeXtPicoTower, DUAL_TOWER_PATCH_TOKENS, DUAL_TOWER_SPATIAL_CHANNELS,
+    DUAL_TOWER_SPATIAL_GRID, DualTowerEpochReport, DualTowerForward, DualTowerFusionHead,
+    DualTowerSigLipConfig, DualTowerSigLipSample, IJepaEpochReport, IJepaPredictor,
+    IJepaSpatialTower, IJepaTrainConfig, VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+    VisionDualTowerMeta, build_2d_sincos_pos_emb, collect_unlabeled_rgb_u8,
+    compute_cross_decorrelation_loss, compute_ijepa_loss, compute_siglip_loss,
+    evaluate_dual_tower_val, generate_simworld_rgb_frames_u8, sample_ijepa_block_masks,
+    stable_softplus, train_dual_tower_siglip, train_ijepa_spatial_ssl,
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,

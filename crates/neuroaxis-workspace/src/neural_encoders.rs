@@ -27,6 +27,7 @@ use crate::speech_stream::{StreamingSpeechConfig, StreamingSpeechEncoder};
 use crate::vision_bind::{
     CANVAS_CELLS, SPATIAL_FEAT_DIM, VISION_BIND_CKPT_BASENAME, VisionBindModule,
 };
+use crate::vision_dual_tower::{VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder};
 use crate::perceptual::{
     PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame,
     extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
@@ -902,6 +903,7 @@ impl TemporalVisionEncoder {
 #[derive(Debug, Clone)]
 pub struct NeuralPerceptualEncoders {
     vision: Option<Arc<NeuralVisionEncoder>>,
+    vision_dual: Option<Arc<VisionDualTowerEncoder>>,
     vision_bind: Option<Arc<VisionBindModule>>,
     audio: Option<Arc<NeuralAudioEncoder>>,
     audio_env: Option<Arc<EnvironmentalAudioEncoder>>,
@@ -918,10 +920,16 @@ impl NeuralPerceptualEncoders {
         self.vision.as_deref()
     }
 
+    /// Returns the loaded M120 compact vision dual-tower encoder, if available.
+    pub fn vision_dual_tower(&self) -> Option<&VisionDualTowerEncoder> {
+        self.vision_dual.as_deref()
+    }
+
     /// Creates an empty holder that triggers handcrafted descriptor fallbacks.
     pub fn empty(dim: usize, device: Device) -> Self {
         Self {
             vision: None,
+            vision_dual: None,
             vision_bind: None,
             audio: None,
             audio_env: None,
@@ -949,6 +957,7 @@ impl NeuralPerceptualEncoders {
             .map(|a| Arc::new(a.valid().to_device(&infer_device)));
         Self {
             vision,
+            vision_dual: None,
             vision_bind: None,
             audio,
             audio_env: None,
@@ -968,8 +977,24 @@ impl NeuralPerceptualEncoders {
         if dim == 0 {
             return Self::empty(dim, infer_device);
         }
+        let dual_path = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        let vision_dual = if dual_path.is_file() {
+            match VisionDualTowerEncoder::new(dim, &infer_device).load_checkpoint(&dual_path) {
+                Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; falling back to legacy vision encoder",
+                        dual_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let vision_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-        let vision = if vision_path.is_file() {
+        let vision = if vision_dual.is_none() && vision_path.is_file() {
             match NeuralVisionEncoder::new(dim, &infer_device).load_checkpoint(&vision_path) {
                 Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
                 Err(err) => {
@@ -1071,6 +1096,7 @@ impl NeuralPerceptualEncoders {
 
         Self {
             vision,
+            vision_dual,
             vision_bind,
             audio,
             audio_env,
@@ -1083,7 +1109,7 @@ impl NeuralPerceptualEncoders {
     }
 
     pub fn has_vision(&self) -> bool {
-        self.vision.is_some()
+        self.vision_dual.is_some() || self.vision.is_some()
     }
 
     pub fn has_vision_bind(&self) -> bool {
@@ -1164,6 +1190,11 @@ impl NeuralPerceptualEncoders {
         &self,
         frame: &RgbImageFrame,
     ) -> Result<Option<Vec<f32>>, WorkspaceError> {
+        if let Some(ref dual) = self.vision_dual {
+            let chw = rgb_frame_to_chw(frame);
+            let out = dual.forward_chw_valid(&chw, 1, &self.device)?;
+            return Ok(Some(out));
+        }
         let Some(ref vision) = self.vision else {
             return Ok(None);
         };
@@ -1205,9 +1236,9 @@ impl NeuralPerceptualEncoders {
         &self,
         frames: &[RgbImageFrame],
     ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
-        let Some(ref vision) = self.vision else {
+        if self.vision_dual.is_none() && self.vision.is_none() {
             return Ok(None);
-        };
+        }
         if frames.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -1216,7 +1247,13 @@ impl NeuralPerceptualEncoders {
         for frame in frames {
             flat.extend_from_slice(&rgb_frame_to_chw(frame));
         }
-        let out = vision.forward_chw_valid(&flat, frames.len(), &self.device)?;
+        let out = if let Some(ref dual) = self.vision_dual {
+            dual.forward_chw_valid(&flat, frames.len(), &self.device)?
+        } else if let Some(ref vision) = self.vision {
+            vision.forward_chw_valid(&flat, frames.len(), &self.device)?
+        } else {
+            return Ok(None);
+        };
         let d = self.dim.max(1);
         if out.len() != frames.len() * d {
             return Err(WorkspaceError::TensorRead(format!(
@@ -1234,9 +1271,9 @@ impl NeuralPerceptualEncoders {
         &self,
         chws: &[Vec<f32>],
     ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
-        let Some(ref vision) = self.vision else {
+        if self.vision_dual.is_none() && self.vision.is_none() {
             return Ok(None);
-        };
+        }
         if chws.is_empty() {
             return Ok(Some(Vec::new()));
         }
@@ -1251,7 +1288,13 @@ impl NeuralPerceptualEncoders {
             }
             flat.extend_from_slice(chw);
         }
-        let out = vision.forward_chw_valid(&flat, chws.len(), &self.device)?;
+        let out = if let Some(ref dual) = self.vision_dual {
+            dual.forward_chw_valid(&flat, chws.len(), &self.device)?
+        } else if let Some(ref vision) = self.vision {
+            vision.forward_chw_valid(&flat, chws.len(), &self.device)?
+        } else {
+            return Ok(None);
+        };
         let d = self.dim.max(1);
         if out.len() != chws.len() * d {
             return Err(WorkspaceError::TensorRead(format!(
@@ -1758,7 +1801,7 @@ impl LinearProbe {
     }
 }
 
-fn augment_vision_batch(
+pub(crate) fn augment_vision_batch(
     flat_chw: &mut [f32],
     batch_n: usize,
     rng: &mut u64,

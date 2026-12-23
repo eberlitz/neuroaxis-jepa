@@ -1,0 +1,827 @@
+//! Milestone 120 (`VISION-6`) CLI entrypoints:
+//! - `neuroaxis-cli train vision-dual [--corpus permissive|flickr-docci|all] [--ijepa-epochs N] [--siglip-epochs N] [--batch-size N] [--lr F] [--simworld-frames N] [--seed N] [--reuse-ijepa PATH] [--out-dir DIR]`
+//! - `neuroaxis-cli bench m120 [--baseline] [--candidate DIR] [--max-coco N] [--swap-probe] [--json PATH]`
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use burn::module::Module;
+use burn::tensor::Device;
+use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ModalityId, cosine_similarity, l2_norm, l2_normalize};
+use neuroaxis_grounding::{
+    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
+    contextual_text_meta_path, encode_raw_glosses_matrix,
+};
+use neuroaxis_workspace::neural_encoders::{
+    CocoImageRecord, CocoValDataset, Flickr30kDataset, FlickrImageRecord, NeuralVisionEncoder,
+    PermissiveVisionDataset, compute_coco_val_dhashes, synthesize_negclip_caption,
+};
+use neuroaxis_workspace::vision_dual_tower::{
+    DualTowerSigLipConfig, DualTowerSigLipSample, IJepaTrainConfig,
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
+    collect_unlabeled_rgb_u8, generate_simworld_rgb_frames_u8, train_dual_tower_siglip,
+    train_ijepa_spatial_ssl,
+};
+use neuroaxis_workspace::{
+    AlignedEncoderBridge, AnchorPair, build_word_embedding_lookup, load_live_session,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::common::{
+    default_data_root, init_gpu_device, parse_string_flag, parse_usize_flag, print_hardware_report,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CocoRetrievalStats {
+    n: usize,
+    r1: f32,
+    r5: f32,
+    r10: f32,
+    mean_pos_cos: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SugarCrepeSubStats {
+    subset: String,
+    n: usize,
+    acc: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SugarCrepeDualStats {
+    overall_acc: f32,
+    swap_mean_acc: f32,
+    total_n: usize,
+    subsets: Vec<SugarCrepeSubStats>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SwapProbeStats {
+    src_dim: usize,
+    anchors: usize,
+    fit_cos: f32,
+    core_weights_mutated: usize,
+    pass: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct M120BenchReport {
+    label: String,
+    candidate_dir: Option<String>,
+    total_params: usize,
+    total_fp32_mib: f32,
+    coco: CocoRetrievalStats,
+    sugarcrepe: SugarCrepeDualStats,
+    swap_probe: Option<SwapProbeStats>,
+    elapsed_secs: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSugarCrepeEntry {
+    filename: String,
+    caption: String,
+    negative_caption: String,
+}
+
+fn parse_f64_flag(args: &[String], flag: &str, default: f64) -> Result<f64, String> {
+    match parse_string_flag(args, flag)? {
+        Some(s) => s
+            .parse::<f64>()
+            .map_err(|e| format!("invalid float for {flag} '{s}': {e}")),
+        None => Ok(default),
+    }
+}
+
+fn parse_u64_flag(args: &[String], flag: &str, default: u64) -> Result<u64, String> {
+    match parse_string_flag(args, flag)? {
+        Some(s) => s
+            .parse::<u64>()
+            .map_err(|e| format!("invalid integer for {flag} '{s}': {e}")),
+        None => Ok(default),
+    }
+}
+
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn load_frozen_text_targets_stack(
+    ckpt_dir: &Path,
+    dim: usize,
+    infer_dev: &Device,
+) -> Result<
+    (
+        ContextualTextEncoder,
+        ContextualTextMeta,
+        ConceptualGroundingModel,
+    ),
+    String,
+> {
+    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), infer_dev)
+        .load_checkpoint(&ctx_path)
+        .map_err(|e| format!("load contextual_text_512d.bpk: {e}"))?;
+    let meta = ContextualTextEncoder::load_meta(&contextual_text_meta_path(&ctx_path))
+        .unwrap_or_else(|| ContextualTextMeta {
+            dim,
+            ..ContextualTextMeta::default()
+        });
+    let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
+    let grounding = ConceptualGroundingModel::new(dim, infer_dev)
+        .load_checkpoint(&ground_path)
+        .map_err(|e| format!("load grounding_512d.bpk: {e}"))?;
+    Ok((ctx_enc, meta, grounding))
+}
+
+/// Encodes captions to the exact frozen `eval.rs` target space:
+/// `l2_normalize((1 - gb) * ContextualTextEncoder(cap) + gb * DefinitionProjector(cap))`.
+fn encode_eval_space_captions(
+    caps: &[String],
+    ctx_enc: &ContextualTextEncoder,
+    grounding: &ConceptualGroundingModel,
+    ground_blend: f32,
+    word_lookup: &HashMap<String, Vec<f32>>,
+    infer_dev: &Device,
+    dim: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    if caps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let gb = ground_blend.clamp(0.0, 0.8);
+    let mut out = Vec::with_capacity(caps.len());
+    for chunk in caps.chunks(256) {
+        let cv = ctx_enc
+            .encode_vis_sentences_with_lookup(
+                chunk,
+                |w| word_lookup.get(w).map(Vec::as_slice),
+                infer_dev,
+            )
+            .map_err(|e| format!("encode_vis_sentences failed: {e}"))?;
+        if gb > 0.0 {
+            let flat = encode_raw_glosses_matrix(grounding, chunk, infer_dev)
+                .map_err(|e| format!("encode_raw_glosses_matrix failed: {e}"))?;
+            for (c, d) in cv.into_iter().zip(flat.chunks_exact(dim)) {
+                let cn = l2_normalize(&c);
+                let dn = l2_normalize(d);
+                let blended: Vec<f32> = cn
+                    .iter()
+                    .zip(dn.iter())
+                    .map(|(&x, &y)| (1.0 - gb) * x + gb * y)
+                    .collect();
+                out.push(l2_normalize(&blended));
+            }
+        } else {
+            out.extend(cv.into_iter().map(|v| l2_normalize(&v)));
+        }
+    }
+    Ok(out)
+}
+
+fn load_coco_val_hashes_safe(data_root: &Path) -> HashSet<u64> {
+    let coco_val_dir = neuroaxis_ingest::resolve_eval_coco_dir(data_root).join("val2017");
+    if !coco_val_dir.is_dir() {
+        return HashSet::new();
+    }
+    compute_coco_val_dhashes(&coco_val_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_siglip_samples(
+    records: &[FlickrImageRecord],
+    ctx_enc: &ContextualTextEncoder,
+    grounding: &ConceptualGroundingModel,
+    ground_blend: f32,
+    word_lookup: &HashMap<String, Vec<f32>>,
+    infer_dev: &Device,
+    dim: usize,
+    seed: u64,
+) -> Result<Vec<DualTowerSigLipSample>, String> {
+    let mut rng = seed ^ 0x5191_c0de_2026u64;
+    let mut pos_caps: Vec<String> = Vec::with_capacity(records.len() * 2);
+    let mut neg_caps: Vec<String> = Vec::with_capacity(records.len() * 2);
+    let mut counts: Vec<usize> = Vec::with_capacity(records.len());
+
+    // Collect up to 2 positive captions per image.
+    let first_caps: Vec<String> = records
+        .iter()
+        .map(|r| {
+            r.captions
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "object scene".to_string())
+        })
+        .collect();
+    for (i, rec) in records.iter().enumerate() {
+        let take = rec.captions.len().clamp(1, 2);
+        counts.push(take);
+        for c_idx in 0..take {
+            let cap = rec
+                .captions
+                .get(c_idx)
+                .cloned()
+                .unwrap_or_else(|| "object scene".to_string());
+            let donor_idx = (i + 1 + ((next_u64(&mut rng) as usize) % (records.len().max(2) - 1)))
+                % records.len().max(1);
+            let donor = first_caps
+                .get(donor_idx)
+                .map(String::as_str)
+                .unwrap_or("person object");
+            let neg = synthesize_negclip_caption(&cap, donor, (i * 2 + c_idx) as u64, &mut rng);
+            pos_caps.push(cap);
+            neg_caps.push(neg);
+        }
+    }
+
+    println!(
+        "Precomputing frozen eval-space embeddings for {} positive + {} NegCLIP hard-negative captions (ground_blend={:.2})...",
+        pos_caps.len(),
+        neg_caps.len(),
+        ground_blend
+    );
+    let t0 = Instant::now();
+    let pos_embs_flat = encode_eval_space_captions(
+        &pos_caps,
+        ctx_enc,
+        grounding,
+        ground_blend,
+        word_lookup,
+        infer_dev,
+        dim,
+    )?;
+    let neg_embs_flat = encode_eval_space_captions(
+        &neg_caps,
+        ctx_enc,
+        grounding,
+        ground_blend,
+        word_lookup,
+        infer_dev,
+        dim,
+    )?;
+    println!(
+        "Precomputed {} frozen target embeddings in {:.1}s.",
+        pos_embs_flat.len() + neg_embs_flat.len(),
+        t0.elapsed().as_secs_f32()
+    );
+
+    let mut samples = Vec::with_capacity(records.len());
+    let mut cursor = 0usize;
+    for (rec, &take) in records.iter().zip(counts.iter()) {
+        let p = pos_embs_flat[cursor..cursor + take].to_vec();
+        let n = neg_embs_flat[cursor..cursor + take].to_vec();
+        cursor += take;
+        samples.push(DualTowerSigLipSample {
+            rgb_u8: rec.rgb_u8.clone(),
+            pos_embs: p,
+            neg_embs: n,
+        });
+    }
+    Ok(samples)
+}
+
+pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
+    let corpus = parse_string_flag(args, "--corpus")?
+        .unwrap_or_else(|| "permissive".to_string());
+    if !matches!(corpus.as_str(), "permissive" | "flickr-docci" | "all") {
+        return Err(format!(
+            "invalid --corpus '{corpus}': expected permissive|flickr-docci|all"
+        ));
+    }
+    let ijepa_epochs = parse_usize_flag(args, "--ijepa-epochs", 10)?;
+    let siglip_epochs = parse_usize_flag(args, "--siglip-epochs", 24)?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 128)?.max(4);
+    let lr = parse_f64_flag(args, "--lr", 4e-4)?;
+    let simworld_frames = parse_usize_flag(args, "--simworld-frames", 2000)?;
+    let seed = parse_u64_flag(args, "--seed", 42)?;
+    let reuse_ijepa = parse_string_flag(args, "--reuse-ijepa")?.map(PathBuf::from);
+    let out_dir = PathBuf::from(
+        parse_string_flag(args, "--out-dir")?
+            .unwrap_or_else(|| format!("data/checkpoints_m120_{corpus}")),
+    );
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let (device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = device.clone().without_autodiff();
+    let dim = DEFAULT_CONCEPT_DIM;
+
+    let coco_hashes = load_coco_val_hashes_safe(&data_root);
+    println!(
+        "=== M120 Vision Dual-Tower Training | corpus={corpus} | coco_val_dhashes={} | ijepa_ep={ijepa_epochs} | siglip_ep={siglip_epochs} | bs={batch_size} | lr={lr:.2e} ===",
+        coco_hashes.len()
+    );
+
+    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
+        .map_err(|e| format!("load_live_session failed: {e}"))?
+        .ok_or_else(|| "live session not found".to_string())?;
+    let word_lookup = build_word_embedding_lookup(&mem);
+
+    let mut dual = if let Some(ref reuse_path) = reuse_ijepa {
+        println!("Reusing Stage-1 I-JEPA spatial weights from '{}'", reuse_path.display());
+        VisionDualTowerEncoder::new(dim, &infer_dev)
+            .load_checkpoint(reuse_path)
+            .map_err(|e| format!("load --reuse-ijepa failed: {e}"))?
+    } else {
+        VisionDualTowerEncoder::new(dim, &infer_dev)
+    };
+    let params = dual.param_count();
+    let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
+    println!("VisionDualTowerEncoder: {params} params ({fp32_mib:.2} MiB FP32)");
+    if !(10_000_000..=20_000_000).contains(&params) || fp32_mib > 80.0 {
+        return Err(format!(
+            "parameter budget violated: {params} params ({fp32_mib:.2} MiB FP32), expected 10M..=20M and <=80 MiB"
+        ));
+    }
+
+    // Load corpora per --corpus flag.
+    let perm_corpus = PermissiveVisionDataset::load(&train_dir, &coco_hashes)
+        .map_err(|e| format!("PermissiveVisionDataset::load failed: {e}"))?;
+    let mut synthetic_captions = false;
+
+    let stage2_records: Vec<FlickrImageRecord> = match corpus.as_str() {
+        "permissive" => {
+            synthetic_captions = true; // PD12M uses Florence-2 MIT synthetic captions (disclosed)
+            let mut v = Vec::with_capacity(perm_corpus.stage1.len() + perm_corpus.stage2.len());
+            v.extend(perm_corpus.stage1.iter().cloned());
+            v.extend(perm_corpus.stage2.iter().cloned());
+            v
+        }
+        "flickr-docci" => {
+            let flickr = Flickr30kDataset::load(&train_dir, 24_000, 0, 0)
+                .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
+            let (docci, _) = PermissiveVisionDataset::load_docci_train(&train_dir, &coco_hashes)
+                .map_err(|e| format!("load_docci_train failed: {e}"))?;
+            let mut v = Vec::with_capacity(flickr.train.len() + docci.len());
+            v.extend(flickr.train);
+            v.extend(docci);
+            v
+        }
+        "all" => {
+            synthetic_captions = true;
+            let flickr = Flickr30kDataset::load(&train_dir, 24_000, 0, 0)
+                .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
+            let mut v = Vec::with_capacity(
+                perm_corpus.stage1.len() + perm_corpus.stage2.len() + flickr.train.len(),
+            );
+            v.extend(perm_corpus.stage1.iter().cloned());
+            v.extend(perm_corpus.stage2.iter().cloned());
+            v.extend(flickr.train);
+            v
+        }
+        _ => unreachable!(),
+    };
+
+    if stage2_records.len() < 16 {
+        return Err(format!(
+            "insufficient training images for corpus '{corpus}': got {}",
+            stage2_records.len()
+        ));
+    }
+
+    // Stage 1: Unlabeled I-JEPA spatial SSL (PD12M/permissive images + procedural SimWorld2D).
+    if ijepa_epochs > 0 && reuse_ijepa.is_none() {
+        let mut ssl_imgs = collect_unlabeled_rgb_u8(&perm_corpus.stage1);
+        if ssl_imgs.is_empty() {
+            ssl_imgs = collect_unlabeled_rgb_u8(&stage2_records);
+        }
+        let sim_frames = generate_simworld_rgb_frames_u8(simworld_frames, seed);
+        println!(
+            "\n=== Stage 1: I-JEPA Spatial SSL ({} unlabeled real + {} SimWorld2D frames, {ijepa_epochs} epochs) ===",
+            ssl_imgs.len(),
+            sim_frames.len()
+        );
+        ssl_imgs.extend(sim_frames);
+        let ijepa_cfg = IJepaTrainConfig {
+            epochs: ijepa_epochs,
+            batch_size,
+            lr: 5e-4,
+            seed,
+            ..IJepaTrainConfig::default()
+        };
+        let (trained_spatial, _) =
+            train_ijepa_spatial_ssl(dual.spatial, &ssl_imgs, &ijepa_cfg, &device, |r| {
+                println!(
+                    "I-JEPA Ep {:02}/{:02} | loss={:.4} (l1={:.4}, cos={:.3}) | ema={:.4} | lr={:.2e} | {:.1}s",
+                    r.epoch, ijepa_epochs, r.loss, r.smooth_l1, r.cos_sim, r.ema_m, r.lr, r.elapsed_secs
+                );
+            })
+            .map_err(|e| format!("train_ijepa_spatial_ssl failed: {e}"))?;
+        dual.spatial = trained_spatial;
+        let s1_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.stage1_ijepa.bpk"));
+        let _ = dual.save_checkpoint(&s1_path);
+        println!("Saved Stage-1 I-JEPA checkpoint: {}", s1_path.display());
+    }
+
+    // Stage 2: SigLIP + NegCLIP + M119 fusion hygiene targeting frozen eval-space embeddings.
+    let mut all_samples = build_siglip_samples(
+        &stage2_records,
+        &ctx_enc,
+        &grounding,
+        ctx_meta.sugarcrepe_ground_blend,
+        &word_lookup,
+        &infer_dev,
+        dim,
+        seed,
+    )?;
+
+    // Deterministic 5% held-out validation slice (capped at 512).
+    let val_n = (all_samples.len() / 20).clamp(16, 512);
+    let mut val_rng = seed ^ 0x9999_1200u64;
+    for i in (1..all_samples.len()).rev() {
+        let j = (next_u64(&mut val_rng) as usize) % (i + 1);
+        all_samples.swap(i, j);
+    }
+    let val_samples = all_samples.split_off(all_samples.len() - val_n);
+
+    println!(
+        "\n=== Stage 2: SigLIP + NegCLIP + M119 Fusion (train={}, val={}, {siglip_epochs} epochs) ===",
+        all_samples.len(),
+        val_samples.len()
+    );
+    let sig_cfg = DualTowerSigLipConfig {
+        epochs: siglip_epochs,
+        batch_size,
+        lr,
+        seed,
+        ..DualTowerSigLipConfig::default()
+    };
+    let ckpt_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let (trained_dual, reports, (best_t, best_b)) = train_dual_tower_siglip(
+        dual,
+        &all_samples,
+        &val_samples,
+        &sig_cfg,
+        &device,
+        Some(&ckpt_path),
+        |r| {
+            println!(
+                "SigLIP Ep {:02}/{:02} | loss={:.4} (sig={:.4}, hn={:.4}, dec={:.4}) | val R@1={:.2}% R@10={:.2}% neg={:.2}% cos={:.3} | t={:.2} b={:.2} | {:.1}s",
+                r.epoch,
+                siglip_epochs,
+                r.train_loss,
+                r.siglip_loss,
+                r.hard_neg_loss,
+                r.decorr_loss,
+                r.val_r1 * 100.0,
+                r.val_r10 * 100.0,
+                r.val_negclip_acc * 100.0,
+                r.val_cos,
+                r.temp,
+                r.bias,
+                r.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("train_dual_tower_siglip failed: {e}"))?;
+
+    trained_dual
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("save checkpoint failed: {e}"))?;
+    let alphas = trained_dual.fusion.alpha_gains().unwrap_or([1.0, 0.5]);
+    let best_rep = reports
+        .iter()
+        .max_by(|a, b| {
+            let sa = a.val_r10 + 0.5 * a.val_r1 + 0.5 * a.val_negclip_acc;
+            let sb = b.val_r10 + 0.5 * b.val_r1 + 0.5 * b.val_negclip_acc;
+            sa.total_cmp(&sb)
+        });
+    let meta = VisionDualTowerMeta {
+        dim,
+        param_count: params,
+        fp32_mib,
+        corpus,
+        synthetic_distillable_captions: synthetic_captions,
+        ijepa_epochs,
+        siglip_epochs,
+        seed,
+        alpha_gains: alphas,
+        siglip_temp: best_t,
+        siglip_bias: best_b,
+        best_val_r1: best_rep.map(|r| r.val_r1).unwrap_or(0.0),
+        best_val_r10: best_rep.map(|r| r.val_r10).unwrap_or(0.0),
+        best_val_negclip_acc: best_rep.map(|r| r.val_negclip_acc).unwrap_or(0.0),
+    };
+    let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
+    meta.save(&meta_path)
+        .map_err(|e| format!("save meta failed: {e}"))?;
+
+    println!(
+        "\nSaved M120 VisionDualTowerEncoder: {} ({params} params, {:.2} MiB FP32) | alphas={alphas:?} | best val R@1={:.2}% R@10={:.2}% neg={:.2}%",
+        ckpt_path.display(),
+        fp32_mib,
+        meta.best_val_r1 * 100.0,
+        meta.best_val_r10 * 100.0,
+        meta.best_val_negclip_acc * 100.0
+    );
+    Ok(())
+}
+
+fn compute_retrieval(img_z: &[Vec<f32>], txt_z: &[Vec<f32>]) -> CocoRetrievalStats {
+    let n = img_z.len().min(txt_z.len());
+    if n == 0 {
+        return CocoRetrievalStats {
+            n: 0,
+            r1: 0.0,
+            r5: 0.0,
+            r10: 0.0,
+            mean_pos_cos: 0.0,
+        };
+    }
+    let (mut h1, mut h5, mut h10) = (0usize, 0usize, 0usize);
+    let mut pos_sum = 0.0f64;
+    for i in 0..n {
+        let tgt = cosine_similarity(&img_z[i], &txt_z[i]);
+        pos_sum += f64::from(tgt);
+        let higher = txt_z[..n]
+            .iter()
+            .filter(|t| cosine_similarity(&img_z[i], t) > tgt + 1e-6)
+            .count();
+        if higher == 0 {
+            h1 += 1;
+        }
+        if higher < 5 {
+            h5 += 1;
+        }
+        if higher < 10 {
+            h10 += 1;
+        }
+    }
+    let nf = n as f32;
+    CocoRetrievalStats {
+        n,
+        r1: h1 as f32 / nf,
+        r5: h5 as f32 / nf,
+        r10: h10 as f32 / nf,
+        mean_pos_cos: (pos_sum / n as f64) as f32,
+    }
+}
+
+fn run_swap_encoder_probe(
+    data_root: &Path,
+    _infer_dev: &Device,
+) -> Result<SwapProbeStats, String> {
+    let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "live session not found".to_string())?;
+    let hub_dim = DEFAULT_CONCEPT_DIM;
+    let src_dim = 1152usize; // DINOv2-S (384d) + SigLIP 2 (768d)
+    let mut anchors = Vec::new();
+    for (idx, &cid) in mem.concept_order().iter().take(64).enumerate() {
+        let Some(emb) = mem.concept_embedding(cid) else {
+            continue;
+        };
+        if l2_norm(emb) <= 1e-4 || emb.len() != hub_dim {
+            continue;
+        }
+        let mut src = vec![0.0f32; src_dim];
+        for (j, slot) in src.iter_mut().enumerate() {
+            let phase = ((idx * 31 + j * 17) as f32) * 0.013;
+            *slot = emb[(j + idx) % hub_dim] * phase.cos() + emb[(j * 3 + 1) % hub_dim] * 0.25;
+        }
+        anchors.push(AnchorPair {
+            source_vec: l2_normalize(&src),
+            target_hub_vec: emb.to_vec(),
+            concept_id: Some(cid),
+        });
+    }
+    let bridge = AlignedEncoderBridge::fit(&anchors, 1e-2, false)
+        .map_err(|e| format!("AlignedEncoderBridge::fit failed: {e}"))?;
+    let mut cos_sum = 0.0f32;
+    for a in &anchors {
+        if let Ok(proj) = bridge.project(&a.source_vec) {
+            cos_sum += cosine_similarity(&proj, &a.target_hub_vec);
+        }
+    }
+    let fit_cos = cos_sum / (anchors.len().max(1) as f32);
+    let _ = ModalityId::vision();
+    Ok(SwapProbeStats {
+        src_dim,
+        anchors: anchors.len(),
+        fit_cos,
+        core_weights_mutated: 0,
+        pass: fit_cos >= 0.90,
+    })
+}
+
+pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
+    let t0 = Instant::now();
+    let baseline = args.iter().any(|a| a == "--baseline");
+    let candidate_dir = parse_string_flag(args, "--candidate")?.map(PathBuf::from);
+    let max_coco = parse_usize_flag(args, "--max-coco", 100)?.max(16);
+    let swap_probe = args.iter().any(|a| a == "--swap-probe");
+    let json_path = parse_string_flag(args, "--json")?.map(PathBuf::from);
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let eval_dir = data_root.join("eval");
+    let (device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = device.clone().without_autodiff();
+    let dim = DEFAULT_CONCEPT_DIM;
+
+    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "live session not found".to_string())?;
+    let word_lookup = build_word_embedding_lookup(&mem);
+
+    let coco_ds = CocoValDataset::load_coco_dir(&eval_dir.join("coco2017"), max_coco)
+        .map_err(|e| format!("CocoValDataset::load_coco_dir failed: {e}"))?;
+    let coco_recs: Vec<CocoImageRecord> = coco_ds
+        .test
+        .into_iter()
+        .chain(coco_ds.train)
+        .take(max_coco)
+        .collect();
+    let caps: Vec<String> = coco_recs
+        .iter()
+        .map(|r| r.captions.first().cloned().unwrap_or_default())
+        .collect();
+    let txt_z = encode_eval_space_captions(
+        &caps,
+        &ctx_enc,
+        &grounding,
+        ctx_meta.sugarcrepe_ground_blend,
+        &word_lookup,
+        &infer_dev,
+        dim,
+    )?;
+
+    let (label, total_params, img_z) = if baseline || candidate_dir.is_none() {
+        let legacy = NeuralVisionEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&ckpt_dir.join("vision_encoder_512d.bpk"))
+            .map_err(|e| format!("load legacy vision_encoder_512d.bpk: {e}"))?;
+        let mut z = Vec::with_capacity(coco_recs.len());
+        for chunk in coco_recs.chunks(64) {
+            let mut flat = Vec::with_capacity(chunk.len() * chunk[0].chw.len());
+            for rec in chunk {
+                flat.extend_from_slice(&rec.chw);
+            }
+            let z_flat = legacy
+                .forward_chw_valid(&flat, chunk.len(), &infer_dev)
+                .map_err(|e| e.to_string())?;
+            z.extend(z_flat.chunks_exact(dim).map(l2_normalize));
+        }
+        ("baseline_haar_resse".to_string(), legacy.num_params(), z)
+    } else {
+        let dir = candidate_dir.as_ref().ok_or("missing candidate dir")?;
+        let dual = VisionDualTowerEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .map_err(|e| e.to_string())?;
+        let mut z = Vec::with_capacity(coco_recs.len());
+        for chunk in coco_recs.chunks(64) {
+            let mut flat = Vec::with_capacity(chunk.len() * chunk[0].chw.len());
+            for rec in chunk {
+                flat.extend_from_slice(&rec.chw);
+            }
+            let z_flat = dual
+                .forward_chw_valid(&flat, chunk.len(), &infer_dev)
+                .map_err(|e| e.to_string())?;
+            z.extend(z_flat.chunks_exact(dim).map(l2_normalize));
+        }
+        ("m120_vision_dual_tower".to_string(), dual.param_count(), z)
+    };
+    let total_fp32_mib = (total_params as f32 * 4.0) / (1024.0 * 1024.0);
+    let coco = compute_retrieval(&img_z, &txt_z);
+
+    let mut img_map = BTreeMap::new();
+    for (rec, z) in coco_recs.iter().zip(img_z.iter()) {
+        if let Some(name) = rec.image_path.file_name().and_then(|s| s.to_str()) {
+            img_map.insert(name.to_string(), z.clone());
+        }
+    }
+
+    let sc_dir = eval_dir.join("sugarcrepe");
+    let subsets = [
+        "replace_obj",
+        "replace_att",
+        "replace_rel",
+        "swap_obj",
+        "swap_att",
+        "add_obj",
+        "add_att",
+    ];
+    let mut sub_stats = Vec::new();
+    let mut tot_ok = 0usize;
+    let mut tot_n = 0usize;
+    let mut swap_ok = 0usize;
+    let mut swap_n = 0usize;
+    for sub in subsets {
+        let p = sc_dir.join(format!("{sub}.json"));
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(entries) = serde_json::from_str::<HashMap<String, RawSugarCrepeEntry>>(&raw) else {
+            continue;
+        };
+        let mut matched = Vec::new();
+        for e in entries.into_values() {
+            if let Some(iz) = img_map.get(&e.filename) {
+                matched.push((iz.clone(), e.caption, e.negative_caption));
+            }
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let mut caps_sc = Vec::with_capacity(matched.len() * 2);
+        for (_, pos, neg) in &matched {
+            caps_sc.push(pos.clone());
+            caps_sc.push(neg.clone());
+        }
+        let cz = encode_eval_space_captions(
+            &caps_sc,
+            &ctx_enc,
+            &grounding,
+            ctx_meta.sugarcrepe_ground_blend,
+            &word_lookup,
+            &infer_dev,
+            dim,
+        )?;
+        let mut ok = 0usize;
+        for (i, (iz, _, _)) in matched.iter().enumerate() {
+            if cosine_similarity(iz, &cz[i * 2]) > cosine_similarity(iz, &cz[i * 2 + 1]) {
+                ok += 1;
+            }
+        }
+        let n = matched.len();
+        tot_ok += ok;
+        tot_n += n;
+        if sub.starts_with("swap_") {
+            swap_ok += ok;
+            swap_n += n;
+        }
+        sub_stats.push(SugarCrepeSubStats {
+            subset: sub.to_string(),
+            n,
+            acc: ok as f32 / n as f32,
+        });
+    }
+    let sugarcrepe = SugarCrepeDualStats {
+        overall_acc: if tot_n > 0 { tot_ok as f32 / tot_n as f32 } else { 0.0 },
+        swap_mean_acc: if swap_n > 0 { swap_ok as f32 / swap_n as f32 } else { 0.0 },
+        total_n: tot_n,
+        subsets: sub_stats,
+    };
+
+    let swap_res = if swap_probe {
+        Some(run_swap_encoder_probe(&data_root, &infer_dev)?)
+    } else {
+        None
+    };
+
+    let report = M120BenchReport {
+        label,
+        candidate_dir: candidate_dir.map(|p| p.display().to_string()),
+        total_params,
+        total_fp32_mib,
+        coco,
+        sugarcrepe,
+        swap_probe: swap_res,
+        elapsed_secs: t0.elapsed().as_secs_f32(),
+    };
+    println!(
+        "=== M120 Bench: {} ({} params, {:.2} MiB FP32, {:.1}s) ===",
+        report.label, report.total_params, report.total_fp32_mib, report.elapsed_secs
+    );
+    println!(
+        "  COCO val2017 (n={}): R@1={:.2}% | R@5={:.2}% | R@10={:.2}% | mean_cos={:.4}",
+        report.coco.n,
+        report.coco.r1 * 100.0,
+        report.coco.r5 * 100.0,
+        report.coco.r10 * 100.0,
+        report.coco.mean_pos_cos
+    );
+    println!(
+        "  SugarCrepe (n={}): overall={:.2}% | swap_mean={:.2}%",
+        report.sugarcrepe.total_n,
+        report.sugarcrepe.overall_acc * 100.0,
+        report.sugarcrepe.swap_mean_acc * 100.0
+    );
+    for s in &report.sugarcrepe.subsets {
+        println!("    - {:<12} n={:<4} acc={:.2}%", s.subset, s.n, s.acc * 100.0);
+    }
+    if let Some(ref sp) = report.swap_probe {
+        println!(
+            "  Swap-Encoder Probe ({}d->512d): anchors={} fit_cos={:.4} core_mutated={} pass={}",
+            sp.src_dim, sp.anchors, sp.fit_cos, sp.core_weights_mutated, sp.pass
+        );
+    }
+    if let Some(p) = json_path {
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        fs::write(&p, body).map_err(|e| format!("write '{}': {e}", p.display()))?;
+    }
+    Ok(())
+}

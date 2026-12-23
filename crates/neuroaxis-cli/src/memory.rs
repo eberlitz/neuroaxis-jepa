@@ -361,6 +361,7 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
     let modality_str =
         parse_string_flag(args, "--modality")?.unwrap_or_else(|| "audio".to_string());
     let src_dim = parse_usize_flag(args, "--src-dim", 128)?.max(8);
+    let embeddings_jsonl = parse_string_flag(args, "--embeddings-jsonl")?.map(PathBuf::from);
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -374,25 +375,50 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
         load_engine_for_session(&session_dir, false, DEFAULT_INTERACTIVE_CONCEPTS, device)?;
     let hub_dim = engine.workspace_config().dim;
 
-    // Synthesize orthogonal-rotated anchor pairs from grounded concepts for calibration.
+    // Load optional real external sensor feature pairs (`{"source":[...],"target":[...]}`),
+    // otherwise synthesize orthogonal-rotated anchor pairs from grounded concepts for calibration.
     let mut anchors = Vec::new();
-    for (idx, &cid) in engine.memory().concept_order().iter().take(64).enumerate() {
-        let Some(emb) = engine.memory().concept_embedding(cid) else {
-            continue;
-        };
-        if l2_norm(emb) <= 1e-4 {
-            continue;
+    if let Some(ref jsonl_path) = embeddings_jsonl {
+        #[derive(serde::Deserialize)]
+        struct PairRow {
+            source: Vec<f32>,
+            target: Vec<f32>,
         }
-        let mut src = vec![0.0f32; src_dim];
-        for (j, slot) in src.iter_mut().enumerate() {
-            let phase = ((idx * 31 + j * 17) as f32) * 0.013;
-            *slot = emb[(j + idx) % hub_dim] * phase.cos() + emb[(j * 3 + 1) % hub_dim] * 0.25;
+        let raw = std::fs::read_to_string(jsonl_path)
+            .map_err(|e| format!("read '{}': {e}", jsonl_path.display()))?;
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let row: PairRow = serde_json::from_str(line)
+                .map_err(|e| format!("parse '{}': {e}", jsonl_path.display()))?;
+            if row.target.len() == hub_dim && !row.source.is_empty() {
+                anchors.push(AnchorPair {
+                    source_vec: neuroaxis_core::l2_normalize(&row.source),
+                    target_hub_vec: neuroaxis_core::l2_normalize(&row.target),
+                    concept_id: None,
+                });
+            }
         }
-        anchors.push(AnchorPair {
-            source_vec: neuroaxis_core::l2_normalize(&src),
-            target_hub_vec: emb.to_vec(),
-            concept_id: Some(cid),
-        });
+    } else {
+        for (idx, &cid) in engine.memory().concept_order().iter().take(64).enumerate() {
+            let Some(emb) = engine.memory().concept_embedding(cid) else {
+                continue;
+            };
+            if l2_norm(emb) <= 1e-4 {
+                continue;
+            }
+            let mut src = vec![0.0f32; src_dim];
+            for (j, slot) in src.iter_mut().enumerate() {
+                let phase = ((idx * 31 + j * 17) as f32) * 0.013;
+                *slot = emb[(j + idx) % hub_dim] * phase.cos() + emb[(j * 3 + 1) % hub_dim] * 0.25;
+            }
+            anchors.push(AnchorPair {
+                source_vec: neuroaxis_core::l2_normalize(&src),
+                target_hub_vec: emb.to_vec(),
+                concept_id: Some(cid),
+            });
+        }
     }
     if anchors.len() < 8 {
         return Err("insufficient grounded concepts for encoder swap calibration".to_string());
