@@ -110,7 +110,7 @@
 | **LibriSpeech (`train-clean-100`)** | [CC BY 4.0](https://www.openslr.org/12/) | ~6.3 GB | `speech_stream_512d`, `voice_cfm_16k`, `voice_vocos_16k` (`M87`) | **Low** |
 | **Mozilla Common Voice** | [CC0 1.0](https://commonvoice.mozilla.org/) | ~1–40 GB/lang | `speech_stream_512d`, `voice_cfm_16k`, `voice_vocos_16k` (`M87`/`M88`) | **Low** |
 | **LibriTTS-R (`train-clean-100`)** | [CC BY 4.0](https://www.openslr.org/141/) | ~6.4 GB | `voice_cfm_16k`, `voice_vocos_16k` | **Low** |
-| **Permissive Tri-Modal Video+Audio+Text (`M121`)** | Public Domain / Prelinger Archives (**PD**), Wikimedia Commons (**CC0/CC-BY**), Blender Open Movies (**CC-BY**), `MuJoCo`/`LIBERO`/`SimWorld2D` + procedural/`CC0` foley | `~15–25 GB` / `100h` (`2–4 fps`, `128–224px` + `16 kHz` 64-mel) | `M121` (`vision`/`audio`/`text` + `Core v3`) | **Low** (dedup vs `COCO val2017`, `ESC-50 Fold 5`, `IntPhys 2`, `SugarCrepe`). `HowTo100M`, `AudioSet`, `VGGSound`, and YouTube scrapes are **Research-only / Excluded** from the permissive pack. |
+| **Permissive Tri-Modal Video+Audio+Text (`M121`)** | `SimWorld2D` physics (**MIT**, `500` clips), `LIBERO` robotics (**MIT**, `200` clips), Blender Open Movies *Big Buck Bunny* & *Elephants Dream* (**CC BY 3.0**, `110` clips, real sync audio) | `197.75 MiB` (`810` clips / `4,050` frames, `7` `TRI1` shards, `5×128×128` + `40×64` mel) | `M121` (`data/train/trimodal_shards_m121/`, opt-in candidates `data/checkpoints_m121_arm_{a,b}/`) | **Verified (`D-120`):** `0` non-permissive clips, `0` `COCO val2017` dHash overlaps (`5,000` checked), `0` `ESC-50` Freesound-ID overlaps (`1,524` checked). `HowTo100M`, `AudioSet`, `VGGSound`, and YouTube scrapes excluded. |
 
 ### Recommended Dependency Order for Permissive Retrains
 

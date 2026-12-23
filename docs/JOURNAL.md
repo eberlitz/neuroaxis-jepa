@@ -1878,3 +1878,41 @@
   - **Key Diagnosis:** Aligning to frozen `0.75 * ContextualText + 0.25 * Grounding` cleanly guaranteed `0.00 pp` regression on `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo`, and Run 2 (`flickr-docci`) jumped **`COCO R@10 +6.00 pp` (`52.0% -> 58.0%`)**, **`R@5 +5.00 pp` (`38.0% -> 43.0%`)**, `SugarCrepe replace_rel` (`67.5% -> 69.2%`), and `swap_obj` (`53.8% -> 59.0%`) while lowering RSS by `42.5 MiB`. However, overall `SugarCrepe` dropped `-5.81 pp` (`61.49% -> 55.68%`) primarily because `NeuralPerceptualEncoders` bypassed legacy `vision_bind_512d.bpk` (`M60` slot-binding compositional residual) when loading `vision_dual_tower_512d.bpk`.
 - **Gate Verdict: Arm A MIXED/FAIL (Kept Opt-In — `data/checkpoints/` 100% Frozen), Arm B PASS.**
   - Do **not** promote `vision_dual_tower_512d.bpk` to `data/checkpoints/`; both candidates remain opt-in under `data/checkpoints_m120_{permissive,flickr_docci}/` (`46/46` frozen SHA-256 unchanged, `README.md` unchanged). Follow-up: retrain `vision_bind_512d.bpk` on top of the dual-tower's `[B, 320, 8, 8]` spatial map to recover/beat `SugarCrepe 61.49%` while keeping the `+6.00 pp` `COCO R@10` gain.
+
+### D-120 — Milestone 121 (`DATA-6`): Synchronized Tri-Modal Pre-Training (Video + Sound + Text) — Step 0 & Pre-Registered Gate *(2026-12-23)*
+- **Shard Pipeline (`scripts/extract_m121_trimodal_shards.py`, `crates/neuroaxis-ingest/src/trimodal_shards.rs`):**
+  - Pre-extracted compact binary shards (`data/train/trimodal_shards_m121/`, `TRI1`, `5 × 128×128` RGB + `40×64` log-mel + text): **`810` clips** (`731` train / `79` val, `4,050` frames, `197.75 MiB`, `7` shards).
+  - Sources & licences (strictly permissive allowlist): `simworld2d_physics=500` (`MIT`), `libero_robotics=200` (`MIT`), `blender_open_movie=110` (`CC-BY-3.0`: *Big Buck Bunny* `60`, *Elephants Dream* `50`, real synchronized audio).
+  - Hygiene audit (`bench m121`): `rejected_non_permissive = 0`, `rejected_coco_val_overlap = 0` (`5,000` `COCO val2017` dHashes), `rejected_esc50_overlap = 0` (`1,524` `ESC-50` excluded IDs).
+- **Step 0 Baselines (`data/baselines/m121_step0_{eval,sync,intphys2}.json`, `47` frozen hashes in `/tmp/m121_frozen_sha256.txt`):**
+  - `eval --session data/sessions/live` (`ROCm/HIP`, `135.08s`, `RSS 2686.4 MiB`, `VRAM_idx 45.87 MiB`): **`Composite 100.0 / 100.0`** | `COCO R@10 (n=100) = 52.0%` | `SugarCrepe (n=740) = 61.5%` | `ESC-50 Top-1 (n=100) = 61.0%` | `SpeechCmd v2 (n=350) = 91.1%` | `WiC dev (n=638) = 57.2%` | `LoCoMo (n=200) R@5 = 45.5%`.
+  - `bench m121` (`val_clips=79`): `V<->A R@5 = 0.076` | `temporal_cos = 0.9226` vs `copy_last_cos = 0.9508` | `violation_acc = 1.000` | `audio_env = 8,134,209 params (has_ckpt=false)`.
+  - `bench m91 --split Main --fps 15` (`IntPhys 2`, `806/1012` local videos scored, `394` complete pairs, `206.6s`; `206` HF `504`-timed-out videos excluded consistently across Step-0 & A/B): **`temporal_pred_max = 51.0% ± 4.9`** (`temporal_pred_mean = 50.8%`), **`copy_last_max = 53.0% ± 4.9`** (`copy_last_mean = 48.5%`).
+- **Pre-Registered Verification Gate Margins (written BEFORE any GPU training run):**
+  1. **`IntPhys 2` (`Main`, `fps=15`, `394` pairs, `temporal_pred_max`):** strictly `> 52.6%` (and beats both `copy_last_max` and Arm A static control).
+  2. **`SugarCrepe` (`n=740`, unseen):** strictly `> 61.49%` (and beats Arm A static control).
+  3. **Zero Stage-2 tug-of-war:** `COCO R@10 >= 52.0%`, `ESC-50 Top-1 >= 61.0%`, `SpeechCmd v2 >= 91.14%`, `WiC dev >= 57.21%`, `LoCoMo R@5 >= 45.5%`, `Composite 100.0 / 100.0`.
+  4. **Hygiene & budget:** `0` non-permissive clips, `0` eval-split overlaps, `47/47` frozen `.bpk` SHA-256 unchanged during A/B, compact params (`Vision ~2.6M`, `Temporal ~0.85M`, `EnvAudio ~8.1M`, `FusionHygiene ~0.39M`).
+- **Controlled A/B Plan (`rocm-dev`):**
+  - **Arm A (Static-only control):** `train trimodal --arm static --epochs 6 --batch-size 8 --lr 1.2e-4 --out-dir data/checkpoints_m121_arm_a`.
+  - **Arm B (Synchronized Tri-Modal 4-loss + text dropout `p=0.4`):** `train trimodal --arm trimodal --text-dropout 0.4 --epochs 6 --batch-size 8 --lr 1.2e-4 --out-dir data/checkpoints_m121_arm_b`.
+- **Controlled A/B Execution & Results (`ROCm/HIP`, `6` epochs, `bs=8`, `lr=1.2e-4`, `3m0s` total train, `9m9s` full eval, `47/47` frozen SHA-256 unchanged):**
+  - *Train logs:* Arm A (`static`): `tot 5.1634 -> 3.8508`, `txt 2.5994 -> 1.6493`, `fh 4.3230 -> 3.6677`, `anc 0.6709 -> 0.6128`, `drop=0.00`. Arm B (`trimodal`): `tot 7.7392 -> 5.6780`, `temp 0.1048 -> 0.0631`, `av 2.9594 -> 1.9198`, `txt 2.0406 -> 1.3873`, `fh 4.4113 -> 3.8673`, `anc 0.6709 -> 0.6236`, `drop=0.30–0.36`.
+  | Metric | Step-0 Frozen | Arm A (`static` ctrl) | **Arm B (`trimodal` 4-loss)** | Gate |
+  |---|---:|---:|---:|---|
+  | `V<->A R@5` (`val=79`) | `0.076` | `0.114` | **`0.241` (`+16.5 pp` vs S0)** | diagnostic ✅ |
+  | `val temporal_cos` / `copy_last_cos` | `0.9226 / 0.9508` | `0.9213 / 0.9564` | **`0.9626 / 0.9644`** | diagnostic ✅ |
+  | `IntPhys 2` `temporal_pred_max` (`394` pairs) | `51.0% ± 4.9` | `54.3% ± 4.9` | `50.5% ± 4.9` | `> 52.6%` ❌ |
+  | `IntPhys 2` `copy_last_max` (control) | `53.0% ± 4.9` | `50.8% ± 4.9` | `53.3% ± 4.9` | beat ctrl ❌ |
+  | `COCO R@10` (`n=100`) | `52.00%` | `51.00%` (`-1.00`) | `47.00%` (`-5.00`) | `>= 52.0%` ❌ |
+  | `SugarCrepe` (`n=740`, unseen) | `61.49%` | `61.89%` (`+0.41`) | `60.41%` (`-1.08`) | `> 61.49%` ❌ |
+  | `ESC-50 Top-1` (`n=100`) | `61.00%` | `27.00%` (`-34.00`) | `26.00%` (`-35.00`) | `>= 61.0%` ❌ |
+  | `SpeechCmd v2 Top-1` (`n=350`) | `91.14%` | `45.43%` (`-45.71`) | `59.43%` (`-31.71`) | `>= 91.14%` ❌ |
+  | `WiC dev` / `LoCoMo R@5` | `57.21% / 45.5%` | `57.21% / 45.5%` | **`57.21% / 45.5%`** | hold ✅ |
+  | `Composite` / `quar_leaks` | `100.0 / 0` | `100.0 / 0` | **`100.0 / 0`** | `100.0 / 0` ✅ |
+- **Root-Cause Diagnosis:**
+  1. **Cross-modal sync works:** Arm B's 4-loss objective + `p=0.4` text dropout more than doubled held-out `V<->A R@5` (`0.114 -> 0.241`, `3.2×` Step-0 `0.076`) and closed the in-domain temporal prediction gap vs `copy_last_cos` (`-0.028 -> -0.002`).
+  2. **Audio dual-stream gate regression (shared by both A & B):** `load_speech_gate_mels_train_only` loaded `0` clips so `AudioStreamGate` fell back to the uncalibrated `D-117` default (`speech_threshold=0.42, env_threshold=0.35, pure_speech_margin=0.14`), and activating `audio_env_encoder_512d.bpk` reproduced the exact `D-117` routing drop on `SpeechCmd` (`-31.7 pp`) and `FSD50K -> ESC-50` domain gap (`-35.0 pp`).
+  3. **3D physics & real-image scale gap:** `810` compact clips (`500` 2D SimWorld + `200` LIBERO + `110` Blender animated) are far too small and visually distant from photorealistic `COCO` and `IntPhys 2` (`~300+` h real-world permissive video needed before `M122`).
+- **Gate Verdict: FAILED — Kept Opt-In (`data/checkpoints/` 100% Frozen, `47/47` SHA-256 OK, `README.md` Unchanged).**
+  - Candidates remain under `data/checkpoints_m121_arm_{a,b}/`. `M121` infrastructure (`extract_m121_trimodal_shards.py`, `trimodal_shards.rs`, `trimodal_pretrain.rs`, `train trimodal`, `bench m121`, `bench m91 --checkpoints-dir`) is clean and ready to scale with real permissive video hours in `M122` after fixing `SpeechCmd` train gate calibration.

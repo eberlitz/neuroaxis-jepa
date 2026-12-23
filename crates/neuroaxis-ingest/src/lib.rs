@@ -11,6 +11,7 @@ pub mod fsd50k;
 pub mod librispeech;
 pub mod openwordnet_pt;
 pub mod robotics;
+pub mod trimodal_shards;
 pub mod visual_genome;
 pub mod wordnet;
 
@@ -43,6 +44,12 @@ pub use curriculum::{
     read_wiki_jsonl_chunk,
 };
 pub use download::{DatasetPaths, ensure_datasets};
+pub use trimodal_shards::{
+    TRIMODAL_DEFAULT_FRAME_SIZE, TRIMODAL_DEFAULT_MEL_BANDS, TRIMODAL_DEFAULT_MEL_FRAMES,
+    TRIMODAL_DEFAULT_NUM_FRAMES, TRIMODAL_PERMISSIVE_ALLOWLIST, TRIMODAL_SHARD_MAGIC,
+    TriModalAuditStats, TriModalClip, TriModalShardDataset, TriModalShardManifestEntry,
+    is_trimodal_permissive_license,
+};
 pub use visual_genome::{
     VgAttributePair, VgCocoExcludeSet, VgRelationTriple, VgStreamStats, build_vg_coco_exclusions,
     load_coco_val_image_ids, stream_vg_attributes, stream_vg_relationships,

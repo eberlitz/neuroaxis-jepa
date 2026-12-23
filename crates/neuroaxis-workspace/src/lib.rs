@@ -79,6 +79,7 @@ pub mod text_train;
 pub mod thought_bench;
 pub mod tom;
 pub mod tom_bench;
+pub mod trimodal_pretrain;
 pub mod vision_bind;
 pub mod vision_dual_tower;
 pub mod vocoder_pipeline;
@@ -89,6 +90,12 @@ pub mod web_cockpit;
 pub mod wernicke;
 pub mod world_model;
 
+pub use trimodal_pretrain::{
+    StaticAudioAnchor, StaticVisionAnchor, TriModalEpochReport, TriModalPreparedClip,
+    TriModalSigLipParams, TriModalTrainConfig, TriModalTrainResult, build_m121_audio_env_meta,
+    calibrate_audio_gate_from_train_splits, compute_temporal_violation_loss, evaluate_trimodal_val,
+    prepare_trimodal_clip, rgb_u8_to_chw_norm, train_trimodal_sync,
+};
 pub use audio_dual_stream::{
     AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioGateDecision, AudioStreamGate,
     AudioStreamGateConfig, DualStreamAudioOutput, EnvAudioEpochReport, EnvAudioTrainConfig,

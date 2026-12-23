@@ -6,6 +6,7 @@ mod common;
 mod demos;
 mod m119;
 mod m120;
+mod m121;
 mod memory;
 mod pack;
 mod runtime;
@@ -109,6 +110,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "sense-head" => train::run_train_sense_head(rest),
         "fusion-hygiene" => m119::run_train_fusion_hygiene(rest),
         "vision-dual" => m120::run_train_vision_dual(rest),
+        "trimodal" => m121::run_train_trimodal(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();
@@ -144,6 +146,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m113" => bench::run_m113_bench_cli(rest),
         "m119" => m119::run_bench_m119(rest),
         "m120" => m120::run_bench_m120(rest),
+        "m121" => m121::run_bench_m121(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
@@ -275,6 +278,7 @@ fn print_train_usage() {
     println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --include-pt, --data-root, --out-dir)");
     println!("  fusion-hygiene M119 RMSNorm+alpha, branch dropout & z_shared/z_private adapter (--dropout, --epochs, --batch-size, --lr, --seed, --out)");
     println!("  vision-dual    M120 compact ConvNeXt-Pico + I-JEPA dual-tower with SigLIP loss (--corpus permissive|flickr-docci|all, --ijepa-epochs, --siglip-epochs, --batch-size, --lr, --reuse-ijepa, --out-dir)");
+    println!("  trimodal       M121 synchronized Video+Sound+Text 4-loss pre-training (--arm static|trimodal, --shards-dir, --epochs, --batch-size, --lr, --text-dropout, --out-dir)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
 
@@ -297,6 +301,7 @@ fn print_bench_usage() {
     println!("  m113          M113 selective Mind's Eye/Ear monitor & read-only mental sketchpad bench [--baseline] [--max-coco N] [--max-sim N] [--max-esc50 N] [--vis-min-cos F] [--aud-min-cos F] [--vis-fast-cos F] [--aud-fast-cos F] [--json PATH]");
     println!("  m119          M119 multi-encoder fusion hygiene (norms, skew, missing-modality, decorr, multi-slot) [--baseline] [--ckpt PATH] [--json PATH]");
     println!("  m120          M120 compact vision dual-tower (COCO, SugarCrepe, params, opt-in swap-encoder probe) [--baseline] [--candidate DIR] [--max-coco N] [--swap-probe] [--json PATH]");
+    println!("  m121          M121 tri-modal sync bench (V<->A R@5, temporal physics vs copy-last, audit) [--checkpoints-dir DIR] [--shards-dir DIR] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
