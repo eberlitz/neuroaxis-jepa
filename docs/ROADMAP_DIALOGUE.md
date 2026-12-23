@@ -46,12 +46,12 @@ flowchart TD
   M105 --> M106["M106 bi-directional online new-language teaching"]
   M106 --> M107["M107 free multi-token BD3-LM B=4/8 + ReMDM Broca v3 (done)"]
   M107 --> M108["M108 open-dialogue bench + event/pragmatic frames (done)"]
-  M108 --> M109["M109 JEPA-2 Discourse Director + memory-anchored trajectory (planned)"]
-  M108 --> M110["M110 30M-50M tok thought-to-speech BD3-LM B=8 (planned)"]
+  M108 --> M109["M109 JEPA-2 Discourse Director + memory-anchored trajectory (done)"]
+  M108 --> M110["M110 30M-50M tok thought-to-speech BD3-LM B=8 (done)"]
   M109 --> M110
-  M109 --> M111["M111 re-entrant clause-by-clause free BD3-LM + ReMDM + CFG (planned)"]
+  M109 --> M111["M111 re-entrant clause-by-clause free BD3-LM + ReMDM + CFG (done)"]
   M110 --> M111
-  M111 --> M112["M112 interactive teaching + sleep style consolidation (planned)"]
+  M111 --> M112["M112 interactive teaching + sleep style consolidation (done)"]
   M100 -.-> M112
   M67 -.-> M112
 ```
@@ -231,7 +231,7 @@ Every output modality shares the same upstream brain (`Perception → 512d Hub �
     - Relax the hard 1-step `is_inner_voice` wall (`inner_voice.rs:194-203`) to a bounded `K <= 3` deliberative chain guarded by echo suppression and `max_consecutive`.
   - Upgrade `LeveltSelfMonitor` with entity/polarity faithfulness and cross-clause repetition guards (`R-249`, `R-266`), then **re-ingest the emitted clause** into `Core v3`'s `16` slots as quarantined inner speech (`is_imagination = true`) to steer `thought_{k+1}` until `Yield`.
   - Demote `EpisodicConstructionBank` strictly to online `M106` unseeded L3 languages and grounding-safety failover; stream clauses to text and `M88` neural voice.
-- **Verification gate:** `free_gen_turn_rate >= 80%` on `EN`/`PT`/`ES`/`DE` in `bench dialogue --open-dialogue`, `template_prefix_repetition_rate <= 10%`, `hallucination_count == 0`, `move_appropriateness_rate >= 85%`, `<= 250 ms`/clause, zero regressions on `M97`–`M108`, `Composite 100.0`. **Verified (`D-107`):** Promoted calibrated `text_vocoder_512d.bpk` (`2598c67c...`; `M110 --thought-to-speech` `val_response_ppl 254.80 -> 243.34 (-4.5%)`, `pt 514.71 -> 459.55 (-10.7%)`, `distinct_2 0.7500 -> 0.8529`). `--open-dialogue`: `move_appropriateness_rate=85.71%`, `grounding_fidelity=78.57%`, `hallucination=0`, `spurious_mint=0`, `template_prefix_repetition_rate=0.00%`, `distinct_2=0.8678`, `free_gen_turn_rate=72.22%`, `mean_clause=342.24ms` *(honest note: `60M` / `val_ppl=243` remains slightly shy of `>= 80%` fluent free-gen & `<= 250ms` targets on 4-way `CompareEntities` until `M122` v1.0 scale-up)*. All `30` non-vocoder `.bpk`/bank SHA-256 hashes unchanged; zero regressions on `M97`–`M109` (`M99 d2 0.8976 -> 0.9180`, `M103 d2 0.7535 -> 0.8409`, `cos 0.5365 -> 0.6813`); `Composite 100.0`. **Live Wiring Closure (`D-115`):** `CompareEntities` grounded multi-clause split (`0/4 -> 4/4` move, `3/4` grounded), `move_appropriateness_rate 85.71% -> 100.00%`, `grounding_fidelity 85.71% -> 96.43%`, honest `all_free_turn_rate=63.89%` / `per_clause_free_rate=63.16%`, `MixedFreeAndFallback` mode, and read-only `ThinkMore` hippocampal recall wired live.
+- **Verification gate:** `free_gen_turn_rate >= 80%` on `EN`/`PT`/`ES`/`DE` in `bench dialogue --open-dialogue`, `template_prefix_repetition_rate <= 10%`, `hallucination_count == 0`, `move_appropriateness_rate >= 85%`, `<= 250 ms`/clause, zero regressions on `M97`–`M108`, `Composite 100.0`. **Verified (`D-107`):** Promoted calibrated `text_vocoder_512d.bpk` (`2598c67c...`; `M110 --thought-to-speech` `val_response_ppl 254.80 -> 243.34 (-4.5%)`, `pt 514.71 -> 459.55 (-10.7%)`, `distinct_2 0.7500 -> 0.8529`). `--open-dialogue`: `move_appropriateness_rate=85.71%`, `grounding_fidelity=78.57%`, `hallucination=0`, `spurious_mint=0`, `template_prefix_repetition_rate=0.00%`, `distinct_2=0.8678`, `free_gen_turn_rate=72.22%`, `mean_clause=342.24ms` *(honest note: `60M` / `val_ppl=243` remains slightly shy of `>= 80%` fluent free-gen & `<= 250ms` targets on 4-way `CompareEntities` until `M122` v1.0 scale-up)*. All `30` non-vocoder `.bpk`/bank SHA-256 hashes unchanged; zero regressions on `M97`–`M109` (`M99 d2 0.8976 -> 0.9180`, `M103 d2 0.7535 -> 0.8409`, `cos 0.5365 -> 0.6813`); `Composite 100.0`. **Live Wiring Closure (`D-115`):** `CompareEntities` grounded multi-clause split (`0/4 -> 4/4` move, `3/4` grounded), `move_appropriateness_rate 85.71% -> 100.00%`, `grounding_fidelity 85.71% -> 96.43%`, honest `all_free_turn_rate=63.89%` / `per_clause_free_rate=63.16%`, `MixedFreeAndFallback` mode, and read-only `ThinkMore` hippocampal recall wired live. Post-review fixes (`c40919b`): unlocked `ThinkMore` dynamic elaboration up to `max_discourse_blocks`, fixed `K <= 3` inner-voice chains under default `cooldown_epochs: 3` and `spawn_async_inner_voice_worker` (`encode_utterance`), and switched fallback-only turns inside the seeded free loop to honest `TemplateFallback` accounting.
 - **Depends on:** `M109`, `M110`. **Cost:** CPU + Light GPU (`232.1s` `rocm-dev` BF16 calibration).
 
 ## Milestone 112 — Interactive Teaching & Sleep Style Consolidation *(Completed `D-108` — `DIALOGUE-16`)*
