@@ -4228,6 +4228,12 @@ pub struct OpenDialogueBenchReport {
     pub mean_clause_latency_ms: f32,
     #[serde(default)]
     pub distinct_2: f32,
+    #[serde(default)]
+    pub winner_k_counts: [u64; 3],
+    #[serde(default)]
+    pub fallback_clauses: u64,
+    #[serde(default)]
+    pub rejection_reasons: BTreeMap<String, u64>,
     pub disjoint_from_wic_dev: bool,
     pub disjoint_from_prior_suites: bool,
     pub by_category: BTreeMap<String, OpenDialogueCategoryStats>,
@@ -4766,6 +4772,7 @@ pub fn run_open_dialogue_bench(
 
     let all_free_turn_rate = free_gen_turns as f32 / n_turns;
     let per_clause_free_rate = free_clauses_total as f32 / emitted_clauses_total.max(1) as f32;
+    let pipe_stats = pipeline.stats();
     Ok(OpenDialogueBenchReport {
         mode: if baseline {
             "m107_open_baseline".to_string()
@@ -4788,6 +4795,9 @@ pub fn run_open_dialogue_bench(
         p95_turn_latency_ms,
         mean_clause_latency_ms,
         distinct_2,
+        winner_k_counts: pipe_stats.winner_k_counts,
+        fallback_clauses: pipe_stats.fallback_clauses,
+        rejection_reasons: pipeline.rejection_reasons().clone(),
         disjoint_from_wic_dev: disj_wic,
         disjoint_from_prior_suites: disj_prior,
         by_category,
@@ -4843,6 +4853,16 @@ pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
         "  turn_latency_ms:                 mean={:.2}ms | p95={:.2}ms | mean_clause={:.2}ms",
         r.mean_turn_latency_ms, r.p95_turn_latency_ms, r.mean_clause_latency_ms
     );
+    println!(
+        "  winner_k_counts / fallback:      k={:?} | fallback_clauses={}",
+        r.winner_k_counts, r.fallback_clauses
+    );
+    if !r.rejection_reasons.is_empty() {
+        println!(
+            "  rejection_reasons:               {:?}",
+            r.rejection_reasons
+        );
+    }
     println!(
         "  disjoint:                        wic_dev={} prior_suites={}",
         r.disjoint_from_wic_dev, r.disjoint_from_prior_suites

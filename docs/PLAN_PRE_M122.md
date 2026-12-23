@@ -125,15 +125,17 @@ In `D-111` (`docs/JOURNAL.md`), `ByteTrigramIndex` sparse RRF ([text_multiview.r
 
 ## P1-A: Diagnose & Fix `bench m115` Python `0%`
 
-### Root Cause Hypothesis
-`bench m85` Python passes `100%` (`30/30`), and `m115_heldout_eval_suite_reference_solutions_all_pass` passes, yet `bench m115` scored `0%` on Python while `6/7` other languages passed (`60%` overall). Likely causes in [code_vocoder_polyglot.rs](../crates/neuroaxis-workspace/src/code_vocoder_polyglot.rs#L1807-L2157) or [bench.rs](../crates/neuroaxis-cli/src/bench.rs#L5967-L6238):
-- Indentation / leading-space stripping by BPE decode or AST canvas splicing (`def foo(...):\n    return ...` collapsing to column 0 → `IndentationError`).
-- Function signature / return-value harness mismatch specific to the `m115` Python tasks.
-- Undersampling of Python in `the-stack-smol-xl` permissive pack vs `m85` procedural docs.
+### Verified Code Audit Findings
+- **`data/baselines/m115_v2_m115.json` (`L38-46`):** Python already gets **`syntax_valid: 4/5 (80%)`** and **`copy_fid_sum: 5.0/5.0 (100%)`**, yet `pass_r1: 0/5`, `pass_r3: 0/5`, and `900.2 ms` (exhausting all repair rounds).
+- **Runner is clean:** `SandboxedCodeVerifier::verify_with_spec` (`code_vocoder_pipeline.rs:238-246`, `351-383`) runs `format!("{code}\n\n{test_harness}\n")` cleanly via `python3`.
+- **Verified culprits:**
+  1. `trim_trailing_after_balanced_close` (`code_vocoder_pipeline.rs:1545-1548`) explicitly skips Python (brace languages only), leaving trailing generated statements attached after `return ...`.
+  2. On `syntax_valid == true` `AssertionError` failures (`code_vocoder_pipeline.rs:1153-1170`), `python3` traceback line numbers point into the appended `test_harness` (past `candidate`), so `auto_mask_failing_line_with_spec` misses the real failing body line.
+  3. Training/eval signature mismatch: `build_procedural_code_docs` (`code_vocoder_train.rs:981-988`) trains typed single-line `def f(a: int) -> int:\n    return ...`, whereas `build_m115_heldout_eval_tasks` (`code_vocoder_polyglot.rs:1880-1920`) evaluates untyped multi-line `def`s with loops/helpers (matching `build_polyglot_free_multiblock_docs` at `L946-1014`).
 
 ### Concrete Changes
-1. Run `bench m115 --lang python --verbose` (or dump generated Python completions + `python3` stderr) to classify failures (`IndentationError` vs `SyntaxError` vs `AssertionError`).
-2. Fix the root cause (e.g. preserve 4-space indentation tokens in Python canvas inpaint / post-decode formatter, or rebalance Python chunks in [download_m115_permissive_code.sh](../scripts/download_m115_permissive_code.sh) before `M122`).
+1. Dump `final_code` and `last_diag` for the 5 Python tasks in `bench m115` to confirm the exact failure mode per task (`AssertionError` vs `IndentationError` vs trailing junk).
+2. Fix the confirmed root cause (Python trailing-block trim, harness-aware line targeting, and/or rebalancing Python multi-line docs before `M122`).
 
 ### Verification Gate
 ```bash
@@ -154,12 +156,19 @@ flock -x /tmp/gpu.lock cargo run --release --offline -p neuroaxis-cli -- bench m
 
 ---
 
-## P1-C: `M111` Free-Generation Rate (`63.89% → >= 80%`) & Latency (`640.93 ms → <= 250 ms`)
+## P1-C: `M111` Free-Generation Rate (`63.89% → >= 80%`) & Latency (`261.85 ms → <= 250 ms`)
 
-### Concrete Changes (Execute as part of `M122` Dialogue Vocoder Stage)
-1. **Re-run `bench dialogue --open-dialogue` post-`c40919b`:** Establish the honest `TemplateFallback` accounting baseline (`c40919b` switched fallback-only turns inside the seeded free loop from `DirectAnchor` to `TemplateFallback` without re-running the benchmark). Also note `CompareEntities` currently relies on hardcoded 4-language `fallback_text` strings when all `K = 3` free `BD3-LM` drafts fail `LeveltSelfMonitor`, and the background CPU inner-voice worker (`spawn_async_inner_voice_worker`) passes `engine_opt = None`.
-2. **Profile the `640.93 ms` clause time (`+390.9 ms` over `250 ms` budget in `D-115`; `mean_turn = 765.55 ms`):** Measure where the excess sits (BD3-LM diffusion steps `T`, CFG double-forward batching, or `K <= 3` verifier retries). Batch conditional + unconditional CFG passes into a single `[2, L]` forward pass if not already batched, and test `T = 6–8` steps with cosine schedule.
-3. **Audit the `36%` fallback clauses on `m108-open-v1`:** Log which verifier check rejects those clauses (perplexity threshold vs entity-grounding check vs discourse-move mismatch) and include targeted permissive multi-turn dialogue data in `M122` so `val_response_ppl` drops below `180` and `all_free_turn_rate >= 80%`.
+### Measured Post-`c40919b` Step-0 Baseline (`bench dialogue --open-dialogue`, Burn `0.23`)
+- `move_appropriateness`: **`100.00%`** | `grounding_fidelity`: **`96.43%`** | `hall=0` | `mint=0` | `distinct_2`: **`0.9412`** | `template_prefix`: **`0.00%`**
+- `all_free_turn_rate`: **`63.89%`** | `per_clause_free_rate`: **`63.16%`** | `mode_counts`: `{"free_neural": 23, "mixed_free_and_fallback": 1, "template_fallback": 12}`
+- `turn_latency_ms`: `mean=312.76ms | p95=541.59ms | mean_clause=261.85ms` *(already down from `640.93ms`; only `11.85ms` over `<= 250ms`!)*
+- `winner_k_counts`: **`k=[18, 3, 3]`** | `fallback_clauses`: **`14`**
+- **`rejection_reasons` (`51` rejected drafts total):** **`degenerate: 36` (`70.6%`)**, `empty_or_nonfinite: 6`, `missing_plane3_span: 6`, `low_round_trip_cosine: 2`, `social_cue_miss: 1`.
+
+### Verified Code Audit Findings & Concrete Changes
+1. **Batched `[2, blk]` CFG (zero-retrain latency fix → well under `250ms`):** `text_vocoder.rs:1530-1584` and ReMDM `L2015-2084` run two sequential `[1, blk]` calls to `forward_active_block_cached` (plus duplicate `cache_prefix_kvs` / `append_block_to_prefix_kvs` passes at `L1425-1465`), even though `forward_active_block_cached` (`L1021-1070`), `forward_prefix_and_cache` (`L562-612`), and `forward_active_with_prefix_kv` (`L614-673`) are already batch-agnostic. Batching `[2, blk]` cuts CFG forward passes in half.
+2. **CPU short-circuit before GPU `ctx_enc`:** `LeveltSelfMonitor::select_best_clause_draft_with_lookup` (`inner_voice.rs:951-1036`, `L525-533`) runs GPU `ctx_enc.encode_sentences_with_lookup` *before* cheap CPU filters (`is_degenerate`, polarity, repetition, `min_plane3_fidelity: 0.99`) — even though `48/51` rejections are caught on CPU.
+3. **Root cause for `all_free_turn_rate >= 80%` (for `M122`):** `70.6%` of rejections are genuine `is_degenerate` garbled BPE outputs (`val_response_ppl = 243`, e.g. `"Hiow., and Iern..."`, `"Cowo, and aurora..."`) — NOT a verifier threshold bug. Note `vocoder_pipeline.rs:2264` discards all `drafts` if none clears the hard gate, and `CompareEntities` falls back to 4-lang strings. Closing `63.9% → >= 80%` requires `M122`'s cleaner, higher-signal permissive conversational `TextVocoder` retrain (`val_response_ppl < 180`), while batched CFG + CPU short-circuit closes `<= 250ms` immediately with zero retraining.
 
 ---
 
@@ -178,7 +187,7 @@ In `crates/neuroaxis-workspace/src/code_deliberation.rs`, `run_code_design_traje
 
 ```mermaid
 flowchart LR
-  P0A["P0-A: Audio Gate Calibration (M117/M121)"] --> P0C["P0-C: Real Permissive Video (15-25 GB M121 v2)"]
+  P0A["P0-A: Audio Gate Calibration (M117/M121)"] --> P0C["P0-C: High-Signal 3D Physics (Kubric/MuJoCo + xtask)"]
   P0B["P0-B: vision_bind on M120 (Recover SugarCrepe)"] --> P0C
   P0D["P0-D: Promote Sparse RRF + Joint SenseHead Hook"] --> M122["M122: Unified v1.0 Clean Permissive Reboot"]
   P0C --> M122

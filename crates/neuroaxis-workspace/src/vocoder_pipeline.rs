@@ -8,6 +8,7 @@
 //! - Enforces `InnerVoiceLoop` (`ModalityId("inner_voice")`) write-containment so self-generated
 //!   text never feeds back unchecked into `AssociativeMemory` (`R-075`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -373,6 +374,10 @@ pub struct TextVocoderPipelineStats {
     pub free_clause_count: u64,
     #[serde(default)]
     pub total_clause_count: u64,
+    #[serde(default)]
+    pub winner_k_counts: [u64; 3],
+    #[serde(default)]
+    pub fallback_clauses: u64,
 }
 
 /// Realizes specialized [`crate::discourse_planner::EventPragmaticFrame`] moves cleanly across
@@ -1059,6 +1064,7 @@ pub struct TextVocoderPipeline {
     last_generation_mode: Option<ReplyGenerationMode>,
     last_turn_free_clauses: usize,
     last_turn_total_clauses: usize,
+    rejection_reasons: BTreeMap<String, u64>,
     last_clauses: Vec<String>,
     recent_construction_ids: Vec<String>,
     sink: Option<mpsc::Sender<TalkerOutput>>,
@@ -1088,6 +1094,7 @@ impl TextVocoderPipeline {
             last_generation_mode: None,
             last_turn_free_clauses: 0,
             last_turn_total_clauses: 0,
+            rejection_reasons: BTreeMap::new(),
             last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
@@ -1122,6 +1129,7 @@ impl TextVocoderPipeline {
             last_generation_mode: None,
             last_turn_free_clauses: 0,
             last_turn_total_clauses: 0,
+            rejection_reasons: BTreeMap::new(),
             last_clauses: Vec::new(),
             recent_construction_ids: Vec::new(),
             sink: None,
@@ -1313,6 +1321,10 @@ impl TextVocoderPipeline {
 
     pub fn stats(&self) -> TextVocoderPipelineStats {
         self.stats
+    }
+
+    pub fn rejection_reasons(&self) -> &BTreeMap<String, u64> {
+        &self.rejection_reasons
     }
 
     pub fn last_output(&self) -> Option<&TalkerOutput> {
@@ -2240,6 +2252,10 @@ impl TextVocoderPipeline {
                                                     true
                                                 };
                                                 if social_ok {
+                                                    self.stats.winner_k_counts[k] = self
+                                                        .stats
+                                                        .winner_k_counts[k]
+                                                        .saturating_add(1);
                                                     early_winner = Some((
                                                         w.text,
                                                         res.token_ids,
@@ -2248,12 +2264,37 @@ impl TextVocoderPipeline {
                                                         w.plane3_fidelity,
                                                     ));
                                                     break;
+                                                } else {
+                                                    *self
+                                                        .rejection_reasons
+                                                        .entry("social_cue_miss".to_string())
+                                                        .or_insert(0) += 1;
                                                 }
+                                            } else {
+                                                let reason = cand_dec
+                                                    .scores
+                                                    .first()
+                                                    .and_then(|s| s.rejected_reason)
+                                                    .unwrap_or("monitor_rejected");
+                                                *self
+                                                    .rejection_reasons
+                                                    .entry(reason.to_string())
+                                                    .or_insert(0) += 1;
                                             }
                                             drafts.push(txt);
                                             draft_tids.push(res.token_ids);
                                             draft_hits.push(res.copy_hits);
+                                        } else {
+                                            *self
+                                                .rejection_reasons
+                                                .entry("empty_or_nonfinite".to_string())
+                                                .or_insert(0) += 1;
                                         }
+                                    } else {
+                                        *self
+                                            .rejection_reasons
+                                            .entry("vocoder_error".to_string())
+                                            .or_insert(0) += 1;
                                     }
                                 }
 
@@ -2261,6 +2302,8 @@ impl TextVocoderPipeline {
                                     if let Some((wt, wtids, whits, wcos, wfid)) = early_winner {
                                         (wt, wtids, whits, wcos, wfid, true)
                                     } else {
+                                        self.stats.fallback_clauses =
+                                            self.stats.fallback_clauses.saturating_add(1);
                                         let _ = (&drafts, &draft_tids, &draft_hits);
                                         let fb = spec
                                             .fallback_text
