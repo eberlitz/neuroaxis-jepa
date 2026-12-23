@@ -1461,6 +1461,11 @@ pub fn run_cognitive_eval(
     } else {
         None
     };
+    if let Ok(Some(fh_cache)) =
+        crate::fusion_hygiene::HostFusionHygieneCache::load_from_checkpoint(&ckpt_dir, &infer_device)
+    {
+        engine.set_fusion_hygiene(Some(fh_cache));
+    }
 
     // Suite F: Perceptual retrieval (COCO 128x128 unseen test + ESC-50 Fold-5 unseen test),
     // scored against DefinitionProjector prompts when grounding_{dim}d.bpk is loaded.

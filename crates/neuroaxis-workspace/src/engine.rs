@@ -6,7 +6,7 @@ use burn::prelude::*;
 use burn::tensor::TensorData;
 use neuroaxis_core::{
     ACTION_COND_DIM, CognitiveAction, ConceptId, DT_COND_DIM, DecoderChannelKind, EpochTelemetry,
-    LanguageTag, MAX_SENSORY_ENTITIES, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, NmiReason,
+    LanguageTag, ModalityId, MotorCommand, NUM_FUTURE_BRANCHES, NmiReason,
     NmiSignal, PartOfSpeech, PolicyActionKind, S1Observation, SemanticRelationKind, SensoryFrame,
     SensoryInput, SkillId, SpecialistKind, blend_unit_vecs, cosine_similarity, current_unix_secs,
     encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
@@ -36,6 +36,9 @@ use crate::construction_bank::{
 };
 use crate::encoder_alignment::{AlignedEncoderBridge, AnchorPair, semantic_drift_compensation};
 use crate::frame_learner::SyntacticFrameLearner;
+use crate::fusion_hygiene::{
+    HostFusionHygieneCache, fuse_streams_default, stream_index_for_modality,
+};
 use crate::generator::generate_conceptual_response_with_grammar;
 use crate::grammar_rules::GrammarRuleStore;
 use crate::input_pipeline::{
@@ -166,6 +169,7 @@ pub struct CognitiveEngine {
     speech_decoder: Option<HostSpeechDecoderCache>,
     output_router: Option<HostOutputRouterCache>,
     perceptual_adapters: PerceptualAdapterBank,
+    fusion_hygiene: Option<HostFusionHygieneCache>,
     plasticity: SleepPlasticityEngine,
     retention_gate: SleepRetentionGate,
     last_retention_report: Option<SleepRetentionReport>,
@@ -520,6 +524,7 @@ impl CognitiveEngine {
             speech_decoder: None,
             output_router: None,
             perceptual_adapters,
+            fusion_hygiene: None,
             plasticity,
             retention_gate,
             last_retention_report: None,
@@ -1689,6 +1694,23 @@ impl CognitiveEngine {
         self.perceptual_adapters.total_updates()
     }
 
+    /// Attaches an optional M119 [`HostFusionHygieneCache`] for `RMSNorm + α_k` boundary
+    /// normalization and `z_shared`/`z_private` fusion.
+    pub fn set_fusion_hygiene(&mut self, cache: Option<HostFusionHygieneCache>) {
+        self.fusion_hygiene = cache;
+    }
+
+    /// Builder variant of [`Self::set_fusion_hygiene`].
+    pub fn with_fusion_hygiene(mut self, cache: HostFusionHygieneCache) -> Self {
+        self.fusion_hygiene = Some(cache);
+        self
+    }
+
+    /// Immutable access to the active M119 [`HostFusionHygieneCache`], if loaded.
+    pub fn fusion_hygiene(&self) -> Option<&HostFusionHygieneCache> {
+        self.fusion_hygiene.as_ref()
+    }
+
     /// Attaches a pre-trained [`SyntacticFrameLearner`] for multilingual zero-shot induction.
     pub fn with_frame_learner(mut self, learner: SyntacticFrameLearner) -> Self {
         self.frame_learner = learner;
@@ -2668,6 +2690,7 @@ impl CognitiveEngine {
         let mut visual_vec = vec![0.0f32; dim];
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
+        let mut extra_perceptual_slots: Vec<Vec<f32>> = Vec::new();
         let mut qa_answer: Option<MemoryQaResult> = None;
         let mut negation_summary: Option<String> = None;
         let mut latest_episode_roles: Option<neuroaxis_core::EpisodeRoles> = None;
@@ -3741,7 +3764,8 @@ impl CognitiveEngine {
                     prior_nbrs.truncate(4);
 
                     let mut mod_labels: Vec<String> = Vec::with_capacity(frames.len());
-                    let mut perc_vecs: Vec<Vec<f32>> = Vec::new();
+                    let mut perc_vecs: Vec<(usize, Vec<f32>)> = Vec::new();
+                    let mut perceptual_slots: Vec<Vec<f32>> = Vec::new();
                     let mut syn_vecs: Vec<Vec<f32>> = Vec::new();
                     let mut unk_sum = 0.0f32;
                     let mut text_cnt = 0usize;
@@ -3817,7 +3841,19 @@ impl CognitiveEngine {
                                         let scaled = (sim * 0.45).clamp(0.10, 0.55);
                                         direct_active.push((cid, scaled));
                                     }
-                                    perc_vecs.push(emb);
+                                    let stream_idx = stream_index_for_modality(&f.modality);
+                                    perc_vecs.push((stream_idx, emb.clone()));
+                                    perceptual_slots.push(emb);
+                                    for slot_vec in &f.slots {
+                                        if slot_vec.len() == dim && l2_norm(slot_vec) > 1e-4 {
+                                            let normed_slot = if let Some(ref fh) = self.fusion_hygiene {
+                                                l2_normalize(&fh.normalize_stream(stream_idx, slot_vec))
+                                            } else {
+                                                l2_normalize(slot_vec)
+                                            };
+                                            perceptual_slots.push(normed_slot);
+                                        }
+                                    }
                                 }
                             }
                             continue;
@@ -4002,12 +4038,26 @@ impl CognitiveEngine {
                             };
                             direct_active.push((out.concept_id, act_w));
                             actions.extend(out.actions);
+                            let stream_idx = stream_index_for_modality(&f.modality);
                             if l2_norm(&out.modality_vec) > 1e-4 {
-                                perc_vecs.push(out.modality_vec);
+                                perceptual_slots.push(l2_normalize(&out.modality_vec));
+                                perc_vecs.push((stream_idx, out.modality_vec));
                             } else if frame_ref.embedding.len() == dim
                                 && l2_norm(&frame_ref.embedding) > 1e-4
                             {
-                                perc_vecs.push(l2_normalize(&frame_ref.embedding));
+                                let normed = l2_normalize(&frame_ref.embedding);
+                                perceptual_slots.push(normed.clone());
+                                perc_vecs.push((stream_idx, normed));
+                            }
+                            for slot_vec in &f.slots {
+                                if slot_vec.len() == dim && l2_norm(slot_vec) > 1e-4 {
+                                    let normed_slot = if let Some(ref fh) = self.fusion_hygiene {
+                                        l2_normalize(&fh.normalize_stream(stream_idx, slot_vec))
+                                    } else {
+                                        l2_normalize(slot_vec)
+                                    };
+                                    perceptual_slots.push(normed_slot);
+                                }
                             }
                         }
                         if let Some((lang, txt)) = &f.text {
@@ -4087,12 +4137,22 @@ impl CognitiveEngine {
 
                     is_multimodal = has_text && has_visual;
                     if !perc_vecs.is_empty() {
-                        let parts: Vec<(&[f32], f32)> =
-                            perc_vecs.iter().map(|v| (v.as_slice(), 1.0)).collect();
-                        let blended = blend_unit_vecs(&parts, dim);
+                        let blended = if let Some(ref fh) = self.fusion_hygiene {
+                            let pairs: Vec<(usize, &[f32])> = perc_vecs
+                                .iter()
+                                .map(|(idx, v)| (*idx, v.as_slice()))
+                                .collect();
+                            fh.fuse_streams(&pairs).z_shared
+                        } else {
+                            let slices: Vec<&[f32]> =
+                                perc_vecs.iter().map(|(_, v)| v.as_slice()).collect();
+                            fuse_streams_default(&slices, dim)
+                        };
                         visual_vec = blended.clone();
                         visual_part = Some(blended);
                     }
+                    // Store grounded multi-slot Plane-1 vectors for `JEPA-2` entity sequence below.
+                    extra_perceptual_slots = perceptual_slots;
                     if !syn_vecs.is_empty() {
                         let parts: Vec<(&[f32], f32)> =
                             syn_vecs.iter().map(|v| (v.as_slice(), 1.0)).collect();
@@ -4257,15 +4317,25 @@ impl CognitiveEngine {
         };
         self.last_time_frame = Some(time_frame);
 
-        // Build ordered/role-tagged entity sequence (`1 <= M <= MAX_SENSORY_ENTITIES`) so Core v2
-        // slot cross-attention distinguishes swapped agent/patient roles even when bag mean matches.
+        // Build ordered/role-tagged entity sequence (`1 <= M <= max_entities`) so Core v2/v3
+        // slot cross-attention distinguishes swapped agent/patient roles AND receives multiple
+        // grounded Plane-1 perceptual slots directly (`M119`) instead of squashing into 1 vector.
+        let max_model_entities = self.model.max_entities().max(1);
         let sensory_entity_vecs: Vec<Vec<f32>> = if is_idle {
             vec![vec![0.0; dim]]
         } else {
-            let mut entities = Vec::with_capacity(MAX_SENSORY_ENTITIES);
-            let mut seen_ids: Vec<ConceptId> = Vec::with_capacity(MAX_SENSORY_ENTITIES);
+            let mut entities = Vec::with_capacity(max_model_entities);
+            let mut seen_ids: Vec<ConceptId> = Vec::with_capacity(max_model_entities);
+            let reserve_for_perc = if !extra_perceptual_slots.is_empty() {
+                extra_perceptual_slots.len().min(max_model_entities / 2)
+            } else if visual_part.is_some() {
+                1
+            } else {
+                0
+            };
+            let concept_cap = max_model_entities.saturating_sub(reserve_for_perc).max(1);
             for &(cid, w) in &direct_active {
-                if entities.len() >= MAX_SENSORY_ENTITIES {
+                if entities.len() >= concept_cap {
                     break;
                 }
                 if seen_ids.contains(&cid) {
@@ -4278,10 +4348,19 @@ impl CognitiveEngine {
                     seen_ids.push(cid);
                 }
             }
-            if let Some(ref vis) = visual_part {
+            if !extra_perceptual_slots.is_empty() {
+                for slot_vec in &extra_perceptual_slots {
+                    if entities.len() >= max_model_entities {
+                        break;
+                    }
+                    if slot_vec.len() == dim && l2_norm(slot_vec) > 1e-4 {
+                        entities.push(l2_normalize(slot_vec));
+                    }
+                }
+            } else if let Some(ref vis) = visual_part {
                 if vis.len() == dim
                     && l2_norm(vis) > 1e-4
-                    && entities.len() < MAX_SENSORY_ENTITIES
+                    && entities.len() < max_model_entities
                 {
                     entities.push(l2_normalize(vis));
                 }
@@ -4291,7 +4370,7 @@ impl CognitiveEngine {
             }
             if (is_restart_gap || dt_secs >= 10.0)
                 && l2_norm(&time_vec) > 1e-4
-                && entities.len() < MAX_SENSORY_ENTITIES
+                && entities.len() < max_model_entities
             {
                 let time_scale = if is_restart_gap { 0.45 } else { 0.25 };
                 entities.push(time_vec.iter().map(|&v| v * time_scale).collect());
@@ -4727,7 +4806,7 @@ impl CognitiveEngine {
             context_persistence,
         };
 
-        let m_entities = sensory_entity_vecs.len().clamp(1, MAX_SENSORY_ENTITIES);
+        let m_entities = sensory_entity_vecs.len().clamp(1, max_model_entities);
         let total_rows = 7 + m_entities;
         let mut packed_host = Vec::with_capacity(total_rows * dim);
         packed_host.extend_from_slice(&sensory_vec);
@@ -8957,6 +9036,7 @@ mod tests {
                 salience: 1.0,
                 source_summary: Some("vis_frame".to_string()),
                 is_imagination: false,
+                slots: Vec::new(),
             }))
             .expect("vision frame succeeds");
         let cid_vis = tel_v.active_concepts[0].0;
@@ -8970,6 +9050,7 @@ mod tests {
                 salience: 1.0,
                 source_summary: Some("aud_frame".to_string()),
                 is_imagination: false,
+                slots: Vec::new(),
             }))
             .expect("audio frame succeeds");
         let cid_aud = tel_a.active_concepts[0].0;
@@ -9117,6 +9198,7 @@ mod tests {
             salience: 1.0,
             source_summary: Some("vis_test".to_string()),
             is_imagination: false,
+            slots: Vec::new(),
         };
         let r2 = eng_ref
             .step_with_dt(SensoryInput::PerceptualFrame(vis_frame.clone()), 1.0)
@@ -9639,6 +9721,7 @@ mod tests {
             salience: 1.0,
             source_summary: Some("kl_pivot_frame".to_string()),
             is_imagination: false,
+            slots: Vec::new(),
         };
         for _ in 0..3 {
             let _ = engine.step(SensoryInput::PerceptualFrame(frame.clone())).expect("step");
@@ -9885,6 +9968,7 @@ mod tests {
                 salience: 1.0,
                 source_summary: Some("unquarantined_render".to_string()),
                 is_imagination: false,
+                slots: Vec::new(),
             }))
             .expect("unquarantined frame step succeeds");
         assert!(!leak_tel.is_imagination);
@@ -9923,6 +10007,7 @@ mod tests {
                         salience: 0.9,
                         source_summary: Some(format!("imagined_frame_{step}")),
                         is_imagination: false,
+                        slots: Vec::new(),
                     }
                     .with_imagination(true),
                 )
@@ -10003,6 +10088,7 @@ mod tests {
                         salience: 0.9,
                         source_summary: Some(format!("sound_imagination_e{step}")),
                         is_imagination: true,
+                        slots: Vec::new(),
                     }
                     .with_imagination(true),
                 )

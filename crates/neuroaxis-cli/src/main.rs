@@ -4,6 +4,7 @@
 mod bench;
 mod common;
 mod demos;
+mod m119;
 mod memory;
 mod pack;
 mod runtime;
@@ -105,6 +106,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "router" => train::run_train_router(rest),
         "plausibility" => train::run_train_plausibility(rest),
         "sense-head" => train::run_train_sense_head(rest),
+        "fusion-hygiene" => m119::run_train_fusion_hygiene(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();
@@ -138,6 +140,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m93" => bench::run_m93_bench_cli(rest),
         "m94" => bench::run_m94_bench_cli(rest),
         "m113" => bench::run_m113_bench_cli(rest),
+        "m119" => m119::run_bench_m119(rest),
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
@@ -267,6 +270,7 @@ fn print_train_usage() {
     println!("  router         M22 sparse multi-decoder OutputRouter");
     println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
     println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --include-pt, --data-root, --out-dir)");
+    println!("  fusion-hygiene M119 RMSNorm+alpha, branch dropout & z_shared/z_private adapter (--dropout, --epochs, --batch-size, --lr, --seed, --out)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
 
@@ -287,6 +291,7 @@ fn print_bench_usage() {
     println!("  m93           M93 non-speech sound imagination Step-0 & Fold-5 bench [--baseline] [--ckpt PATH] [--vocos PATH] [--steps N] [--cfg-scale F] [--max-eval N] [--json PATH]");
     println!("  m94           M94 motion-regime LoRA & multi-step video rollout bench [--step0-only] [--lora PATH] [--rho F] [--steps N] [--sim-episodes N] [--push-episodes N] [--json PATH]");
     println!("  m113          M113 selective Mind's Eye/Ear monitor & read-only mental sketchpad bench [--baseline] [--max-coco N] [--max-sim N] [--max-esc50 N] [--vis-min-cos F] [--aud-min-cos F] [--vis-fast-cos F] [--aud-fast-cos F] [--json PATH]");
+    println!("  m119          M119 multi-encoder fusion hygiene (norms, skew, missing-modality, decorr, multi-slot) [--baseline] [--ckpt PATH] [--json PATH]");
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");

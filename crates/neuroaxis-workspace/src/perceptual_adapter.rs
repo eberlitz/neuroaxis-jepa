@@ -13,6 +13,10 @@ use neuroaxis_core::{ModalityId, l2_norm, l2_normalize};
 use serde::{Deserialize, Serialize};
 
 use crate::encoder_alignment::AlignedEncoderBridge;
+use crate::fusion_hygiene::{
+    DEFAULT_ALPHA_MAX, DEFAULT_ALPHA_MIN, DEFAULT_RMS_EPS, rms_normalize_slice,
+    rms_normalize_tensor, rms_normalize_with_alpha,
+};
 use crate::model::{WorkspaceError, l2_normalize_rows};
 use crate::perceptual::{base_projection_matrix, project_perceptual_base};
 
@@ -20,6 +24,10 @@ pub const ADAPTER_HIDDEN_DIM: usize = 128;
 const DEFAULT_RESIDUAL_SCALE: f32 = 0.45;
 const LAYER_NORM_EPS: f64 = 1e-5;
 const DEFAULT_EMA_TAU: f32 = 0.85;
+
+fn default_alpha_gain() -> f32 {
+    1.0
+}
 
 /// Lightweight residual neural adapter aligning modality-specific raw descriptors (`[B, in_dim]`)
 /// with `neuroaxis`'s frozen `256d` semantic space via `l2_norm(base + residual_scale * MLP(raw))`.
@@ -79,17 +87,19 @@ impl ModalAdapterModule {
         self.forward_with_base_and_means(raw_x, base_matrix, None, None)
     }
 
-    /// Forward pass with optional modality-gap mean debiasing (`source_mean`, `target_mean`).
-    pub fn forward_with_base_and_means(
+    /// Forward pass with optional modality-gap mean debiasing and M119 boundary `RMSNorm + α_k`.
+    pub fn forward_with_hygiene(
         &self,
         raw_x: Tensor<2>,
         base_matrix: Tensor<2>,
         source_mean: Option<Tensor<2>>,
         target_mean: Option<Tensor<2>>,
+        alpha_gain: f32,
     ) -> Tensor<2> {
+        let gain = alpha_gain.clamp(DEFAULT_ALPHA_MIN, DEFAULT_ALPHA_MAX);
         let x = match source_mean {
-            Some(sm) => raw_x - sm,
-            None => raw_x,
+            Some(sm) => (raw_x - sm).mul_scalar(gain),
+            None => rms_normalize_tensor(raw_x, DEFAULT_RMS_EPS).mul_scalar(gain),
         };
         let mut base = x.clone().matmul(base_matrix);
         if let Some(tm) = target_mean {
@@ -98,6 +108,17 @@ impl ModalAdapterModule {
         let h = activation::gelu(self.norm.forward(self.fc1.forward(x)));
         let delta = self.fc2.forward(h);
         l2_normalize_rows(base + delta * self.residual_scale, self.out_dim)
+    }
+
+    /// Forward pass with optional modality-gap mean debiasing (`source_mean`, `target_mean`).
+    pub fn forward_with_base_and_means(
+        &self,
+        raw_x: Tensor<2>,
+        base_matrix: Tensor<2>,
+        source_mean: Option<Tensor<2>>,
+        target_mean: Option<Tensor<2>>,
+    ) -> Tensor<2> {
+        self.forward_with_hygiene(raw_x, base_matrix, source_mean, target_mean, 1.0)
     }
 
     /// Computes per-hidden-unit Continual Backpropagation utilities (`mean(|h_j|) * ||fc2[j,:]||_1`,
@@ -389,6 +410,7 @@ pub struct HostAdapterCache {
     hidden_dim: usize,
     out_dim: usize,
     residual_scale: f32,
+    pub alpha_gain: f32,
     is_identity_base: bool,
     base_matrix: Vec<f32>,
     source_mean: Option<Vec<f32>>,
@@ -482,6 +504,7 @@ impl HostAdapterCache {
             hidden_dim,
             out_dim,
             residual_scale: module.residual_scale,
+            alpha_gain: default_alpha_gain(),
             is_identity_base,
             base_matrix,
             source_mean,
@@ -504,20 +527,21 @@ impl HostAdapterCache {
                 raw_features.len()
             )));
         }
+        let gain = self.alpha_gain.clamp(DEFAULT_ALPHA_MIN, DEFAULT_ALPHA_MAX);
         let x: Vec<f32> = if let Some(sm) = &self.source_mean {
             raw_features
                 .iter()
                 .zip(sm.iter())
-                .map(|(&r, &m)| r - m)
+                .map(|(&r, &m)| (r - m) * gain)
                 .collect()
         } else {
-            let normed = l2_normalize(raw_features);
-            if l2_norm(&normed) <= 1e-6 {
+            let rms_normed = rms_normalize_with_alpha(raw_features, gain, DEFAULT_RMS_EPS);
+            if l2_norm(&rms_normed) <= 1e-6 {
                 return Err(WorkspaceError::InvalidConfig(
                     "cannot project zero-energy features through HostAdapterCache".to_string(),
                 ));
             }
-            normed
+            rms_normed
         };
 
         let mut base = if self.is_identity_base {
@@ -613,6 +637,7 @@ pub struct ManagedModalAdapter {
     pub unit_age: Vec<u64>,
     pub units_recycled: u64,
     pub ema_shadow: Option<EmaAdapterShadow>,
+    pub alpha_gain: f32,
     pub cache: HostAdapterCache,
 }
 
@@ -629,6 +654,8 @@ struct AdapterRecordMeta {
     source_mean: Option<Vec<f32>>,
     #[serde(default)]
     target_mean: Option<Vec<f32>>,
+    #[serde(default = "default_alpha_gain")]
+    alpha_gain: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -742,6 +769,7 @@ impl PerceptualAdapterBank {
                     unit_age: vec![0; ADAPTER_HIDDEN_DIM],
                     units_recycled: 0,
                     ema_shadow,
+                    alpha_gain: default_alpha_gain(),
                     cache,
                 },
             );
@@ -787,6 +815,7 @@ impl PerceptualAdapterBank {
                 unit_age: vec![0; ADAPTER_HIDDEN_DIM],
                 units_recycled: 0,
                 ema_shadow,
+                alpha_gain: default_alpha_gain(),
                 cache,
             },
         );
@@ -835,7 +864,8 @@ impl PerceptualAdapterBank {
             return managed.cache.project_single_fast(raw_features);
         }
         if in_dim == dim {
-            let norm = l2_normalize(raw_features);
+            let rms_normed = rms_normalize_slice(raw_features, DEFAULT_RMS_EPS);
+            let norm = l2_normalize(&rms_normed);
             if l2_norm(&norm) <= 1e-6 {
                 return Err(WorkspaceError::InvalidConfig(format!(
                     "zero-energy neural embedding for modality '{modality}'"
@@ -895,13 +925,17 @@ impl PerceptualAdapterBank {
             .unwrap_or_else(|| vec![0; ADAPTER_HIDDEN_DIM]);
         let units_recycled = existing_same.map(|a| a.units_recycled).unwrap_or(0);
         let mut ema_shadow = existing_same.and_then(|a| a.ema_shadow.clone());
+        let alpha_gain = existing_same
+            .map(|a| a.alpha_gain)
+            .unwrap_or_else(default_alpha_gain);
 
-        let cache = HostAdapterCache::from_module_with_means(
+        let mut cache = HostAdapterCache::from_module_with_means(
             &valid_mod,
             base_matrix_cpu.clone(),
             source_mean.clone(),
             target_mean.clone(),
         )?;
+        cache.alpha_gain = alpha_gain;
         match ema_shadow.as_mut() {
             Some(shadow) => shadow.update_from_cache(&cache),
             None => ema_shadow = Some(EmaAdapterShadow::from_cache(&cache, DEFAULT_EMA_TAU)),
@@ -928,6 +962,7 @@ impl PerceptualAdapterBank {
                 unit_age,
                 units_recycled,
                 ema_shadow,
+                alpha_gain,
                 cache,
             },
         );
@@ -1011,6 +1046,7 @@ impl PerceptualAdapterBank {
                 base_matrix_file,
                 source_mean: adapter.source_mean.clone(),
                 target_mean: adapter.target_mean.clone(),
+                alpha_gain: adapter.alpha_gain,
             });
         }
         let manifest = AdapterManifest { adapters: records };
@@ -1063,12 +1099,14 @@ impl PerceptualAdapterBank {
                 .load_checkpoint(&ckpt_path)?
                 .valid()
                 .to_device(&infer_dev);
-            let cache = HostAdapterCache::from_module_with_means(
+            let mut cache = HostAdapterCache::from_module_with_means(
                 &module,
                 base_matrix_cpu.clone(),
                 rec.source_mean.clone(),
                 rec.target_mean.clone(),
             )?;
+            let alpha_gain = rec.alpha_gain.clamp(DEFAULT_ALPHA_MIN, DEFAULT_ALPHA_MAX);
+            cache.alpha_gain = alpha_gain;
             let ema_shadow = Some(EmaAdapterShadow::from_cache(&cache, DEFAULT_EMA_TAU));
             self.adapters.insert(
                 rec.modality.clone(),
@@ -1086,6 +1124,7 @@ impl PerceptualAdapterBank {
                     unit_age: vec![0; ADAPTER_HIDDEN_DIM],
                     units_recycled: 0,
                     ema_shadow,
+                    alpha_gain,
                     cache,
                 },
             );

@@ -949,6 +949,7 @@ impl RoutedDecoder for SoundImaginationRoutedDecoder {
                     salience: 0.5,
                     source_summary: Some(format!("sound_imagination_e{}", packet.thought.epoch)),
                     is_imagination: true,
+                    slots: Vec::new(),
                 }
                 .with_imagination(true),
             );

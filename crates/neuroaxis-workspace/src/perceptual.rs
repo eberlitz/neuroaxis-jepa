@@ -378,6 +378,7 @@ impl VisionFileOrFramePipeline {
                         salience: 1.0,
                         source_summary: Some(format!("VideoNeuralClip(frames={})", frames.len())),
                         is_imagination: false,
+                        slots: Vec::new(),
                     });
                 }
             }
@@ -462,6 +463,7 @@ impl VisionFileOrFramePipeline {
             salience: 1.0,
             source_summary: Some(format!("VideoClip(frames={})", frames.len())),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 
@@ -511,6 +513,7 @@ impl VisionFileOrFramePipeline {
                     salience: 1.0,
                     source_summary: Some(format_summary(true)),
                     is_imagination: false,
+                    slots: Vec::new(),
                 });
             }
         }
@@ -525,6 +528,7 @@ impl VisionFileOrFramePipeline {
             salience: 1.0,
             source_summary: Some(format_summary(false)),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -1292,6 +1296,7 @@ impl AudioSpectrogramPipeline {
                     salience: 1.0,
                     source_summary: Some(format!("AudioNeural{kind}({meta})")),
                     is_imagination: false,
+                    slots: Vec::new(),
                 });
             }
         }
@@ -1305,6 +1310,7 @@ impl AudioSpectrogramPipeline {
             salience: 1.0,
             source_summary: Some(format!("Audio{kind}({meta})")),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 
@@ -1376,6 +1382,7 @@ impl AudioSpectrogramPipeline {
                             idx + 1
                         )),
                         is_imagination: false,
+                        slots: Vec::new(),
                     });
                 }
                 return Ok(frames);
@@ -1399,6 +1406,7 @@ impl AudioSpectrogramPipeline {
                     idx + 1
                 )),
                 is_imagination: false,
+                slots: Vec::new(),
             });
         }
         Ok(frames)
@@ -1468,6 +1476,7 @@ impl InputPipeline for AudioSpectrogramPipeline {
                     salience: 1.0,
                     source_summary: Some(format!("AudioSpec(frames={})", frames.len())),
                     is_imagination: false,
+                    slots: Vec::new(),
                 })
             }
             AudioRawInput::Bands(bands) => {
@@ -1482,6 +1491,7 @@ impl InputPipeline for AudioSpectrogramPipeline {
                     salience: 1.0,
                     source_summary: Some("AudioBandsFrame".to_string()),
                     is_imagination: false,
+                    slots: Vec::new(),
                 })
             }
         }
@@ -1968,6 +1978,7 @@ impl SensorTelemetryPipeline {
                 channels.len()
             )),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -2469,6 +2480,7 @@ impl TactilePipeline {
                 "tactile_free".to_string()
             }),
             is_imagination: false,
+            slots: Vec::new(),
         }
     }
 }

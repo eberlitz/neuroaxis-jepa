@@ -1126,6 +1126,7 @@ fn run_daemon_camera_loop(
                         salience: 0.9,
                         source_summary: Some(format!("LiveCamVideo({device_path})")),
                         is_imagination: false,
+                        slots: Vec::new(),
                     }));
                 }
             }
@@ -1152,6 +1153,7 @@ fn run_daemon_camera_loop(
             salience: 1.0,
             source_summary: Some(format!("LiveCam({device_path})")),
             is_imagination: false,
+            slots: Vec::new(),
         };
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
         if let Some(ref snap) = snap_cam {
@@ -3044,6 +3046,7 @@ fn encode_image_block_parallel(
                                     rgb.width, rgb.height
                                 )),
                                 is_imagination: false,
+                                slots: Vec::new(),
                             }))
                         }
                     });
@@ -3127,6 +3130,7 @@ fn encode_image_block_parallel(
                                 "VisionNeuralFile({width}x{height}, {fname})"
                             )),
                             is_imagination: false,
+                            slots: Vec::new(),
                         }));
                     }
                 }
@@ -3262,6 +3266,7 @@ fn encode_audio_block_parallel(
                                     salience: 1.0,
                                     source_summary: Some(summary),
                                     is_imagination: false,
+                                    slots: Vec::new(),
                                 });
                             }
                             Ok(PreppedAudio::Handcrafted(frames))
@@ -3347,6 +3352,7 @@ fn encode_audio_block_parallel(
                             salience: 1.0,
                             source_summary: Some(summary),
                             is_imagination: false,
+                            slots: Vec::new(),
                         });
                     }
                 }

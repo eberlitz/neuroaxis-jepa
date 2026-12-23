@@ -2017,6 +2017,7 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
                     salience: 0.5,
                     source_summary: Some(format!("imagination_render_e{}", packet.thought.epoch)),
                     is_imagination: true,
+                    slots: Vec::new(),
                 }
                 .with_imagination(true),
             );

@@ -586,6 +586,7 @@ impl MentalSketchpad {
             salience: 0.5,
             source_summary: Some(format!("mental_sketch_{modality:?}_t{turn_id}_e{epoch}")),
             is_imagination: true,
+            slots: Vec::new(),
         }
         .with_imagination(true);
 

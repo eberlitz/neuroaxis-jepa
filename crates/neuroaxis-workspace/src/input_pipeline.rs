@@ -124,6 +124,7 @@ impl InputPipeline for TextInputPipeline {
             salience: 1.0,
             source_summary: Some(format!("TextFrame({}): \"{}\"", self.default_lang, trimmed)),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -158,6 +159,7 @@ impl VisionInputPipeline {
             salience: 1.0,
             source_summary: Some(format!("VisionFrame(dim={dim})")),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -201,6 +203,7 @@ impl InputPipeline for AudioInputPipeline {
             salience: 1.0,
             source_summary: Some(format!("AudioFrame(bands={})", raw.len())),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -242,6 +245,7 @@ impl InputPipeline for SensorInputPipeline {
             salience: 1.0,
             source_summary: Some(format!("{}Frame(channels={})", self.modality, raw.len())),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }
@@ -303,6 +307,7 @@ impl InputPipeline for TimeInputPipeline {
                 raw.dt_secs, raw.event_density
             )),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 }

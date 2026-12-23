@@ -345,6 +345,7 @@ pub fn extract_spatial_audio_cue(
             itd_seconds * 1000.0
         )),
         is_imagination: false,
+        slots: Vec::new(),
     };
 
     Ok(AudioSpatialCue {
@@ -592,6 +593,7 @@ pub fn extract_audio_focus_frame(
             buf.is_stereo()
         )),
         is_imagination: false,
+        slots: Vec::new(),
     };
     Ok((frame, isolated))
 }

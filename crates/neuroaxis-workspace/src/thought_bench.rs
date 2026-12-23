@@ -390,6 +390,7 @@ fn probe_false_memory(r: &mut ThoughtBenchReport) -> Result<(), WorkspaceError> 
                 salience: 0.9,
                 source_summary: None,
                 is_imagination: true,
+                slots: Vec::new(),
             }))?;
         } else {
             eng.step(SensoryInput::Idle)?;

@@ -25,6 +25,7 @@ pub mod episodic_bench;
 pub mod eval;
 pub mod eval_frontier;
 pub mod frame_learner;
+pub mod fusion_hygiene;
 pub mod generator;
 pub mod grammar_rules;
 pub mod hardware_bridge;

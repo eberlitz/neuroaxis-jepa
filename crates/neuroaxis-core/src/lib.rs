@@ -284,12 +284,23 @@ pub struct SensoryFrame {
     /// latent rollout) rather than observed from external reality (`M67` provenance quarantine).
     #[serde(default)]
     pub is_imagination: bool,
+    /// Optional additional grounded `512d` Plane-1 slots emitted by multi-stream or
+    /// object/region-centric encoders so `JEPA-2` receives multiple grounded slots directly
+    /// instead of squashing an entire frame/clip/turn into 1 global vector (`M119`).
+    #[serde(default)]
+    pub slots: Vec<Vec<f32>>,
 }
 
 impl SensoryFrame {
     /// Marks whether this frame originates from internal imagination (`M67`).
     pub fn with_imagination(mut self, is_imagination: bool) -> Self {
         self.is_imagination = is_imagination;
+        self
+    }
+
+    /// Attaches additional grounded Plane-1 slot vectors for multi-slot `JEPA-2` input (`M119`).
+    pub fn with_slots(mut self, slots: Vec<Vec<f32>>) -> Self {
+        self.slots = slots;
         self
     }
 }

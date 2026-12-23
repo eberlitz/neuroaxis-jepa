@@ -386,6 +386,7 @@ impl InnerVoiceInputPipeline {
             salience: 0.45,
             source_summary: Some(preview),
             is_imagination: false,
+            slots: Vec::new(),
         })
     }
 
@@ -406,6 +407,7 @@ impl InnerVoiceInputPipeline {
             salience: 0.40,
             source_summary: Some(preview),
             is_imagination: true,
+            slots: Vec::new(),
         })
     }
 }

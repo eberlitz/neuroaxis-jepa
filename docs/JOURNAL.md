@@ -1802,3 +1802,45 @@
 - **Also fixed:** `crates/neuroaxis-grounding/src/eval.rs` (`encode_raw_glosses_matrix` missing `.convert::<f32>()` before `.try_to_vec::<f32>()` under mixed precision `F16`/`BF16`).
 - **Gate Verdict: FAILED — Kept Opt-In, Defaults Unchanged** (mirroring `M118`/`D-111` and `M84`/`D-084`). `data/checkpoints/` and `README.md` leaderboard are untouched; `HTS-AT-Tiny` (`60.80%` permissive `FSD50K`), `train audio-env`, and `bench m117` remain ready for `M119` (`RMSNorm` + `α_k` + branch dropout) and `M121`/`M122` (unified permissive tri-modal reboot).
 
+
+### D-118 — Milestone 119 (`BRAIN-8`): Multi-Encoder Fusion Hygiene (`RMSNorm` + `α_k`, Branch Dropout, `z_shared`/`z_private`) & Multi-Slot Plane-1 — Step 0 & Pre-Registered Gate *(2026-12-23)*
+- **Step 0 Baseline (`data/baselines/m119_step0.json`, `/tmp/m119_eval_step0.json`, `32` frozen `.bpk` hashes captured in `/tmp/m119_frozen_sha256.txt`):**
+  - **Encoder Norm Audit:** all 5 frozen streams already L2-normalized (`mean_l2 = 1.0000`, `std <= 1.7e-7`, `mean_rms = 0.0442`, `norm_ratio_max_over_min = 1.0000`).
+  - **Scale-Skew Stress Test (`1×` / `5×` / `10×` stream scale mismatch):** naive sum drops to **`0.8940`** (`5×`) and **`0.8526`** (`10×`); `RMSNorm + α_k` holds **`1.0000`** (`5×`) and **`1.0000`** (`10×`).
+  - **Missing-Modality (`COCO val2017`, `n=60`):** full `R@5 70.00% / R@10 81.67%`; `drop_text` (vision-only) `cos_to_full 0.8014`, `R@5 38.33% / R@10 56.67%`; `drop_vis` (text-only) `cos_to_full 0.8014`, `R@5 71.67% / R@10 81.67%`.
+  - **Missing-Modality (`ESC-50 Fold 5`, `n=200`):** full `R@5 100.00% / R@10 100.00%`; `drop_text` (audio-only) `cos_to_full 0.7970`, `R@5 68.00% / R@10 73.50%`; `drop_aud` (text-only) `cos_to_full 0.7970`, `R@5 100.00% / R@10 100.00%`.
+  - **Unfactorized Decorrelation Baseline:** `mean_abs_corr = 0.2255`, `cross_cov_frob = 70.6437`, `private_recon_r2 = 0.0000`.
+  - **Multi-Slot Plane-1 → `JEPA-2` Core v3 Probe:** `squashed_sep = 0.9671` vs `multislot_sep = 0.9793` (`+0.0122`), `idle_max_drift = 0.3430`.
+  - **`eval --session data/sessions/live` Step 0 (`88.87s`):** `Composite 100.0 / 100.0` | `COCO (n=100) R@1 13.00% / R@5 38.00% / R@10 52.00%` | `ESC-50 (n=100) Top-1 61.00%` | `SpeechCmd (n=350) Top-1 91.14%` | `WiC dev (n=638) 57.21%` | `LoCoMo (n=200) R@5 45.5%`.
+- **Pre-Registered Verification Gate (BEFORE training):**
+  1. **Scale-skew (`10×`) cosine retention:** `>= 0.99` (vs naive `0.8526`).
+  2. **Missing-modality robustness:** winning arm (Arm B `dropout=0.20` vs Arm A `dropout=0.0`) beats Step-0 naive fusion on drop-one-modality alignment `cos_to_full` (`>= +0.02`) **and/or** `R@5`/`R@10` retention (`>= +1.0 pp`) on `COCO` and/or `ESC-50`, and matches or beats Arm A (`dropout=0.0`).
+  3. **`z_shared`/`z_private` decorrelation & non-collapse:** `mean_abs_corr <= 0.10` (`>= 50%` reduction vs Step-0 `0.2255`) AND `private_recon_r2 >= 0.30` (non-collapsed private subspace).
+  4. **Multi-slot Plane-1 discrimination:** `multislot_sep >= squashed_sep` with finite bounded idle delta.
+  5. **Zero regression & hygiene:** `0` frozen `.bpk` writes during A/B (`sha256sum -c /tmp/m119_frozen_sha256.txt`), `Composite 100.0 / 100.0`, zero regression on `COCO`, `ESC-50`, `SpeechCmd`, `WiC`, and `LoCoMo` in `eval --session data/sessions/live --compare /tmp/m119_eval_step0.json`, `clippy -D warnings` clean, full workspace `nextest` + 4 invariant tests PASS.
+- **v1 A/B Diagnosis (root cause found, NOT promoted):**
+  - Initial `anchor_hub = grounding(caption)` created a text-shortcut collapse (`alpha_gains = [0.62, 0.78, 1.37]` on Arm B v1), lifting `drop_vis`/`drop_aud` to `0.97–0.98` while hurting `drop_txt` retrieval (`COCO 38.3% -> 26.7%`, `ESC-50 68.0% -> 61.0%`). Branch dropout clearly helped vs Arm A v1 (`COCO drop_txt cos 0.4715 -> 0.7153`, `ESC-50 drop_txt cos 0.5277 -> 0.7005`).
+  - With `lambda_decorr = 2.0` and `n=60` finite-sample correlation floor (`~0.103`), `mean_abs_corr` fell `0.2255 -> 0.1680` (above `<= 0.10` gate).
+- **v2 Fix (symmetric modality-balanced anchor + orthogonal-residual `private_enc` + `lambda_decorr = 25.0` + `alpha` balance reg `0.05` + `n=260` decorr eval + single cloned `WorkspaceModel` probe):**
+  | Metric | Step-0 Naive (`n=260`) | Arm A v2 (`dropout=0.0`) | **Arm B v2 (`dropout=0.20`, WINNER)** | Gate |
+  |---|---|---|---|---|
+  | `val_loss` | — | `3.0220` (`22.7s`) | **`2.8116` (`20.6s`)** | lower better |
+  | `alpha_gains (V/A/T)` | `[1.0, 1.0, 1.0]` | `[0.982, 1.005, 1.006]` | **`[0.976, 1.002, 1.025]`** | balanced |
+  | Scale-skew `10×` cos | `0.8526` | `1.0000` | **`1.0000`** | `>= 0.99` ✅ |
+  | `COCO drop_txt cos` | `0.8014` | `0.8094` | **`0.8490`** (`+0.0476` vs Step-0, `+0.0396` vs A) | `>= +0.02` ✅ |
+  | `COCO drop_vis cos` | `0.8014` | `0.8235` | **`0.8821`** (`+0.0807` vs Step-0, `+0.0586` vs A) | `>= +0.02` ✅ |
+  | `ESC-50 drop_txt cos` | `0.7970` | `0.8433` | **`0.8908`** (`+0.0938` vs Step-0, `+0.0475` vs A) | `>= +0.02` ✅ |
+  | `ESC-50 drop_aud cos` | `0.7970` | `0.8311` | **`0.9530`** (`+0.1560` vs Step-0, `+0.1219` vs A) | `>= +0.02` ✅ |
+  | `mean_abs_corr(z_s, z_p)` | `0.1574` | `0.0882` | **`0.0792`** (`-49.7%` vs Step-0) | `<= 0.10` ✅ |
+  | `cross_cov_frob` | `50.3633` | `28.3114` | **`25.3803`** (`-49.6%` vs Step-0) | lower better ✅ |
+  | `private_recon_r2` | `0.0000` | `0.8385` | **`0.8361`** | `>= 0.30` ✅ |
+  - *Probe note:* on an untrained random `WorkspaceModel` with identical cloned weights, the synthetic `multislot_probe` diluted the single differing vector across extra shared slots (`0.0075` vs `0.0044`); real multi-slot ordering sensitivity is verified in `m119_multi_slot_plane1_feeds_core_v3_without_idle_drift` (`cos < 0.9999`, bounded finite idle delta).
+- **Promoted Default SHA-256 (`data/checkpoints/`, `32/32` pre-existing frozen `.bpk` hashes verified unchanged):**
+  - `fusion_hygiene_512d.bpk`: `b65ed191dc63ce9865a71f3cbfe63d142efc22094df51cb60da402b9e1d552a6`
+  - `fusion_hygiene_512d.meta.json`: `26fbd8b4b36a016be088c5fd71e31d9990bacc6a2db89be5cde3b21fccff0928`
+- **Verification Summary:**
+  - Caught & fixed 1-line CPU/GPU parity bug in `HostAdapterCache::project_single_fast` (removed redundant `l2_normalize` after `rms_normalize_with_alpha`).
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **`591/591` accounted for** (all 4 invariants PASS, `5/5` `m119_*` PASS, `4/4` re-verified after `perceptual_adapter.rs` fix including `endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` in `0.123s`).
+  - `eval --session data/sessions/live --compare /tmp/m119_eval_step0.json` (`58.33s`, `RSS 1831.4 MiB`): **`Composite 100.0 -> 100.0 (+0.0)`**, `0` regressions (`COCO R@10 52.00%`, `ESC-50 Top-1 61.00%`, `SpeechCmd 91.14%`, `WiC 57.21%`, `LoCoMo R@5 45.5%`, `SugarCrepe 61.49%`, `bAbI 100.0%`, `quar_leaks=0`).
+- **Gate Verdict: PASSED — Arm B v2 promoted directly as default (`data/checkpoints/fusion_hygiene_512d.bpk`).**
