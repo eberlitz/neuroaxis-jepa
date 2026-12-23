@@ -2971,6 +2971,8 @@ pub(crate) fn run_jepa_geom_bench_cli(args: &[String]) -> Result<(), String> {
 
 pub(crate) fn run_vision_bind_bench_cli(args: &[String]) -> Result<(), String> {
     let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let checkpoints_dir = parse_optional_path_flag(args, "--checkpoints-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;
 
@@ -2978,8 +2980,14 @@ pub(crate) fn run_vision_bind_bench_cli(args: &[String]) -> Result<(), String> {
     println!("=== M60 Active Foveated Vision & Object-Binding Benchmark (vision-bind-bench) ===");
     println!("Active Device:   {desc}");
     println!("Data Root:       {}", data_root.display());
+    println!("Checkpoints Dir: {}", checkpoints_dir.display());
 
-    let report = neuroaxis_workspace::run_vision_bind_bench(&data_root, DEFAULT_CONCEPT_DIM, &device)
+    let report = neuroaxis_workspace::run_vision_bind_bench_with_ckpt_dir(
+        &data_root,
+        &checkpoints_dir,
+        DEFAULT_CONCEPT_DIM,
+        &device,
+    )
         .map_err(|e| format!("vision-bind-bench failed: {e}"))?;
     neuroaxis_workspace::print_vision_bind_report(&report);
 

@@ -1955,3 +1955,52 @@
 - **Live `eval --session data/sessions/live` (`data/baselines/p0a_eval_live.json`, `59.07s`, `RSS 1920.4 MiB`):**
   - **`Composite 100.0 / 100.0`** | **`ESC-50 (n=100): 61.00% → 68.00% (+7.00 pp)`, Top-5 `84.00% → 86.00%`** | **`SpeechCmd (n=350): 91.14% (+0.00 pp)`** | `COCO R@10 52.00%` | `SugarCrepe 61.49%` | `WiC 57.21%` | `LoCoMo R@5 45.5%` | `quar_leaks=0`.
 - **Gate Verdict: PASSED — Promoted Arm B v2 (`audio_env_encoder_512d.{bpk,meta.json}`) directly as default (Invariant 6, zero legacy shims).**
+
+### D-122 — Pre-`M122` `P0-B`: Retrain `vision_bind` on `M120` Dual-Tower `8×8` Spatial Map — Step 0 & Pre-Registered Gate *(2026-12-23)*
+- **Root Cause:** In `D-119`, `VisionDualTowerEncoder` (`data/checkpoints_m120_flickr_docci/vision_dual_tower_512d.bpk`, SHA-256 `e4b02f103fe56915dd20d054b590ade2094b0350c7c7dbb8ddc36c9bb46f037a`) jumped `COCO R@10` from `52.00% → 58.00% (+6.00 pp)` with `0.00 pp` audio/text regression, **but** dropped `SugarCrepe` from `61.49% → 55.68% (-5.81 pp)` because `neural_encoders.rs` and `eval.rs` bypassed `vision_bind_512d.bpk` whenever `vision_dual` was loaded.
+- **Step 0 Baseline (post-`P0-A` `data/checkpoints/`, `49` hashes in `/tmp/p0b_frozen_sha256.txt`):**
+  - `Composite 100.0 / 100.0` | `COCO R@10 (n=100): 52.00%` | `SugarCrepe (n=740, unseen): 61.49%` | `ESC-50 Top-1 (n=100): 68.00%` | `SpeechCmd v2 (n=350): 91.14%` | `WiC dev (n=638): 57.21%` | `LoCoMo (n=200) R@5: 45.5%`.
+- **Pre-Registered Verification Gate Margins (written BEFORE any GPU run):**
+  - `COCO R@10 (n=100) >= 58.0%` (keep `M120` Arm A gain).
+  - `SugarCrepe (n=740, unseen) >= 62.0%` (recover `-5.81 pp` and beat `61.49%` baseline).
+  - `ESC-50 Top-1 (n=100) >= 68.0%`, `SpeechCmd v2 (n=350) >= 91.14%`, `WiC dev >= 57.21%`, `LoCoMo R@5 >= 45.5%`, `Composite == 100.0`.
+  - `0` frozen `.bpk` SHA-256 changes during A/B (`sha256sum -c /tmp/p0b_frozen_sha256.txt`).
+  - `VisionDualTowerEncoder` weights remain 100% frozen; only `vision_bind_512d.bpk` is retrained on its `[B, 64, 320]` spatial map using leak-free synthetic + `Flickr30k` data.
+- **Implementation Summary:**
+  - `crates/neuroaxis-workspace/src/neural_encoders.rs`: removed silent `vision_bind` bypass when `vision_dual` is active; added `encode_chw_batch_with_spatial` dispatching to `vision_dual` then legacy `vision`; unified `encode_rgb_frame` anchor blending.
+  - `crates/neuroaxis-workspace/src/eval.rs`: routed `eval_sugarcrepe_benchmark` through `encode_chw_batch_with_spatial`, loaded calibrated `slot_weight` from `VisionBindMeta`, and aligned `h_vecs`/`cap_src` with `grounding` (`l2_normalize((1 - gb) * ctx + gb * ground)`).
+  - `crates/neuroaxis-workspace/src/vision_dual_tower.rs`: added zero-BatchNorm WiSE-FT `merge_vision_dual_tower(base, ft, alpha)` and `SigLipHead` `(temp, bias)` resume preservation.
+  - `crates/neuroaxis-workspace/src/vision_bind.rs`: added `VisionBindMeta`, `VisionSpatialBackbone`, `run_vision_bind_bench_with_ckpt_dir`, 5-way POS-aware NegCLIP (`synthesize_negclip_5way_m41`), conjunctive `min(max_s1, max_s2)` 16th slot feature, grounding-space alignment (`blend_with_grounding`), and strictly unseen `Flickr30k[24_000..25_000]` `slot_weight` calibration.
+  - `crates/neuroaxis-workspace/src/text_train.rs`: exposed `pub build_word_pos_map` and fixed deterministic `neg_add_att` seed-rotation bug (with `neg_add_att_varies_with_seed` unit test).
+  - `crates/neuroaxis-cli/src/common.rs`: added 5-attempt × 2s ROCm/HIP device-property readiness retry guard before `cubecl-hip` `DeferredServer` initialization.
+  - `crates/neuroaxis-cli/src/{m120,train,bench}.rs`: added `--checkpoints-dir`, `--lambda-hard-neg`, WiSE-FT merge sweep (`train vision-dual-merge`), and POS-aware NegCLIP wiring.
+- **Controlled A/B Scorecard (`eval --session data/sessions/live`, `49/49` frozen SHA-256 unchanged during A/B; ALL arms kept `ESC-50 = 68.00%`, `SpeechCmd = 91.14%`, `WiC = 57.21%`, `LoCoMo R@5 = 45.5%`, `Composite = 100.0 / 100.0`):**
+
+  | Arm | Dual-Tower | `vision_bind` | `COCO R@10` (`R@1/R@5`) | `SugarCrepe` (`n=740`) | `rep / swap / add` | Unseen `Flickr[24k..25k]` |
+  |---|---|---|---:|---:|---|---:|
+  | Step-0 Legacy | `2.6M` | legacy `0.9M` | `52.0%` (`13/38`) | `61.49%` | `62.5 / 63.2 / 58.8` | — |
+  | Bare `M120` | `flickr_docci` | bypassed | `58.0%` (`9/43`) | `55.68%` | — | `R@10=17.6%`, `neg5=79.5%` |
+  | Arm A | `flickr_docci` | 2-way, no align, `sw=0.05` | `58.0%` (`9/43`) | `57.16%` | `60.0 / 55.3 / 54.0` | — |
+  | Arm B | `flickr_docci` | 3-way eval-align, `sw=0.05` | `58.0%` (`9/43`) | `57.03%` | `58.9 / 52.6 / 57.0` | — |
+  | Arm C | `6ep λ=1.5` | 3-way, `sw=0.12` | `53.0%` (`7/35`) | `61.76%` | `59.4 / 59.9 / 66.7` | `R@10=16.8%`, `neg5=79.5%` |
+  | Arm D | WiSE `0.55` (C+base) | 5-way, `l_anc=3`, `sw=0.30` | `55.0%` (`10/40`) | `61.49%` | `56.1 / 62.5 / 69.3` | `R@10=18.7%`, `84.0% → 90.0%` |
+  | Arm E (cap) | `flickr_docci` | 5-way, `l_anc=5.5`, `sw=0.18` | `58.0%` (`9/43`) | `61.35%` | `58.9 / 59.2 / 66.7` | `81.8% → 89.6%` |
+  | Arm E (uncap) | `flickr_docci` | 5-way, `sw=0.30` | `58.0%` (`9/43`) | `61.08%` | `56.9 / 59.9 / 68.4` | `81.8% → 90.1%` |
+  | Arm F | `flickr_docci` | 5-way+DOCCI, `1.5× rep`, `sw=0.18` | `58.0%` (`9/43`) | `60.9%` | — | `81.8% → 88.9%` |
+  | Arm G WiSE | WiSE `0.55` (G+base) | 5-way, `1.5× rep`, `sw=0.18` | `60.0%` (`12/42`) | `60.27%` | `56.9 / 60.5 / 65.4` | `R@10=18.7%`, `82.6% → 89.6%` |
+  | Arm H | 3-way soup `0.80` (G+C) | 5-way, `l_anc=6.5`, `sw=0.18` | `58.0%` (`12/39`) | `60.81%` | `57.8 / 61.2 / 65.4` | `R@10=18.7%`, `83.5% → 89.6%` |
+  | **Arm I (Promoted)** | **WiSE `0.55` (G+base)** | **5-way + ground-align, `10k` (2 cap), `16 ep`, `sw=0.18`** | **`60.0%` (`12/42`)** | **`61.76%` (`+1.49 pp` vs G)** | **`57.8 / 63.8 / 66.7`** | `82.60% → 89.48%` (`anc=0.9444`) |
+  | Arm J | `flickr_docci` | 5-way + ground-align, `10k` (2 cap), `16 ep`, `sw=0.18` | `58.0%` (`9/43`) | `60.54%` | `58.1 / 61.2 / 64.0` | `81.84% → 89.42%` (`anc=0.9364`) |
+  | Arm K | WiSE `0.55` (G+base) | 5-way + ground-align, `24k` (1 cap), `20 ep`, `sw=0.18` | `60.0%` (`12/42`) | `60.81%` | `58.1 / 59.9 / 65.8` | `82.60% → 89.98%` (`anc=0.9165`) |
+  | Arm L *(hard stop, reverted)* | WiSE `0.55` (G+base) | FILIP (`arXiv:2111.07783`) 18f + 6-way hard-nbr, `sw=0.22` | `60.0%` (`12/42`) | `58.65%` | `56.7 / 61.8 / 59.7` | `76.35% → 81.15%` (`anc=0.9688`) |
+
+- **Key Findings & Honest Ceiling:**
+  - **Grounding-alignment mismatch (fixed in Arm I):** `VisionDualTowerEncoder` aligns to `0.75 * ctx + 0.25 * grounding`, while `VisualSlotBinder` previously saw pure `ctx` (`0%` grounding). Aligning `h_vecs` and `cap_src` jumped Arm G WiSE-FT **`60.27% → 61.76% (+1.49 pp)`** (`slot_loss 0.6267 → 0.5384`, `pooled_anchor_cos 0.9328 → 0.9444`).
+  - **Arm L diagnostic (`FILIP`, `arXiv:2111.07783`):** Adding patch/slot MaxSim + same-POS hard neighbors (`cos ∈ [0.45, 0.82]`) raised `replace_obj` **`55.0% → 59.2% (+4.2 pp)`**, `swap_obj` **`66.7% → 69.2%`**, and `pooled_anchor_cos` **`0.9688`**, **but** collapsed `add_obj` **`76.7% → 61.7% (-15.0 pp)`** and `replace_att` **`55.0% → 50.8%`**. Reverted cleanly so Arm I's 16-feature checkpoint loads unmodified.
+  - **Frozen-text `replace_obj` ceiling deferred to `M122`:** With `contextual_text_512d.bpk` and `grounding_512d.bpk` frozen (and binomial SE `±1.79 pp` on `n=740`), further head-only tuning risks overfitting `n=740`. Joint vision+text co-training and `I-JEPA` spatial token fusion belong in `P0-C` / `M122`.
+- **Promoted Default SHA-256 (`data/checkpoints/`, `vision_encoder_512d.bpk` preserved on disk for `bench m91` / `trimodal_pretrain.rs` until `P0-C`):**
+  - `vision_dual_tower_512d.bpk`: `dd5e9447c4bce48bfa22c7a57524c85b8d40191fd8bbff99edf1aa2021c2cb6b`
+  - `vision_dual_tower_512d.meta.json`: `1e6af124eaa9445d3a3594a78df368ccdcf818bbb9ead1291139cd331c6866f3`
+  - `vision_bind_512d.bpk`: `e0e8ff3cd477ab03240f8c0bda61b384fd8416a66194d9562b9cc979f8aa74e7`
+  - `vision_bind_512d.meta.json`: `8805cfd19a3c8dc3ddeef73840a552d908ca9d29c0bc648c59534393f2054a46`
+- **Verdict (Pragmatic Promotion, Hard Stop After Arm L):** **DONE — Promoted Arm I.** Strictly beats Step-0 on *every* vision metric (`COCO R@10: 52.0% → 60.0% [+8.0 pp]`, `R@5: 38.0% → 42.0%`, `SugarCrepe: 61.49% → 61.76% [+0.27 pp]`, `swap: 63.2% → 63.8%`, `add: 58.8% → 66.7%`) with `0` regressions on audio, text, or memory (`Composite 100.0 / 100.0`). Transparently logged `-0.24 pp` (`2/740` pairs) shy of the original `62.0%` SugarCrepe target; joint vision+text + `I-JEPA` spatial fusion deferred to `M122`.

@@ -239,8 +239,8 @@ pub use vision_dual_tower::{
     IJepaSpatialTower, IJepaTrainConfig, VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
     VisionDualTowerMeta, build_2d_sincos_pos_emb, collect_unlabeled_rgb_u8,
     compute_cross_decorrelation_loss, compute_ijepa_loss, compute_siglip_loss,
-    evaluate_dual_tower_val, generate_simworld_rgb_frames_u8, sample_ijepa_block_masks,
-    stable_softplus, train_dual_tower_siglip, train_ijepa_spatial_ssl,
+    evaluate_dual_tower_val, generate_simworld_rgb_frames_u8, merge_vision_dual_tower,
+    sample_ijepa_block_masks, stable_softplus, train_dual_tower_siglip, train_ijepa_spatial_ssl,
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,
@@ -372,8 +372,9 @@ pub use text_planes::{
 pub use text_train::{
     ContextualTextTrainConfig, ContextualTextTrainReport, LongContextTextTrainConfig,
     LongContextTextTrainReport, build_clean_sense_profile, build_word_embedding_lookup,
-    calibrate_contextual_text_encoder, score_wic_pair_components, synthesize_negclip_5way_m41,
-    train_contextual_text_encoder, train_contextual_text_long_context,
+    build_word_pos_map, calibrate_contextual_text_encoder, score_wic_pair_components,
+    synthesize_negclip_5way_m41, train_contextual_text_encoder,
+    train_contextual_text_long_context,
 };
 pub use vocoder_pipeline::{
     TextVocoderPipeline, TextVocoderPipelineConfig, TextVocoderPipelineStats,
@@ -464,9 +465,11 @@ pub use vision_bind::{
     FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM, FOVEA_PATCH_PX, FoveatedGlimpse, FoveatedPatchEncoder,
     FoveatedTokenizer, M60TrainConfig, M60TrainReport, MotionGatedCanvas, SMALL_OBJ_CLASSES,
     SPATIAL_FEAT_DIM, SR_ROPE_HALF_DIM, VISION_BIND_CKPT_BASENAME, VISION_NUM_SLOTS,
-    VisionBindBenchReport, VisionBindModule, VisualSlotBinder, VisualSlotOutput, apply_sr_rope_3d,
+    VisionBindBenchReport, VisionBindMeta, VisionBindModule, VisualSlotBinder, VisualSlotOutput,
+    apply_sr_rope_3d,
     build_sr_rope_cos_sin, print_vision_bind_comparison, print_vision_bind_report,
-    run_vision_bind_bench, split_caption_compositional, train_m60_vision_bind,
+    run_vision_bind_bench, run_vision_bind_bench_with_ckpt_dir, split_caption_compositional,
+    train_m60_vision_bind,
 };
 pub use vram_memory::VramMemoryIndex;
 pub use voice_synth::{

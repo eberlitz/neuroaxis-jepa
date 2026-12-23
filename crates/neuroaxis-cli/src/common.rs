@@ -217,9 +217,28 @@ pub(crate) fn init_gpu_device() -> Result<(Device, String), String> {
         return Ok((device, desc));
     }
     if cfg!(feature = "rocm") {
-        let device = Device::default();
-        let desc = describe_device(&device, "ROCm/HIP");
-        return Ok((device, desc));
+        // Guard against transient KFD/HIP status-100 races right after a previous ROCm job:
+        // when `device.description()` is `None`, `cubecl-hip`'s `DeferredServer` will panic with
+        // `hipGetDevicePropertiesR0600 failed with status 100` and can stall container teardown.
+        const MAX_HIP_ATTEMPTS: usize = 5;
+        let mut last_desc = String::new();
+        for attempt in 1..=MAX_HIP_ATTEMPTS {
+            let device = Device::default();
+            if device.description().is_some() {
+                let desc = describe_device(&device, "ROCm/HIP");
+                return Ok((device, desc));
+            }
+            last_desc = describe_device(&device, "ROCm/HIP");
+            if attempt < MAX_HIP_ATTEMPTS {
+                eprintln!(
+                    "[gpu] ROCm/HIP device description unavailable (attempt {attempt}/{MAX_HIP_ATTEMPTS}); retrying in 2s..."
+                );
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+        return Err(format!(
+            "ROCm/HIP device 0 did not report properties after {MAX_HIP_ATTEMPTS} attempts (last='{last_desc}'). Refusing to launch cubecl-hip DeferredServer."
+        ));
     }
     if cfg!(target_os = "linux") {
         let device = Device::default();

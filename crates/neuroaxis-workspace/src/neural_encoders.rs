@@ -1042,7 +1042,7 @@ impl NeuralPerceptualEncoders {
         };
 
         let vb_path = ckpt_dir.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk"));
-        let vision_bind = if vision.is_some() && vb_path.is_file() {
+        let vision_bind = if (vision_dual.is_some() || vision.is_some()) && vb_path.is_file() {
             match VisionBindModule::new(dim, &infer_device).load_checkpoint(&vb_path) {
                 Ok(vb) => Some(Arc::new(vb.valid().to_device(&infer_device))),
                 Err(err) => {
@@ -1184,24 +1184,39 @@ impl NeuralPerceptualEncoders {
         &self.device
     }
 
-    /// Encodes a single RGB frame via [`NeuralVisionEncoder`] (+ optional M60 [`VisionBindModule`]
-    /// slot-bound anchor blend) when loaded, or `Ok(None)`.
+    /// Encodes a batch of flat `CHW` images returning `(z [batch_n * dim], spatial_tokens [batch_n * 64 * 320])`
+    /// via [`VisionDualTowerEncoder`] when loaded, else [`NeuralVisionEncoder`], or `Ok(None)`.
+    #[allow(clippy::type_complexity)]
+    pub fn encode_chw_batch_with_spatial(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>)>, WorkspaceError> {
+        if let Some(ref dual) = self.vision_dual {
+            return dual
+                .encode_chw_batch_with_spatial(flat_chw, batch_n, &self.device)
+                .map(Some);
+        }
+        if let Some(ref vision) = self.vision {
+            return vision
+                .encode_chw_batch_with_spatial(flat_chw, batch_n, &self.device)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Encodes a single RGB frame via [`VisionDualTowerEncoder`] or [`NeuralVisionEncoder`]
+    /// (+ optional M60 [`VisionBindModule`] slot-bound anchor blend) when loaded, or `Ok(None)`.
     pub fn encode_rgb_frame(
         &self,
         frame: &RgbImageFrame,
     ) -> Result<Option<Vec<f32>>, WorkspaceError> {
-        if let Some(ref dual) = self.vision_dual {
-            let chw = rgb_frame_to_chw(frame);
-            let out = dual.forward_chw_valid(&chw, 1, &self.device)?;
-            return Ok(Some(out));
-        }
-        let Some(ref vision) = self.vision else {
+        if !self.has_vision() {
             return Ok(None);
-        };
+        }
         let chw = rgb_frame_to_chw(frame);
         if let Some(ref vb) = self.vision_bind {
-            if let Ok((z_vec, tok_vec)) = vision.encode_chw_batch_with_spatial(&chw, 1, &self.device)
-            {
+            if let Ok(Some((z_vec, tok_vec))) = self.encode_chw_batch_with_spatial(&chw, 1) {
                 if tok_vec.len() == CANVAS_CELLS * SPATIAL_FEAT_DIM {
                     let sp_t = Tensor::<3>::from_data(
                         TensorData::new(tok_vec, [1, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
@@ -1227,8 +1242,15 @@ impl NeuralPerceptualEncoders {
                 return Ok(Some(l2_normalize(&z_vec)));
             }
         }
-        let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
-        Ok(Some(out))
+        if let Some(ref dual) = self.vision_dual {
+            let out = dual.forward_chw_valid(&chw, 1, &self.device)?;
+            return Ok(Some(out));
+        }
+        if let Some(ref vision) = self.vision {
+            let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
+            return Ok(Some(out));
+        }
+        Ok(None)
     }
 
     /// Encodes a batch of RGB frames in one forward pass when [`NeuralVisionEncoder`] is loaded.
@@ -6102,5 +6124,54 @@ mod tests {
         assert_eq!(dhash_excluded, 1);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].filename, "docci:images/docci/train_00001.jpg");
+    }
+
+    #[test]
+    fn neural_encoders_loads_vision_bind_with_dual_tower_and_dispatches_spatial() {
+        let dev = Device::flex();
+        let dim = 64usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_test_dual_vb_load_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp dir");
+
+        let dual = VisionDualTowerEncoder::new(dim, &dev);
+        let vb = VisionBindModule::new(dim, &dev);
+        dual.save_checkpoint(&tmp.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .expect("save dual tower");
+        vb.save_checkpoint(&tmp.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk")))
+            .expect("save vision_bind");
+
+        let encs = NeuralPerceptualEncoders::load_from_checkpoint_dir(&tmp, dim, &dev);
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert!(encs.has_vision(), "dual tower must satisfy has_vision()");
+        assert!(encs.vision_dual_tower().is_some(), "dual tower must be loaded");
+        assert!(
+            encs.has_vision_bind(),
+            "vision_bind must load when vision_dual is active (no silent bypass)"
+        );
+
+        let chw = vec![0.1f32; 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE];
+        let (z, sp) = encs
+            .encode_chw_batch_with_spatial(&chw, 1)
+            .expect("spatial encode ok")
+            .expect("spatial encode Some");
+        assert_eq!(z.len(), dim);
+        assert_eq!(sp.len(), CANVAS_CELLS * SPATIAL_FEAT_DIM);
+
+        let frame = RgbImageFrame {
+            width: 16,
+            height: 16,
+            rgb: vec![128u8; 16 * 16 * 3],
+        };
+        let emb = encs
+            .encode_rgb_frame(&frame)
+            .expect("encode_rgb_frame ok")
+            .expect("encode_rgb_frame Some");
+        assert_eq!(emb.len(), dim);
+        assert!(emb.iter().all(|v| v.is_finite()));
     }
 }

@@ -2,6 +2,7 @@
 
 > **Disclaimer:** Not legal advice; verify upstream terms before publishing any weights or packs.
 > **Strategy (`D-067`):** Permissive-first. The default publishable pack (`M76c`) is trained only on **Permissive** or **Synthetic-distillable** data. Non-commercial, research-only, synthetic-restricted, and unclear sources are excluded from the permissive pack and used only in the local research tier after a documented wall (`M76b`).
+> **Signal-Density & Tooling Policy:** *Permissive ≠ high-value.* Reject weak/noisy-caption video (e.g., stylized Blender Open Movies or Prelinger archival films with repeated film-level titles) in favor of dense supervision (`DOCCI`, `Visual Genome` graphs, `ATOMIC 2020`, `FSD50K`, `LibriSpeech`, `MuJoCo`, `Kubric/MOVi`, `CLEVRER`). Build new data pipelines in pure Rust (`cargo xtask`), not `.sh`/`.py` scripts.
 
 ---
 
@@ -34,7 +35,7 @@
 | **TinyStories** | [CDLA-Sharing-1.0 / GPT-3.5 & GPT-4 generated](https://huggingface.co/datasets/roneneldan/TinyStories) ([paper](https://arxiv.org/abs/2305.07759)) | **Synthetic-restricted** | `contextual_text_512d.bpk`, `text_vocoder_512d.bpk`, `data/train/text/` | OpenAI ToU restricts training competing models. Excluded from permissive pack. |
 | **SciQ** (`train`) | [CC BY-NC 3.0](https://huggingface.co/datasets/allenai/sciq) | **Non-commercial** | `scripts/download_train_data.sh:237` (`sciq_train.jsonl`); usage in `plausibility_512d.bpk`: `unknown — determine in M76a Step 0` | Non-commercial; exclude from permissive pack. |
 | **ESC-50** (Folds 1–4) | [CC BY-NC 3.0](https://github.com/karolpiczak/ESC-50) | **Non-commercial** | `audio_encoder_512d.bpk` (`crates/neuroaxis-cli/src/train.rs:78-80, 102-112`) | Fold 5 is eval-only. Blocks `audio_encoder_512d.bpk`. |
-| **Flickr30k** | [Non-commercial research terms](https://shannon.cs.illinois.edu/DenotationGraph/) | **Non-commercial** | `vision_encoder_512d.bpk` (`docs/JOURNAL.md:105`) | Blocks `vision_encoder_512d.bpk` and downstream aligned models. |
+| **Flickr30k** | [Non-commercial research terms](https://shannon.cs.illinois.edu/DenotationGraph/) | **Non-commercial** | `vision_encoder_512d.bpk` (`docs/JOURNAL.md:105`), `P0-B` `vision_dual_tower_512d.bpk` + `vision_bind_512d.bpk` (`train: [0..24_000]`, strictly unseen calibration: `[24_000..25_000]`, `D-122`) | Blocks `vision_encoder_512d.bpk`, `P0-B` promoted vision stack, and downstream aligned models from permissive pack. |
 | **COCO** (`train2017`) | [Mixed Flickr licences](https://cocodataset.org/#termsofuse) (annotations CC BY 4.0) | **Non-commercial / Mixed** | Eval-only (`COCO val2017` held out); not in `data/train/` | Only usable if filtered per-image to CC0/CC BY Flickr images. |
 | **CIFAR-100** | [No explicit licence / academic only](https://www.cs.toronto.edu/~kriz/cifar.html) | **Unclear** | `grounding_512d.bpk` (`docs/ARCHITECTURE.md:162`) | **Foundational blocker**; derived from withdrawn 80M Tiny Images. |
 | **CC3M** (`pixparse/cc3m-wds`) | [Google CC3M licence](https://github.com/google-research-datasets/conceptual-captions/blob/main/LICENSE) | **Unclear** | `scripts/download_train_data.sh:270` (opt-in `--max-cc3m`) | Underlying web images have varied copyrights. |

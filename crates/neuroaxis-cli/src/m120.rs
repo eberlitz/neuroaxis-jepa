@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use burn::module::Module;
 use burn::tensor::Device;
-use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ModalityId, cosine_similarity, l2_norm, l2_normalize};
+use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ModalityId, PartOfSpeech, cosine_similarity, l2_norm, l2_normalize};
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
     contextual_text_meta_path, encode_raw_glosses_matrix,
@@ -21,11 +21,12 @@ use neuroaxis_workspace::neural_encoders::{
 use neuroaxis_workspace::vision_dual_tower::{
     DualTowerSigLipConfig, DualTowerSigLipSample, IJepaTrainConfig,
     VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
-    collect_unlabeled_rgb_u8, generate_simworld_rgb_frames_u8, train_dual_tower_siglip,
-    train_ijepa_spatial_ssl,
+    collect_unlabeled_rgb_u8, evaluate_dual_tower_val, generate_simworld_rgb_frames_u8,
+    merge_vision_dual_tower, train_dual_tower_siglip, train_ijepa_spatial_ssl,
 };
 use neuroaxis_workspace::{
-    AlignedEncoderBridge, AnchorPair, build_word_embedding_lookup, load_live_session,
+    AlignedEncoderBridge, AnchorPair, build_word_embedding_lookup, build_word_pos_map,
+    load_live_session, synthesize_negclip_5way_m41,
 };
 use serde::{Deserialize, Serialize};
 
@@ -198,13 +199,16 @@ fn build_siglip_samples(
     grounding: &ConceptualGroundingModel,
     ground_blend: f32,
     word_lookup: &HashMap<String, Vec<f32>>,
+    word_pos: &HashMap<String, PartOfSpeech>,
     infer_dev: &Device,
     dim: usize,
     seed: u64,
 ) -> Result<Vec<DualTowerSigLipSample>, String> {
     let mut rng = seed ^ 0x5191_c0de_2026u64;
+    let use_5way = !word_pos.is_empty();
+    let n_neg_per_pos = if use_5way { 5usize } else { 3usize };
     let mut pos_caps: Vec<String> = Vec::with_capacity(records.len() * 2);
-    let mut neg_caps: Vec<String> = Vec::with_capacity(records.len() * 2);
+    let mut neg_caps: Vec<String> = Vec::with_capacity(records.len() * 2 * n_neg_per_pos);
     let mut counts: Vec<usize> = Vec::with_capacity(records.len());
 
     // Collect up to 2 positive captions per image.
@@ -232,14 +236,25 @@ fn build_siglip_samples(
                 .get(donor_idx)
                 .map(String::as_str)
                 .unwrap_or("person object");
-            let neg = synthesize_negclip_caption(&cap, donor, (i * 2 + c_idx) as u64, &mut rng);
-            pos_caps.push(cap);
-            neg_caps.push(neg);
+            pos_caps.push(cap.clone());
+            if use_5way {
+                let negs = synthesize_negclip_5way_m41(
+                    &cap,
+                    donor,
+                    word_pos,
+                    seed.wrapping_add((i as u64) * 31 + (c_idx as u64) * 997),
+                );
+                neg_caps.extend(negs);
+            } else {
+                neg_caps.push(synthesize_negclip_caption(&cap, donor, 0, &mut rng));
+                neg_caps.push(synthesize_negclip_caption(&cap, donor, 1, &mut rng));
+                neg_caps.push(synthesize_negclip_caption(&cap, donor, 2, &mut rng));
+            }
         }
     }
 
     println!(
-        "Precomputing frozen eval-space embeddings for {} positive + {} NegCLIP hard-negative captions (ground_blend={:.2})...",
+        "Precomputing frozen eval-space embeddings for {} positive + {} {n_neg_per_pos}-way NegCLIP hard-negative captions (ground_blend={:.2})...",
         pos_caps.len(),
         neg_caps.len(),
         ground_blend
@@ -273,7 +288,7 @@ fn build_siglip_samples(
     let mut cursor = 0usize;
     for (rec, &take) in records.iter().zip(counts.iter()) {
         let p = pos_embs_flat[cursor..cursor + take].to_vec();
-        let n = neg_embs_flat[cursor..cursor + take].to_vec();
+        let n = neg_embs_flat[cursor * n_neg_per_pos..(cursor + take) * n_neg_per_pos].to_vec();
         cursor += take;
         samples.push(DualTowerSigLipSample {
             rgb_u8: rec.rgb_u8.clone(),
@@ -296,6 +311,11 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     let siglip_epochs = parse_usize_flag(args, "--siglip-epochs", 24)?;
     let batch_size = parse_usize_flag(args, "--batch-size", 128)?.max(4);
     let lr = parse_f64_flag(args, "--lr", 4e-4)?;
+    let lambda_hard_neg = parse_f64_flag(
+        args,
+        "--lambda-hard-neg",
+        DualTowerSigLipConfig::default().lambda_hard_neg as f64,
+    )? as f32;
     let simworld_frames = parse_usize_flag(args, "--simworld-frames", 2000)?;
     let seed = parse_u64_flag(args, "--seed", 42)?;
     let reuse_ijepa = parse_string_flag(args, "--reuse-ijepa")?.map(PathBuf::from);
@@ -316,7 +336,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
 
     let coco_hashes = load_coco_val_hashes_safe(&data_root);
     println!(
-        "=== M120 Vision Dual-Tower Training | corpus={corpus} | coco_val_dhashes={} | ijepa_ep={ijepa_epochs} | siglip_ep={siglip_epochs} | bs={batch_size} | lr={lr:.2e} ===",
+        "=== M120 Vision Dual-Tower Training | corpus={corpus} | coco_val_dhashes={} | ijepa_ep={ijepa_epochs} | siglip_ep={siglip_epochs} | bs={batch_size} | lr={lr:.2e} | lambda_hn={lambda_hard_neg:.2} ===",
         coco_hashes.len()
     );
 
@@ -325,7 +345,24 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("load_live_session failed: {e}"))?
         .ok_or_else(|| "live session not found".to_string())?;
     let word_lookup = build_word_embedding_lookup(&mem);
+    let word_pos = build_word_pos_map(&mem);
 
+    let (init_temp, init_bias) = if let Some(ref reuse_path) = reuse_ijepa {
+        let meta_p = VisionDualTowerMeta::meta_path_for(reuse_path);
+        if let Some(prev) = VisionDualTowerMeta::load(&meta_p) {
+            println!(
+                "Preserving SigLipHead from '{}': temp={:.2}, bias={:.2}",
+                meta_p.display(),
+                prev.siglip_temp,
+                prev.siglip_bias
+            );
+            (prev.siglip_temp, prev.siglip_bias)
+        } else {
+            (10.0, -10.0)
+        }
+    } else {
+        (10.0, -10.0)
+    };
     let mut dual = if let Some(ref reuse_path) = reuse_ijepa {
         println!("Reusing Stage-1 I-JEPA spatial weights from '{}'", reuse_path.display());
         VisionDualTowerEncoder::new(dim, &infer_dev)
@@ -429,6 +466,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         &grounding,
         ctx_meta.sugarcrepe_ground_blend,
         &word_lookup,
+        &word_pos,
         &infer_dev,
         dim,
         seed,
@@ -452,6 +490,9 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         epochs: siglip_epochs,
         batch_size,
         lr,
+        lambda_hard_neg,
+        init_temp,
+        init_bias,
         seed,
         ..DualTowerSigLipConfig::default()
     };
@@ -522,6 +563,198 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         meta.best_val_r1 * 100.0,
         meta.best_val_r10 * 100.0,
         meta.best_val_negclip_acc * 100.0
+    );
+    Ok(())
+}
+
+/// Linear WiSE-FT weight-space merge (`theta(alpha) = alpha * base + (1 - alpha) * ft`) swept on
+/// strictly unseen `Flickr30k[24_000..25_000]` (`n=1000`, 5-way POS-aware NegCLIP; ZERO COCO/SugarCrepe).
+pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String> {
+    let base_path = PathBuf::from(
+        parse_string_flag(args, "--base")?
+            .ok_or_else(|| "missing required --base <PATH>".to_string())?,
+    );
+    let ft_path = PathBuf::from(
+        parse_string_flag(args, "--ft")?
+            .ok_or_else(|| "missing required --ft <PATH>".to_string())?,
+    );
+    let out_dir = PathBuf::from(
+        parse_string_flag(args, "--out-dir")?
+            .ok_or_else(|| "missing required --out-dir <DIR>".to_string())?,
+    );
+    let seed = parse_u64_flag(args, "--seed", 42)?;
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let (device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = device.clone().without_autodiff();
+    let dim = DEFAULT_CONCEPT_DIM;
+
+    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
+        .map_err(|e| format!("load_live_session failed: {e}"))?
+        .ok_or_else(|| "live session not found".to_string())?;
+    let word_lookup = build_word_embedding_lookup(&mem);
+    let word_pos = build_word_pos_map(&mem);
+
+    println!(
+        "=== M120 WiSE-FT Dual-Tower Merge ===\n  base: {}\n  ft:   {}\n  out:  {}",
+        base_path.display(),
+        ft_path.display(),
+        out_dir.display()
+    );
+    let base = VisionDualTowerEncoder::new(dim, &infer_dev)
+        .load_checkpoint(&base_path)
+        .map_err(|e| format!("load --base failed: {e}"))?
+        .valid()
+        .to_device(&infer_dev);
+    let ft = VisionDualTowerEncoder::new(dim, &infer_dev)
+        .load_checkpoint(&ft_path)
+        .map_err(|e| format!("load --ft failed: {e}"))?
+        .valid()
+        .to_device(&infer_dev);
+
+    let mut flickr = Flickr30kDataset::load(&train_dir, 25_000, 0, 0)
+        .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
+    let val_records: Vec<FlickrImageRecord> = if flickr.train.len() >= 24_100 {
+        let mut v = flickr.train.split_off(24_000);
+        v.truncate(1_000);
+        v
+    } else {
+        return Err(format!(
+            "need >= 24100 Flickr30k train records for unseen sweep slice, got {}",
+            flickr.train.len()
+        ));
+    };
+    let n = val_records.len();
+    println!(
+        "Precomputing strictly unseen Flickr30k[24k..25k] (n={n}) 5-way NegCLIP eval-space embeddings (word_pos={})...",
+        word_pos.len()
+    );
+    let mut pos_caps = Vec::with_capacity(n);
+    let mut neg_caps = Vec::with_capacity(n * 5);
+    for (i, rec) in val_records.iter().enumerate() {
+        let pos = rec.captions.first().cloned().unwrap_or_else(|| "object scene".to_string());
+        let donor = val_records[(i + 7) % n]
+            .captions
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "person object".to_string());
+        let negs = synthesize_negclip_5way_m41(&pos, &donor, &word_pos, seed.wrapping_add((i as u64) * 37));
+        pos_caps.push(pos);
+        neg_caps.extend(negs);
+    }
+    let pos_embs = encode_eval_space_captions(
+        &pos_caps,
+        &ctx_enc,
+        &grounding,
+        ctx_meta.sugarcrepe_ground_blend,
+        &word_lookup,
+        &infer_dev,
+        dim,
+    )?;
+    let neg_embs = encode_eval_space_captions(
+        &neg_caps,
+        &ctx_enc,
+        &grounding,
+        ctx_meta.sugarcrepe_ground_blend,
+        &word_lookup,
+        &infer_dev,
+        dim,
+    )?;
+    let val_samples: Vec<DualTowerSigLipSample> = val_records
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| DualTowerSigLipSample {
+            rgb_u8: rec.rgb_u8.clone(),
+            pos_embs: vec![pos_embs[i].clone()],
+            neg_embs: neg_embs[i * 5..(i + 1) * 5].to_vec(),
+        })
+        .collect();
+
+    let (base_r1, base_r10, base_neg5, base_cos) =
+        evaluate_dual_tower_val(&base, &val_samples, &infer_dev)
+            .map_err(|e| format!("eval base failed: {e}"))?;
+    println!(
+        "  alpha=1.00 (base) | R@1={:.2}% R@10={:.2}% neg5={:.2}% cos={:.3}",
+        base_r1 * 100.0,
+        base_r10 * 100.0,
+        base_neg5 * 100.0,
+        base_cos
+    );
+    let (ft_r1, ft_r10, ft_neg5, ft_cos) =
+        evaluate_dual_tower_val(&ft, &val_samples, &infer_dev)
+            .map_err(|e| format!("eval ft failed: {e}"))?;
+    println!(
+        "  alpha=0.00 (ft)   | R@1={:.2}% R@10={:.2}% neg5={:.2}% cos={:.3}",
+        ft_r1 * 100.0,
+        ft_r10 * 100.0,
+        ft_neg5 * 100.0,
+        ft_cos
+    );
+
+    let mut best_feasible: Option<(f32, f32, f32, f32, f32, VisionDualTowerEncoder)> = None;
+    let mut best_any: Option<(f32, f32, f32, f32, f32, VisionDualTowerEncoder)> = None;
+    for alpha in [0.55f32, 0.65, 0.70, 0.75, 0.80] {
+        let merged = merge_vision_dual_tower(&base, &ft, alpha);
+        let (r1, r10, neg5, cos) = evaluate_dual_tower_val(&merged, &val_samples, &infer_dev)
+            .map_err(|e| format!("eval merge alpha={alpha:.2} failed: {e}"))?;
+        let score = r10 + 0.5 * neg5;
+        println!(
+            "  alpha={alpha:.2} (merge)| R@1={:.2}% R@10={:.2}% neg5={:.2}% cos={:.3} | score={score:.4}",
+            r1 * 100.0,
+            r10 * 100.0,
+            neg5 * 100.0,
+            cos
+        );
+        if r10 >= base_r10 && best_feasible.as_ref().is_none_or(|b| score > b.0) {
+            best_feasible = Some((score, alpha, r1, r10, neg5, merged.clone()));
+        }
+        if best_any.as_ref().is_none_or(|b| score > b.0) {
+            best_any = Some((score, alpha, r1, r10, neg5, merged));
+        }
+    }
+    let Some((_, best_alpha, best_r1, best_r10, best_neg5, best_model)) =
+        best_feasible.or(best_any)
+    else {
+        return Err("WiSE-FT sweep produced no candidates".to_string());
+    };
+    let ckpt_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    best_model
+        .save_checkpoint(&ckpt_path)
+        .map_err(|e| format!("save merged checkpoint failed: {e}"))?;
+    let params = best_model.param_count();
+    let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
+    let alphas = best_model.fusion.alpha_gains().unwrap_or([1.0, 0.5]);
+    let meta = VisionDualTowerMeta {
+        dim,
+        param_count: params,
+        fp32_mib,
+        corpus: format!("wise-ft-alpha-{best_alpha:.2}"),
+        synthetic_distillable_captions: false,
+        ijepa_epochs: 0,
+        siglip_epochs: 0,
+        seed,
+        alpha_gains: alphas,
+        siglip_temp: 14.26,
+        siglip_bias: -9.54,
+        best_val_r1: best_r1,
+        best_val_r10: best_r10,
+        best_val_negclip_acc: best_neg5,
+    };
+    let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
+    meta.save(&meta_path)
+        .map_err(|e| format!("save merged meta failed: {e}"))?;
+    println!(
+        "\nSelected & saved WiSE-FT merge alpha={best_alpha:.2} -> {} | R@1={:.2}% R@10={:.2}% neg5={:.2}%",
+        ckpt_path.display(),
+        best_r1 * 100.0,
+        best_r10 * 100.0,
+        best_neg5 * 100.0
     );
     Ok(())
 }

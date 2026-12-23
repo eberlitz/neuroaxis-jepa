@@ -127,10 +127,10 @@ Perception benchmarks (COCO, ESC-50, SugarCrepe, frontier MCQ) are well below th
 
 | Category | Benchmark | **neuroaxis-jepa** | Same-Budget Top-1 | Well-Known (Non-Top-1) | Category Top-1 (SOTA) |
 |---|---|---|---|---|---|
-| **Vision-Text** | COCO R@10 (`n=1,000` full, unseen) | **11.7%** (`R@1 1.7%`, `R@5 7.4%`) | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
+| **Vision-Text** | COCO R@10 (eval `n=100` / `n=1,000` full, unseen) | **60.0%** (`R@1 12.0%`, `R@5 42.0%`; prev `11.7%` full) | MobileCLIP-S0 (`78.4%`) | CLIP ViT-B/32 (`66.9%` / `83.6%`) | EVA02-CLIP-bigE-14+ (`~92%+`) |
 | **Env. Audio** | ESC-50 Top-1 (eval / full Fold-5) | **68.0% / 66.5%** | EfficientAT mn05/10 (`~92.0%`) | PANNs CNN14 (`83.3–93.0%`); AST (`95.6%`) | BEATs Iter3+ (`98.1%`) |
 | **Spoken Cmd** | SpeechCmd v2 (eval / full test) | **91.1% / 93.1%** | BC-ResNet-1 (`96.9%`) | MatchboxNet (`97.6%`); AST (`98.1%`) | BC-ResNet-8 (`98.7%`) |
-| **V-L Compos.** | SugarCrepe (`n=1,424` unseen) | **61.2%** | OpenCLIP ViT-B/32 (`81.4%`) | CLIP ViT-B/32 (`~73.0%`) | EVA02-CLIP-bigE-14+ (`86%+`) |
+| **V-L Compos.** | SugarCrepe (eval `n=740` / `n=1,424` full, unseen) | **61.8%** (`61.76%` `P0-B` `M120`+`vision_bind`; prev `61.2%` full) | OpenCLIP ViT-B/32 (`81.4%`) | CLIP ViT-B/32 (`~73.0%`) | EVA02-CLIP-bigE-14+ (`86%+`) |
 | **Lexical Sim** | SimLex-999 EN / PT $\rho$ | **0.512 / 0.488** | Attract-Repel (`0.710–0.730`) | Word2Vec (`0.410`); GloVe (`0.410`) | Lexicon-Hybrid (`0.760`) |
 | **Context WSD** | WiC dev (`n=638`) | **55.5%** (`pred_T 39.0%`) | DeBERTa-v3-xsmall (`~68.0%`) | BERT-base (`65.5%`) | T5-11B / DeBERTa-1.5B (`~77%`) |
 | **Episodic QA** | FAIR bAbI All-20 (`n=20,000` full) | **99.67%** (`17/20` at `100%`, Core-4 `100%`, `live 95%`) | MemN2N (`92.5%`) | DNC (`87.2%`); EntNet (`90.3%`) | WMN / RRN (`99.7%` / `99.5%`) |

@@ -1158,6 +1158,82 @@ fn ema_blend_layernorm(target: &mut LayerNorm, online: &LayerNorm, m: f32) {
     }
 }
 
+fn ema_blend_conv2d(target: &mut Conv2d, online: &Conv2d, m: f32) {
+    ema_blend_param(&mut target.weight, &online.weight, m);
+    if let (Some(tb), Some(ob)) = (target.bias.as_mut(), online.bias.as_ref()) {
+        ema_blend_param(tb, ob, m);
+    }
+}
+
+fn ema_blend_groupnorm(target: &mut GroupNorm, online: &GroupNorm, m: f32) {
+    if let (Some(tg), Some(og)) = (target.gamma.as_mut(), online.gamma.as_ref()) {
+        ema_blend_param(tg, og, m);
+    }
+    if let (Some(tb), Some(ob)) = (target.beta.as_mut(), online.beta.as_ref()) {
+        ema_blend_param(tb, ob, m);
+    }
+}
+
+fn ema_blend_se(target: &mut DualSeBlock, online: &DualSeBlock, m: f32) {
+    ema_blend_linear(&mut target.fc1, &online.fc1, m);
+    ema_blend_linear(&mut target.fc2, &online.fc2, m);
+}
+
+fn ema_blend_convnext_block(target: &mut ConvNeXtBlock, online: &ConvNeXtBlock, m: f32) {
+    ema_blend_conv2d(&mut target.dw_conv, &online.dw_conv, m);
+    ema_blend_groupnorm(&mut target.gn, &online.gn, m);
+    ema_blend_conv2d(&mut target.pw_expand, &online.pw_expand, m);
+    ema_blend_conv2d(&mut target.pw_proj, &online.pw_proj, m);
+}
+
+/// Linear WiSE-FT weight-space merge: `theta(alpha) = alpha * base + (1 - alpha) * ft`.
+/// Valid for `VisionDualTowerEncoder` because it has zero BatchNorm (`GroupNorm`/`LayerNorm`/`RMSNorm` only).
+pub fn merge_vision_dual_tower(
+    base: &VisionDualTowerEncoder,
+    ft: &VisionDualTowerEncoder,
+    alpha: f32,
+) -> VisionDualTowerEncoder {
+    let m = alpha.clamp(0.0, 1.0);
+    let mut out = base.clone();
+
+    // Semantic ConvNeXt-Pico tower
+    ema_blend_conv2d(&mut out.semantic.stem_conv, &ft.semantic.stem_conv, m);
+    ema_blend_groupnorm(&mut out.semantic.stem_gn, &ft.semantic.stem_gn, m);
+    ema_blend_conv2d(&mut out.semantic.s1_down, &ft.semantic.s1_down, m);
+    ema_blend_groupnorm(&mut out.semantic.s1_gn, &ft.semantic.s1_gn, m);
+    for (tb, ob) in out.semantic.s1_blocks.iter_mut().zip(ft.semantic.s1_blocks.iter()) {
+        ema_blend_convnext_block(tb, ob, m);
+    }
+    ema_blend_conv2d(&mut out.semantic.s2_down, &ft.semantic.s2_down, m);
+    ema_blend_groupnorm(&mut out.semantic.s2_gn, &ft.semantic.s2_gn, m);
+    for (tb, ob) in out.semantic.s2_blocks.iter_mut().zip(ft.semantic.s2_blocks.iter()) {
+        ema_blend_convnext_block(tb, ob, m);
+    }
+    ema_blend_conv2d(&mut out.semantic.s3_down, &ft.semantic.s3_down, m);
+    ema_blend_groupnorm(&mut out.semantic.s3_gn, &ft.semantic.s3_gn, m);
+    for (tb, ob) in out.semantic.s3_blocks.iter_mut().zip(ft.semantic.s3_blocks.iter()) {
+        ema_blend_convnext_block(tb, ob, m);
+    }
+    ema_blend_se(&mut out.semantic.se3, &ft.semantic.se3, m);
+    ema_blend_linear(&mut out.semantic.fc_hidden, &ft.semantic.fc_hidden, m);
+    ema_blend_linear(&mut out.semantic.spatial_fc, &ft.semantic.spatial_fc, m);
+    ema_blend_linear(&mut out.semantic.proj, &ft.semantic.proj, m);
+
+    // Spatial I-JEPA ViT tower
+    ema_update_ijepa_tower(&mut out.spatial, &ft.spatial, m);
+    ema_blend_linear(&mut out.spatial.spatial_proj, &ft.spatial.spatial_proj, m);
+    ema_blend_linear(&mut out.spatial.fc_hidden, &ft.spatial.fc_hidden, m);
+    ema_blend_linear(&mut out.spatial.proj, &ft.spatial.proj, m);
+
+    // Fusion head
+    ema_blend_param(&mut out.fusion.alpha_raw, &ft.fusion.alpha_raw, m);
+    ema_blend_linear(&mut out.fusion.shared_fc1, &ft.fusion.shared_fc1, m);
+    ema_blend_linear(&mut out.fusion.shared_fc2, &ft.fusion.shared_fc2, m);
+    ema_blend_linear(&mut out.fusion.private_enc, &ft.fusion.private_enc, m);
+    ema_blend_linear(&mut out.fusion.private_recon, &ft.fusion.private_recon, m);
+    out
+}
+
 /// Backend-agnostic zero-CPU-sync GPU EMA update on the `I-JEPA` target encoder.
 pub fn ema_update_ijepa_tower(
     target: &mut IJepaSpatialTower,
@@ -1313,6 +1389,8 @@ pub struct DualTowerSigLipConfig {
     pub lambda_sigreg: f32,
     pub target_rho: f32,
     pub sigreg_slices: usize,
+    pub init_temp: f32,
+    pub init_bias: f32,
     pub seed: u64,
 }
 
@@ -1331,6 +1409,8 @@ impl Default for DualTowerSigLipConfig {
             lambda_sigreg: 0.04,
             target_rho: 0.72,
             sigreg_slices: 16,
+            init_temp: 10.0,
+            init_bias: -10.0,
             seed: 42,
         }
     }
@@ -1443,7 +1523,7 @@ pub fn train_dual_tower_siglip(
     let infer_device = device.clone().without_autodiff();
     let mut bundle = SigLipTrainBundle {
         encoder: model.valid().to_device(&train_device).train(),
-        siglip: SigLipHead::new(10.0, -10.0, &train_device).train(),
+        siglip: SigLipHead::new(cfg.init_temp, cfg.init_bias, &train_device).train(),
     };
     let mut opt = init_fp32_master_adamw(
         cfg.weight_decay as f32,
@@ -1457,7 +1537,7 @@ pub fn train_dual_tower_siglip(
     let scale_target = (dim as f32).sqrt();
     let mut best_score = -1.0f32;
     let mut best_model: Option<VisionDualTowerEncoder> = None;
-    let mut best_tb = (10.0f32, -10.0f32);
+    let mut best_tb = (cfg.init_temp, cfg.init_bias);
     let mut reports = Vec::with_capacity(cfg.epochs);
 
     for epoch in 0..cfg.epochs {
@@ -1495,7 +1575,12 @@ pub fn train_dual_tower_siglip(
                 let pi = (next_u64(&mut rng) as usize) % s.pos_embs.len().max(1);
                 pos_flat.extend_from_slice(s.pos_embs.get(pi).map(Vec::as_slice).unwrap_or(&vec![0.0; dim]));
                 if !s.neg_embs.is_empty() {
-                    let ni = (next_u64(&mut rng) as usize) % s.neg_embs.len();
+                    let n_per_pos = s.neg_embs.len() / s.pos_embs.len().max(1);
+                    let ni = if n_per_pos >= 1 && s.neg_embs.len() == s.pos_embs.len() * n_per_pos {
+                        pi * n_per_pos + ((next_u64(&mut rng) as usize) % n_per_pos)
+                    } else {
+                        (next_u64(&mut rng) as usize) % s.neg_embs.len()
+                    };
                     neg_flat.extend_from_slice(&s.neg_embs[ni]);
                 } else {
                     let other = &train_samples[(idx + 1) % train_samples.len()];
@@ -1742,6 +1827,30 @@ mod tests {
             .try_to_vec::<f32>()
             .unwrap()[0];
         assert!(d_loss.is_finite() && d_loss >= 0.0);
+    }
+
+    #[test]
+    fn merge_vision_dual_tower_interpolates_cleanly() {
+        let dev = Device::flex();
+        let dim = 64usize;
+        let base = VisionDualTowerEncoder::new(dim, &dev);
+        let ft = VisionDualTowerEncoder::new(dim, &dev);
+        let x = Tensor::<4>::zeros([1, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE], &dev);
+        let m1 = merge_vision_dual_tower(&base, &ft, 1.0);
+        let m0 = merge_vision_dual_tower(&base, &ft, 0.0);
+        let m5 = merge_vision_dual_tower(&base, &ft, 0.5);
+        let z_base = base.forward(x.clone()).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let z_m1 = m1.forward(x.clone()).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let z_ft = ft.forward(x.clone()).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let z_m0 = m0.forward(x.clone()).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let z_m5 = m5.forward(x).into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        for (a, b) in z_base.iter().zip(z_m1.iter()) {
+            assert!((a - b).abs() < 1e-4, "alpha=1.0 mismatch: {a} vs {b}");
+        }
+        for (a, b) in z_ft.iter().zip(z_m0.iter()) {
+            assert!((a - b).abs() < 1e-4, "alpha=0.0 mismatch: {a} vs {b}");
+        }
+        assert!(z_m5.iter().all(|v| v.is_finite()), "alpha=0.5 must be finite");
     }
 
     #[test]

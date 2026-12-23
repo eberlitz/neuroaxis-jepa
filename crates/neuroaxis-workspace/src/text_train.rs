@@ -214,7 +214,7 @@ pub(crate) fn build_word_embedding_lookup_for(
     map.into_iter().map(|(k, (v, _))| (k, v)).collect()
 }
 
-fn build_word_pos_map(memory: &AssociativeMemory) -> HashMap<String, PartOfSpeech> {
+pub fn build_word_pos_map(memory: &AssociativeMemory) -> HashMap<String, PartOfSpeech> {
     let en = LanguageTag::en();
     let mut map: HashMap<String, (PartOfSpeech, f32)> = HashMap::new();
     for &cid in memory.concept_order() {
@@ -994,9 +994,9 @@ pub fn synthesize_negclip_5way_m41(
         } else {
             ADJS_M41
         };
-        let extra = pool
-            .iter()
-            .copied()
+        let start = (seed as usize / 11) % pool.len();
+        let extra = (0..pool.len())
+            .map(|k| pool[(start + k) % pool.len()])
             .find(|c| !existing.contains(*c))
             .unwrap_or("purple");
         let mut w2 = words.clone();
@@ -3133,4 +3133,33 @@ pub fn train_contextual_text_long_context(
         meta,
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neg_add_att_varies_with_seed() {
+        let mut word_pos = HashMap::new();
+        word_pos.insert("dog".to_string(), PartOfSpeech::Noun);
+        word_pos.insert("ball".to_string(), PartOfSpeech::Noun);
+        word_pos.insert("park".to_string(), PartOfSpeech::Noun);
+        let mut seen = HashSet::new();
+        for seed in (0..200u64).step_by(11) {
+            let negs = synthesize_negclip_5way_m41(
+                "a dog plays with a ball in the park",
+                "a cat sleeps on a chair",
+                &word_pos,
+                seed,
+            );
+            seen.insert(negs[4].clone());
+        }
+        assert!(
+            seen.len() >= 4,
+            "expected neg_add_att to vary across seeds, got {} unique: {:?}",
+            seen.len(),
+            seen
+        );
+    }
 }

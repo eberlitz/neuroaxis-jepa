@@ -110,6 +110,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "sense-head" => train::run_train_sense_head(rest),
         "fusion-hygiene" => m119::run_train_fusion_hygiene(rest),
         "vision-dual" => m120::run_train_vision_dual(rest),
+        "vision-dual-merge" => m120::run_train_vision_dual_merge(rest),
         "trimodal" => m121::run_train_trimodal(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {

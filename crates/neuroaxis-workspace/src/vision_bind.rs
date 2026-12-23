@@ -20,7 +20,7 @@
 //!    attribute/spatial/count binding, `384×384` small-object foveation, dynamic-canvas lag, and
 //!    real unseen `SugarCrepe` + `COCO R@10` guard strictly before training.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,8 +30,11 @@ use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
-use neuroaxis_core::{DEFAULT_CONCEPT_DIM, cosine_similarity, l2_normalize};
-use neuroaxis_grounding::ContextualTextEncoder;
+use neuroaxis_core::{DEFAULT_CONCEPT_DIM, PartOfSpeech, cosine_similarity, l2_normalize};
+use neuroaxis_grounding::{
+    ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, contextual_text_meta_path,
+    encode_raw_glosses_matrix,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::jepa_geom::fit_ridge_probe_r2;
@@ -41,6 +44,7 @@ use crate::neural_encoders::{
     rgb_u8_hwc_to_chw, synthesize_negclip_caption,
 };
 use crate::perceptual::RgbImageFrame;
+use crate::vision_dual_tower::{VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder};
 
 /// Checkpoint basename for the additive M60 `VisionBindModule` (`vision_bind_512d.bpk`).
 pub const VISION_BIND_CKPT_BASENAME: &str = "vision_bind";
@@ -964,8 +968,8 @@ impl VisualSlotBinder {
 
         let feats = Tensor::cat(
             vec![
-                max_s1,
-                max_s2,
+                max_s1.clone(),
+                max_s2.clone(),
                 mean_s1,
                 mean_s2,
                 max_cap,
@@ -979,7 +983,7 @@ impl VisualSlotBinder {
                 rel_align_x,
                 rel_align_y,
                 h_align,
-                Tensor::zeros([b, 1], &out.slots_512d.device()),
+                (max_s1.clone() + max_s2.clone() - (max_s1 - max_s2).abs()).mul_scalar(0.5),
             ],
             1,
         ); // [B, 16]
@@ -1019,6 +1023,36 @@ pub struct AdaptiveGlimpseOutcome {
     pub final_confidence: f32,
     pub final_dispersion: f32,
     pub effective_token_reduction: f32,
+}
+
+/// Sidecar metadata saved next to `vision_bind_{dim}d.bpk` recording the calibrated
+/// compositional slot residual weight (`slot_weight`) and held-out Flickr30k val NegCLIP gain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisionBindMeta {
+    pub dim: usize,
+    pub backbone: String,
+    pub slot_weight: f32,
+    pub pooled_anchor_cos: f32,
+    pub flickr_val_negclip_base: f32,
+    pub flickr_val_negclip_bound: f32,
+}
+
+impl VisionBindMeta {
+    pub fn meta_path_for(ckpt_path: &Path) -> PathBuf {
+        ckpt_path.with_extension("meta.json")
+    }
+
+    pub fn load_for_ckpt(ckpt_path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(Self::meta_path_for(ckpt_path)).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    pub fn save_for_ckpt(&self, ckpt_path: &Path) -> Result<(), WorkspaceError> {
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| WorkspaceError::Store(format!("serialize VisionBindMeta: {e}")))?;
+        fs::write(Self::meta_path_for(ckpt_path), body)
+            .map_err(|e| WorkspaceError::Store(format!("write VisionBindMeta: {e}")))
+    }
 }
 
 /// Unified additive Milestone 60/60b module saved in `data/checkpoints/vision_bind_512d.bpk`.
@@ -1702,12 +1736,17 @@ struct SugarCrepeEntry {
 fn encode_captions_with_ctx(
     ctx: &ContextualTextEncoder,
     captions: &[String],
+    word_lookup: Option<&HashMap<String, Vec<f32>>>,
     infer_dev: &Device,
 ) -> Result<Vec<Vec<f32>>, WorkspaceError> {
     let mut out = Vec::with_capacity(captions.len());
     for chunk in captions.chunks(256) {
         let v = ctx
-            .encode_vis_sentences_with_lookup(chunk, |_| None, infer_dev)
+            .encode_vis_sentences_with_lookup(
+                chunk,
+                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                infer_dev,
+            )
             .map_err(|e| WorkspaceError::Store(format!("ctx encode failed: {e}")))?;
         out.extend(v.into_iter().map(|r| l2_normalize(&r)));
     }
@@ -1716,8 +1755,55 @@ fn encode_captions_with_ctx(
 
 type VecPairBatch = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
+enum VisionSpatialBackbone {
+    DualTower(Box<VisionDualTowerEncoder>),
+    Legacy(Box<NeuralVisionEncoder>),
+}
+
+impl VisionSpatialBackbone {
+    fn load_from_dir(
+        ckpt_dir: &Path,
+        dim: usize,
+        infer_dev: &Device,
+    ) -> Result<Self, WorkspaceError> {
+        let dual_path = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        if dual_path.is_file() {
+            let enc = VisionDualTowerEncoder::new(dim, infer_dev)
+                .load_checkpoint(&dual_path)?
+                .valid()
+                .to_device(infer_dev);
+            return Ok(Self::DualTower(Box::new(enc)));
+        }
+        let legacy_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        let enc = NeuralVisionEncoder::new(dim, infer_dev)
+            .load_checkpoint(&legacy_path)?
+            .valid()
+            .to_device(infer_dev);
+        Ok(Self::Legacy(Box::new(enc)))
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::DualTower(_) => "VisionDualTowerEncoder (M120)",
+            Self::Legacy(_) => "NeuralVisionEncoder (legacy)",
+        }
+    }
+
+    fn encode_chw_batch_with_spatial(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_dev: &Device,
+    ) -> Result<(Vec<f32>, Vec<f32>), WorkspaceError> {
+        match self {
+            Self::DualTower(enc) => enc.encode_chw_batch_with_spatial(flat_chw, batch_n, infer_dev),
+            Self::Legacy(enc) => enc.encode_chw_batch_with_spatial(flat_chw, batch_n, infer_dev),
+        }
+    }
+}
+
 fn encode_frames_spatial(
-    vis_enc: &NeuralVisionEncoder,
+    vis_enc: &VisionSpatialBackbone,
     frames: &[RgbImageFrame],
     dim: usize,
     infer_dev: &Device,
@@ -1790,25 +1876,41 @@ pub fn run_vision_bind_bench(
     dim: usize,
     device: &Device,
 ) -> Result<VisionBindBenchReport, WorkspaceError> {
+    let ckpt_dir = data_root.join("checkpoints");
+    run_vision_bind_bench_with_ckpt_dir(data_root, &ckpt_dir, dim, device)
+}
+
+pub fn run_vision_bind_bench_with_ckpt_dir(
+    data_root: &Path,
+    ckpt_dir: &Path,
+    dim: usize,
+    device: &Device,
+) -> Result<VisionBindBenchReport, WorkspaceError> {
     let t0 = Instant::now();
     let infer_dev = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let core_ckpt_dir = data_root.join("checkpoints");
 
-    let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
-        .load_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))?
-        .valid()
-        .to_device(&infer_dev);
+    let vis_enc = VisionSpatialBackbone::load_from_dir(ckpt_dir, dim, &infer_dev)?;
+    println!("[vision-bind-bench] vision backbone: {} (dir={})", vis_enc.label(), ckpt_dir.display());
+    let ctx_path = {
+        let cand = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+        if cand.is_file() { cand } else { core_ckpt_dir.join(format!("contextual_text_{dim}d.bpk")) }
+    };
     let ctx_enc = ContextualTextEncoder::new(
         &neuroaxis_grounding::ContextualTextConfig::for_dim(dim),
         &infer_dev,
     )
-        .load_checkpoint(&ckpt_dir.join(format!("contextual_text_{dim}d.bpk")))
+        .load_checkpoint(&ctx_path)
         .map_err(|e| WorkspaceError::Store(format!("ctx load failed: {e}")))?
         .valid()
         .to_device(&infer_dev);
     let ws_cfg = WorkspaceConfig::core_v3(dim);
+    let ws_path = {
+        let cand = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
+        if cand.is_file() { cand } else { core_ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk")) }
+    };
     let ws_model = WorkspaceModel::new(&ws_cfg, &infer_dev)
-        .load_checkpoint(&ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk")))?
+        .load_checkpoint(&ws_path)?
         .valid()
         .to_device(&infer_dev);
 
@@ -1847,7 +1949,7 @@ pub fn run_vision_bind_bench(
             rel_dirs.push(rd);
         }
     }
-    let all_cap_zs = encode_captions_with_ctx(&ctx_enc, &all_caps, &infer_dev)?;
+    let all_cap_zs = encode_captions_with_ctx(&ctx_enc, &all_caps, None, &infer_dev)?;
 
     let mut bind_hits = 0usize;
     let mut bind_tot = 0usize;
@@ -2249,7 +2351,7 @@ pub fn run_vision_bind_bench(
 
 fn eval_sugarcrepe_with_binder(
     data_root: &Path,
-    vis_enc: &NeuralVisionEncoder,
+    vis_enc: &VisionSpatialBackbone,
     ctx_enc: &ContextualTextEncoder,
     vb_mod: Option<&VisionBindModule>,
     dim: usize,
@@ -2340,7 +2442,7 @@ fn eval_sugarcrepe_with_binder(
             rds_flat.push(rd);
         }
     }
-    let cap_zs = encode_captions_with_ctx(ctx_enc, &caps_flat, infer_dev)?;
+    let cap_zs = encode_captions_with_ctx(ctx_enc, &caps_flat, None, infer_dev)?;
 
     // Optional additive slot-binding residual scores.
     let mut slot_pos_scores: Option<Vec<f32>> = None;
@@ -2446,7 +2548,7 @@ fn eval_sugarcrepe_with_binder(
 
 fn eval_coco_r10_guard(
     data_root: &Path,
-    vis_enc: &NeuralVisionEncoder,
+    vis_enc: &VisionSpatialBackbone,
     ctx_enc: &ContextualTextEncoder,
     vb_mod: Option<&VisionBindModule>,
     dim: usize,
@@ -2499,7 +2601,7 @@ fn eval_coco_r10_guard(
             }
         }
     }
-    let cap_vecs = encode_captions_with_ctx(ctx_enc, &caps, infer_dev)?;
+    let cap_vecs = encode_captions_with_ctx(ctx_enc, &caps, None, infer_dev)?;
     let mut hits10 = 0usize;
     for i in 0..n {
         let target_sim = cosine_similarity(&img_vecs[i], &cap_vecs[i]);
@@ -2653,6 +2755,9 @@ pub struct M60TrainConfig {
     pub lr: f64,
     pub max_flickr: usize,
     pub seed: u64,
+    pub checkpoints_dir: Option<PathBuf>,
+    pub word_lookup: Option<HashMap<String, Vec<f32>>>,
+    pub word_pos: Option<HashMap<String, PartOfSpeech>>,
 }
 
 impl Default for M60TrainConfig {
@@ -2664,6 +2769,9 @@ impl Default for M60TrainConfig {
             lr: 7.5e-4,
             max_flickr: 5000,
             seed: 60,
+            checkpoints_dir: None,
+            word_lookup: None,
+            word_pos: None,
         }
     }
 }
@@ -2693,19 +2801,131 @@ pub fn train_m60_vision_bind(
     let train_dev = device.clone().autodiff();
     train_dev.seed(cfg.seed);
 
-    let ckpt_dir = data_root.join("checkpoints");
-    let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
-        .load_checkpoint(&ckpt_dir.join(format!("vision_encoder_{dim}d.bpk")))?
-        .valid()
-        .to_device(&infer_dev);
+    let ckpt_dir = cfg
+        .checkpoints_dir
+        .clone()
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let core_ckpt_dir = data_root.join("checkpoints");
+    let vis_enc = VisionSpatialBackbone::load_from_dir(&ckpt_dir, dim, &infer_dev)?;
+    println!(
+        "[train-vision-bind] vision backbone: {} (ckpt_dir={})",
+        vis_enc.label(),
+        ckpt_dir.display()
+    );
+    let ctx_path = {
+        let cand = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+        if cand.is_file() {
+            cand
+        } else {
+            core_ckpt_dir.join(format!("contextual_text_{dim}d.bpk"))
+        }
+    };
     let ctx_enc = ContextualTextEncoder::new(
         &neuroaxis_grounding::ContextualTextConfig::for_dim(dim),
         &infer_dev,
     )
-        .load_checkpoint(&ckpt_dir.join(format!("contextual_text_{dim}d.bpk")))
+        .load_checkpoint(&ctx_path)
         .map_err(|e| WorkspaceError::Store(format!("ctx load failed: {e}")))?
         .valid()
         .to_device(&infer_dev);
+
+    let ctx_meta = ContextualTextEncoder::load_meta(&contextual_text_meta_path(&ctx_path))
+        .unwrap_or_else(|| ContextualTextMeta {
+            dim,
+            ..ContextualTextMeta::default()
+        });
+    let ground_blend = ctx_meta.sugarcrepe_ground_blend.clamp(0.0, 0.8);
+    let jepa_weight = ctx_meta.sugarcrepe_jepa_weight.clamp(0.0, 0.5);
+    let grounding_opt = if ground_blend > 0.0 {
+        let gp = {
+            let cand = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
+            if cand.is_file() {
+                cand
+            } else {
+                core_ckpt_dir.join(format!("grounding_{dim}d.bpk"))
+            }
+        };
+        if gp.is_file() {
+            ConceptualGroundingModel::new(dim, &infer_dev)
+                .load_checkpoint(&gp)
+                .ok()
+                .map(|m| m.valid().to_device(&infer_dev))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let word_lookup = cfg.word_lookup.as_ref();
+    println!(
+        "[train-vision-bind] eval-space align: words={} | ground_blend={:.2} (has_grounding={}) | jepa_weight={:.3}",
+        word_lookup.map(|m| m.len()).unwrap_or(0),
+        ground_blend,
+        grounding_opt.is_some(),
+        jepa_weight
+    );
+
+    let eval_base_scores = |z_imgs: &[Vec<f32>],
+                            full_caps: &[String],
+                            ctx_caps: &[Vec<f32>]|
+     -> Result<Vec<f32>, WorkspaceError> {
+        let mut bases: Vec<f32> = z_imgs
+            .iter()
+            .zip(ctx_caps.iter())
+            .map(|(zi, zc)| cosine_similarity(zi, zc))
+            .collect();
+        if ground_blend > 0.0 {
+            if let Some(ref gm) = grounding_opt {
+                for (chunk_i, chunk) in full_caps.chunks(256).enumerate() {
+                    let flat = encode_raw_glosses_matrix(gm, chunk, &infer_dev)
+                        .map_err(|e| WorkspaceError::Store(format!("grounding encode: {e}")))?;
+                    for (k, dv) in flat.chunks_exact(dim).enumerate() {
+                        let gi = chunk_i * 256 + k;
+                        let dn = l2_normalize(dv);
+                        bases[gi] =
+                            (1.0 - ground_blend) * bases[gi] + ground_blend * cosine_similarity(&z_imgs[gi], &dn);
+                    }
+                }
+            }
+        }
+        if jepa_weight > 0.0 {
+            for (chunk_i, chunk) in full_caps.chunks(256).enumerate() {
+                if let Ok(coh) = ctx_enc.compute_jepa_coherence_batch(
+                    chunk,
+                    |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
+                    &infer_dev,
+                ) {
+                    for (k, c) in coh.into_iter().enumerate() {
+                        bases[chunk_i * 256 + k] += jepa_weight * c;
+                    }
+                }
+            }
+        }
+        Ok(bases)
+    };
+
+    let blend_with_grounding =
+        |caps: &[String], ctx_vecs: &mut [Vec<f32>]| -> Result<(), WorkspaceError> {
+            if ground_blend > 0.0 {
+                if let Some(ref gm) = grounding_opt {
+                    for (chunk_i, chunk) in caps.chunks(256).enumerate() {
+                        let flat = encode_raw_glosses_matrix(gm, chunk, &infer_dev)
+                            .map_err(|e| WorkspaceError::Store(format!("grounding blend: {e}")))?;
+                        for (k, dv) in flat.chunks_exact(dim).enumerate() {
+                            let gi = chunk_i * 256 + k;
+                            let dn = l2_normalize(dv);
+                            let blended: Vec<f32> = ctx_vecs[gi]
+                                .iter()
+                                .zip(dn.iter())
+                                .map(|(&c, &d)| (1.0 - ground_blend) * c + ground_blend * d)
+                                .collect();
+                            ctx_vecs[gi] = l2_normalize(&blended);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
 
     // 1. Pre-encode synthetic Multi-Object train scenes (strictly train seeds 0..900).
     struct SlotTrainItem {
@@ -2720,6 +2940,9 @@ pub fn train_m60_vision_bind(
         neg_h1: Vec<f32>,
         neg_h2: Vec<f32>,
         neg_rd: [f32; 4],
+        base_pos: f32,
+        base_neg: f32,
+        pair_weight: f32,
         is_synthetic: bool,
     }
 
@@ -2741,9 +2964,10 @@ pub fn train_m60_vision_bind(
             syn_rds.push(rd);
         }
     }
-    let syn_cap_zs = encode_captions_with_ctx(&ctx_enc, &syn_caps, &infer_dev)?;
+    let mut syn_cap_zs = encode_captions_with_ctx(&ctx_enc, &syn_caps, word_lookup, &infer_dev)?;
+    blend_with_grounding(&syn_caps, &mut syn_cap_zs)?;
 
-    let mut slot_items: Vec<SlotTrainItem> = Vec::with_capacity(n_syn * 2 + cfg.max_flickr);
+    let mut slot_items: Vec<SlotTrainItem> = Vec::with_capacity(n_syn * 2 + cfg.max_flickr * 3);
     for i in 0..n_syn {
         // Pair A: Attribute binding
         slot_items.push(SlotTrainItem {
@@ -2758,6 +2982,9 @@ pub fn train_m60_vision_bind(
             neg_h1: syn_cap_zs[(i * 4 + 1) * 3 + 1].clone(),
             neg_h2: syn_cap_zs[(i * 4 + 1) * 3 + 2].clone(),
             neg_rd: syn_rds[i * 4 + 1],
+            base_pos: 0.0,
+            base_neg: 0.0,
+            pair_weight: 1.0,
             is_synthetic: true,
         });
         // Pair B: Spatial relation (when >= 2 objects)
@@ -2774,19 +3001,61 @@ pub fn train_m60_vision_bind(
                 neg_h1: syn_cap_zs[(i * 4 + 3) * 3 + 1].clone(),
                 neg_h2: syn_cap_zs[(i * 4 + 3) * 3 + 2].clone(),
                 neg_rd: syn_rds[i * 4 + 3],
+                base_pos: 0.0,
+                base_neg: 0.0,
+                pair_weight: 1.0,
                 is_synthetic: true,
             });
         }
     }
 
     // 2. Real Flickr30k compositional hard-negative pairs (ZERO COCO / ZERO SugarCrepe!).
+    //    Reserve up to 1,000 strictly unseen Flickr30k[24_000..25_000] images for `slot_weight` calibration.
+    struct CalibPair {
+        sp_toks: Vec<f32>,
+        pos_cap: Vec<f32>,
+        pos_h1: Vec<f32>,
+        pos_h2: Vec<f32>,
+        pos_rd: [f32; 4],
+        neg_cap: Vec<f32>,
+        neg_h1: Vec<f32>,
+        neg_h2: Vec<f32>,
+        neg_rd: [f32; 4],
+        base_pos: f32,
+        base_neg: f32,
+    }
+    let mut calib_pairs: Vec<CalibPair> = Vec::new();
     let ds_root = neuroaxis_ingest::resolve_train_dir(data_root);
-    if let Ok(flickr) = Flickr30kDataset::load(&ds_root, cfg.max_flickr, 0, 0) {
-        let nf = flickr.train.len().min(cfg.max_flickr);
+    let word_pos = cfg.word_pos.as_ref().filter(|m| !m.is_empty());
+    let use_5way = word_pos.is_some();
+    println!(
+        "[train-vision-bind] negclip mode: {} (word_pos={})",
+        if use_5way { "5-way (POS-aware)" } else { "3-way (fallback)" },
+        word_pos.map(|m| m.len()).unwrap_or(0)
+    );
+    if let Ok(mut flickr) = Flickr30kDataset::load(&ds_root, 25_000, 0, 0) {
+        let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
+        // Strictly unseen calibration slice: Flickr30k[24_000..25_000] (m120 only trains on 0..24_000).
+        let calib_records = if flickr.train.len() >= 24_100 {
+            let mut c = flickr.train.split_off(24_000);
+            c.truncate(1_000);
+            c
+        } else if flickr.train.len() > 600 {
+            let keep = flickr.train.len() - 500;
+            flickr.train.split_off(keep)
+        } else {
+            Vec::new()
+        };
+        let train_cap = if cfg.epochs == 0 {
+            0
+        } else {
+            cfg.max_flickr.min(24_000).min(flickr.train.len())
+        };
+        flickr.train.truncate(train_cap);
+        let nf = flickr.train.len();
         if nf >= 8 {
             let mut f_zs = Vec::with_capacity(nf);
             let mut f_sps = Vec::with_capacity(nf);
-            let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
             for start in (0..nf).step_by(32) {
                 let end = (start + 32).min(nf);
                 let mut chws = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
@@ -2799,43 +3068,160 @@ pub fn train_m60_vision_bind(
                     f_sps.push(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
                 }
             }
+            let caps_per_img = if nf <= 12_000 { 2usize } else { 1usize };
             let mut neg_rng = cfg.seed ^ 0xF11C_6060;
-            // Generate 2 compositional hard negatives per Flickr30k image (mode 0 = swap,
-            // alternating mode 1 = replace / mode 2 = add; ZERO COCO/SugarCrepe leakage!).
-            let mut f_caps = Vec::with_capacity(nf * 9);
-            let mut f_rds = Vec::with_capacity(nf * 3);
+            let mut f_caps: Vec<String> = Vec::new();
+            let mut f_full_caps: Vec<String> = Vec::new();
+            let mut f_full_imgs: Vec<Vec<f32>> = Vec::new();
+            let mut f_rds: Vec<[f32; 4]> = Vec::new();
+            let mut img_cap_counts: Vec<(usize, usize)> = Vec::with_capacity(nf);
+            let mut n_neg_modes = 3usize;
             for i in 0..nf {
-                let pos = flickr.train[i].captions.first().cloned().unwrap_or_default();
-                let donor = flickr.train[(i + 7) % nf].captions.first().cloned().unwrap_or_default();
-                let neg_swap = synthesize_negclip_caption(&pos, &donor, 0, &mut neg_rng);
-                let mode2 = if i.is_multiple_of(2) { 1 } else { 2 };
-                let neg_alt = synthesize_negclip_caption(&pos, &donor, mode2, &mut neg_rng);
-                for c in [&pos, &neg_swap, &neg_alt] {
-                    let (h1, h2, rd) = split_caption_compositional(c);
-                    f_caps.push(c.clone());
-                    f_caps.push(h1);
-                    f_caps.push(h2);
-                    f_rds.push(rd);
+                let take = flickr.train[i].captions.len().clamp(1, caps_per_img);
+                img_cap_counts.push((i, take));
+                for c_idx in 0..take {
+                    let pos = flickr.train[i].captions.get(c_idx).cloned().unwrap_or_default();
+                    let donor = flickr.train[(i + 7 + c_idx * 13) % nf].captions.first().cloned().unwrap_or_default();
+                    let negs: Vec<String> = if let Some(wp) = word_pos {
+                        n_neg_modes = 5;
+                        crate::text_train::synthesize_negclip_5way_m41(
+                            &pos,
+                            &donor,
+                            wp,
+                            cfg.seed.wrapping_add((i as u64) * 31 + (c_idx as u64) * 997),
+                        )
+                        .to_vec()
+                    } else {
+                        vec![
+                            synthesize_negclip_caption(&pos, &donor, 0, &mut neg_rng),
+                            synthesize_negclip_caption(&pos, &donor, 1, &mut neg_rng),
+                            synthesize_negclip_caption(&pos, &donor, 2, &mut neg_rng),
+                        ]
+                    };
+                    let mut group = Vec::with_capacity(1 + negs.len());
+                    group.push(pos);
+                    group.extend(negs);
+                    for c in group {
+                        let (h1, h2, rd) = split_caption_compositional(&c);
+                        f_caps.push(c.clone());
+                        f_caps.push(h1);
+                        f_caps.push(h2);
+                        f_full_caps.push(c);
+                        f_full_imgs.push(f_zs[i].clone());
+                        f_rds.push(rd);
+                    }
                 }
             }
-            let f_cap_zs = encode_captions_with_ctx(&ctx_enc, &f_caps, &infer_dev)?;
-            for i in 0..nf {
-                for neg_k in 1..=2usize {
-                    let p_base = i * 9;
-                    let n_base = i * 9 + neg_k * 3;
-                    slot_items.push(SlotTrainItem {
-                        z_ref: f_zs[i].clone(),
-                        sp_toks: f_sps[i].clone(),
-                        count_idx: -1, // no synthetic count label on Flickr30k
-                        pos_cap: f_cap_zs[p_base].clone(),
-                        pos_h1: f_cap_zs[p_base + 1].clone(),
-                        pos_h2: f_cap_zs[p_base + 2].clone(),
-                        pos_rd: f_rds[i * 3],
-                        neg_cap: f_cap_zs[n_base].clone(),
-                        neg_h1: f_cap_zs[n_base + 1].clone(),
-                        neg_h2: f_cap_zs[n_base + 2].clone(),
-                        neg_rd: f_rds[i * 3 + neg_k],
-                        is_synthetic: false,
+            let mut f_cap_zs = encode_captions_with_ctx(&ctx_enc, &f_caps, word_lookup, &infer_dev)?;
+            let f_full_ctx: Vec<Vec<f32>> = (0..f_full_caps.len()).map(|k| f_cap_zs[k * 3].clone()).collect();
+            let f_bases = eval_base_scores(&f_full_imgs, &f_full_caps, &f_full_ctx)?;
+            blend_with_grounding(&f_caps, &mut f_cap_zs)?;
+            let group_len = 1 + n_neg_modes;
+            let mut g_cursor = 0usize;
+            for (i, take) in img_cap_counts {
+                for _ in 0..take {
+                    let p_base = g_cursor * 3;
+                    for neg_k in 1..=n_neg_modes {
+                        let n_base = (g_cursor + neg_k) * 3;
+                        slot_items.push(SlotTrainItem {
+                            z_ref: f_zs[i].clone(),
+                            sp_toks: f_sps[i].clone(),
+                            count_idx: -1,
+                            pos_cap: f_cap_zs[p_base].clone(),
+                            pos_h1: f_cap_zs[p_base + 1].clone(),
+                            pos_h2: f_cap_zs[p_base + 2].clone(),
+                            pos_rd: f_rds[g_cursor],
+                            neg_cap: f_cap_zs[n_base].clone(),
+                            neg_h1: f_cap_zs[n_base + 1].clone(),
+                            neg_h2: f_cap_zs[n_base + 2].clone(),
+                            neg_rd: f_rds[g_cursor + neg_k],
+                            base_pos: f_bases[g_cursor],
+                            base_neg: f_bases[g_cursor + neg_k],
+                            pair_weight: 1.0,
+                            is_synthetic: false,
+                        });
+                    }
+                    g_cursor += group_len;
+                }
+            }
+        }
+        let nv = calib_records.len();
+        if nv >= 8 {
+            let mut v_zs = Vec::with_capacity(nv);
+            let mut v_sps = Vec::with_capacity(nv);
+            for start in (0..nv).step_by(32) {
+                let end = (start + 32).min(nv);
+                let mut chws = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+                for rec in &calib_records[start..end] {
+                    chws.extend_from_slice(&rgb_u8_hwc_to_chw(&rec.rgb_u8));
+                }
+                let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&chws, end - start, &infer_dev)?;
+                for k in 0..(end - start) {
+                    v_zs.push(l2_normalize(&zf[k * dim..(k + 1) * dim]));
+                    v_sps.push(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
+                }
+            }
+            let mut v_rng = cfg.seed ^ 0xCA11_B001;
+            let n_neg_modes = if word_pos.is_some() { 5usize } else { 3usize };
+            let group_len = 1 + n_neg_modes;
+            let mut v_caps = Vec::with_capacity(nv * group_len * 3);
+            let mut v_full_caps = Vec::with_capacity(nv * group_len);
+            let mut v_full_imgs = Vec::with_capacity(nv * group_len);
+            let mut v_rds = Vec::with_capacity(nv * group_len);
+            for i in 0..nv {
+                let pos = calib_records[i].captions.first().cloned().unwrap_or_default();
+                let donor = calib_records[(i + 7) % nv].captions.first().cloned().unwrap_or_default();
+                let negs: Vec<String> = if let Some(wp) = word_pos {
+                    crate::text_train::synthesize_negclip_5way_m41(
+                        &pos,
+                        &donor,
+                        wp,
+                        cfg.seed.wrapping_add(0xCA11_0000 + (i as u64) * 37),
+                    )
+                    .to_vec()
+                } else {
+                    vec![
+                        synthesize_negclip_caption(&pos, &donor, 0, &mut v_rng),
+                        synthesize_negclip_caption(&pos, &donor, 1, &mut v_rng),
+                        synthesize_negclip_caption(&pos, &donor, 2, &mut v_rng),
+                    ]
+                };
+                let mut group = Vec::with_capacity(group_len);
+                group.push(pos);
+                group.extend(negs);
+                for c in group {
+                    let (h1, h2, rd) = split_caption_compositional(&c);
+                    v_caps.push(c.clone());
+                    v_caps.push(h1);
+                    v_caps.push(h2);
+                    v_full_caps.push(c);
+                    v_full_imgs.push(v_zs[i].clone());
+                    v_rds.push(rd);
+                }
+            }
+            let mut v_cap_zs = encode_captions_with_ctx(&ctx_enc, &v_caps, word_lookup, &infer_dev)?;
+            let v_full_ctx: Vec<Vec<f32>> = (0..v_full_caps.len()).map(|k| v_cap_zs[k * 3].clone()).collect();
+            let v_bases = eval_base_scores(&v_full_imgs, &v_full_caps, &v_full_ctx)?;
+            blend_with_grounding(&v_caps, &mut v_cap_zs)?;
+            calib_pairs.reserve(nv * n_neg_modes);
+            for (i, v_sp) in v_sps.iter().enumerate().take(nv) {
+                let p_idx = i * group_len;
+                let p_base = p_idx * 3;
+                for neg_k in 1..=n_neg_modes {
+                    let n_idx = p_idx + neg_k;
+                    let n_base = n_idx * 3;
+                    calib_pairs.push(CalibPair {
+                        sp_toks: v_sp.clone(),
+                        pos_cap: v_cap_zs[p_base].clone(),
+                        pos_h1: v_cap_zs[p_base + 1].clone(),
+                        pos_h2: v_cap_zs[p_base + 2].clone(),
+                        pos_rd: v_rds[p_idx],
+                        neg_cap: v_cap_zs[n_base].clone(),
+                        neg_h1: v_cap_zs[n_base + 1].clone(),
+                        neg_h2: v_cap_zs[n_base + 2].clone(),
+                        neg_rd: v_rds[n_idx],
+                        base_pos: v_bases[p_idx],
+                        base_neg: v_bases[n_idx],
                     });
                 }
             }
@@ -2901,7 +3287,19 @@ pub fn train_m60_vision_bind(
         ]);
     }
 
-    let mut model = VisionBindModule::new(dim, &train_dev);
+    let out_path = ckpt_dir.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk"));
+    let mut model = if cfg.epochs == 0 && out_path.is_file() {
+        println!(
+            "[train-vision-bind] calibrate-only mode (--epochs 0): loading existing '{}'",
+            out_path.display()
+        );
+        VisionBindModule::new(dim, &infer_dev)
+            .load_checkpoint(&out_path)?
+            .valid()
+            .to_device(&train_dev)
+    } else {
+        VisionBindModule::new(dim, &train_dev)
+    };
     let mut opt_binder = AdamWConfig::new().with_weight_decay(1e-4).init();
     let mut opt_fc = AdamWConfig::new().with_weight_decay(1e-4).init();
     let bs = cfg.batch_size.clamp(8, 48);
@@ -2955,6 +3353,9 @@ pub fn train_m60_vision_bind(
             let mut cnt_tgts = Vec::with_capacity(cn);
             let mut cnt_mask = Vec::with_capacity(cn);
             let mut syn_mask = Vec::with_capacity(cn);
+            let mut bp_f = Vec::with_capacity(cn);
+            let mut bn_f = Vec::with_capacity(cn);
+            let mut pw_f = Vec::with_capacity(cn);
 
             for &idx in &order_slot[start..end] {
                 let it = &slot_items[idx];
@@ -2968,6 +3369,9 @@ pub fn train_m60_vision_bind(
                 nh1_f.extend_from_slice(&it.neg_h1);
                 nh2_f.extend_from_slice(&it.neg_h2);
                 nrd_f.extend_from_slice(&it.neg_rd);
+                bp_f.push(it.base_pos);
+                bn_f.push(it.base_neg);
+                pw_f.push(it.pair_weight);
                 if it.is_synthetic && it.count_idx >= 0 {
                     cnt_tgts.push(it.count_idx);
                     cnt_mask.push(1.0f32);
@@ -2989,26 +3393,27 @@ pub fn train_m60_vision_bind(
             let nh1_t = Tensor::<2>::from_data(TensorData::new(nh1_f, [cn, dim]), &train_dev);
             let nh2_t = Tensor::<2>::from_data(TensorData::new(nh2_f, [cn, dim]), &train_dev);
             let nrd_t = Tensor::<2>::from_data(TensorData::new(nrd_f, [cn, 4]), &train_dev);
+            let base_pos_t = Tensor::<1>::from_data(TensorData::new(bp_f, [cn]), &train_dev);
+            let base_neg_t = Tensor::<1>::from_data(TensorData::new(bn_f, [cn]), &train_dev);
+            let pw_t = Tensor::<1>::from_data(TensorData::new(pw_f, [cn]), &train_dev);
             let syn_m = Tensor::<1>::from_data(TensorData::new(syn_mask, [cn]), &train_dev);
             let real_m = syn_m.clone().mul_scalar(-1.0).add_scalar(1.0);
 
             let out = model.binder.bind_slots(sp_t);
-            let s_pos = model.binder.score_slots_and_caption(&out, pc_t.clone(), ph1_t, ph2_t, prd_t);
-            let s_neg = model.binder.score_slots_and_caption(&out, nc_t.clone(), nh1_t, nh2_t, nrd_t);
+            let s_pos = model.binder.score_slots_and_caption(&out, pc_t, ph1_t, ph2_t, prd_t);
+            let s_neg = model.binder.score_slots_and_caption(&out, nc_t, nh1_t, nh2_t, nrd_t);
             // Synthetic scenes: direct slot ranking loss.
             let diff_syn = (s_pos.clone() - s_neg.clone()).mul_scalar(3.0);
             let l_pair_syn = activation::relu(diff_syn.clone().neg())
                 + (diff_syn.abs().neg().exp() + 1.0).log();
-            // Real Flickr30k scenes: exact residual-boosted inference formula
-            // `cos(z_ref, cap) + 0.05 * tanh(slot_score)` so slots only add helpful compositional margin!
-            let base_pos = (zr_t.clone() * pc_t).sum_dim(1).reshape([cn]);
-            let base_neg = (zr_t.clone() * nc_t).sum_dim(1).reshape([cn]);
-            let f_pos = base_pos + activation::tanh(s_pos).mul_scalar(0.05);
-            let f_neg = base_neg + activation::tanh(s_neg).mul_scalar(0.05);
+            // Real Flickr30k scenes: exact eval-space residual-boosted formula with 0.15 training weight
+            // so `VisualSlotBinder` receives strong compositional gradient aligned with `eval.rs`.
+            let f_pos = base_pos_t + activation::tanh(s_pos).mul_scalar(0.15);
+            let f_neg = base_neg_t + activation::tanh(s_neg).mul_scalar(0.15);
             let diff_real = (f_pos - f_neg).mul_scalar(16.0);
             let l_pair_real = activation::relu(diff_real.clone().neg())
                 + (diff_real.abs().neg().exp() + 1.0).log();
-            let l_pair = (l_pair_syn.mul_scalar(1.35) * syn_m + l_pair_real * real_m).mean();
+            let l_pair = (l_pair_syn.mul_scalar(1.35) * syn_m + l_pair_real * pw_t * real_m).mean();
 
             // Count cross-entropy (masked strictly to synthetic multi-object scenes).
             let cnt_lp = activation::log_softmax(out.count_logits, 1);
@@ -3018,7 +3423,7 @@ pub fn train_m60_vision_bind(
                 .sum()
                 / cnt_m.sum().clamp_min(1.0);
 
-            // Pooled anchor guard (cos >= 0.95 to frozen VisionEncoder512).
+            // Pooled anchor guard (cos >= 0.95 to frozen vision backbone).
             let l_anc = ((out.pooled_anchor * zr_t).sum_dim(1).mean() * -1.0) + 1.0;
 
             let total = l_pair + l_cnt.mul_scalar(0.60) + l_anc.mul_scalar(6.50);
@@ -3187,8 +3592,108 @@ pub fn train_m60_vision_bind(
     }
     let pooled_anchor_cos = anc_sum / check_n.max(1) as f32;
 
-    let out_path = ckpt_dir.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk"));
-    valid_mod.save_checkpoint(&out_path)?;
+    // Calibrate `slot_weight` strictly on held-out Flickr30k val NegCLIP pairs (ZERO COCO/SugarCrepe!).
+    let mut best_slot_weight = 0.05f32;
+    let mut base_acc = 0.0f32;
+    let mut best_acc = 0.0f32;
+    if !calib_pairs.is_empty() {
+        let mut s_pos_all = Vec::with_capacity(calib_pairs.len());
+        let mut s_neg_all = Vec::with_capacity(calib_pairs.len());
+        for chunk in calib_pairs.chunks(32) {
+            let cn = chunk.len();
+            let mut sp_b = Vec::with_capacity(cn * sp_stride);
+            let mut pc_b = Vec::with_capacity(cn * dim);
+            let mut ph1_b = Vec::with_capacity(cn * dim);
+            let mut ph2_b = Vec::with_capacity(cn * dim);
+            let mut prd_b = Vec::with_capacity(cn * 4);
+            let mut nc_b = Vec::with_capacity(cn * dim);
+            let mut nh1_b = Vec::with_capacity(cn * dim);
+            let mut nh2_b = Vec::with_capacity(cn * dim);
+            let mut nrd_b = Vec::with_capacity(cn * 4);
+            for p in chunk {
+                sp_b.extend_from_slice(&p.sp_toks);
+                pc_b.extend_from_slice(&p.pos_cap);
+                ph1_b.extend_from_slice(&p.pos_h1);
+                ph2_b.extend_from_slice(&p.pos_h2);
+                prd_b.extend_from_slice(&p.pos_rd);
+                nc_b.extend_from_slice(&p.neg_cap);
+                nh1_b.extend_from_slice(&p.neg_h1);
+                nh2_b.extend_from_slice(&p.neg_h2);
+                nrd_b.extend_from_slice(&p.neg_rd);
+            }
+            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_b, [cn, CANVAS_CELLS, SPATIAL_FEAT_DIM]), &infer_dev);
+            let slot_out = valid_mod.binder.bind_slots(sp_t);
+            let sp_sc = valid_mod
+                .binder
+                .score_slots_and_caption(
+                    &slot_out,
+                    Tensor::<2>::from_data(TensorData::new(pc_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(ph1_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(ph2_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(prd_b, [cn, 4]), &infer_dev),
+                )
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(format!("{e:?}")))?;
+            let sn_sc = valid_mod
+                .binder
+                .score_slots_and_caption(
+                    &slot_out,
+                    Tensor::<2>::from_data(TensorData::new(nc_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(nh1_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(nh2_b, [cn, dim]), &infer_dev),
+                    Tensor::<2>::from_data(TensorData::new(nrd_b, [cn, 4]), &infer_dev),
+                )
+                .into_data()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(format!("{e:?}")))?;
+            s_pos_all.extend(sp_sc);
+            s_neg_all.extend(sn_sc);
+        }
+        let n_cal = calib_pairs.len() as f32;
+        base_acc = calib_pairs
+            .iter()
+            .filter(|p| p.base_pos > p.base_neg)
+            .count() as f32
+            / n_cal;
+        best_acc = base_acc;
+        for w in [0.06f32, 0.08, 0.10, 0.12, 0.15, 0.18] {
+            let hits = calib_pairs
+                .iter()
+                .zip(s_pos_all.iter().zip(s_neg_all.iter()))
+                .filter(|(p, (&sp, &sn))| {
+                    p.base_pos + w * sp.tanh() > p.base_neg + w * sn.tanh()
+                })
+                .count();
+            let acc = hits as f32 / n_cal;
+            if acc > best_acc {
+                best_acc = acc;
+                best_slot_weight = w;
+            }
+        }
+        println!(
+            "  [M60 calib] flickr_val_negclip (n={}): base={:.2}% -> bound={:.2}% (slot_weight={:.2})",
+            calib_pairs.len(),
+            base_acc * 100.0,
+            best_acc * 100.0,
+            best_slot_weight
+        );
+    }
+
+    if cfg.epochs > 0 {
+        valid_mod.save_checkpoint(&out_path)?;
+    }
+    let meta = VisionBindMeta {
+        dim,
+        backbone: vis_enc.label().to_string(),
+        slot_weight: best_slot_weight,
+        pooled_anchor_cos,
+        flickr_val_negclip_base: base_acc,
+        flickr_val_negclip_bound: best_acc,
+    };
+    meta.save_for_ckpt(&out_path)?;
 
     Ok(M60TrainReport {
         epochs: cfg.epochs,
@@ -3363,6 +3868,34 @@ mod tests {
     }
 
     #[test]
+    fn dual_tower_spatial_map_feeds_visual_slot_binder() {
+        let dev = Device::flex();
+        let dim = 64usize;
+        let dual = VisionDualTowerEncoder::new(dim, &dev);
+        let vb = VisionBindModule::new(dim, &dev);
+        let chw = vec![0.1f32; 2 * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE];
+        let (z_vec, sp_vec) = dual
+            .encode_chw_batch_with_spatial(&chw, 2, &dev)
+            .expect("dual tower spatial encode");
+        assert_eq!(z_vec.len(), 2 * dim);
+        assert_eq!(sp_vec.len(), 2 * CANVAS_CELLS * SPATIAL_FEAT_DIM);
+        let sp_t = Tensor::<3>::from_data(
+            TensorData::new(sp_vec, [2, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+            &dev,
+        );
+        let out = vb.binder.bind_slots(sp_t);
+        assert_eq!(out.slots_512d.dims(), [2, VISION_NUM_SLOTS, dim]);
+        assert_eq!(out.pooled_anchor.dims(), [2, dim]);
+        let pv = out
+            .pooled_anchor
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("pooled_anchor vec");
+        assert!(pv.iter().all(|v| v.is_finite()), "pooled_anchor must be finite");
+    }
+
+    #[test]
     fn visual_slot_binder_feeds_core_v3_and_roundtrips_checkpoint() {
         let dev = Device::flex();
         let dim = 64usize;
@@ -3401,5 +3934,69 @@ mod tests {
         for (x, y) in a.iter().zip(b.iter()) {
             assert!((x - y).abs() < 1e-4, "mismatch {x} vs {y}");
         }
+    }
+
+    #[test]
+    fn vision_bind_meta_roundtrips_slot_weight() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_test_vb_meta_{}.bpk",
+            std::process::id()
+        ));
+        let meta = VisionBindMeta {
+            dim: 512,
+            backbone: "VisionDualTowerEncoder (M120)".to_string(),
+            slot_weight: 0.15,
+            pooled_anchor_cos: 0.952,
+            flickr_val_negclip_base: 0.84,
+            flickr_val_negclip_bound: 0.90,
+        };
+        meta.save_for_ckpt(&tmp).expect("save meta");
+        let loaded = VisionBindMeta::load_for_ckpt(&tmp).expect("load meta");
+        let _ = fs::remove_file(VisionBindMeta::meta_path_for(&tmp));
+        assert_eq!(loaded.dim, 512);
+        assert_eq!(loaded.backbone, meta.backbone);
+        assert!((loaded.slot_weight - 0.15).abs() < 1e-6);
+        assert!((loaded.pooled_anchor_cos - 0.952).abs() < 1e-6);
+        assert!((loaded.flickr_val_negclip_base - 0.84).abs() < 1e-6);
+        assert!((loaded.flickr_val_negclip_bound - 0.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn slot_scorer_uses_conjunctive_min_feature_finitely() {
+        let dev = Device::flex();
+        let dim = 64usize;
+        let vb = VisionBindModule::new(dim, &dev);
+        let sp_data: Vec<f32> = (0..(2 * CANVAS_CELLS * SPATIAL_FEAT_DIM))
+            .map(|i| ((i % 29) as f32 - 14.0) * 0.03)
+            .collect();
+        let sp_t = Tensor::<3>::from_data(
+            TensorData::new(sp_data, [2, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+            &dev,
+        );
+        let out = vb.binder.bind_slots(sp_t);
+        let cap_t = Tensor::<2>::zeros([2, dim], &dev);
+        let h1_a = Tensor::<2>::from_data(TensorData::new(vec![0.1f32; 2 * dim], [2, dim]), &dev);
+        let h2_a = Tensor::<2>::from_data(TensorData::new(vec![-0.1f32; 2 * dim], [2, dim]), &dev);
+        let rd_t = Tensor::<2>::from_data(
+            TensorData::new(vec![1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], [2, 4]),
+            &dev,
+        );
+        let s_ab = vb
+            .binder
+            .score_slots_and_caption(&out, cap_t.clone(), h1_a.clone(), h2_a.clone(), rd_t.clone())
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("s_ab");
+        let s_ba = vb
+            .binder
+            .score_slots_and_caption(&out, cap_t, h2_a, h1_a, rd_t)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("s_ba");
+        assert_eq!(s_ab.len(), 2);
+        assert!(s_ab.iter().all(|v| v.is_finite()));
+        assert!(s_ba.iter().all(|v| v.is_finite()));
     }
 }

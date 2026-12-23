@@ -2553,8 +2553,11 @@ fn eval_sugarcrepe_benchmark(
         "{}_{dim}d.bpk",
         crate::vision_bind::VISION_BIND_CKPT_BASENAME
     ));
+    let vb_slot_weight = crate::vision_bind::VisionBindMeta::load_for_ckpt(&vb_path)
+        .map(|m| m.slot_weight.clamp(0.0, 0.5))
+        .unwrap_or(0.05);
     let mut img_sp: Vec<Option<Vec<f32>>> = Vec::new();
-    let vb_mod = if vb_path.is_file() && encs.vision_encoder().is_some() && contextual_text.is_some()
+    let vb_mod = if vb_path.is_file() && encs.has_vision() && contextual_text.is_some()
     {
         crate::vision_bind::VisionBindModule::new(dim, device)
             .load_checkpoint(&vb_path)
@@ -2579,24 +2582,22 @@ fn eval_sugarcrepe_benchmark(
             return;
         }
         if !out_sp.is_empty() {
-            if let Some(ve) = encs.vision_encoder() {
-                let mut flat = Vec::with_capacity(
-                    chws.len()
-                        * 3
-                        * crate::neural_encoders::VISION_INPUT_SIZE
-                        * crate::neural_encoders::VISION_INPUT_SIZE,
-                );
-                for c in chws.iter() {
-                    flat.extend_from_slice(c);
-                }
-                if let Ok((zf, sf)) = ve.encode_chw_batch_with_spatial(&flat, chws.len(), device) {
-                    for (k, &idx) in idxs.iter().enumerate() {
-                        if let Some(slot) = out.get_mut(idx) {
-                            *slot = Some(l2_normalize(&zf[k * dim..(k + 1) * dim]));
-                        }
-                        if let Some(sp_slot) = out_sp.get_mut(idx) {
-                            *sp_slot = Some(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
-                        }
+            let mut flat = Vec::with_capacity(
+                chws.len()
+                    * 3
+                    * crate::neural_encoders::VISION_INPUT_SIZE
+                    * crate::neural_encoders::VISION_INPUT_SIZE,
+            );
+            for c in chws.iter() {
+                flat.extend_from_slice(c);
+            }
+            if let Ok(Some((zf, sf))) = encs.encode_chw_batch_with_spatial(&flat, chws.len()) {
+                for (k, &idx) in idxs.iter().enumerate() {
+                    if let Some(slot) = out.get_mut(idx) {
+                        *slot = Some(l2_normalize(&zf[k * dim..(k + 1) * dim]));
+                    }
+                    if let Some(sp_slot) = out_sp.get_mut(idx) {
+                        *sp_slot = Some(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
                     }
                 }
                 chws.clear();
@@ -2715,6 +2716,43 @@ fn eval_sugarcrepe_benchmark(
             }
         }
         if h_ok && h_vecs.len() == items.len() * 4 {
+            if ground_blend > 0.0 {
+                if let Some(gm) = grounding {
+                    for (chunk_i, chunk) in h_caps.chunks(256).enumerate() {
+                        if let Ok(flat) = encode_raw_glosses_matrix(gm, chunk, device) {
+                            for (k, dv) in flat.chunks_exact(dim).enumerate() {
+                                let gi = chunk_i * 256 + k;
+                                let dn = l2_normalize(dv);
+                                let blended: Vec<f32> = h_vecs[gi]
+                                    .iter()
+                                    .zip(dn.iter())
+                                    .map(|(&c, &d)| (1.0 - ground_blend) * c + ground_blend * d)
+                                    .collect();
+                                h_vecs[gi] = l2_normalize(&blended);
+                            }
+                        }
+                    }
+                }
+            }
+            let slot_cap_vecs: Option<Vec<Vec<f32>>> = if ground_blend > 0.0 {
+                def_cap_vecs.as_ref().map(|dv| {
+                    cap_vecs
+                        .iter()
+                        .zip(dv.iter())
+                        .map(|(c, d)| {
+                            let blended: Vec<f32> = c
+                                .iter()
+                                .zip(d.iter())
+                                .map(|(&x, &y)| (1.0 - ground_blend) * x + ground_blend * y)
+                                .collect();
+                            l2_normalize(&blended)
+                        })
+                        .collect()
+                })
+            } else {
+                None
+            };
+            let cap_src = slot_cap_vecs.as_deref().unwrap_or(&cap_vecs);
             let mut sp_pos = vec![0.0f32; items.len()];
             let mut sp_neg = vec![0.0f32; items.len()];
             for start in (0..items.len()).step_by(32) {
@@ -2751,7 +2789,7 @@ fn eval_sugarcrepe_benchmark(
                     let mut h2f = Vec::with_capacity(cn * dim);
                     let mut rf = Vec::with_capacity(cn * 4);
                     for &g in &valid_i {
-                        cf.extend_from_slice(&cap_vecs[g * 2 + is_neg]);
+                        cf.extend_from_slice(&cap_src[g * 2 + is_neg]);
                         h1f.extend_from_slice(&h_vecs[(g * 2 + is_neg) * 2]);
                         h2f.extend_from_slice(&h_vecs[(g * 2 + is_neg) * 2 + 1]);
                         rf.extend_from_slice(&rds[g * 2 + is_neg]);
@@ -2817,8 +2855,8 @@ fn eval_sugarcrepe_benchmark(
             }
         }
         if let (Some(ref sp), Some(ref sn)) = (&slot_pos_scores, &slot_neg_scores) {
-            s_pos += 0.05 * sp[i].tanh();
-            s_neg += 0.05 * sn[i].tanh();
+            s_pos += vb_slot_weight * sp[i].tanh();
+            s_neg += vb_slot_weight * sn[i].tanh();
         }
         let ok = s_pos > s_neg;
         total_pairs += 1;

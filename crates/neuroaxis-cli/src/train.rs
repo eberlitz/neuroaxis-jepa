@@ -3168,18 +3168,34 @@ pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
 
 pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
     let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
+    let checkpoints_dir = parse_optional_path_flag(args, "--checkpoints-dir")?;
     let epochs = parse_usize_flag(args, "--epochs", 22)?;
     let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
     let lr = parse_f32_flag(args, "--lr", 7.5e-4)? as f64;
     let max_flickr = parse_usize_flag(args, "--max-flickr", 5000)?;
     let seed = parse_usize_flag(args, "--seed", 60)? as u64;
 
+    let live_session = neuroaxis_workspace::load_live_session(&data_root.join("sessions").join("live"))
+        .ok()
+        .flatten();
+    let word_lookup = live_session
+        .as_ref()
+        .map(|(mem, _)| neuroaxis_workspace::build_word_embedding_lookup(mem));
+    let word_pos = live_session
+        .as_ref()
+        .map(|(mem, _)| neuroaxis_workspace::build_word_pos_map(mem));
     let (device, desc) = init_gpu_device()?;
     println!("=== M60 Active Foveated Vision + MotionGatedCanvas + SlotAttention Training (train-vision-bind) ===");
     println!("Active Device:   {desc}");
     println!(
-        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | max_flickr={max_flickr} | seed={seed} | data_root={}",
-        data_root.display()
+        "Config:          epochs={epochs} | batch_size={batch_size} | lr={lr:.1e} | max_flickr={max_flickr} | seed={seed} | words={} | word_pos={} | data_root={} | checkpoints_dir={}",
+        word_lookup.as_ref().map(|m| m.len()).unwrap_or(0),
+        word_pos.as_ref().map(|m| m.len()).unwrap_or(0),
+        data_root.display(),
+        checkpoints_dir
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<data_root>/checkpoints".to_string())
     );
 
     let cfg = neuroaxis_workspace::M60TrainConfig {
@@ -3188,6 +3204,9 @@ pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
         lr,
         max_flickr,
         seed,
+        checkpoints_dir,
+        word_lookup,
+        word_pos,
         ..neuroaxis_workspace::M60TrainConfig::default()
     };
     let report = neuroaxis_workspace::train_m60_vision_bind(&data_root, &cfg, &device)
