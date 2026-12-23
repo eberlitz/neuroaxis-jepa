@@ -398,6 +398,23 @@ pub fn build_configured_engine_from_dir(
                 engine = engine.with_wernicke(w);
             }
         }
+        let director_p = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
+        if director_p.is_file() {
+            if let Ok(dir) = crate::discourse_director::load_discourse_director_from_path(
+                &director_p,
+                &infer_device,
+            ) {
+                engine = engine.with_discourse_director(dir);
+            }
+        }
+        if let Ok(Some(fh)) =
+            crate::fusion_hygiene::HostFusionHygieneCache::load_from_checkpoint(
+                ckpt_dir,
+                &infer_device,
+            )
+        {
+            engine = engine.with_fusion_hygiene(fh);
+        }
         let stasis_p = ckpt_dir.join(format!("{STASIS_GATE_CKPT_BASENAME}_{dim}d.bpk"));
         if stasis_p.is_file() {
             if let Ok(sg) = StasisGateModule::new(dim, &infer_device).load_checkpoint(&stasis_p) {
@@ -633,5 +650,83 @@ mod tests {
         assert!(rep.loaded_language_learner);
         assert!(engine2.grammar_rules().is_determiner(&zz, "zor"));
         assert_eq!(engine2.language_learner().bound_pivot_count(&zz), 1);
+    }
+
+    #[test]
+    fn build_configured_engine_loads_discourse_director_and_fusion_hygiene_and_ruminates() {
+        use crate::discourse_director::{
+            DiscourseDirector, DiscourseDirectorConfig, DiscourseDirectorMeta,
+            save_discourse_director_meta,
+        };
+        use crate::fusion_hygiene::{
+            FUSION_HYGIENE_CKPT_BASENAME, FUSION_HYGIENE_META_BASENAME, FusionHygieneAdapter,
+            FusionHygieneConfig,
+        };
+
+        let device = Device::flex();
+        device.seed(11);
+        let dim = DEFAULT_CONCEPT_DIM;
+        let ckpt_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_session_m109_m119_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&ckpt_dir);
+        fs::create_dir_all(&ckpt_dir).expect("mkdir ckpt_dir");
+
+        let dd_cfg = DiscourseDirectorConfig {
+            dim,
+            num_slots: WorkspaceConfig::compact(dim).num_slots,
+            hidden_dim: 32,
+            max_horizon: 3,
+            num_actions: 3,
+        };
+        let dd = DiscourseDirector::new(&dd_cfg, &device);
+        dd.save_checkpoint(&ckpt_dir.join(format!("discourse_director_{dim}d.bpk")))
+            .expect("save director ckpt");
+        save_discourse_director_meta(
+            &DiscourseDirectorMeta {
+                config: dd_cfg,
+                ..Default::default()
+            },
+            &ckpt_dir.join(format!("discourse_director_{dim}d.meta.json")),
+        )
+        .expect("save director meta");
+
+        let fh_cfg = FusionHygieneConfig {
+            dim,
+            private_dim: 16,
+            hidden_dim: 32,
+            num_streams: 3,
+            ..Default::default()
+        };
+        let fh = FusionHygieneAdapter::new(&fh_cfg, &device);
+        fh.save_checkpoint(&ckpt_dir.join(FUSION_HYGIENE_CKPT_BASENAME))
+            .expect("save fusion hygiene ckpt");
+        let fh_meta = fh.build_meta(&fh_cfg, 1, 7, 0.5).expect("build fh meta");
+        fs::write(
+            ckpt_dir.join(FUSION_HYGIENE_META_BASENAME),
+            serde_json::to_string(&fh_meta).expect("serialize fh meta"),
+        )
+        .expect("write fh meta");
+
+        let mem = AssociativeMemory::new(dim);
+        let before_concepts = mem.concept_count();
+        let before_episodes = mem.episode_count();
+        let before_synapses = mem.total_synapse_count();
+
+        let mut engine = build_configured_engine_from_dir(mem, &ckpt_dir, None, false, device)
+            .expect("build_configured_engine_from_dir ok");
+        let _ = fs::remove_dir_all(&ckpt_dir);
+
+        assert!(engine.discourse_director().is_some());
+        assert!(engine.fusion_hygiene().is_some());
+
+        let traj = engine
+            .ruminate_discourse_background(&LanguageTag::en(), "obsidian")
+            .expect("background rumination succeeds with loaded director");
+        assert!(traj.is_imagination);
+        assert_eq!(engine.memory().concept_count(), before_concepts);
+        assert_eq!(engine.memory().episode_count(), before_episodes);
+        assert_eq!(engine.memory().total_synapse_count(), before_synapses);
     }
 }
