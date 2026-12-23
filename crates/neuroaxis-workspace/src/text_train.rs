@@ -1014,6 +1014,14 @@ pub fn synthesize_negclip_5way_m41(
 /// enriched clean WordNet glosses stripped at `;`, and `AssociativeMemory`).
 ///
 /// Returns `(ctx_sim, sense_bienc_sim, mem_align_sim, multi_sense)`.
+/// Affine alignment parameters from held-out WordNet `val_keys` contextual pairs (`M118`).
+/// Updated from `train sense-head` output; never tuned on `WiC dev`.
+pub const SENSE_CTX_BLEND_ALPHA: f32 = 0.0;
+pub const SENSE_CTX_MEAN_512: f32 = 0.0;
+pub const SENSE_CTX_STD_512: f32 = 1.0;
+pub const SENSE_CTX_MEAN_64: f32 = 0.0;
+pub const SENSE_CTX_STD_64: f32 = 1.0;
+
 #[allow(clippy::too_many_arguments)]
 pub fn score_wic_pair_components(
     memory: &AssociativeMemory,
@@ -1032,7 +1040,23 @@ pub fn score_wic_pair_components(
     device: &Device,
 ) -> (f32, f32, f32, bool) {
     let en = LanguageTag::en();
-    let ctx_sim = cosine_similarity(z_m1, z_m2);
+    let mut ctx_sim = cosine_similarity(z_m1, z_m2);
+    // Blend affine-aligned 64d contextual similarity when the upgraded residual SenseHead is active.
+    // Alignment constants are populated strictly from held-out WordNet `val_keys` (0% WiC dev).
+    if let Some(z) = zoom {
+        if SENSE_CTX_BLEND_ALPHA > 0.0 {
+            if let Ok(proj) = z.head.project_vectors(&[z_m1, z_m2], device) {
+                if proj.len() == 2 {
+                    let s64 = cosine_similarity(&proj[0], &proj[1]);
+                    let aligned = SENSE_CTX_MEAN_512
+                        + (s64 - SENSE_CTX_MEAN_64)
+                            * (SENSE_CTX_STD_512 / SENSE_CTX_STD_64.max(1e-5));
+                    ctx_sim = (1.0 - SENSE_CTX_BLEND_ALPHA) * ctx_sim
+                        + SENSE_CTX_BLEND_ALPHA * aligned;
+                }
+            }
+        }
+    }
 
     let cmp = memory.compare_contextual_sense_positioned(
         &en,

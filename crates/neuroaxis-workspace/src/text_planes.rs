@@ -16,7 +16,9 @@
 use neuroaxis_core::{ConceptId, LanguageTag, cosine_similarity, l2_norm, l2_normalize, tokenize_words};
 use serde::{Deserialize, Serialize};
 
-use crate::text_multiview::{ByteTrigramIndex, rrf_rank};
+use crate::text_multiview::{
+    ByteTrigramIndex, RRF_WEIGHTS_2VIEW, RRF_WEIGHTS_3VIEW, rrf_rank, rrf_rank_weighted,
+};
 
 /// Default capacity of [`TextDetailBank`] (detached from JEPA autodiff).
 pub const DEFAULT_TEXT_DETAIL_CAPACITY: usize = 512;
@@ -711,13 +713,16 @@ impl TextDetailBank {
         let mut order = rrf_rank(&views[..1]);
         let confident = order.first() == rrf_rank(&views[1..]).first();
         if uncertain || !confident {
-            let mut leading = rrf_rank(&views);
+            let mut leading = rrf_rank_weighted(&views, &RRF_WEIGHTS_2VIEW);
             leading.truncate(ZOOM_CANDIDATES);
             let texts: Vec<&str> = leading.iter().map(|&i| found[i].2).collect();
             if let Some(zoomed) = zoom_fn(query_text, &texts).filter(|z| z.len() == texts.len()) {
                 let pick = |v: &Vec<f32>| leading.iter().map(|&i| v[i]).collect();
                 let fused = [pick(&views[0]), pick(&views[1]), zoomed];
-                order = rrf_rank(&fused).into_iter().map(|r| leading[r]).collect();
+                order = rrf_rank_weighted(&fused, &RRF_WEIGHTS_3VIEW)
+                    .into_iter()
+                    .map(|r| leading[r])
+                    .collect();
             }
         }
         let (_, span, raw) = found.get(*order.first()?)?;

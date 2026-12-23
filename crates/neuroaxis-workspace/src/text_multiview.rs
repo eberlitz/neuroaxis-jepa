@@ -19,6 +19,12 @@ const BM25_B: f32 = 0.75;
 /// Rank-smoothing constant from Cormack et al. 2009 (`R-276`).
 const RRF_K: f32 = 60.0;
 
+/// Calibrated weights `(w_dense, w_trigram, w_maxsim)` for 3-view RRF fusion (from the
+/// non-eval `oasst1` multi-turn hybrid validation grid search; never tuned on test splits).
+pub const RRF_WEIGHTS_3VIEW: [f32; 3] = [1.0, 1.0, 0.30];
+/// Calibrated weights `(w_dense, w_trigram)` for 2-view RRF fusion.
+pub const RRF_WEIGHTS_2VIEW: [f32; 2] = [1.0, 1.0];
+
 /// Byte trigrams of every lowercased alphanumeric word, space-padded so word edges are visible.
 /// Ordered, so float scores add up identically on every run.
 fn byte_trigrams(text: &str) -> BTreeMap<[u8; 3], u32> {
@@ -174,20 +180,24 @@ impl TextZoom<'_> {
     }
 }
 
-/// Fuses per-view scores of the same candidates by reciprocal rank and returns candidate indices,
-/// best first. Equal scores share a rank, so candidates a view cannot tell apart gain nothing from
-/// their order. Ties after fusion fall back to the first view, then to candidate order.
-pub fn rrf_rank(views: &[Vec<f32>]) -> Vec<usize> {
+/// Fuses per-view scores of the same candidates by weighted reciprocal rank and returns candidate
+/// indices, best first. Equal scores share a rank, so candidates a view cannot tell apart gain
+/// nothing from their order. Ties after fusion fall back to the first view, then to candidate order.
+pub fn rrf_rank_weighted(views: &[Vec<f32>], weights: &[f32]) -> Vec<usize> {
     let Some(first) = views.first() else {
         return Vec::new();
     };
     let mut fused = vec![0.0f32; first.len()];
-    for view in views {
+    for (idx, view) in views.iter().enumerate() {
+        let w = weights.get(idx).copied().unwrap_or(1.0);
+        if w <= 0.0 {
+            continue;
+        }
         let mut sorted = view.clone();
         sorted.sort_by(|a, b| b.total_cmp(a));
         for (score, total) in view.iter().zip(&mut fused) {
             let rank = 1 + sorted.partition_point(|s| s.total_cmp(score).is_gt());
-            *total += 1.0 / (RRF_K + rank as f32);
+            *total += w / (RRF_K + rank as f32);
         }
     }
     let mut order: Vec<usize> = (0..fused.len()).collect();
@@ -197,6 +207,12 @@ pub fn rrf_rank(views: &[Vec<f32>]) -> Vec<usize> {
             .then_with(|| first[b].total_cmp(&first[a]))
     });
     order
+}
+
+/// Fuses per-view scores with equal weight (`1.0` each).
+pub fn rrf_rank(views: &[Vec<f32>]) -> Vec<usize> {
+    let weights = vec![1.0f32; views.len()];
+    rrf_rank_weighted(views, &weights)
 }
 
 #[cfg(test)]
@@ -224,7 +240,9 @@ mod tests {
         // Candidate 1 is second in both views; 0 and 2 each win one view and come last in the other.
         let a = vec![0.9, 0.8, 0.1, 0.2];
         let b = vec![0.1, 0.8, 0.9, 0.2];
-        assert_eq!(rrf_rank(&[a.clone(), b])[0], 1);
+        assert_eq!(rrf_rank(&[a.clone(), b.clone()])[0], 1);
+        // With heavy weight on view 0, view 0's winner takes #1 instead of the compromise candidate.
+        assert_eq!(rrf_rank_weighted(&[a.clone(), b], &[1.0, 0.1])[0], 0);
         // A view that cannot separate the candidates leaves the other view's order intact.
         assert_eq!(rrf_rank(&[a, vec![0.0; 4]]), vec![0, 1, 3, 2]);
         assert!(rrf_rank(&[]).is_empty());

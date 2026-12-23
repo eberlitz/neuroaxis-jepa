@@ -2414,9 +2414,12 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
 
     let mut cfg = SenseHeadTrainConfig::default();
     cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
+    cfg.max_dialogue_pairs =
+        parse_usize_flag(args, "--max-dialogue-pairs", cfg.max_dialogue_pairs)?;
     cfg.include_pt = args.iter().any(|a| a == "--include-pt");
     let data_root = parse_string_flag(args, "--data-root")?
         .map_or_else(default_data_root, PathBuf::from);
+    cfg.data_root = Some(data_root.clone());
     let session_dir = data_root.join("sessions").join("live");
     let (memory, _) = load_live_session(&session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
@@ -2448,8 +2451,19 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
     let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &data_root.join("checkpoints"), &out_dir, &cfg, &device)
         .map_err(|e| format!("train sense-head failed: {e}"))?;
     println!(
-        "Summary: train={} (pt={}) val={} | loss={:.4} ({:.1}s)",
-        rep.train_pairs, rep.pt_pairs, rep.val_pairs, rep.mean_loss, rep.elapsed_secs
+        "Summary: gloss={} (pt={}) ctx_gloss={} ctx_sent={} dialogue={} val={} | dropped_wic=(exact={}, 5g={}) eval_overlap=({}, {}) | loss={:.4} ({:.1}s)",
+        rep.train_pairs,
+        rep.pt_pairs,
+        rep.ctx_gloss_pairs,
+        rep.ctx_sent_pairs,
+        rep.dialogue_pairs,
+        rep.val_pairs,
+        rep.dropped_wic_exact,
+        rep.dropped_wic_5gram,
+        rep.wic_dev_exact_overlap,
+        rep.wic_dev_5gram_overlap,
+        rep.mean_loss,
+        rep.elapsed_secs
     );
     for (name, v) in [
         ("mean-pooled 512d", rep.val_mean_pooled),
@@ -2457,6 +2471,34 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
         ("sense head 64d", rep.val_sense_head),
     ] {
         println!("  {name:<17} R@1={:.1}% | own sense over sibling={:.1}%", v.r1 * 100.0, v.sibling_acc * 100.0);
+    }
+    println!(
+        "Contextual WSD (val_keys n={}): 512d={:.1}% | 64d={:.1}% | blend={:.1}% (alpha={:.2}) | align=(mean512={:.5}, std512={:.5}, mean64={:.5}, std64={:.5})",
+        rep.ctx_align.val_pairs,
+        rep.ctx_align.wsd_acc_512d * 100.0,
+        rep.ctx_align.wsd_acc_64d * 100.0,
+        rep.ctx_align.wsd_acc_blend * 100.0,
+        rep.ctx_align.best_alpha,
+        rep.ctx_align.mean_512,
+        rep.ctx_align.std_512,
+        rep.ctx_align.mean_64,
+        rep.ctx_align.std_64,
+    );
+    if let Some(rc) = rep.rrf_calib {
+        println!(
+            "RRF Calibration (oasst1 short n={}, long n={}): dense(sR1={:.1}%, sR5={:.1}%, lR5={:.1}%) -> best(w_d={:.2}, w_tri={:.2}, w_ms={:.2} | sR1={:.1}%, sR5={:.1}%, lR5={:.1}%)",
+            rc.short_queries,
+            rc.long_queries,
+            rc.dense_short_r1 * 100.0,
+            rc.dense_short_r5 * 100.0,
+            rc.dense_long_r5 * 100.0,
+            rc.best_w_dense,
+            rc.best_w_trigram,
+            rc.best_w_maxsim,
+            rc.best_short_r1 * 100.0,
+            rc.best_short_r5 * 100.0,
+            rc.best_long_r5 * 100.0,
+        );
     }
     println!("Saved {} (opt-in: copy it into data/checkpoints/ to enable)", out_dir.join(SENSE_HEAD_CKPT).display());
     Ok(())
