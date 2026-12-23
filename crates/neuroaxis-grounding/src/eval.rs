@@ -41,6 +41,7 @@ pub fn encode_concepts_matrix(
         let data = emb
             .try_into_data()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
         all.extend_from_slice(&data);
@@ -67,6 +68,7 @@ pub fn encode_raw_glosses_matrix(
         let data = emb
             .try_into_data()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+            .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
         all.extend_from_slice(&data);

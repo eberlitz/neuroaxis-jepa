@@ -5256,3 +5256,282 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// M117 (`AUDIO-6`): Trains the dedicated compact `HTS-AT-Tiny` (~8.1M) environmental audio
+/// encoder (`Encoder B`) on the clean permissive ESC-50-safe `FSD50K` dev split using
+/// multi-label SigLIP + semantic centroid + `BYOL-A` (`R-273`) + isotropic `SIGReg`.
+pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
+    use neuroaxis_ingest::{
+        Esc50SourceFilter, Fsd50kManifest, load_fsd50k_vocabulary, normalize_fsd50k_label,
+    };
+    use neuroaxis_workspace::{
+        AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGateConfig, EnvAudioTrainConfig,
+        EnvironmentalAudioEncoder, load_fsd50k_labeled_mels, train_environmental_audio_encoder,
+    };
+
+    let mut epochs = 35usize;
+    let mut batch_size = 128usize;
+    let mut max_lr = 5e-4_f64;
+    let mut min_lr = 2e-5_f64;
+    let mut max_clips = 0usize;
+    let mut out_dir = PathBuf::from("data/checkpoints_m117_candidate");
+    let mut warm_start: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--epochs" => {
+                i += 1;
+                epochs = args
+                    .get(i)
+                    .ok_or("missing value for --epochs")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --epochs: {e}"))?;
+            }
+            "--batch-size" => {
+                i += 1;
+                batch_size = args
+                    .get(i)
+                    .ok_or("missing value for --batch-size")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --batch-size: {e}"))?;
+            }
+            "--lr" => {
+                i += 1;
+                max_lr = args
+                    .get(i)
+                    .ok_or("missing value for --lr")?
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --lr: {e}"))?;
+            }
+            "--min-lr" => {
+                i += 1;
+                min_lr = args
+                    .get(i)
+                    .ok_or("missing value for --min-lr")?
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid --min-lr: {e}"))?;
+            }
+            "--max-clips" => {
+                i += 1;
+                max_clips = args
+                    .get(i)
+                    .ok_or("missing value for --max-clips")?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-clips: {e}"))?;
+            }
+            "--out-dir" => {
+                i += 1;
+                out_dir = PathBuf::from(args.get(i).ok_or("missing value for --out-dir")?);
+            }
+            "--warm-start" => {
+                i += 1;
+                warm_start = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value for --warm-start")?,
+                ));
+            }
+            other => return Err(format!("unknown flag for `train audio-env`: {other}")),
+        }
+        i += 1;
+    }
+
+    let data_root = default_data_root();
+    let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let eval_dir = data_root.join("eval");
+    let ckpt_dir = data_root.join("checkpoints");
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create out-dir '{}' failed: {e}", out_dir.display()))?;
+
+    let esc_train_csv = datasets_dir.join("esc50/meta/esc50.csv");
+    let esc_eval_csv = eval_dir.join("esc50/meta/esc50.csv");
+    let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_vocab_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/vocabulary.csv");
+    let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = datasets_dir.join("fsd50k/FSD50K.dev_audio");
+
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_train_csv, esc_eval_csv])
+        .map_err(|e| format!("ESC-50 filter error: {e}"))?;
+    let vocab = load_fsd50k_vocabulary(&fsd_vocab_csv)
+        .map_err(|e| format!("FSD50K vocabulary load error: {e}"))?;
+    // Strictly permissive (`CC0 1.0` + `CC BY 3.0`) and zero ESC-50 Freesound-ID overlap.
+    let manifest = Fsd50kManifest::load_safe(
+        &fsd_dev_csv,
+        if fsd_info.exists() {
+            Some(&fsd_info)
+        } else {
+            None
+        },
+        &filter,
+        true,
+    )
+    .map_err(|e| format!("FSD50K manifest error: {e}"))?;
+    if manifest.report.shared_ids_in_kept != 0 {
+        return Err("ESC-50 leakage guard failed: shared_ids_in_kept != 0".to_string());
+    }
+
+    let train_entries: Vec<_> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "train")
+        .cloned()
+        .collect();
+    let val_entries: Vec<_> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "val")
+        .cloned()
+        .collect();
+
+    println!(
+        "=== M117 Permissive FSD50K Manifest ===\n  total_dev={} dropped_esc50={} kept_permissive={} train={} val={} vocab={} shared_in_kept={}",
+        manifest.report.total_dev_clips,
+        manifest.report.dropped_esc50_overlap,
+        manifest.report.kept_clips,
+        train_entries.len(),
+        val_entries.len(),
+        vocab.len(),
+        manifest.report.shared_ids_in_kept
+    );
+
+    let cache_path = data_root.join("cache/fsd50k_permissive_mels_40x64.bin");
+    let t_load = std::time::Instant::now();
+    let train_samples = load_fsd50k_labeled_mels(
+        &fsd_audio_dir,
+        &train_entries,
+        &vocab,
+        max_clips,
+        Some(&cache_path),
+    )
+    .map_err(|e| format!("load FSD50K train mels failed: {e}"))?;
+    let val_samples = load_fsd50k_labeled_mels(
+        &fsd_audio_dir,
+        &val_entries,
+        &vocab,
+        if max_clips == 0 { 0 } else { max_clips.min(1000) },
+        Some(&cache_path),
+    )
+    .map_err(|e| format!("load FSD50K val mels failed: {e}"))?;
+    println!(
+        "Loaded {} train / {} val permissive FSD50K log-mel clips in {:.2}s (cache={}).",
+        train_samples.len(),
+        val_samples.len(),
+        t_load.elapsed().as_secs_f64(),
+        cache_path.display()
+    );
+
+    let (train_device, train_dtype_label, adapter_desc) = init_training_gpu()?;
+    let infer_device = train_device.clone().without_autodiff();
+    print_hardware_report(&adapter_desc);
+    println!("  Training precision: {train_dtype_label}");
+
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
+        .load_checkpoint(&grounding_ckpt)
+        .map_err(|e| format!("load grounding failed: {e}"))?;
+
+    let glosses: Vec<String> = vocab
+        .iter()
+        .map(|l| format!("{} sound acoustic audio", normalize_fsd50k_label(l)))
+        .collect();
+    let flat_embs = encode_raw_glosses_matrix(&grounding_model, &glosses, &infer_device)
+        .map_err(|e| format!("encode FSD50K vocabulary failed: {e}"))?;
+    let class_embs: Vec<Vec<f32>> = flat_embs
+        .as_chunks::<DEFAULT_CONCEPT_DIM>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+    drop(grounding_model);
+
+    let mut model = EnvironmentalAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
+    if let Some(ref ws) = warm_start {
+        model = model
+            .load_checkpoint(ws)
+            .map_err(|e| format!("warm-start load '{}' failed: {e}", ws.display()))?;
+        println!("Warm-started EnvironmentalAudioEncoder from '{}'.", ws.display());
+    }
+    let param_count = model.param_count();
+    println!(
+        "EnvironmentalAudioEncoder (HTS-AT-Tiny): params={} ({:.2} MiB FP32) epochs={} bs={} lr={:.2e}->{:.2e}",
+        param_count,
+        (param_count as f64 * 4.0) / (1024.0 * 1024.0),
+        epochs,
+        batch_size,
+        max_lr,
+        min_lr
+    );
+
+    let out_ckpt = out_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"));
+    let cfg = EnvAudioTrainConfig {
+        epochs,
+        batch_size,
+        max_lr,
+        min_lr,
+        save_best_path: Some(out_ckpt.clone()),
+        ..EnvAudioTrainConfig::default()
+    };
+
+    let t_train = std::time::Instant::now();
+    let (trained, reports) = train_environmental_audio_encoder(
+        model,
+        &train_samples,
+        &val_samples,
+        &class_embs,
+        &cfg,
+        &train_device,
+        |r| {
+            println!(
+                "  Ep {:02}/{:02} | loss={:.4} (siglip={:.4} cent={:.4} byol={:.4} sigreg={:.4}) | val Top1={:.2}% Top5={:.2}% cos={:.3} | lr={:.2e} | {:.1}s",
+                r.epoch,
+                epochs,
+                r.total_loss,
+                r.siglip_loss,
+                r.centroid_loss,
+                r.byol_loss,
+                r.sigreg_loss,
+                r.val_top1 * 100.0,
+                r.val_top5 * 100.0,
+                r.val_cos,
+                r.lr,
+                r.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| format!("M117 training failed: {e}"))?;
+
+    let best = reports
+        .iter()
+        .max_by(|a, b| {
+            (a.val_top1 + 0.25 * a.val_top5)
+                .partial_cmp(&(b.val_top1 + 0.25 * b.val_top5))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    let (best_val_top1, best_val_top5) = best
+        .map(|r| (r.val_top1, r.val_top5))
+        .unwrap_or((0.0, 0.0));
+
+    trained
+        .save_checkpoint(&out_ckpt)
+        .map_err(|e| format!("save checkpoint '{}' failed: {e}", out_ckpt.display()))?;
+    let meta = AudioEnvEncoderMeta {
+        param_count,
+        dim: DEFAULT_CONCEPT_DIM,
+        gate: AudioStreamGateConfig::default(),
+        best_val_top1,
+        best_val_top5,
+        fsd50k_train_clips: train_samples.len(),
+        fsd50k_val_clips: val_samples.len(),
+        shared_esc50_ids: manifest.report.shared_ids_in_kept,
+        permissive_only: true,
+    };
+    meta.save_for_ckpt(&out_ckpt)
+        .map_err(|e| format!("save meta failed: {e}"))?;
+    println!(
+        "=== M117 Training Complete ({:.1}s) ===\n  saved: {}\n  best_val: Top1={:.2}% Top5={:.2}%",
+        t_train.elapsed().as_secs_f64(),
+        out_ckpt.display(),
+        best_val_top1 * 100.0,
+        best_val_top5 * 100.0
+    );
+    Ok(())
+}

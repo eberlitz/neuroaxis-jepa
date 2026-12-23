@@ -111,7 +111,7 @@ impl Esc50SourceFilter {
     }
 }
 
-/// Minimal clip entry from `FSD50K.ground_truth/dev.csv` (nameless / no ESC-50 label mapping).
+/// Clip entry from `FSD50K.ground_truth/dev.csv`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Fsd50kClipEntry {
     /// Freesound clip ID (`fname` column, without `.wav`).
@@ -120,6 +120,9 @@ pub struct Fsd50kClipEntry {
     pub split: String,
     /// Creative Commons licence URL tracked from `dev_clips_info_FSD50K.json`.
     pub license: String,
+    /// Multi-label FSD50K AudioSet Ontology class names (e.g. `["Electric_guitar", "Guitar"]`).
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// Audit summary proving zero ESC-50 Freesound-ID leakage.
@@ -196,6 +199,7 @@ impl Fsd50kManifest {
                 reason: "missing `fname` column".to_string(),
             }
         })?;
+        let labels_idx = cols.iter().position(|c| *c == "labels");
 
         let mut entries = Vec::new();
         let mut total_dev_clips = 0usize;
@@ -231,11 +235,22 @@ impl Fsd50kManifest {
             if permissive_only && !is_permissive_license(&license) {
                 continue;
             }
+            let labels = labels_idx
+                .and_then(|c| parse_first_csv_field(line, c))
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             *license_counts.entry(license.clone()).or_insert(0) += 1;
             entries.push(Fsd50kClipEntry {
                 freesound_id: fname,
                 split,
                 license,
+                labels,
             });
         }
 
@@ -260,6 +275,69 @@ impl Fsd50kManifest {
 pub fn is_permissive_license(license: &str) -> bool {
     let l = license.to_ascii_lowercase();
     l.contains("publicdomain/zero") || (l.contains("licenses/by/") && !l.contains("by-nc"))
+}
+
+/// Loads the 200 canonical FSD50K class names from `FSD50K.ground_truth/vocabulary.csv`
+/// (format: `idx,label_name,mid`, headerless).
+pub fn load_fsd50k_vocabulary(vocab_csv: &Path) -> Result<Vec<String>, Fsd50kError> {
+    let text = fs::read_to_string(vocab_csv).map_err(|source| Fsd50kError::Io {
+        path: vocab_csv.display().to_string(),
+        source,
+    })?;
+    let mut rows: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, ',');
+        let Some(id_str) = parts.next() else {
+            return Err(Fsd50kError::Csv {
+                path: vocab_csv.display().to_string(),
+                line: idx + 1,
+                reason: "missing class index".to_string(),
+            });
+        };
+        let Some(label) = parts.next() else {
+            return Err(Fsd50kError::Csv {
+                path: vocab_csv.display().to_string(),
+                line: idx + 1,
+                reason: "missing class label".to_string(),
+            });
+        };
+        let class_idx = id_str.trim().parse::<usize>().map_err(|_| Fsd50kError::Csv {
+            path: vocab_csv.display().to_string(),
+            line: idx + 1,
+            reason: format!("invalid class index '{id_str}'"),
+        })?;
+        rows.push((class_idx, label.trim().trim_matches('"').to_string()));
+    }
+    rows.sort_by_key(|(i, _)| *i);
+    Ok(rows.into_iter().map(|(_, label)| label).collect())
+}
+
+/// Normalizes an FSD50K AudioSet Ontology label for text-grounding prompts
+/// (underscores -> spaces, lowercase, strips parentheses, collapses whitespace).
+pub fn normalize_fsd50k_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '_' | '-' | '/' => ' ',
+            '(' | ')' => continue,
+            c => c.to_ascii_lowercase(),
+        };
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
 }
 
 fn parse_first_csv_field(line: &str, col_idx: usize) -> Option<String> {
@@ -345,6 +423,42 @@ mod tests {
             Fsd50kManifest::load_safe(&dev_csv, Some(&info_json), &filter, true).unwrap();
         assert_eq!(perm_only.report.kept_clips, 1);
         assert_eq!(perm_only.entries[0].freesound_id, "64760");
+        assert_eq!(perm_only.entries[0].labels, vec!["Guitar"]);
+
+        let multi_csv = dir.join("multi.csv");
+        fs::write(
+            &multi_csv,
+            "fname,labels,mids,split\n\
+             64760,\"Electric_guitar,Guitar,Music\",\"/m/02sgy,/m/0342h,/m/04rlf\",train\n",
+        )
+        .unwrap();
+        let multi =
+            Fsd50kManifest::load_safe(&multi_csv, Some(&info_json), &filter, true).unwrap();
+        assert_eq!(
+            multi.entries[0].labels,
+            vec!["Electric_guitar", "Guitar", "Music"]
+        );
+
+        let vocab_csv = dir.join("vocabulary.csv");
+        fs::write(
+            &vocab_csv,
+            "1,Bathtub_(filling_or_washing),/m/03dnzn\n\
+             0,Acoustic_guitar,/m/042v_gx\n",
+        )
+        .unwrap();
+        let vocab = load_fsd50k_vocabulary(&vocab_csv).unwrap();
+        assert_eq!(
+            vocab,
+            vec!["Acoustic_guitar", "Bathtub_(filling_or_washing)"]
+        );
+        assert_eq!(
+            normalize_fsd50k_label("Bathtub_(filling_or_washing)"),
+            "bathtub filling or washing"
+        );
+        assert_eq!(
+            normalize_fsd50k_label("Accelerating_and_revving_and_vroom"),
+            "accelerating and revving and vroom"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

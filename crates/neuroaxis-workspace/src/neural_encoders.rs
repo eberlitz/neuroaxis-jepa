@@ -32,6 +32,10 @@ use crate::perceptual::{
     extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
     hz_to_mel, mel_to_hz, project_perceptual_base, read_wav_mono, resize_center_crop_rgb,
 };
+use crate::audio_dual_stream::{
+    AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGate, AudioStreamGateConfig,
+    DualStreamAudioOutput, EnvironmentalAudioEncoder,
+};
 use crate::world_model::{compute_correlated_sigreg_loss, compute_sigreg_loss};
 
 pub const VISION_INPUT_SIZE: usize = 128;
@@ -900,6 +904,8 @@ pub struct NeuralPerceptualEncoders {
     vision: Option<Arc<NeuralVisionEncoder>>,
     vision_bind: Option<Arc<VisionBindModule>>,
     audio: Option<Arc<NeuralAudioEncoder>>,
+    audio_env: Option<Arc<EnvironmentalAudioEncoder>>,
+    audio_gate: AudioStreamGate,
     speech_stream: Option<Arc<StreamingSpeechEncoder>>,
     temporal_vision: Option<Arc<TemporalVisionEncoder>>,
     device: Device,
@@ -918,6 +924,8 @@ impl NeuralPerceptualEncoders {
             vision: None,
             vision_bind: None,
             audio: None,
+            audio_env: None,
+            audio_gate: AudioStreamGate::default(),
             speech_stream: None,
             temporal_vision: None,
             device: device.without_autodiff(),
@@ -943,6 +951,8 @@ impl NeuralPerceptualEncoders {
             vision,
             vision_bind: None,
             audio,
+            audio_env: None,
+            audio_gate: AudioStreamGate::default(),
             speech_stream: None,
             temporal_vision: None,
             device: infer_device,
@@ -1040,10 +1050,31 @@ impl NeuralPerceptualEncoders {
             None
         };
 
+        let audio_env_path = ckpt_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
+        let (audio_env, audio_gate) = if audio_env_path.is_file() {
+            let meta = AudioEnvEncoderMeta::load_for_ckpt(&audio_env_path);
+            let gate = AudioStreamGate::new(meta.map(|m| m.gate).unwrap_or_default());
+            match EnvironmentalAudioEncoder::new(dim, &infer_device).load_checkpoint(&audio_env_path)
+            {
+                Ok(enc) => (Some(Arc::new(enc.valid().to_device(&infer_device))), gate),
+                Err(err) => {
+                    eprintln!(
+                        "[neural_encoders] warning: failed loading '{}': {err}; skipping EnvironmentalAudioEncoder",
+                        audio_env_path.display()
+                    );
+                    (None, AudioStreamGate::default())
+                }
+            }
+        } else {
+            (None, AudioStreamGate::default())
+        };
+
         Self {
             vision,
             vision_bind,
             audio,
+            audio_env,
+            audio_gate,
             speech_stream,
             temporal_vision,
             device: infer_device,
@@ -1065,6 +1096,34 @@ impl NeuralPerceptualEncoders {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn has_audio_env(&self) -> bool {
+        self.audio_env.is_some()
+    }
+
+    pub fn audio_env_encoder(&self) -> Option<&EnvironmentalAudioEncoder> {
+        self.audio_env.as_deref()
+    }
+
+    pub fn audio_gate(&self) -> &AudioStreamGate {
+        &self.audio_gate
+    }
+
+    /// Attaches an environmental audio encoder (`Encoder B`, `M117`) and optional gate config.
+    pub fn with_audio_env(
+        mut self,
+        env_enc: Option<EnvironmentalAudioEncoder>,
+        gate_cfg: Option<AudioStreamGateConfig>,
+    ) -> Self {
+        let infer_device = self.device.clone();
+        self.audio_env = env_enc
+            .filter(|e| self.dim > 0 && e.dim() == self.dim)
+            .map(|e| Arc::new(e.valid().to_device(&infer_device)));
+        if let Some(cfg) = gate_cfg {
+            self.audio_gate = AudioStreamGate::new(cfg);
+        }
+        self
     }
 
     pub fn has_speech_stream(&self) -> bool {
@@ -1204,7 +1263,8 @@ impl NeuralPerceptualEncoders {
         Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
     }
 
-    /// Encodes a mono waveform via [`NeuralAudioEncoder`] when loaded, or `Ok(None)`.
+    /// Encodes a mono waveform via dual-stream Encoder A (speech) + optional Encoder B
+    /// (environmental `HTS-AT-Tiny`) gated by VAD / spectral entropy (`M117`).
     pub fn encode_waveform(
         &self,
         samples: &[f32],
@@ -1214,8 +1274,72 @@ impl NeuralPerceptualEncoders {
             return Ok(None);
         };
         let mel = waveform_to_log_mel_40x64(samples, sample_rate);
-        let out = audio.forward_mel_valid(&mel, 1, &self.device)?;
-        Ok(Some(out))
+        if self.audio_env.is_none() {
+            let out = audio.forward_mel_valid(&mel, 1, &self.device)?;
+            return Ok(Some(out));
+        }
+        let dual = self.encode_mel_dual_stream(&mel)?;
+        Ok(dual.map(|d| d.fused_embedding))
+    }
+
+    /// Encodes a single `40×64` log-mel spectrogram exposing both stream embeddings and the
+    /// VAD / spectral-entropy gate decision (`M117`).
+    pub fn encode_mel_dual_stream(
+        &self,
+        mel: &[f32],
+    ) -> Result<Option<DualStreamAudioOutput>, WorkspaceError> {
+        let batch = self.encode_mels_dual_stream_batch(std::slice::from_ref(&mel.to_vec()))?;
+        Ok(batch.and_then(|mut v| v.pop()))
+    }
+
+    /// Encodes a batch of `40×64` log-mel spectrograms through both Encoder A (frozen speech)
+    /// and Encoder B (environmental `HTS-AT-Tiny`) when loaded, gated per clip by
+    /// deterministic VAD / spectral entropy (`M117`).
+    pub fn encode_mels_dual_stream_batch(
+        &self,
+        mels: &[Vec<f32>],
+    ) -> Result<Option<Vec<DualStreamAudioOutput>>, WorkspaceError> {
+        if self.audio.is_none() && self.audio_env.is_none() {
+            return Ok(None);
+        }
+        if mels.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let per_clip = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
+        let mut flat = Vec::with_capacity(mels.len() * per_clip);
+        let mut decisions = Vec::with_capacity(mels.len());
+        for (idx, mel) in mels.iter().enumerate() {
+            if mel.len() != per_clip {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "encode_mels_dual_stream_batch item {idx} length {} != expected {per_clip}",
+                    mel.len()
+                )));
+            }
+            flat.extend_from_slice(mel);
+            decisions.push(self.audio_gate.decide(mel));
+        }
+        let d = self.dim.max(1);
+        let speech_flat = match self.audio {
+            Some(ref audio) => Some(audio.forward_mel_valid(&flat, mels.len(), &self.device)?),
+            None => None,
+        };
+        let env_flat = match self.audio_env {
+            Some(ref env) => Some(env.forward_mel_valid(&flat, mels.len(), &self.device)?),
+            None => None,
+        };
+        let mut outputs = Vec::with_capacity(mels.len());
+        for (i, &gate) in decisions.iter().enumerate() {
+            let s_emb = speech_flat.as_ref().map(|v| &v[i * d..(i + 1) * d]);
+            let e_emb = env_flat.as_ref().map(|v| &v[i * d..(i + 1) * d]);
+            let fused = self.audio_gate.fuse(s_emb, e_emb, gate);
+            outputs.push(DualStreamAudioOutput {
+                fused_embedding: fused,
+                speech_embedding: s_emb.map(|s| s.to_vec()),
+                env_embedding: e_emb.map(|e| e.to_vec()),
+                gate,
+            });
+        }
+        Ok(Some(outputs))
     }
 
     /// Encodes AND transcribes a mono waveform when [`StreamingSpeechEncoder`] (`speech_stream`) is
@@ -1246,7 +1370,8 @@ impl NeuralPerceptualEncoders {
     }
 
     /// Encodes a batch of precomputed `40 × 64` log-Mel spectrograms in one GPU forward pass
-    /// when [`NeuralAudioEncoder`] is loaded.
+    /// when [`NeuralAudioEncoder`] is loaded. Routes through the M117 dual-stream VAD/entropy
+    /// gate automatically when [`EnvironmentalAudioEncoder`] is also loaded.
     pub fn encode_mels_batch(
         &self,
         mels: &[Vec<f32>],
@@ -1256,6 +1381,10 @@ impl NeuralPerceptualEncoders {
         };
         if mels.is_empty() {
             return Ok(Some(Vec::new()));
+        }
+        if self.audio_env.is_some() {
+            let dual = self.encode_mels_dual_stream_batch(mels)?;
+            return Ok(dual.map(|items| items.into_iter().map(|d| d.fused_embedding).collect()));
         }
         let per_clip = AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES;
         let mut flat = Vec::with_capacity(mels.len() * per_clip);

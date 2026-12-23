@@ -24,7 +24,7 @@ pub use atomic2020::{
 };
 pub use fsd50k::{
     Esc50SourceFilter, Fsd50kAuditReport, Fsd50kClipEntry, Fsd50kError, Fsd50kManifest,
-    is_permissive_license,
+    is_permissive_license, load_fsd50k_vocabulary, normalize_fsd50k_label,
 };
 pub use librispeech::{
     ReadSpeechClip, load_librispeech_wav_clips, resolve_librispeech_split_dir,

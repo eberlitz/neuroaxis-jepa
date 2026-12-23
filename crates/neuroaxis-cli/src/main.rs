@@ -87,6 +87,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "policy" => train::run_train_policy(rest),
         "encoders" => train::run_train_encoders(rest),
         "fsd50k" => train::run_train_fsd50k(rest),
+        "audio-env" => train::run_train_audio_env(rest),
         "imagination" => train::run_train_imagination(rest),
         "imagination-lora" => train::run_train_imagination_lora(rest),
         "sound-imagination" => train::run_train_sound_imagination(rest),
@@ -130,6 +131,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m86" => bench::run_m86_bench_cli(rest),
         "m115" => bench::run_m115_bench_cli(rest),
         "m116" => bench::run_m116_bench_cli(rest),
+        "m117" => bench::run_m117_bench_cli(rest),
         "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
         "m92" => bench::run_m92_bench_cli(rest),
@@ -247,6 +249,7 @@ fn print_train_usage() {
     println!("  policy         Active Inference Actor-Critic policy head");
     println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
     println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
+    println!("  audio-env      M117 HTS-AT-Tiny (~8.1M) environmental audio encoder on permissive ESC-50-safe FSD50K (--epochs, --batch-size, --lr, --min-lr, --max-clips, --out-dir, --warm-start)");
     println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  imagination-lora M94 <1 MiB motion-regime LoRA expert bank on frozen M92 renderer (--epochs, --lr, --sim-episodes, --push-episodes, --horizon, --out)");
     println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer (--epochs, --batch-size, --lr, --seed, --out)");
@@ -277,6 +280,7 @@ fn print_bench_usage() {
     println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
     println!("  m115          M115 35-task (5/lang x 7) from-scratch multi-block CodeVocoder benchmark [--baseline] [--ckpt-dir PATH] [--dump-dedup PATH] [--json PATH]");
     println!("  m116          M116 deliberative JEPA-2 + InnerVoice code design, test-trace debug & skill graduation [--baseline-only|--deliberative-only|--compare] [--ckpt-dir PATH] [--json PATH]");
+    println!("  m117          M117 dual-stream audio (ESC-50 Fold-5, SpeechCmd, 0dB overlap probe, FSD50K val) [--baseline] [--env-ckpt PATH] [--overlap-n N] [--calibrate-gate] [--json PATH]");
     println!("  m88           M88 speaker-conditioned SECS (indep+M79), persona stability & consent-gate bench [--baseline|--speaker] [--ckpt-dir PATH] [--json PATH]");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");

@@ -1760,3 +1760,45 @@
   - `cargo nextest run --offline --workspace`: **`592/594`** (+ `endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` passed in isolation in `0.191s` → **`593/594`**; unrelated pre-existing timing flake `daemon::tests::curriculum_stream_interleaves_modalities_applies_dropout_and_resumes_without_duplicates` hit `s1.items_studied_total >= 18` at `max_epochs=6` with `inter_item_yield_ms=0`).
   - **Gate Verdict: PASSED — Deliberative M116 pipeline active by default across `runtime.rs` (Invariant 6, zero legacy shims).**
 
+### D-117 — Milestone 117 (`AUDIO-6`): Audio Dual-Stream Split (`HTS-AT-Tiny` + `BYOL-A`) & VAD/Spectral-Entropy Gate — Step 0 Baseline & Pre-Registered Gate *(2026-12-23)*
+- **Architecture:** Frozen `audio_encoder_512d.bpk` (`BcResNet`, **Encoder A — Speech**) kept untouched; dedicated compact **`HTS-AT-Tiny` (`R-274`, `~8.1M` params, `384d`, 4 Pre-LN blocks, Token-Semantic Attention Pooling)** added as **Encoder B — Environmental** trained strictly on the permissive (`CC0 1.0` + `CC BY 3.0`), ESC-50-safe `FSD50K` dev split (`shared_ids_in_kept == 0`, multi-label SigLIP + semantic centroid + `BYOL-A` `R-273` + isotropic `SIGReg`), fused via deterministic DSP **VAD / spectral-entropy gate** (`AudioStreamGate`).
+- **Frozen SHA-256 baseline (`32` `.bpk` files in `/tmp/m117_frozen_sha256.txt`):**
+  - `data/checkpoints/audio_encoder_512d.bpk`: `78d36da2347416e90f38cefe44c0fa71f19b21cc8550775dadfdcf5c7473e5ee`
+  - `data/checkpoints/speech_stream_512d.bpk`: `924e0972eae232f9700f75c48b4dd458938e5258bc33e6edd348848a74798f9d`
+- **Step 0 Baseline (`bench m117 --baseline --json data/baselines/m117_step0_baseline.json`, AMD Radeon 8060S Vulkan, `0` frozen `.bpk` writes):**
+  - `ESC-50 Fold 5 (full n=400)`: **`Top-1=64.50%`**, `Top-5=85.50%`, `cos=0.268`
+  - `ESC-50 Fold 5 (eval n=100)`: **`Top-1=62.00%`**, `Top-5=83.00%`, `cos=0.265`
+  - `SpeechCmd v2 (eval n=350)`: **`Top-1=91.14%`**, `Top-5=98.86%`, `cos=0.751`
+  - `SpeechCmd v2 (full n=1400)`: **`Top-1=92.21%`**, `Top-5=98.07%`, `cos=0.757`
+  - `Overlap Probe (0 dB, n=100)`: `speech T1=13.00% / T5=34.00%`, `env T1=19.00% / T5=43.00%`, **`both T1=3.00% / T5=9.00%`**, `both_streams_active=0.00%`
+- **Pre-Registered Verification Gate (logged before GPU training):**
+  - **`SpeechCmd v2`:** `0.00 pp` regression (`eval n=350 >= 91.14%`, `full n=1400 >= 92.21%`).
+  - **`ESC-50 Fold 5`:** `full n=400 Top-1 >= 66.50%` (`>= +2.00 pp` over `64.50%`) and `eval n=100 >= 62.00%`.
+  - **`Overlap Probe (0 dB, n=100)`:** **`both_top5_recall >= 17.00%`** (`>= +8.00 pp` over `9.00%`), **`env_top5 >= 53.00%`** (`>= +10.00 pp`), and **`both_streams_active_rate >= 85.0%`**.
+  - **Hygiene & Safety:** `shared_ids_in_kept == 0`, `permissive_only == true` (`0` ESC-50 training clips in Encoder B), Encoder B params in `5–10M`, `0` frozen `.bpk` writes during A/B (`sha256sum -c /tmp/m117_frozen_sha256.txt`), `clippy -D warnings` clean, workspace tests + 4 invariants PASS, `eval --session data/sessions/live` **`Composite 100.0`**.
+- **Training Runs (`31,238` train / `3,364` val clean permissive `FSD50K`, `shared_in_kept = 0`, `permissive_only = true`, `8,134,209` params / `31.03 MiB` FP32):**
+  - *Vulkan `F16` diagnostic (`18` ep, `1738.8s`, `95.3s/ep`):* collapsed (`byol=0.0000`, `sigreg 0.1042 -> 0.6750`, `val Top-1` flat `14.17%`) due to FP16 exponent range / underflow inside `HTS-AT-Tiny` `LayerNorm`/softmax/`SIGReg`.
+  - *Vulkan `FP32` diagnostic (`7` ep before 30m timeout, `220.6s/ep`):* learned cleanly (`loss 0.8219 -> 0.7118`, `val Top-1 29.00% -> 43.00%`, `cos 0.155 -> 0.231`).
+  - ***`ROCm BF16` Full Run (`25` ep, `2111.5s`, `81.6s/ep`, `~2.7×` faster than Vulkan FP32):*** `loss 0.8214 -> 0.6083` (`siglip 0.3181 -> 0.2171`, `cent 0.8271 -> 0.6221`, `sigreg 0.1105 -> 0.0275`), **`best_val: Top-1=60.50% / Top-5=74.17% / cos=0.324`** (200-class permissive `FSD50K`). Saved under `data/checkpoints_m117_candidate/audio_env_encoder_512d.{bpk,meta.json}` (not promoted to `data/checkpoints/`).
+- **Candidate Evaluation vs Step-0 Baseline (`bench m117 --env-ckpt data/checkpoints_m117_candidate/audio_env_encoder_512d.bpk --calibrate-gate --json data/baselines/m117_candidate.json`, `32/32` frozen `.bpk` SHA-256 unchanged):**
+
+  | Metric | Step-0 Baseline (Enc A only) | M117 Candidate (`env_only_w=0.80`) | Delta | Gate |
+  |---|---:|---:|---:|---|
+  | `FSD50K val` (perm, 200-class, `n=500`) | — | **`60.80%` T1 / `74.00%` T5** (`cos 0.325`) | new | — |
+  | `ESC-50 Fold 5` (full `n=400`) | `64.50%` T1 / `85.50%` T5 | `32.75%` T1 / `55.75%` T5 (`cos 0.201`) | **`-31.75 pp`** | ❌ (`>= 66.50%`) |
+  | `ESC-50 Fold 5` (eval `n=100`) | `62.00%` T1 / `83.00%` T5 | `28.00%` T1 / `49.00%` T5 (`cos 0.184`) | **`-34.00 pp`** | ❌ (`>= 62.00%`) |
+  | `SpeechCmd v2` (eval `n=350`) | `91.14%` T1 / `98.86%` T5 | `45.71%` T1 / `75.14%` T5 (`cos 0.601`) | **`-45.43 pp`** | ❌ (`>= 91.14%`) |
+  | `SpeechCmd v2` (full `n=1400`) | `92.21%` T1 / `98.07%` T5 | `46.57%` T1 / `79.14%` T5 (`cos 0.614`) | **`-45.64 pp`** | ❌ (`>= 92.21%`) |
+  | `Overlap Probe` (0 dB, `n=100`) `both T5` | `9.00%` (`env T5=43.00%`) | `4.00%` (`env T5=12.00%`, `sp T5=34.00%`) | **`-5.00 pp`** | ❌ (`>= 17.00%`) |
+  | `Overlap Probe` `both_streams_active` | `0.00%` | **`77.00%`** | **`+77.00 pp`** | ❌ (`>= 85.0%`) |
+
+- **Root Causes Diagnosed:**
+  1. **Confounded non-eval calibration split:** Frozen Encoder A was originally trained on `ESC-50 Folds 1–4`, so `--calibrate-gate` measured `ESC-50 Fold 4 = 100.00%` and never moved off default `env_only_weight = 0.80` / `speech_threshold = 0.42`.
+  2. **Gate mis-routing on pure speech:** Default DSP `AudioStreamGate` thresholds sent ~50% of `SpeechCmd` clips into the `env_only_weight = 0.80` branch, causing `-45.43 pp` regression on `SpeechCmd`.
+  3. **Zero-shot domain gap on `ESC-50`:** Encoder B was trained purely on permissive `FSD50K` (`0` `ESC-50` clips) and reaches `60.80%` T1 / `74.00%` T5 on 200-class `FSD50K val`, but its zero-shot transfer to `ESC-50 Fold 5` and 0 dB speech-mixed `ESC-50` trails the `ESC-50`-supervised Encoder A without `M119` fusion hygiene or unified `M121`/`M122` co-training.
+- **Candidate SHA-256 (`data/checkpoints_m117_candidate/`, NOT promoted):**
+  - `audio_env_encoder_512d.bpk`: `a5db0a0c8a3eb8cceb7d22498546ea1f17cc7c28bb4747f54b7ea48762d9a27e`
+  - `audio_env_encoder_512d.meta.json`: `8b19b0e68b870353fd0d9ef04aa1c684e6db30b86aee18a2cb8dc936cbedd572`
+- **Also fixed:** `crates/neuroaxis-grounding/src/eval.rs` (`encode_raw_glosses_matrix` missing `.convert::<f32>()` before `.try_to_vec::<f32>()` under mixed precision `F16`/`BF16`).
+- **Gate Verdict: FAILED — Kept Opt-In, Defaults Unchanged** (mirroring `M118`/`D-111` and `M84`/`D-084`). `data/checkpoints/` and `README.md` leaderboard are untouched; `HTS-AT-Tiny` (`60.80%` permissive `FSD50K`), `train audio-env`, and `bench m117` remain ready for `M119` (`RMSNorm` + `α_k` + branch dropout) and `M121`/`M122` (unified permissive tri-modal reboot).
+

@@ -1,6 +1,7 @@
 //! Burn-powered Global Workspace loop, JEPA latent world-model predictor,
 //! competitive RIM specialists, and VRAM associative index.
 
+pub mod audio_dual_stream;
 pub mod audio_spatial;
 pub mod camera;
 pub mod code_deliberation;
@@ -86,6 +87,12 @@ pub mod web_cockpit;
 pub mod wernicke;
 pub mod world_model;
 
+pub use audio_dual_stream::{
+    AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioGateDecision, AudioStreamGate,
+    AudioStreamGateConfig, DualStreamAudioOutput, EnvAudioEpochReport, EnvAudioTrainConfig,
+    EnvironmentalAudioEncoder, Fsd50kLabeledSample, evaluate_fsd50k_multilabel,
+    load_fsd50k_labeled_mels, train_environmental_audio_encoder,
+};
 pub use audio_spatial::{
     ACOUSTIC_DETAIL_MAX_PCM, ACOUSTIC_DETAIL_MEL_BANDS, ACOUSTIC_DETAIL_TIME_FRAMES,
     AcousticDetailBank, AcousticDetailEntry, Audio3PlaneBurstAccumulator, Audio3PlaneOutput,
