@@ -1,6 +1,6 @@
 # Handover Spec: Permissive-Only Purge, Pre-`M122` Fixes & Unified v1.0 Reboot (`H1`–`H10`)
 
-> **Target Runner:** Single sequential orchestrator (e.g., Orchestrator Neon Medium coordinating Helium Medium workers). Execute tickets **`H1` → `H10` strictly in order**, committing after each green ticket.
+> **Target Runner:** Single sequential orchestrator (e.g., Orchestrator Neon Medium coordinating Helium Medium workers). Execute tickets **`H1` → `H10` strictly in order**, committing after each green ticket. **Zero additional paper research is needed** — all `H1`–`H10` papers (including `R-283`–`R-286` for `H6`) are already verified in [docs/REFERENCES.md](REFERENCES.md).
 > **Repo State at Handover:** `main` (`c523a79` + `ROADMAP.md` status sync; 18 superseded `checkpoints_*` scratch dirs already pruned).
 > **Mandatory Reading First:** [AGENTS.md](../AGENTS.md), [docs/DATA_LICENSES.md](DATA_LICENSES.md), [docs/PLAN_PRE_M122.md](PLAN_PRE_M122.md), and the tail of [docs/JOURNAL.md](JOURNAL.md) (`D-121`–`D-125`).
 
@@ -169,27 +169,30 @@
 ---
 
 ### Ticket `H6` — Fix `D-125` Wall: `SpatialTemporalPredictor` (`[B,4,64,320] → [B,64,320]`) + Contact-Synced `MuJoCo+FSD50K` Shards
-- **Goal:** Solve the `D-125` hard-stop before running `M122`: replace globally pooled `512d` `TemporalVisionEncoder` MLP with patch-level spatial prediction + true contact-synchronized 3D `MuJoCo+FSD50K` `TRI1` shards.
+- **Goal:** Solve the `D-125` hard-stop before running `M122`: replace globally pooled `512d` `TemporalVisionEncoder` MLP with patch-level spatial prediction backed by verified `R-283` (V-JEPA L1 patch VoE), `R-284` (*Frozen in a Frame* TI-JEPA finite-difference velocity codes), `R-285` (*Inertial-JEPA* gated inertial residuals on CLEVRER/MOVi), and `R-286` (*TimeSformer* divided space-time attention), paired with true contact-synchronized 3D `MuJoCo+FSD50K` `TRI1` shards.
 - **Exact Architecture Spec:**
   1. **`SpatialTemporalPredictor` (`crates/neuroaxis-workspace/src/neural_encoders.rs`, saved as `temporal_vision_512d.bpk` + `temporal_vision_512d.meta.json`, zero legacy MLP shim):**
      - Input: `frames_spatial: Tensor<B, 4>` of shape `[B, T=4, P=64, C=320]` (from `VisionDualTowerEncoder::forward_with_spatial_map`) + optional `action: Option<Tensor<B, 2>>` (`[B, ACTION_DIM]`).
-     - Add learned `spatial_pos: [1, 1, 64, 320]` + `temporal_pos: [1, 4, 1, 320]` + optional projected action bias.
-     - `2`–`3` factorized **Temporal-then-Spatial Pre-LN Transformer blocks** (`d_model=320, n_heads=5, d_ff=640`, GELU, `~3.5M–4.5M` params total):
-       - Temporal attention across `T=4` independently per patch `p ∈ 0..64` (`[B*64, 4, 320]`).
-       - Spatial attention across `P=64` (`8×8` grid) at each timestep (`[B*4, 64, 320]`) so moving objects and occluders interact across neighboring patches.
-     - Readout from final timestep `t = 3`:
-       - Residual spatial prediction: `pred_next_spatial = x[:, 3] + spatial_head(h[:, 3])` (`[B, 64, 320]`).
+     - **Explicit finite-difference velocity input (`R-284`, fixing single-frame velocity blind spot):** compute per-patch finite differences `v_0 = 0`, `v_t = x_t - x_{t-1}` (`t = 1..3`) and inject via a learned `vel_proj(v_t)` added to `x_t` alongside learned `spatial_pos: [1, 1, 64, 320]` + `temporal_pos: [1, 4, 1, 320]` + optional projected action bias.
+     - `2`–`3` **TimeSformer divided space-time Pre-LN Transformer blocks (`R-286`)** (`d_model=320, n_heads=5, d_ff=640`, GELU, `~3.5M–4.5M` params total):
+       - Temporal self-attention across `T=4` independently per patch `p ∈ 0..64` (`[B*64, 4, 320]`).
+       - Spatial self-attention across `P=64` (`8×8` grid) at each timestep (`[B*4, 64, 320]`) so moving objects and occluders interact across neighboring patches.
+     - **Gated Inertial Prior + Interaction Residual Readout (`R-285`, gated to handle `camera:Moving` parallax counterpoint):**
+       - From final timestep `h[:, 3]`, predict per-patch inertia gate `γ_p = sigmoid(inertia_gate(h[:, 3]))` (`[B, 64, 1]`) and interaction residual `δ_p = spatial_head(h[:, 3])` (`[B, 64, 320]`):
+         `pred_next_spatial = x[:, 3] + γ_p * (x[:, 3] - x[:, 2]) + δ_p`
        - Pooled hub prediction: `pred_next_z = l2_normalize(hub_head(mean_p(pred_next_spatial)))` (`[B, 512]`).
-     - Keep a helper `forward_spatial_clip(&self, x: Tensor<B, 4>, action: Option<Tensor<B, 2>>) -> (Tensor<B, 3>, Tensor<B, 2>)` returning `(pred_next_spatial [B,64,320], pred_next_z [B,512])`.
-  2. **Motion-Weighted Patch Loss (`crates/neuroaxis-workspace/src/trimodal_pretrain.rs`):**
-     - Compute per-patch motion weight `w_p = 1.0 + 4.0 * clamp(||target_p - last_p||_2 / τ, 0, 2)` (`τ = 0.25`) so moving/occluded patches dominate over static background.
-     - `L_patch = mean(w_p * (L1(pred_p, target_p) + (1 - cos(pred_p, target_p))))`.
-     - Explicit patch beat-`copy_last` margin: `L_beat = mean(w_p * relu(err_pred_p - err_copy_last_p + 0.02))`.
+     - Expose `forward_spatial_clip(&self, x: Tensor<B, 4>, action: Option<Tensor<B, 2>>) -> (Tensor<B, 3>, Tensor<B, 2>)` returning `(pred_next_spatial [B,64,320], pred_next_z [B,512])`.
+  2. **Motion-Weighted L1 + Velocity + Multi-Step Loss (`crates/neuroaxis-workspace/src/trimodal_pretrain.rs`):**
+     - Compute per-patch motion weight `w_p = 1.0 + 4.0 * clamp(||target_p - last_p||_1 / τ, 0, 2)` (`τ = 0.25`) so moving/occluded patches dominate over static background.
+     - **Primary patch L1 + cosine loss (`R-283`):** `L_patch = mean(w_p * (L1(pred_p, target_p) + 0.5 * (1 - cos(pred_p, target_p))))`.
+     - **Joint finite-difference velocity loss (`R-284`):** `L_vel = mean(w_p * L1((pred_p - last_p), (target_p - last_p)))` (prevents `copy_last` collapse when objects are moving).
+     - Explicit patch beat-`copy_last` margin: `L_beat = mean(w_p * relu(L1(pred_p, target_p) - L1(last_p, target_p) + 0.02))`.
+     - Train across both `1`-step (`t -> t+1`) and `2`-step (`t -> t+2`, autoregressive rollout on 5-frame clips) horizons so `SpatialTemporalPredictor` predicts through short occlusions (`R-283`).
      - Keep `L_av` (`SigLIP` Vision↔Audio), `L_txt` (with `p_text_drop = 0.40`), and `L_fh` (`M119` fusion hygiene) balanced alongside `20–30%` static replay (`DOCCI`/`PD12M`/`FSD50K`).
-  3. **Localized Top-`k` Spatial VoE Scoring in `bench m91` (`crates/neuroaxis-cli/src/bench.rs:6422`):**
-     - Extract `[N, 64, 320]` spatial patch grids via `VisionDualTowerEncoder::encode_chw_batch_with_spatial`.
-     - For each sliding window `w`, compute per-patch cosine error `e_p = 1 - cos(pred_p, target_p)` and control `c_p = 1 - cos(last_p, target_p)`.
-     - Frame surprise = **mean of top-`k` (`k = 8`) highest-error patches** (so a teleporting/disappearing object in 4–8 patches is never drowned out by 56 static background patches!). Report `spatial_pred_max`, `spatial_pred_mean`, `spatial_copy_last_max`, `spatial_copy_last_mean` across all `IntPhys 2` principles (`permanence`, `solidity`, `immutability`, `continuity`).
+  3. **Localized Top-`k` Spatial L1 VoE Scoring in `bench m91` (`crates/neuroaxis-cli/src/bench.rs:6422`):**
+     - Extract `[N, 64, 320]` spatial patch grids via `VisionDualTowerEncoder::encode_chw_batch_with_spatial` (default `--fps 5`, i.e. `200 ms` step where motion/occlusion is salient, not `67 ms` @ `15 fps`).
+     - Per sliding window `w`, compute per-patch **L1 prediction error** (`R-283`/`R-182`) `e_p = mean_c(|pred_p - target_p|)` vs. both `copy_last` (`|last_p - target_p|`) and un-gated linear-inertia (`|(2*last_p - prev_p) - target_p|`) controls (also support `k=2` rollout horizon `--horizon 1|2`).
+     - Frame surprise = **mean of top-`k` (`k = 8`) highest-error patches** (so a teleporting/disappearing object in 4–8 patches is never drowned out by 56 static background patches!). Report `spatial_l1_max`, `spatial_l1_mean`, `copy_last_l1_max`, and `inertia_l1_max` across all `IntPhys 2` principles (`permanence`, `solidity`, `immutability`, `continuity`) and `camera:Fixed` vs `camera:Moving`.
   4. **Contact-Synchronized 3D `MuJoCo` + `FSD50K` `TRI1` Shards (`crates/neuroaxis-mujoco/` + `crates/neuroaxis-cli/src/m121.rs` or `crates/neuroaxis-xtask/src/trimodal.rs`):**
      - Generate `>= 2,000` 3D `MuJoCo` (`Apache 2.0`) multi-object physics clips (`5` frames @ `5 fps`, `128×128` RGB via `MujocoEnv::render_rgb_frame`) across diverse scenes (collisions, falls, pushes, occlusions) while reading `MjData` contact-force impulses per frame.
      - Place clean permissive `FSD50K` (`CC0`/`CC BY 3.0`, `0` ESC-50 IDs) impact/slide/roll waveforms **aligned to the exact contact-impulse frame offset** (low ambient noise on non-contact frames), and combine with the `3,991` `CLEVRER` (`CC BY 4.0`) visual clips into `data/train/trimodal_shards_m121_v3` (`ATTRIBUTION.json` included, `0` leaks).
