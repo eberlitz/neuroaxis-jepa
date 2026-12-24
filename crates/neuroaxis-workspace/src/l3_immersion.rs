@@ -36,8 +36,8 @@ use crate::grammar_rules::{
 use crate::language_learner::{LanguageSelfLearner, VecMapAlignmentReport};
 use crate::model::WorkspaceError;
 use crate::neural_encoders::{
-    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, parse_flickr30k_csv_row,
-    rgb_frame_to_chw, waveform_to_log_mel_40x64,
+    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, rgb_frame_to_chw,
+    waveform_to_log_mel_40x64,
 };
 use crate::perceptual::{RgbImageFrame, read_wav_mono};
 
@@ -186,9 +186,9 @@ fn load_wiki_jsonl_articles(
     Ok((train_sents, eval_sents))
 }
 
-/// Loads real `ESC-50` Folds `1–4` ONLY (strictly excluding held-out Fold 5) `16 kHz` audio
-/// prototypes via the frozen `audio_encoder_512d.bpk` (`M65`, zero test-split leakage).
-pub fn load_esc50_train_audio_vectors(
+/// Loads permissive `Speech Commands v2` train audio prototypes via the frozen
+/// `audio_encoder_512d.bpk` (`H3`, zero ESC-50 train data).
+pub fn load_permissive_audio_vectors(
     wanted_categories: &[&str],
     datasets_root: &Path,
     ckpt_dir: &Path,
@@ -196,9 +196,7 @@ pub fn load_esc50_train_audio_vectors(
 ) -> HashMap<String, Vec<f32>> {
     let mut out = HashMap::new();
     let ckpt = ckpt_dir.join("audio_encoder_512d.bpk");
-    let meta = datasets_root.join("esc50").join("meta").join("esc50.csv");
-    let wav_dir = datasets_root.join("esc50").join("audio");
-    if !ckpt.is_file() || !meta.is_file() || !wav_dir.is_dir() || wanted_categories.is_empty() {
+    if !ckpt.is_file() || wanted_categories.is_empty() {
         return out;
     }
     let infer_dev = device.clone().without_autodiff();
@@ -206,41 +204,35 @@ pub fn load_esc50_train_audio_vectors(
     else {
         return out;
     };
-    let Ok(csv_text) = fs::read_to_string(&meta) else {
+    let sc_dir = datasets_root.join("speech_commands_v2");
+    if !sc_dir.is_dir() {
         return out;
-    };
-    for line in csv_text.lines().skip(1) {
-        let cols: Vec<&str> = line.split(',').collect();
-        if cols.len() < 4 {
+    }
+    for &cat in wanted_categories {
+        let cat_dir = sc_dir.join(cat);
+        let Ok(entries) = fs::read_dir(&cat_dir) else {
             continue;
-        }
-        let fname = cols[0].trim();
-        let fold: u32 = cols[1].trim().parse().unwrap_or(5);
-        let category = cols[3].trim();
-        // STRICT EVAL HYGIENE: NEVER touch ESC-50 Fold 5!
-        if fold == 5 || !wanted_categories.contains(&category) || out.contains_key(category) {
-            continue;
-        }
-        let wav_path = wav_dir.join(fname);
-        if let Ok((samples, sr)) = read_wav_mono(&wav_path) {
-            let mel = waveform_to_log_mel_40x64(&samples, sr);
-            if let Ok(vec) = enc.encode_mel_batch(&mel, 1, &infer_dev) {
-                out.insert(category.to_string(), l2_normalize(&vec));
+        };
+        for entry in entries.flatten() {
+            let wav_path = entry.path();
+            if wav_path.extension().and_then(|e| e.to_str()) != Some("wav") {
+                continue;
             }
-        }
-        if out.len() >= wanted_categories.len() {
-            break;
+            if let Ok((samples, sr)) = read_wav_mono(&wav_path) {
+                let mel = waveform_to_log_mel_40x64(&samples, sr);
+                if let Ok(vec) = enc.encode_mel_batch(&mel, 1, &infer_dev) {
+                    out.insert(cat.to_string(), l2_normalize(&vec));
+                    break;
+                }
+            }
         }
     }
     out
 }
 
-/// Loads real `Flickr30k` **train split ONLY** (strictly excluding Flickr val/test and all `COCO`
-/// images) visual concept centroids via the frozen `vision_encoder_512d.bpk` (`M65`, `CVCL`/`MUVE`).
-///
-/// Streams `flickr_annotations_30k.csv` and decodes only up to `max_imgs_per_word` matched JPGs
-/// per requested English concept word so loading stays `< 1s` and lightweight in RAM.
-pub fn load_flickr30k_train_vision_vectors(
+/// Loads real permissive vision (`DOCCI` + `Open Images CC BY 2.0` + `PD12M`) visual concept
+/// centroids via the frozen `vision_encoder_512d.bpk` (`H3`, zero Flickr30k / COCO overlap).
+pub fn load_permissive_vision_vectors(
     wanted_en_words: &[&str],
     datasets_root: &Path,
     ckpt_dir: &Path,
@@ -249,41 +241,37 @@ pub fn load_flickr30k_train_vision_vectors(
 ) -> HashMap<String, Vec<f32>> {
     let mut out = HashMap::new();
     let ckpt = ckpt_dir.join("vision_encoder_512d.bpk");
-    let fdir = datasets_root.join("flickr30k");
-    let csv_path = fdir.join("flickr_annotations_30k.csv");
-    let img_dir = fdir.join("images");
-    if !ckpt.is_file() || !csv_path.is_file() || !img_dir.is_dir() || wanted_en_words.is_empty() {
+    let pv_root = datasets_root.join("permissive_vision");
+    let manifest = pv_root.join("manifest.jsonl");
+    if !ckpt.is_file() || !manifest.is_file() || wanted_en_words.is_empty() {
         return out;
     }
     let cap_per_word = max_imgs_per_word.clamp(1, 6);
     let wanted_set: HashSet<&str> = wanted_en_words.iter().copied().collect();
-    let Ok(file) = File::open(&csv_path) else {
+    let Ok(file) = File::open(&manifest) else {
         return out;
     };
     let reader = BufReader::new(file);
 
+    #[derive(Deserialize)]
+    struct PvRow {
+        image: String,
+        #[serde(default)]
+        captions: Vec<String>,
+    }
+
     let mut per_word_paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut full_words = 0usize;
-    for (idx, line) in reader.lines().enumerate() {
-        if idx == 0 {
-            continue;
-        }
-        let Ok(raw) = line else {
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(row) = serde_json::from_str::<PvRow>(line.trim()) else {
             continue;
         };
-        let Some((caps, split, filename)) = parse_flickr30k_csv_row(&raw) else {
-            continue;
-        };
-        // STRICT EVAL HYGIENE: ONLY Karpathy `train` split!
-        if split != "train" {
-            continue;
-        }
-        let img_path = img_dir.join(&filename);
+        let img_path = pv_root.join(&row.image);
         if !img_path.is_file() {
             continue;
         }
         let mut matched_here = HashSet::new();
-        for cap in &caps {
+        for cap in &row.captions {
             for tok in tokenize_words(cap) {
                 if let Some(&w) = wanted_set.get(tok.as_str()) {
                     matched_here.insert(w);

@@ -44,7 +44,7 @@ use crate::grammar_rules::{
 };
 use crate::l3_immersion::{
     L3ImmersionConfig, SituatedQaExample, SituatedRoleExample, UnsupervisedL3Immersion,
-    load_esc50_train_audio_vectors, load_flickr30k_train_vision_vectors, load_wiki_jsonl_all,
+    load_permissive_audio_vectors, load_permissive_vision_vectors, load_wiki_jsonl_all,
     load_wiki_jsonl_split,
 };
 use crate::language_learner::LanguageSelfLearner;
@@ -1158,9 +1158,9 @@ pub fn run_m65_l3_immersion_bench_with_order(
         .map(|p| p.0)
         .collect();
     let audio_vecs =
-        load_esc50_train_audio_vectors(&wanted_audio, &datasets_root, ckpt_dir, device);
+        load_permissive_audio_vectors(&wanted_audio, &datasets_root, ckpt_dir, device);
     let vision_vecs =
-        load_flickr30k_train_vision_vectors(&wanted_vision, &datasets_root, ckpt_dir, 3, device);
+        load_permissive_vision_vectors(&wanted_vision, &datasets_root, ckpt_dir, 3, device);
 
     let specs: Vec<&LangEvalSpec> = match lang_filter {
         "es" => vec![&ES_SPEC],

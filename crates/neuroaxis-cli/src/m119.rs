@@ -26,7 +26,8 @@ use neuroaxis_workspace::fusion_hygiene::{
 };
 use neuroaxis_workspace::model::{WorkspaceConfig, WorkspaceModel};
 use neuroaxis_workspace::neural_encoders::{
-    CocoValDataset, Esc50Dataset, Flickr30kDataset, NeuralPerceptualEncoders, SpeechCommandsDataset,
+    CocoValDataset, Esc50Dataset, NeuralPerceptualEncoders, PermissiveVisionDataset,
+    SpeechCommandsDataset, compute_coco_val_dhashes,
 };
 use neuroaxis_workspace::{CognitiveEngine, build_word_embedding_lookup};
 use serde::{Deserialize, Serialize};
@@ -928,7 +929,7 @@ pub(crate) fn run_train_fusion_hygiene(args: &[String]) -> Result<(), String> {
     let mut batch_size: usize = 128;
     let mut lr: f64 = 1e-3;
     let mut seed: u64 = 42;
-    let mut max_flickr: usize = 4000;
+    let mut max_vision: usize = 4000;
     let mut max_sc_per_class: usize = 40;
     let mut out_dir = PathBuf::from("data/checkpoints_research/m119_candidate");
 
@@ -975,13 +976,13 @@ pub(crate) fn run_train_fusion_hygiene(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --seed")?;
             }
-            "--max-flickr" => {
+            "--max-vision" => {
                 i += 1;
-                max_flickr = args
+                max_vision = args
                     .get(i)
-                    .ok_or("missing --max-flickr value")?
+                    .ok_or("missing --max-vision value")?
                     .parse()
-                    .map_err(|_| "invalid --max-flickr")?;
+                    .map_err(|_| "invalid --max-vision")?;
             }
             "--max-sc-per-class" => {
                 i += 1;
@@ -1027,10 +1028,20 @@ pub(crate) fn run_train_fusion_hygiene(args: &[String]) -> Result<(), String> {
     let mut train_samples: Vec<PairedSample> = Vec::new();
     let mut val_samples: Vec<PairedSample> = Vec::new();
 
-    // 1. Vision+Text from Flickr30k train/val (strictly train_root; never COCO val2017 / SugarCrepe).
-    if encs.has_vision() && train_root.join("flickr30k").is_dir() {
-        let fl = Flickr30kDataset::load(&train_root, max_flickr, 256, 0)
-            .map_err(|e| format!("Flickr30k load failed: {e}"))?;
+    // 1. Vision+Text from permissive_vision (DOCCI + Open Images CC BY 2.0 + PD12M; never Flickr30k/COCO).
+    if encs.has_vision() && train_root.join("permissive_vision").is_dir() {
+        let coco_hashes = compute_coco_val_dhashes(&PathBuf::from("data/eval/coco2017/val2017"));
+        let pv = PermissiveVisionDataset::load(&train_root, &coco_hashes)
+            .map_err(|e| format!("permissive vision load failed: {e}"))?;
+        let mut all_pv = pv.stage2;
+        all_pv.extend(pv.stage1);
+        all_pv.truncate(max_vision);
+        let val_n = (all_pv.len() / 10).min(256);
+        let pv_val = if all_pv.len() > val_n && val_n > 0 {
+            all_pv.split_off(all_pv.len() - val_n)
+        } else {
+            Vec::new()
+        };
         let push_fl = |recs: &[neuroaxis_workspace::neural_encoders::FlickrImageRecord],
                        dst: &mut Vec<PairedSample>|
          -> Result<(), String> {
@@ -1077,62 +1088,16 @@ pub(crate) fn run_train_fusion_hygiene(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         };
-        push_fl(&fl.train, &mut train_samples)?;
-        push_fl(&fl.val, &mut val_samples)?;
+        push_fl(&all_pv, &mut train_samples)?;
+        push_fl(&pv_val, &mut val_samples)?;
         println!(
-            "Loaded Flickr30k: train={} val={}",
-            fl.train.len(),
-            fl.val.len()
+            "Loaded permissive_vision: train={} val={}",
+            all_pv.len(),
+            pv_val.len()
         );
     }
 
-    // 2. Audio+Text from ESC-50 (Folds 1..3 train / Fold 4 val; Fold 5 excluded!).
-    if encs.has_audio() && train_root.join("esc50").is_dir() {
-        let esc = Esc50Dataset::load_train_val(&train_root)
-            .map_err(|e| format!("ESC-50 train_val load failed: {e}"))?;
-        let push_esc = |recs: &[neuroaxis_workspace::Esc50ClipRecord],
-                        dst: &mut Vec<PairedSample>|
-         -> Result<(), String> {
-            if recs.is_empty() {
-                return Ok(());
-            }
-            let mels: Vec<Vec<f32>> = recs.iter().map(|r| r.mel_40x64.clone()).collect();
-            let caps: Vec<String> = recs
-                .iter()
-                .map(|r| {
-                    let cat = esc.categories.get(r.target).map(String::as_str).unwrap_or("sound");
-                    format!("{cat} sound acoustic audio")
-                })
-                .collect();
-            let aud = encode_mel_batches(&encs, &mels, 64)?;
-            let gnd_flat = encode_raw_glosses_matrix(&grounding, &caps, &infer_dev)
-                .map_err(|e| format!("esc grounding encode: {e}"))?;
-            for (idx, a) in aud.into_iter().enumerate() {
-                let off = idx * DEFAULT_CONCEPT_DIM;
-                let t = gnd_flat[off..off + DEFAULT_CONCEPT_DIM].to_vec();
-                let anc = fuse_streams_default(&[&a, &t], DEFAULT_CONCEPT_DIM);
-                dst.push(PairedSample {
-                    vision: None,
-                    audio: Some(a),
-                    text: t,
-                    anchor: anc,
-                });
-            }
-            Ok(())
-        };
-        let (esc_tr, esc_vl): (Vec<_>, Vec<_>) = esc
-            .train
-            .iter()
-            .cloned()
-            .partition(|r| r.fold != 4);
-        push_esc(&esc_tr, &mut train_samples)?;
-        push_esc(&esc_vl, &mut val_samples)?;
-        println!(
-            "Loaded ESC-50 (Folds 1..4): train={} val={}",
-            esc_tr.len(),
-            esc_vl.len()
-        );
-    }
+    // 2. ESC-50 train removed in H3 (audio+text uses SpeechCommands v2 train below).
 
     // 3. Audio+Text from Speech Commands v2 (train/val only; test excluded!).
     if encs.has_audio() && train_root.join("speech_commands_v2").is_dir() {

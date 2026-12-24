@@ -998,10 +998,10 @@ pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
 }
 
 
+#[derive(Clone)]
 struct Esc50Encoded {
     train: Vec<AudioClassSample>,
     test: Vec<AudioClassSample>,
-    class_glosses: Vec<String>,
     class_embs: Vec<Vec<f32>>,
 }
 
@@ -1032,7 +1032,6 @@ fn encode_esc50_targets(
     Ok(Esc50Encoded {
         train: map_clips(&esc.train),
         test: map_clips(&esc.test),
-        class_glosses: cat_glosses,
         class_embs,
     })
 }
@@ -1092,20 +1091,21 @@ fn encode_flickr_u8_pairs(
 
 
 pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
+    use neuroaxis_ingest::{
+        Esc50SourceFilter, Fsd50kManifest, load_fsd50k_vocabulary, normalize_fsd50k_label,
+    };
     use neuroaxis_workspace::{
-        Cc3mTarDataset, CoAlignBatching, Flickr30kDataset, PermissiveVisionDataset,
-        SpeechCommandsDataset, VisualGenomeDataset, coalign_multimodal_encoders_m28,
-        compute_coco_val_dhashes, evaluate_audio_subset, train_audio_encoder_joint,
-        train_vision_encoder_u8,
+        CoAlignBatching, PermissiveVisionDataset, SpeechCommandsDataset, VisualGenomeDataset,
+        coalign_multimodal_encoders_m28, compute_coco_val_dhashes, evaluate_audio_subset,
+        load_fsd50k_labeled_mels, train_audio_encoder_joint, train_vision_encoder_u8,
     };
 
     let vision_epochs = parse_usize_flag(args, "--vision-epochs", 16)?;
     let audio_epochs = parse_usize_flag(args, "--audio-epochs", 30)?;
     let coalign_epochs = parse_usize_flag(args, "--coalign-epochs", 8)?;
-    let max_flickr = parse_usize_flag(args, "--max-flickr", 24_000)?;
-    let max_cc3m = parse_usize_flag(args, "--max-cc3m", 0)?;
     let max_vg = parse_usize_flag(args, "--max-vg", 0)?;
     let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 250)?;
+    let max_fsd_clips = parse_usize_flag(args, "--max-fsd-clips", 16_000)?;
     let audio_only = args.iter().any(|a| a == "--audio-only");
     let vision_only = args.iter().any(|a| a == "--vision-only");
     let reuse_audio = args.iter().any(|a| a == "--reuse-audio");
@@ -1141,27 +1141,32 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         })
         .transpose()?
         .unwrap_or(42);
-    let vision_corpus = parse_string_flag(args, "--vision-corpus")?
-        .unwrap_or_else(|| "auto".to_string());
-    if !matches!(vision_corpus.as_str(), "auto" | "permissive" | "flickr") {
-        return Err(format!(
-            "invalid --vision-corpus '{vision_corpus}': expected auto|permissive|flickr"
-        ));
-    }
     let out_dir = parse_string_flag(args, "--out-dir")?.map(PathBuf::from);
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let ckpt_dir = data_root.join("checkpoints");
-    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
-    let vision_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
-    let audio_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
     let save_dir = out_dir.clone().unwrap_or_else(|| ckpt_dir.clone());
     if out_dir.is_some() {
         fs::create_dir_all(&save_dir)
             .map_err(|e| format!("failed creating --out-dir '{}': {e}", save_dir.display()))?;
     }
+    let ground_ckpt = if save_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM)).is_file() {
+        save_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM))
+    } else {
+        ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM))
+    };
+    let vision_ckpt = if save_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM)).is_file() {
+        save_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM))
+    } else {
+        ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM))
+    };
+    let audio_ckpt = if save_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM)).is_file() {
+        save_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM))
+    } else {
+        ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM))
+    };
     let save_ground_ckpt = save_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let save_vision_ckpt = save_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let save_audio_ckpt = save_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM));
@@ -1182,11 +1187,11 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
 
     let train_device = gpu_device.clone().autodiff();
 
-    // 1. Load Flickr30k (compact u8 RGB) — ZERO COCO images used in training!
+    // 1. Load permissive vision corpus (DOCCI + Open Images CC BY 2.0 + PD12M) — ZERO Flickr30k/CC3M/COCO!
     let mut docci_train: Vec<neuroaxis_workspace::FlickrImageRecord> = Vec::new();
-    let (flickr_opt, vis_trained_opt) = if !audio_only {
+    let (pv_opt, vis_trained_opt) = if !audio_only {
         println!(
-            "=== M28: Loading Flickr30k ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8, max_train={max_flickr}) ==="
+            "=== M28/H3: Loading Permissive Vision ({VISION_INPUT_SIZE}x{VISION_INPUT_SIZE} compact u8) ==="
         );
         let t_fl = Instant::now();
         let coco_val_dir = data_root.join("eval").join("coco2017").join("val2017");
@@ -1209,62 +1214,24 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             docci_train = recs;
         }
 
-        // Permissive-only corpus (`D-067`, `M76b`): when `--vision-corpus permissive` or
-        // `--vision-corpus auto` with `data/train/permissive_vision/` present, it replaces the
-        // non-commercial Flickr30k data. `--vision-corpus flickr` forces the Flickr30k control.
-        let (flickr, stage1_recs, use_permissive) = if vision_corpus == "flickr" {
-            let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
-                .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-            let recs = if reuse_vision {
-                Vec::new()
-            } else {
-                fl.train.clone()
-            };
-            println!(
-                "Vision corpus mode=flickr (seed={seed}): {} train / {} val / {} test pairs.",
-                fl.train.len(),
-                fl.val.len(),
-                fl.test.len()
+        let permissive = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
+            .map_err(|e| format!("permissive vision load failed: {e}"))?;
+        if permissive.stage1.is_empty() && permissive.stage2.is_empty() {
+            return Err(
+                "data/train/permissive_vision/ yielded 0 permissive vision pairs".to_string(),
             );
-            (fl, recs, false)
+        }
+        println!(
+            "Permissive vision corpus (seed={seed}): {} Stage-1 + {} Stage-2 (DOCCI) pairs.",
+            permissive.stage1.len(),
+            permissive.stage2.len()
+        );
+        let mut stage2 = permissive.stage2.clone();
+        stage2.extend(permissive.stage1.iter().take(5000).cloned());
+        let stage1_recs = if reuse_vision {
+            Vec::new()
         } else {
-            let permissive = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
-                .map_err(|e| format!("permissive vision load failed: {e}"))?;
-            let use_perm = !permissive.stage1.is_empty();
-            if vision_corpus == "permissive" && !use_perm {
-                return Err(
-                    "--vision-corpus permissive requested, but data/train/permissive_vision/ yielded 0 Stage-1 pairs"
-                        .to_string(),
-                );
-            }
-            if use_perm {
-                println!(
-                    "Permissive vision corpus (mode={vision_corpus}, seed={seed}): {} Stage-1 + {} Stage-2 (DOCCI) pairs; Flickr30k not used.",
-                    permissive.stage1.len(),
-                    permissive.stage2.len()
-                );
-                let mut stage2 = permissive.stage2.clone();
-                stage2.extend(permissive.stage1.iter().take(5000).cloned());
-                let recs = if reuse_vision {
-                    Vec::new()
-                } else {
-                    permissive.stage1
-                };
-                (
-                    Flickr30kDataset { train: stage2, val: Vec::new(), test: Vec::new() },
-                    recs,
-                    true,
-                )
-            } else {
-                let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 1014, 1000)
-                    .map_err(|e| format!("Flickr30k load failed: {e}"))?;
-                let recs = if reuse_vision {
-                    Vec::new()
-                } else {
-                    fl.train.clone()
-                };
-                (fl, recs, false)
-            }
+            permissive.stage1
         };
 
         if reuse_vision {
@@ -1278,31 +1245,17 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 "Reusing frozen VisionEncoder{DEFAULT_CONCEPT_DIM}: {} (skipping Stage 1; loaded in {:.2}s, stage2_primary={}, docci={}).",
                 vision_ckpt.display(),
                 t_fl.elapsed().as_secs_f64(),
-                flickr.train.len(),
+                stage2.len(),
                 docci_train.len()
             );
             let vis_loaded = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
                 .load_checkpoint(&vision_ckpt)
                 .map_err(|e| format!("failed to load vision checkpoint: {e}"))?;
-            (Some(flickr), Some(vis_loaded))
+            (Some(stage2), Some(vis_loaded))
         } else {
         let mut flickr_train_pairs = encode_flickr_u8_pairs(&grounding_model, &stage1_recs, &infer_device)?;
         drop(stage1_recs);
-        let mut flickr_val_pairs = if use_permissive {
-            Vec::new()
-        } else {
-            encode_flickr_u8_pairs(&grounding_model, &flickr.val, &infer_device)?
-        };
-        if max_cc3m > 0 {
-            let cc3m_recs = Cc3mTarDataset::load(&datasets_dir, max_cc3m, &coco_val_hashes)
-                .map_err(|e| format!("CC3M load failed: {e}"))?;
-            if !cc3m_recs.is_empty() {
-                let cc3m_n = cc3m_recs.len();
-                let cc3m_pairs = encode_flickr_u8_pairs(&grounding_model, &cc3m_recs, &infer_device)?;
-                flickr_train_pairs.extend(cc3m_pairs);
-                println!("Added {cc3m_n} deduplicated CC3M pairs (coco_val_hashes={}).", coco_val_hashes.len());
-            }
-        }
+        let mut flickr_val_pairs: Vec<neuroaxis_workspace::VisionTextPairU8> = Vec::new();
         if max_vg > 0 {
             let vg_recs = VisualGenomeDataset::load(&datasets_dir, max_vg, 2, &coco_val_hashes)
                 .map_err(|e| format!("Visual Genome load failed: {e}"))?;
@@ -1320,10 +1273,10 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         }
 
         println!(
-            "Vision train ready in {:.2}s: corpus={vision_corpus} (permissive={use_permissive}) seed={seed} stage1_pairs={} stage2_pairs={} out_dir={} (ZERO COCO val images).",
+            "Vision train ready in {:.2}s: corpus=permissive (permissive=true) seed={seed} stage1_pairs={} stage2_pairs={} out_dir={} (ZERO COCO val images).",
             t_fl.elapsed().as_secs_f64(),
             flickr_train_pairs.len(),
-            flickr.train.len(),
+            stage2.len(),
             save_dir.display()
         );
 
@@ -1384,19 +1337,92 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         if vision_only {
             return Ok(());
         }
-        (Some(flickr), Some(vis_trained))
+        (Some(stage2), Some(vis_trained))
         }
     } else {
         (None, None)
     };
 
-    // 2. Load ESC-50 (Folds 1..3 train / Fold 4 internal val; Fold 5 excluded)
+    // 2. Load permissive FSD50K (CC0/CC BY 3.0, 0 ESC-50 IDs using eval CSV purely as exclusion filter)
     //    + Google Speech Commands v2 (35 words, speaker-disjoint internal val; test excluded)
-    println!("\n=== M28: Loading ESC-50 + Google Speech Commands v2 (85 unified audio classes) ===");
-    let esc = Esc50Dataset::load_train_val(&datasets_dir)
-        .map_err(|e| format!("ESC-50 load failed: {e}"))?;
-    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
-    let esc_num = esc.categories.len();
+    println!("\n=== M28/H3: Loading Permissive FSD50K + Google Speech Commands v2 ===");
+    let esc_eval_csv = neuroaxis_ingest::resolve_eval_esc50_dir(&data_root)
+        .join("meta")
+        .join("esc50.csv");
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_eval_csv])
+        .map_err(|e| format!("ESC-50 exclusion filter error: {e}"))?;
+    let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_vocab_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/vocabulary.csv");
+    let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = datasets_dir.join("fsd50k/FSD50K.dev_audio");
+    let vocab = load_fsd50k_vocabulary(&fsd_vocab_csv)
+        .map_err(|e| format!("FSD50K vocabulary load error: {e}"))?;
+    let manifest = Fsd50kManifest::load_safe(
+        &fsd_dev_csv,
+        fsd_info.exists().then_some(fsd_info.as_path()),
+        &filter,
+        true,
+    )
+    .map_err(|e| format!("FSD50K manifest error: {e}"))?;
+    if manifest.report.shared_ids_in_kept != 0 {
+        return Err("ESC-50 leakage guard failed: shared_ids_in_kept != 0".to_string());
+    }
+    let fsd_train_entries: Vec<_> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "train")
+        .cloned()
+        .collect();
+    let fsd_val_entries: Vec<_> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "val")
+        .cloned()
+        .collect();
+    let fsd_cache = data_root.join("cache/fsd50k_permissive_mels_40x64.bin");
+    let fsd_train_raw = load_fsd50k_labeled_mels(
+        &fsd_audio_dir,
+        &fsd_train_entries,
+        &vocab,
+        max_fsd_clips,
+        Some(&fsd_cache),
+    )
+    .map_err(|e| format!("load FSD50K train mels failed: {e}"))?;
+    let fsd_val_raw = load_fsd50k_labeled_mels(
+        &fsd_audio_dir,
+        &fsd_val_entries,
+        &vocab,
+        max_fsd_clips.min(1000),
+        Some(&fsd_cache),
+    )
+    .map_err(|e| format!("load FSD50K val mels failed: {e}"))?;
+    let fsd_glosses: Vec<String> = vocab
+        .iter()
+        .map(|l| format!("{} sound acoustic audio", normalize_fsd50k_label(l)))
+        .collect();
+    let fsd_num = fsd_glosses.len();
+    let fsd_flat = encode_raw_glosses_matrix(&grounding_model, &fsd_glosses, &infer_device)
+        .map_err(|e| format!("FSD50K prompt encoding failed: {e}"))?;
+    let fsd_embs: Vec<Vec<f32>> = fsd_flat
+        .as_chunks::<DEFAULT_CONCEPT_DIM>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect();
+    let map_fsd = |recs: &[neuroaxis_workspace::Fsd50kLabeledSample]| -> Vec<AudioClassSample> {
+        recs.iter()
+            .filter_map(|r| {
+                r.class_indices.first().map(|&cls| AudioClassSample {
+                    mel_40x64: r.mel_40x64.clone(),
+                    raw_64: vec![0.0; 64],
+                    class_idx: cls,
+                })
+            })
+            .collect()
+    };
+    let fsd_train_samples = map_fsd(&fsd_train_raw);
+    let fsd_val_samples = map_fsd(&fsd_val_raw);
+
     let sc = SpeechCommandsDataset::load_train_val(&datasets_dir, max_speech_per_class, 20)
         .map_err(|e| format!("Speech Commands v2 load failed: {e}"))?;
     let sc_glosses: Vec<String> = sc
@@ -1413,9 +1439,9 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         .map(|row| row.to_vec())
         .collect();
 
-    let mut all_audio_glosses = esc_enc.class_glosses.clone();
+    let mut all_audio_glosses = fsd_glosses.clone();
     all_audio_glosses.extend(sc_glosses.iter().cloned());
-    let mut all_audio_embs = esc_enc.class_embs.clone();
+    let mut all_audio_embs = fsd_embs.clone();
     all_audio_embs.extend(sc_class_embs.iter().cloned());
 
     let map_sc = |recs: &[neuroaxis_workspace::SpeechCommandRecord]| -> Vec<AudioClassSample> {
@@ -1423,17 +1449,17 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             .map(|r| AudioClassSample {
                 mel_40x64: r.mel_40x64.clone(),
                 raw_64: vec![0.0; 64],
-                class_idx: esc_num + r.target,
+                class_idx: fsd_num + r.target,
             })
             .collect()
     };
     let sc_train_samples = map_sc(&sc.train);
     let sc_test_samples = map_sc(&sc.test);
     println!(
-        "Joint Audio ready: ESC-50 ({} train / {} Fold-4 val, {} cls) + SpeechCmd ({} train / {} speaker-disjoint val, {} cls) = {} total classes.",
-        esc_enc.train.len(),
-        esc_enc.test.len(),
-        esc_num,
+        "Joint Audio ready (100% permissive): FSD50K ({} train / {} val, {} cls, shared_esc50=0) + SpeechCmd ({} train / {} speaker-disjoint val, {} cls) = {} total classes.",
+        fsd_train_samples.len(),
+        fsd_val_samples.len(),
+        fsd_num,
         sc_train_samples.len(),
         sc_test_samples.len(),
         sc.categories.len(),
@@ -1464,16 +1490,16 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         train_device.seed(108);
         let aud_init = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &train_device);
         println!(
-            "\n=== M50 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, 25/75 Mixup ESC-50 + SpeechCmd) ==="
+            "\n=== M50/H3 Stage 1 Joint BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM} ({audio_epochs} epochs, permissive FSD50K + SpeechCmd) ==="
         );
         let (trained, _) = train_audio_encoder_joint(
             aud_init,
-            &esc_enc.train,
+            &fsd_train_samples,
             &sc_train_samples,
-            &esc_enc.test,
+            &fsd_val_samples,
             &sc_test_samples,
             &all_audio_embs,
-            esc_num,
+            fsd_num,
             &aud_cfg,
             &gpu_device,
             |r| {
@@ -1505,22 +1531,22 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
 
     let (e_t1, e_t5, e_cos) = evaluate_audio_subset(
         &aud_trained,
-        &esc_enc.test,
-        &all_audio_embs[..esc_num],
+        &fsd_val_samples,
+        &all_audio_embs[..fsd_num],
         0,
         &gpu_device,
     )
-    .map_err(|e| format!("ESC-50 eval failed: {e}"))?;
+    .map_err(|e| format!("FSD50K val eval failed: {e}"))?;
     let (s_t1, s_t5, s_cos) = evaluate_audio_subset(
         &aud_trained,
         &sc_test_samples,
-        &all_audio_embs[esc_num..],
-        esc_num,
+        &all_audio_embs[fsd_num..],
+        fsd_num,
         &gpu_device,
     )
     .map_err(|e| format!("SpeechCmd eval failed: {e}"))?;
     println!(
-        "Stage 1 Audio Internal Val: ESC-50 Fold-4 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+        "Stage 1 Audio Internal Val (100% permissive): FSD50K val Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
         e_t1 * 100.0,
         e_t5 * 100.0,
         e_cos,
@@ -1532,7 +1558,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
         println!("Saved BC-ResNet AudioEncoder{DEFAULT_CONCEPT_DIM}: {}", save_audio_ckpt.display());
         return Ok(());
     }
-    let (Some(flickr), Some(vis_trained)) = (flickr_opt, vis_trained_opt) else {
+    let (Some(pv_stage2), Some(vis_trained)) = (pv_opt, vis_trained_opt) else {
         return Ok(());
     };
 
@@ -1587,16 +1613,17 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
             anchor_glosses.len(),
             docci_train.len()
         );
+        let empty_esc: &[neuroaxis_workspace::Esc50ClipRecord] = &[];
         let (co_def, co_vis, co_aud, co_rep) = coalign_multimodal_encoders_m28(
             grounding_model.definition.clone(),
             vis_trained.clone(),
             aud_trained.clone(),
-            &flickr.train,
+            &pv_stage2,
             &docci_train,
-            &esc.train,
+            empty_esc,
             &sc.train,
             &all_audio_glosses,
-            esc_num,
+            fsd_num,
             &anchor_glosses,
             &coalign_cfg,
             &gpu_device,
@@ -1650,17 +1677,17 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 .collect();
             let (pe_t1, pe_t5, pe_cos) = evaluate_audio_subset(
                 &co_aud,
-                &esc_enc.test,
-                &reenc_audio[..esc_num],
+                &fsd_val_samples,
+                &reenc_audio[..fsd_num],
                 0,
                 &gpu_device,
             )
-            .map_err(|e| format!("post-coalign ESC-50 eval failed: {e}"))?;
+            .map_err(|e| format!("post-coalign FSD50K val eval failed: {e}"))?;
             let (ps_t1, ps_t5, ps_cos) = evaluate_audio_subset(
                 &co_aud,
                 &sc_test_samples,
-                &reenc_audio[esc_num..],
-                esc_num,
+                &reenc_audio[fsd_num..],
+                fsd_num,
                 &gpu_device,
             )
             .map_err(|e| format!("post-coalign SpeechCmd eval failed: {e}"))?;
@@ -1669,7 +1696,7 @@ pub(crate) fn run_train_encoders(args: &[String]) -> Result<(), String> {
                 co_rep.final_anchor_cos
             );
             println!(
-                "Post-CoAlign Internal Val Audio: ESC-50 Fold-4 Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
+                "Post-CoAlign Internal Val Audio: FSD50K val Top-1={:.2}% Top-5={:.2}% (cos={:.3}) | SpeechCmd val Top-1={:.2}% Top-5={:.2}% (cos={:.3})",
                 pe_t1 * 100.0,
                 pe_t5 * 100.0,
                 pe_cos,
@@ -3267,7 +3294,7 @@ pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
         epochs,
         batch_size,
         lr,
-        max_flickr,
+        max_vision_samples: max_flickr,
         seed,
         checkpoints_dir,
         word_lookup,
@@ -3557,15 +3584,15 @@ pub(crate) fn run_train_neural_voice_cli(args: &[String]) -> Result<(), String> 
 }
 
 /// Trains the detached `M66` Rectified-Flow `x`-prediction `ImaginationRenderer`
-/// (`--arm <a|b>`, `--epochs <N>`, `--max-flickr <N>`) against a strictly frozen
-/// `vision_encoder_512d.bpk` (`0` frozen `.bpk` writes, `0` COCO/`data/eval/` reads).
+/// (`--arm <a|b|ref>`, `--epochs <N>`, `--max-samples <N>`) against a strictly frozen
+/// vision encoder (`0` frozen `.bpk` writes, `0` Flickr30k / COCO / `data/eval/` reads).
 pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     use std::io::Write;
     use burn::optim::GradientsParams;
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
-        Flickr30kDataset, ImaginationCondArm, ImaginationRenderer, RefGuidedImaginationRenderer,
-        SimWorld2D, rgb_frame_to_u8_hwc,
+        ImaginationCondArm, ImaginationRenderer, PermissiveVisionDataset,
+        RefGuidedImaginationRenderer, SimWorld2D, compute_coco_val_dhashes, rgb_frame_to_u8_hwc,
     };
 
     let mut arm = ImaginationCondArm::Plane1PlusSpatialTap;
@@ -3601,7 +3628,7 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         }
     }
     let epochs = parse_usize_flag(args, "--epochs", 12)?;
-    let max_flickr = parse_usize_flag(args, "--max-flickr", 6_000)?;
+    let max_samples = parse_usize_flag(args, "--max-samples", 6_000)?;
     let parse_prob_flag = |flag: &str, default: f32| -> Result<f32, String> {
         match parse_string_flag(args, flag)? {
             Some(raw) => {
@@ -3666,15 +3693,19 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed loading frozen vision_encoder: {e}"))?;
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
 
-    // 2. Load real training frames strictly from train splits (ZERO COCO / ZERO data/eval/).
+    // 2. Load real training frames strictly from permissive vision (ZERO Flickr30k / COCO / data/eval/).
     println!(
-        "=== M66: Loading Flickr30k train (max={max_flickr}) + SimWorld2D::default_arena ({sim_frames}) ==="
+        "=== M66/H3: Loading Permissive Vision (max={max_samples}) + SimWorld2D::default_arena ({sim_frames}) ==="
     );
-    let fl = Flickr30kDataset::load(&datasets_dir, max_flickr, 0, 0)
-        .map_err(|e| format!("Flickr30k train load failed: {e}"))?;
-    let mut frames_u8: Vec<Vec<u8>> = Vec::with_capacity(fl.train.len() + sim_frames);
-    let flickr_count = fl.train.len();
-    for rec in fl.train {
+    let coco_val_hashes = compute_coco_val_dhashes(&data_root.join("eval").join("coco2017").join("val2017"));
+    let pv = PermissiveVisionDataset::load(&datasets_dir, &coco_val_hashes)
+        .map_err(|e| format!("permissive vision train load failed: {e}"))?;
+    let mut pv_recs = pv.stage2;
+    pv_recs.extend(pv.stage1);
+    pv_recs.truncate(max_samples);
+    let mut frames_u8: Vec<Vec<u8>> = Vec::with_capacity(pv_recs.len() + sim_frames);
+    let pv_count = pv_recs.len();
+    for rec in pv_recs {
         frames_u8.push(rec.rgb_u8);
     }
 
@@ -3699,7 +3730,7 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         ));
     }
     println!(
-        "Loaded {total_samples} train frames ({flickr_count} Flickr30k train + {sim_loaded} SimWorld2D default_arena)."
+        "Loaded {total_samples} train frames ({pv_count} permissive vision + {sim_loaded} SimWorld2D default_arena)."
     );
 
     // 3. Initialize detached ImaginationRenderer (or M92 RefGuidedImaginationRenderer) on autodiff device.
@@ -3915,18 +3946,19 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `neuroaxis-cli train sound-imagination [--epochs N] [--batch-size B] [--lr F] [--seed S] [--bf16] [--out PATH]` (`M93`, `AUDIO-5`).
+/// `neuroaxis-cli train sound-imagination [--epochs N] [--batch-size B] [--lr F] [--seed S] [--max-clips N] [--bf16] [--out PATH]` (`M93` / `H3`).
 ///
-/// Trains a detached `SoundImaginationRenderer` on ESC-50 Folds 1–3 (`1,200` clips) with Fold 4
-/// (`400` clips) internal validation for best-checkpoint selection. ESC-50 Fold 5 is strictly
-/// never loaded or touched. Frozen `audio_encoder_512d.bpk` is verified unchanged.
+/// Trains a detached `SoundImaginationRenderer` strictly on clean permissive `FSD50K` (`CC0`/`CC BY 3.0`,
+/// `0` ESC-50 Freesound IDs using `data/eval/esc50/meta/esc50.csv` purely as exclusion filter) with
+/// an uploader-disjoint internal validation split. Frozen `audio_encoder_512d.bpk` is verified unchanged.
 pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     use burn::optim::GradientsParams;
+    use neuroaxis_ingest::{Esc50SourceFilter, Fsd50kManifest};
     use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
     use neuroaxis_workspace::neural_voice::{VOICE_HOP_SIZE, VOICE_MEL_BANDS};
     use neuroaxis_workspace::perceptual::read_wav_mono;
     use neuroaxis_workspace::{
-        Esc50Dataset, NeuralAudioEncoder, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        NeuralAudioEncoder, SOUND_IMAG_CHUNK_PCM_SAMPLES,
         SOUND_IMAG_DETAIL_DIM, SOUND_IMAG_MEL_FRAMES, SOUND_IMAG_PREFIX_FRAMES,
         SoundImaginationConfig, SoundImaginationRenderer,
         pcm_16k_to_detail_patch, pcm_16k_to_vocos_mel,
@@ -3937,16 +3969,40 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
     let lr = parse_f32_flag(args, "--lr", 3e-4)? as f64;
     let seed = parse_usize_flag(args, "--seed", 93)? as u64;
+    let max_clips = parse_usize_flag(args, "--max-clips", 2_400)?;
     let out_ckpt = parse_optional_path_flag(args, "--out")?
-        .unwrap_or_else(|| PathBuf::from("data/checkpoints_research/m93_sound_imagination_512d.bpk"));
+        .unwrap_or_else(|| PathBuf::from("data/checkpoints/sound_imagination_512d.bpk"));
     let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
     if !audio_ckpt.is_file() {
         return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
     }
-    let esc_train_dir = PathBuf::from("data/train/esc50");
-    if !esc_train_dir.is_dir() {
-        return Err(format!("missing ESC-50 train directory '{}'", esc_train_dir.display()));
+    let data_root = default_data_root();
+    let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = datasets_dir.join("fsd50k/FSD50K.dev_audio");
+    if !fsd_dev_csv.is_file() || !fsd_audio_dir.is_dir() {
+        return Err(format!(
+            "missing permissive FSD50K directory under '{}'",
+            datasets_dir.join("fsd50k").display()
+        ));
     }
+    let esc_eval_csv = neuroaxis_ingest::resolve_eval_esc50_dir(&data_root)
+        .join("meta")
+        .join("esc50.csv");
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_eval_csv])
+        .map_err(|e| format!("ESC-50 exclusion filter error: {e}"))?;
+    let manifest = Fsd50kManifest::load_safe(
+        &fsd_dev_csv,
+        fsd_info.exists().then_some(fsd_info.as_path()),
+        &filter,
+        true,
+    )
+    .map_err(|e| format!("FSD50K manifest error: {e}"))?;
+    if manifest.report.shared_ids_in_kept != 0 {
+        return Err("ESC-50 leakage guard failed: shared_ids_in_kept != 0".to_string());
+    }
+
     let audio_bytes_before = fs::read(&audio_ckpt).map_err(|e| format!("read audio ckpt: {e}"))?;
     let t_total = Instant::now();
     let (base_dev, dtype_label, adapter_desc) = init_training_gpu()?;
@@ -3955,23 +4011,28 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     let infer_dev = base_dev.without_autodiff();
 
     println!(
-        "=== M93 SoundImaginationRenderer Training | dtype={dtype_label} epochs={epochs} bs={batch_size} lr={lr:.2e} seed={seed} ==="
+        "=== M93/H3 SoundImaginationRenderer (100% permissive FSD50K) | dtype={dtype_label} epochs={epochs} bs={batch_size} lr={lr:.2e} seed={seed} ==="
     );
-    let train_root = esc_train_dir.parent().unwrap_or(esc_train_dir.as_path());
-    let ds = Esc50Dataset::load_train_val(train_root)
-        .map_err(|e| format!("failed loading ESC-50 train/val: {e}"))?;
-    for r in ds.train.iter().chain(ds.test.iter()) {
-        if r.fold == 5 {
-            return Err(format!(
-                "EVAL LEAK VIOLATION: ESC-50 Fold 5 clip '{}' appeared in train/val split!",
-                r.filename
-            ));
-        }
-    }
+    let mut train_paths: Vec<PathBuf> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "train")
+        .map(|e| fsd_audio_dir.join(format!("{}.wav", e.freesound_id)))
+        .filter(|p| p.is_file())
+        .collect();
+    let mut val_paths: Vec<PathBuf> = manifest
+        .entries
+        .iter()
+        .filter(|e| e.split == "val")
+        .map(|e| fsd_audio_dir.join(format!("{}.wav", e.freesound_id)))
+        .filter(|p| p.is_file())
+        .collect();
+    train_paths.truncate(max_clips);
+    val_paths.truncate((max_clips / 5).max(64));
     println!(
-        "Loaded ESC-50 Folds 1-3 train={} | Fold 4 val={} | Fold 5 clips=0 (strictly isolated)",
-        ds.train.len(),
-        ds.test.len()
+        "Loaded permissive FSD50K train={} | val={} | shared_esc50_ids=0 (strictly isolated)",
+        train_paths.len(),
+        val_paths.len()
     );
 
     let audio_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
@@ -3993,15 +4054,16 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
         detail: Vec<f32>,
     }
 
-    let prepare_split = |records: &[neuroaxis_workspace::Esc50ClipRecord]| -> Result<Vec<PreparedAudioChunk>, String> {
-        let mut out = Vec::with_capacity(records.len() * 2);
-        let mut mel_batch_40x64 = Vec::with_capacity(records.len() * 40 * 64);
-        let mut pending: Vec<PendingAudioChunk> = Vec::with_capacity(records.len() * 2);
+    let prepare_split = |paths: &[PathBuf]| -> Result<Vec<PreparedAudioChunk>, String> {
+        let mut out = Vec::with_capacity(paths.len() * 2);
+        let mut mel_batch_40x64 = Vec::with_capacity(paths.len() * 40 * 64);
+        let mut pending: Vec<PendingAudioChunk> = Vec::with_capacity(paths.len() * 2);
         let prefix_samples = SOUND_IMAG_PREFIX_FRAMES * VOICE_HOP_SIZE;
 
-        for rec in records {
-            let (raw, sr) = read_wav_mono(&rec.audio_path)
-                .map_err(|e| format!("read '{}': {e}", rec.audio_path.display()))?;
+        for audio_path in paths {
+            let Ok((raw, sr)) = read_wav_mono(audio_path) else {
+                continue;
+            };
             let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
 
             // Sample 1: highest-RMS active window (no prefix).
@@ -4093,8 +4155,8 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     };
 
     let t_prep = Instant::now();
-    let train_items = prepare_split(&ds.train)?;
-    let val_items = prepare_split(&ds.test)?;
+    let train_items = prepare_split(&train_paths)?;
+    let val_items = prepare_split(&val_paths)?;
     println!(
         "Prepared train_chunks={} val_chunks={} in {:.1}s",
         train_items.len(),
@@ -5081,11 +5143,12 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("load grounding failed: {e}"))?;
 
-    // Load ESC-50 train/val (Folds 1..3 train / Fold 4 val) + SpeechCmd train/val
-    let esc = Esc50Dataset::load_train_val(&datasets_dir)
-        .map_err(|e| format!("ESC-50 train_val load failed: {e}"))?;
-    let esc_enc = encode_esc50_targets(&grounding_model, &esc, &infer_device)?;
-    let esc_num = esc.categories.len();
+    // Load held-out ESC-50 Fold 5 eval + SpeechCmd train/val (zero ESC-50 train reads in H3).
+    let esc_eval = Esc50Dataset::load_eval_only_dir(&eval_dir.join("esc50"))
+        .map_err(|e| format!("ESC-50 eval_only load failed: {e}"))?;
+    let esc_eval_enc = encode_esc50_targets(&grounding_model, &esc_eval, &infer_device)?;
+    let esc_enc = esc_eval_enc.clone();
+    let esc_num = esc_eval.categories.len();
     let sc = SpeechCommandsDataset::load_train_val(&datasets_dir, max_speech_per_class, 20)
         .map_err(|e| format!("Speech Commands v2 train_val load failed: {e}"))?;
     let sc_glosses: Vec<String> = sc
@@ -5350,7 +5413,7 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     };
     use neuroaxis_workspace::{
         AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGate, EnvAudioTrainConfig,
-        EnvironmentalAudioEncoder, Esc50Dataset, Fsd50kLabeledSample, SpeechCommandsDataset,
+        EnvironmentalAudioEncoder, SpeechCommandsDataset,
         load_fsd50k_labeled_mels, mix_log_mels_0db, train_environmental_audio_encoder,
     };
 
@@ -5359,9 +5422,8 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     let mut max_lr = 5e-4_f64;
     let mut min_lr = 2e-5_f64;
     let mut max_clips = 0usize;
-    let mut out_dir = PathBuf::from("data/checkpoints_m117_candidate");
+    let mut out_dir = PathBuf::from("data/checkpoints");
     let mut warm_start: Option<PathBuf> = None;
-    let mut esc50_calibrate = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -5416,7 +5478,6 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
                     args.get(i).ok_or("missing value for --warm-start")?,
                 ));
             }
-            "--esc50-calibrate" => esc50_calibrate = true,
             other => return Err(format!("unknown flag for `train audio-env`: {other}")),
         }
         i += 1;
@@ -5429,15 +5490,14 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("create out-dir '{}' failed: {e}", out_dir.display()))?;
 
-    let esc_train_csv = datasets_dir.join("esc50/meta/esc50.csv");
     let esc_eval_csv = eval_dir.join("esc50/meta/esc50.csv");
     let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
     let fsd_vocab_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/vocabulary.csv");
     let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
     let fsd_audio_dir = datasets_dir.join("fsd50k/FSD50K.dev_audio");
 
-    let filter = Esc50SourceFilter::from_csv_paths(&[esc_train_csv, esc_eval_csv])
-        .map_err(|e| format!("ESC-50 filter error: {e}"))?;
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_eval_csv])
+        .map_err(|e| format!("ESC-50 exclusion filter error: {e}"))?;
     let vocab = load_fsd50k_vocabulary(&fsd_vocab_csv)
         .map_err(|e| format!("FSD50K vocabulary load error: {e}"))?;
     // Strictly permissive (`CC0 1.0` + `CC BY 3.0`) and zero ESC-50 Freesound-ID overlap.
@@ -5528,40 +5588,11 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("load grounding failed: {e}"))?;
 
-    let mut glosses: Vec<String> = vocab
+    let glosses: Vec<String> = vocab
         .iter()
         .map(|l| format!("{} sound acoustic audio", normalize_fsd50k_label(l)))
         .collect();
-    let fsd_class_count = glosses.len();
-    if esc50_calibrate {
-        // Strictly Folds 1..=4 (Esc50Dataset::load_train_val always skips Fold 5!).
-        let esc_tv = Esc50Dataset::load_train_val(&datasets_dir)
-            .map_err(|e| format!("ESC-50 Folds 1-4 load failed: {e}"))?;
-        let esc_total = esc_tv.train.len() + esc_tv.test.len();
-        if esc_total != 1600 {
-            return Err(format!(
-                "ESC-50 Folds 1-4 leakage/count guard failed: expected 1600 clips, got {esc_total}"
-            ));
-        }
-        for c in &esc_tv.categories {
-            glosses.push(format!("{c} sound acoustic audio"));
-        }
-        let mut added = 0usize;
-        for _rep in 0..5 {
-            for rec in esc_tv.train.iter().chain(esc_tv.test.iter()) {
-                train_samples.push(Fsd50kLabeledSample {
-                    freesound_id: format!("esc50_f14_{}", rec.filename),
-                    mel_40x64: rec.mel_40x64.clone(),
-                    class_indices: vec![fsd_class_count + rec.target],
-                });
-                added += 1;
-            }
-        }
-        println!(
-            "=== --esc50-calibrate enabled (NON-COMMERCIAL tier: permissive_only=false) ===\n  appended {added} ESC-50 Folds 1-4 clips (0 Fold 5 clips), {} classes total, 0 dB speech-overlap aug p=0.25",
-            glosses.len()
-        );
-    }
+    let _ = &mut train_samples;
     let flat_embs = encode_raw_glosses_matrix(&grounding_model, &glosses, &infer_device)
         .map_err(|e| format!("encode audio vocabulary failed: {e}"))?;
     let class_embs: Vec<Vec<f32>> = flat_embs
@@ -5597,14 +5628,10 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         max_lr,
         min_lr,
         save_best_path: Some(out_ckpt.clone()),
-        overlap_speech_mels: if esc50_calibrate {
-            speech_gate_mels.clone()
-        } else {
-            Vec::new()
-        },
+        overlap_speech_mels: speech_gate_mels.clone(),
         overlap_speech_prob: 0.25,
-        eval_class_limit: esc50_calibrate.then_some(fsd_class_count),
-        keep_final_epoch: esc50_calibrate,
+        eval_class_limit: None,
+        keep_final_epoch: false,
         ..EnvAudioTrainConfig::default()
     };
 
@@ -5684,7 +5711,7 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
         fsd50k_train_clips: train_samples.len(),
         fsd50k_val_clips: val_samples.len(),
         shared_esc50_ids: manifest.report.shared_ids_in_kept,
-        permissive_only: !esc50_calibrate,
+        permissive_only: true,
     };
     meta.save_for_ckpt(&out_ckpt)
         .map_err(|e| format!("save meta failed: {e}"))?;

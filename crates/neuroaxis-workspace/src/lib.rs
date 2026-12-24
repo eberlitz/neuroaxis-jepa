@@ -243,16 +243,16 @@ pub use vision_dual_tower::{
     sample_ijepa_block_masks, stable_softplus, train_dual_tower_siglip, train_ijepa_spatial_ssl,
 };
 pub use neural_encoders::{
-    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, Cc3mTarDataset, PermissiveVisionCorpus, PermissiveVisionDataset,
+    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, PermissiveVisionCorpus, PermissiveVisionDataset,
     CoAlignBatching, CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
-    EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset, Flickr30kDataset,
+    EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset,
     FlickrImageRecord, NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder,
     SpeechCommandRecord, SpeechCommandsDataset, TEMPORAL_VISION_ACTION_DIM, TemporalVisionEncoder,
     VIDEO_CLIP_FRAMES, VISION_INPUT_SIZE, VisionEvalReport, VisionTextPair, VisionTextPairU8,
     VisualGenomeDataset, build_coalign_batch_schedule, coalign_multimodal_encoders,
     coalign_multimodal_encoders_m28,
     compute_coco_val_dhashes, compute_rgb_dhash, evaluate_audio_encoder, evaluate_audio_subset,
-    evaluate_vision_encoder, parse_flickr30k_csv_row, rgb_frame_to_chw, rgb_frame_to_chw_64,
+    evaluate_vision_encoder, rgb_frame_to_chw, rgb_frame_to_chw_64,
     rgb_frame_to_u8_hwc, rgb_u8_hwc_to_chw, synthesize_negclip_caption, train_audio_encoder,
     train_audio_encoder_joint, load_fsd50k_mel_clips, pretrain_audio_encoder_fsd50k_ssl, train_vision_encoder, train_vision_encoder_u8,
     waveform_to_log_mel_40x64,
@@ -317,8 +317,8 @@ pub use discourse::{
 pub use ipc::{IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer, IpcSubscription};
 pub use l3_immersion::{
     L3GrammarInductionReport, L3ImmersionConfig, L3ImmersionReport, SituatedQaExample,
-    SituatedRoleExample, UnsupervisedL3Immersion, load_esc50_train_audio_vectors,
-    load_flickr30k_train_vision_vectors, load_wiki_jsonl_all, load_wiki_jsonl_split,
+    SituatedRoleExample, UnsupervisedL3Immersion, load_permissive_audio_vectors,
+    load_permissive_vision_vectors, load_wiki_jsonl_all, load_wiki_jsonl_split,
 };
 pub use l3_immersion_bench::{
     L3LangBenchMetrics, M65BenchReport, SentenceOrder, print_m65_bench_comparison,

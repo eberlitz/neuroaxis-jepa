@@ -1737,15 +1737,7 @@ pub struct Esc50ClipRecord {
     pub raw_64: Vec<f32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Esc50Load {
-    Both,
-    TrainOnly,
-    TrainVal,
-    EvalOnly,
-}
-
-/// Parsed ESC-50 dataset: Folds `1..=4` train (`1600`) vs Fold `5` unseen test (`400`) across 50 classes.
+/// Parsed ESC-50 dataset (eval-only Fold 5; Folds 1-4 training permanently removed in H3).
 #[derive(Debug, Clone)]
 pub struct Esc50Dataset {
     pub train: Vec<Esc50ClipRecord>,
@@ -1754,31 +1746,14 @@ pub struct Esc50Dataset {
 }
 
 impl Esc50Dataset {
-    /// Loads ESC-50 clips from `{dataset_root}/esc50` (both Folds 1-4 train and Fold 5 test).
-    pub fn load(dataset_root: &Path) -> Result<Self, WorkspaceError> {
-        Self::load_esc50_dir(&dataset_root.join("esc50"), Esc50Load::Both)
-    }
-
-    /// Loads Folds `1..=3` into `train` and Fold `4` into `test` (internal validation) strictly
-    /// from `{train_root}/esc50`. Fold `5` is always skipped so training never touches eval data.
-    pub fn load_train_val(train_root: &Path) -> Result<Self, WorkspaceError> {
-        Self::load_esc50_dir(&train_root.join("esc50"), Esc50Load::TrainVal)
-    }
-
     /// Loads strictly held-out Fold 5 clips directly from `esc_dir` (zero dependency on Folds 1-4 WAVs).
     pub fn load_eval_only_dir(esc_dir: &Path) -> Result<Self, WorkspaceError> {
-        Self::load_esc50_dir(esc_dir, Esc50Load::EvalOnly)
-    }
-
-    fn load_esc50_dir(esc_dir: &Path, mode: Esc50Load) -> Result<Self, WorkspaceError> {
-        let eval_only = mode == Esc50Load::EvalOnly;
         let csv_path = esc_dir.join("meta").join("esc50.csv");
         let audio_dir = esc_dir.join("audio");
         let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
             WorkspaceError::Store(format!("failed reading ESC-50 CSV '{}': {e}", csv_path.display()))
         })?;
 
-        let mut train = Vec::new();
         let mut test = Vec::new();
         let mut cat_map: HashMap<usize, String> = HashMap::new();
 
@@ -1800,9 +1775,7 @@ impl Esc50Dataset {
             let category = cols[3].trim().replace('_', " ");
             cat_map.entry(target).or_insert_with(|| category.clone());
 
-            if (eval_only && fold != 5)
-                || ((mode == Esc50Load::TrainOnly || mode == Esc50Load::TrainVal) && fold == 5)
-            {
+            if fold != 5 {
                 continue;
             }
             let audio_path = audio_dir.join(&filename);
@@ -1810,7 +1783,7 @@ impl Esc50Dataset {
             let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
             let raw_64 = l2_normalize(&extract_audio_descriptor_from_waveform(&samples, sr)?);
 
-            let rec = Esc50ClipRecord {
+            test.push(Esc50ClipRecord {
                 filename,
                 fold,
                 target,
@@ -1818,18 +1791,7 @@ impl Esc50Dataset {
                 audio_path,
                 mel_40x64,
                 raw_64,
-            };
-            if mode == Esc50Load::TrainVal {
-                if fold == 4 {
-                    test.push(rec);
-                } else {
-                    train.push(rec);
-                }
-            } else if fold == 5 {
-                test.push(rec);
-            } else {
-                train.push(rec);
-            }
+            });
         }
 
         let max_target = cat_map.keys().copied().max().unwrap_or(0);
@@ -1839,19 +1801,15 @@ impl Esc50Dataset {
                 *slot = name;
             }
         }
-        let split_incomplete = match mode {
-            Esc50Load::EvalOnly => test.is_empty(),
-            Esc50Load::TrainOnly => train.is_empty(),
-            Esc50Load::TrainVal | Esc50Load::Both => train.is_empty() || test.is_empty(),
-        };
-        if split_incomplete || categories.iter().any(|c| c.is_empty()) {
+        if test.is_empty() || categories.iter().any(|c| c.is_empty()) {
             return Err(WorkspaceError::InvalidConfig(
-                "ESC-50 dataset produced incomplete splits or class labels".to_string(),
+                "ESC-50 eval-only loader produced incomplete Fold 5 split or class labels"
+                    .to_string(),
             ));
         }
 
         Ok(Self {
-            train,
+            train: Vec::new(),
             test,
             categories,
         })
@@ -3164,158 +3122,6 @@ pub struct FlickrImageRecord {
     pub captions: Vec<String>,
 }
 
-/// Parsed Flickr30k Karpathy split (`train` / `val` / `test`) using compact `u8` RGB buffers.
-#[derive(Debug, Clone)]
-pub struct Flickr30kDataset {
-    pub train: Vec<FlickrImageRecord>,
-    pub val: Vec<FlickrImageRecord>,
-    pub test: Vec<FlickrImageRecord>,
-}
-
-/// Parses one RFC-4180 CSV line from `flickr_annotations_30k.csv` into
-/// `(captions, split, filename)`.
-pub fn parse_flickr30k_csv_row(line: &str) -> Option<(Vec<String>, String, String)> {
-    let mut fields: Vec<String> = Vec::with_capacity(5);
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.trim_end_matches(['\r', '\n']).chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == ',' {
-            fields.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
-        }
-    }
-    fields.push(cur);
-    if fields.len() < 4 {
-        return None;
-    }
-    let raw_caps = fields[0].trim();
-    let split = fields[2].trim().to_lowercase();
-    let filename = fields[3].trim().to_string();
-    if filename.is_empty() || filename.starts_with("._") {
-        return None;
-    }
-    let captions: Vec<String> = serde_json::from_str::<Vec<String>>(raw_caps)
-        .ok()?
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if captions.is_empty() {
-        return None;
-    }
-    Some((captions, split, filename))
-}
-
-impl Flickr30kDataset {
-    /// Loads Flickr30k (`{dataset_root}/flickr30k`) in parallel across up to 4 CPU workers into
-    /// compact `u8` `128x128x3` buffers (`48 KiB`/image).
-    pub fn load(
-        dataset_root: &Path,
-        max_train: usize,
-        max_val: usize,
-        max_test: usize,
-    ) -> Result<Self, WorkspaceError> {
-        let fdir = dataset_root.join("flickr30k");
-        let csv_path = fdir.join("flickr_annotations_30k.csv");
-        let img_dir = fdir.join("images");
-        let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
-            WorkspaceError::Store(format!(
-                "failed reading Flickr30k CSV '{}': {e}",
-                csv_path.display()
-            ))
-        })?;
-
-        let mut train_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
-        let mut val_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
-        let mut test_meta: Vec<(String, PathBuf, Vec<String>)> = Vec::new();
-
-        for (idx, line) in raw_csv.lines().enumerate() {
-            if idx == 0 || line.trim().is_empty() {
-                continue;
-            }
-            let Some((caps, split, filename)) = parse_flickr30k_csv_row(line) else {
-                continue;
-            };
-            let img_path = img_dir.join(&filename);
-            if !img_path.is_file() {
-                continue;
-            }
-            match split.as_str() {
-                "train" if train_meta.len() < max_train => {
-                    train_meta.push((filename, img_path, caps));
-                }
-                "val" if val_meta.len() < max_val => {
-                    val_meta.push((filename, img_path, caps));
-                }
-                "test" if test_meta.len() < max_test => {
-                    test_meta.push((filename, img_path, caps));
-                }
-                _ => {}
-            }
-        }
-
-        let decode_split = |meta: Vec<(String, PathBuf, Vec<String>)>| -> Vec<FlickrImageRecord> {
-            if meta.is_empty() {
-                return Vec::new();
-            }
-            let workers = 4usize.min(meta.len()).max(1);
-            let chunk_sz = meta.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in meta.chunks(chunk_sz) {
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (filename, image_path, captions) in chunk {
-                            if let Ok(frame) = RgbImageFrame::from_file(image_path) {
-                                local.push(FlickrImageRecord {
-                                    filename: filename.clone(),
-                                    image_path: image_path.clone(),
-                                    rgb_u8: rgb_frame_to_u8_hwc(&frame),
-                                    captions: captions.clone(),
-                                });
-                            }
-                        }
-                        local
-                    }));
-                }
-                let mut out = Vec::with_capacity(meta.len());
-                for h in handles {
-                    if let Ok(local) = h.join() {
-                        out.extend(local);
-                    }
-                }
-                out
-            })
-        };
-
-        let train = decode_split(train_meta);
-        let val = decode_split(val_meta);
-        let test = decode_split(test_meta);
-        if train.is_empty() {
-            return Err(WorkspaceError::InvalidConfig(format!(
-                "Flickr30k loader found 0 train images in '{}'",
-                img_dir.display()
-            )));
-        }
-        Ok(Self { train, val, test })
-    }
-}
-
 /// Computes a 64-bit 9x8 horizontal gradient perceptual dHash for fast duplicate/eval-leakage filtering.
 pub fn compute_rgb_dhash(frame: &RgbImageFrame) -> u64 {
     let w = (frame.width as usize).max(1);
@@ -3386,115 +3192,6 @@ pub fn compute_coco_val_dhashes(coco_val_dir: &Path) -> HashSet<u64> {
         }
         set
     })
-}
-
-fn decode_rgb_frame_from_bytes(bytes: &[u8]) -> Option<RgbImageFrame> {
-    let img = image::load_from_memory(bytes).ok()?;
-    let rgb_img = img.to_rgb8();
-    let width = rgb_img.width();
-    let height = rgb_img.height();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let rgb = rgb_img.into_raw();
-    Some(RgbImageFrame { width, height, rgb })
-}
-
-/// Streaming Conceptual Captions 3M (`cc3m-train-*.tar` WebDataset) loader (`rgb_u8` + caption).
-pub struct Cc3mTarDataset;
-
-impl Cc3mTarDataset {
-    pub fn load(
-        dataset_root: &Path,
-        max_train: usize,
-        coco_val_hashes: &HashSet<u64>,
-    ) -> Result<Vec<FlickrImageRecord>, WorkspaceError> {
-        if max_train == 0 {
-            return Ok(Vec::new());
-        }
-        let cc3m_dir = dataset_root.join("cc3m");
-        if !cc3m_dir.is_dir() {
-            return Ok(Vec::new());
-        }
-        let mut tars: Vec<PathBuf> = fs::read_dir(&cc3m_dir)
-            .map_err(|e| WorkspaceError::Store(format!("read cc3m dir failed: {e}")))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().and_then(|s| s.to_str()) == Some("tar")
-            })
-            .collect();
-        tars.sort();
-
-        let mut records = Vec::with_capacity(max_train.min(100_000));
-        for tar_path in tars {
-            if records.len() >= max_train {
-                break;
-            }
-            let file = fs::File::open(&tar_path).map_err(|e| {
-                WorkspaceError::Store(format!("open CC3M tar '{}': {e}", tar_path.display()))
-            })?;
-            let mut archive = tar::Archive::new(file);
-            let mut pending_imgs: HashMap<String, Vec<u8>> = HashMap::new();
-            let mut pending_txts: HashMap<String, String> = HashMap::new();
-            let entries = archive.entries().map_err(|e| {
-                WorkspaceError::Store(format!("read CC3M tar '{}': {e}", tar_path.display()))
-            })?;
-            for entry in entries {
-                if records.len() >= max_train {
-                    break;
-                }
-                let Ok(mut entry) = entry else {
-                    continue;
-                };
-                let Ok(path) = entry.path() else {
-                    continue;
-                };
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
-                    continue;
-                };
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if ext == "jpg" || ext == "jpeg" || ext == "png" {
-                    let mut buf = Vec::new();
-                    if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
-                        pending_imgs.insert(stem.clone(), buf);
-                    }
-                } else if ext == "txt" {
-                    let mut txt = String::new();
-                    if std::io::Read::read_to_string(&mut entry, &mut txt).is_ok() {
-                        let cap = txt.trim().to_string();
-                        if !cap.is_empty() {
-                            pending_txts.insert(stem.clone(), cap);
-                        }
-                    }
-                }
-                if let (Some(img_bytes), Some(cap)) =
-                    (pending_imgs.get(&stem), pending_txts.get(&stem))
-                {
-                    let cap = cap.clone();
-                    let img_bytes = img_bytes.clone();
-                    pending_imgs.remove(&stem);
-                    pending_txts.remove(&stem);
-                    if let Some(frame) = decode_rgb_frame_from_bytes(&img_bytes) {
-                        if !coco_val_hashes.contains(&compute_rgb_dhash(&frame)) {
-                            records.push(FlickrImageRecord {
-                                filename: format!("cc3m:{stem}"),
-                                image_path: tar_path.clone(),
-                                rgb_u8: rgb_frame_to_u8_hwc(&frame),
-                                captions: vec![cap],
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        Ok(records)
-    }
 }
 
 #[derive(Deserialize)]
@@ -5762,16 +5459,6 @@ mod tests {
     }
 
     #[test]
-    fn flickr30k_csv_caption_parser_handles_escaped_json_quotes() {
-        let row = r#""[""Two young guys in green shirts."", ""A man in a blue shirt standing in a garden.""]","[0, 1]",train,1000092795.jpg,0"#;
-        let (caps, split, fname) = parse_flickr30k_csv_row(row).expect("parse row");
-        assert_eq!(split, "train");
-        assert_eq!(fname, "1000092795.jpg");
-        assert_eq!(caps.len(), 2);
-        assert_eq!(caps[0], "Two young guys in green shirts.");
-    }
-
-    #[test]
     fn synthesize_negclip_caption_generates_distinct_swap_replace_and_add_negatives() {
         let pos = "a brown dog chases a white cat across the yard";
         let donor = "two cyclists ride blue bicycles down a mountain road";
@@ -6030,9 +5717,9 @@ mod tests {
     }
 
     #[test]
-    fn esc50_load_train_val_routes_fold4_to_val_and_skips_fold5() {
+    fn esc50_load_eval_only_dir_loads_only_fold5() {
         let root = std::env::temp_dir().join(format!(
-            "neuroaxis_esc50_train_val_test_{}",
+            "neuroaxis_esc50_eval_only_test_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
@@ -6046,22 +5733,17 @@ mod tests {
         let mut csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
         for fold in 1..=5u8 {
             let fname = format!("{fold}-100-A-0.wav");
-            if fold != 5 {
+            if fold == 5 {
                 write_test_wav(&audio_dir.join(&fname), 16_000, &wav);
             }
             csv.push_str(&format!("{fname},{fold},0,dog,True,100,A\n"));
         }
         fs::write(meta_dir.join("esc50.csv"), csv).expect("write csv");
 
-        let ds = Esc50Dataset::load_train_val(&root).expect("load_train_val");
-        assert_eq!(ds.train.len(), 3, "folds 1..=3 should be in train");
-        assert!(ds.train.iter().all(|r| (1..=3).contains(&r.fold)));
-        assert_eq!(ds.test.len(), 1, "fold 4 should be in val");
-        assert_eq!(ds.test[0].fold, 4);
-        assert!(
-            ds.train.iter().chain(ds.test.iter()).all(|r| r.fold != 5),
-            "fold 5 must never be loaded"
-        );
+        let ds = Esc50Dataset::load_eval_only_dir(&esc_dir).expect("load_eval_only_dir");
+        assert!(ds.train.is_empty(), "eval-only loader must never populate train");
+        assert_eq!(ds.test.len(), 1, "only fold 5 should be loaded");
+        assert_eq!(ds.test[0].fold, 5);
         let _ = fs::remove_dir_all(&root);
     }
 

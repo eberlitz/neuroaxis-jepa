@@ -4375,12 +4375,11 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
 
     let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
     let esc_eval_dir = PathBuf::from("data/eval/esc50");
-    let esc_train_dir = PathBuf::from("data/train/esc50");
     if !audio_ckpt.is_file() {
         return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
     }
-    if !esc_eval_dir.is_dir() || !esc_train_dir.is_dir() {
-        return Err("missing data/eval/esc50 or data/train/esc50".to_string());
+    if !esc_eval_dir.is_dir() {
+        return Err("missing data/eval/esc50".to_string());
     }
 
     let device = Device::default().without_autodiff();
@@ -4393,14 +4392,7 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
 
     let eval_ds = Esc50Dataset::load_eval_only_dir(&esc_eval_dir)
         .map_err(|e| format!("load ESC-50 Fold 5 eval: {e}"))?;
-    let train_root = esc_train_dir.parent().unwrap_or(esc_train_dir.as_path());
-    let train_ds_tv = Esc50Dataset::load_train_val(train_root)
-        .map_err(|e| format!("load ESC-50 train pool: {e}"))?;
-    let train_recs: Vec<neuroaxis_workspace::Esc50ClipRecord> = train_ds_tv
-        .train
-        .into_iter()
-        .chain(train_ds_tv.test)
-        .collect();
+    let train_recs: Vec<neuroaxis_workspace::Esc50ClipRecord> = Vec::new();
     for r in &eval_ds.test {
         if r.fold != 5 {
             return Err(format!("non-Fold-5 clip '{}' in eval split!", r.filename));
@@ -8146,9 +8138,7 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
     let mut active_gate = initial_gate;
     if calibrate_gate {
         if let (Some(env_ref), Some(env_path)) = (env_enc.as_ref(), active_env_path.as_ref()) {
-            println!("=== Non-Eval Gate Calibration (SpeechCmd train/val + FSD50K train/val + ESC-50 Fold 4) ===");
-            let esc_tv = Esc50Dataset::load_train_val(&train_dir)
-                .map_err(|e| format!("ESC-50 train_val load failed: {e}"))?;
+            println!("=== Non-Eval Gate Calibration (SpeechCmd train/val + permissive FSD50K train/val; 0 ESC-50 train) ===");
             let sc_tv = SpeechCommandsDataset::load_train_val(&train_dir, 12, 20)
                 .map_err(|e| format!("SpeechCmd train_val load failed: {e}"))?;
             if sc_tv.train.is_empty() {
@@ -8157,9 +8147,8 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                     train_dir.join("speech_commands_v2").display()
                 ));
             }
-            let esc_val_mels: Vec<Vec<f32>> =
-                esc_tv.test.iter().map(|r| r.mel_40x64.clone()).collect();
-            let esc_val_tgts: Vec<usize> = esc_tv.test.iter().map(|r| r.target).collect();
+            let esc_val_mels: Vec<Vec<f32>> = Vec::new();
+            let esc_val_tgts: Vec<usize> = Vec::new();
             let sc_train_mels: Vec<Vec<f32>> =
                 sc_tv.train.iter().map(|r| r.mel_40x64.clone()).collect();
             let sc_val_mels: Vec<Vec<f32>> =
@@ -8177,7 +8166,6 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
             let mut fsd_cal_embs: Vec<Vec<f32>> = Vec::new();
             if fsd_dev_csv.is_file() && fsd_vocab_csv.is_file() {
                 let filter = Esc50SourceFilter::from_csv_paths(&[
-                    train_dir.join("esc50/meta/esc50.csv"),
                     eval_dir.join("esc50/meta/esc50.csv"),
                 ])
                 .map_err(|e| e.to_string())?;
@@ -8242,29 +8230,9 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                     .map(|row| neuroaxis_core::l2_normalize(row))
                     .collect();
             }
-            // Combine FSD50K train + ESC-50 Folds 1-3 (never Fold 5!) for environmental gate fitting.
-            let esc_train_mels: Vec<Vec<f32>> =
-                esc_tv.train.iter().take(400).map(|r| r.mel_40x64.clone()).collect();
-            env_train_mels.extend(esc_train_mels);
-
-            // Stage 1: Calibrate 2-head logistic gate on train splits using waveform-domain 0 dB mixes
-            // (exact same signal pipeline as the Overlap Probe, strictly zero Fold 5 / test files).
-            let train_sc_dir = train_dir.join("speech_commands_v2");
-            let n_ov_cal = sc_tv.train.len().min(esc_tv.train.len()).min(300);
-            let mut ov_cal_mels: Vec<Vec<f32>> = Vec::with_capacity(n_ov_cal);
-            for k in 0..n_ov_cal {
-                let sp_rec = &sc_tv.train[k % sc_tv.train.len()];
-                let env_rec = &esc_tv.train[(k * 7) % esc_tv.train.len()];
-                let sp_path = train_sc_dir.join(&sp_rec.rel_path);
-                if let (Ok((sp_pcm, sp_sr)), Ok((env_pcm, env_sr))) =
-                    (read_wav_mono(&sp_path), read_wav_mono(&env_rec.audio_path))
-                {
-                    let sp_16 = resample_linear_16k(&sp_pcm, sp_sr, 16_000);
-                    let env_16 = resample_linear_16k(&env_pcm, env_sr, 16_000);
-                    let mix = mix_waveforms_0db(&sp_16, &env_16, 16_000 * 2);
-                    ov_cal_mels.push(waveform_to_log_mel_40x64(&mix, 16_000));
-                }
-            }
+            // Permissive-only gate fitting: FSD50K train mels + SpeechCmd mixes (0 ESC-50 train).
+            let mut ov_cal_mels: Vec<Vec<f32>> = Vec::new();
+            let _ = (&train_dir, &read_wav_mono, &resample_linear_16k, &mix_waveforms_0db, &waveform_to_log_mel_40x64);
             if ov_cal_mels.is_empty() {
                 let n_fb = sc_train_mels.len().min(env_train_mels.len()).min(300);
                 ov_cal_mels = (0..n_fb)

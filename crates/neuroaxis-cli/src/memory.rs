@@ -394,7 +394,7 @@ fn resolve_ground_concept_for_label(
 
 
 pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
-    use neuroaxis_workspace::{Esc50Dataset, SpeechCommandsDataset, semantic_drift_compensation};
+    use neuroaxis_workspace::{SpeechCommandsDataset, semantic_drift_compensation};
 
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -454,7 +454,6 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed loading M50 audio checkpoint: {e}"))?
             .valid()
             .to_device(&infer_dev);
-        let esc = Esc50Dataset::load(&datasets_dir).ok();
         let sc = SpeechCommandsDataset::load(&datasets_dir, max_speech_per_class, 0).ok();
 
         let existing_aud: std::collections::HashMap<neuroaxis_core::ConceptId, Vec<f32>> = engine
@@ -524,14 +523,6 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
                 Ok(())
             };
 
-        if let Some(ref esc_ds) = esc {
-            let refs: Vec<(usize, &[f32])> = esc_ds
-                .train
-                .iter()
-                .map(|r| (r.target, r.mel_40x64.as_slice()))
-                .collect();
-            encode_audio_groups(&esc_ds.categories, &refs)?;
-        }
         if let Some(ref sc_ds) = sc {
             let refs: Vec<(usize, &[f32])> = sc_ds
                 .train

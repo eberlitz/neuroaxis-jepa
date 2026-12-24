@@ -34,7 +34,7 @@ use neuroaxis_memory::AssociativeMemory;
 
 use crate::model::WorkspaceError;
 use crate::neural_encoders::{
-    Flickr30kDataset, NeuralVisionEncoder, VISION_INPUT_SIZE, rgb_u8_hwc_to_chw_into,
+    NeuralVisionEncoder, PermissiveVisionDataset, VISION_INPUT_SIZE, rgb_u8_hwc_to_chw_into,
     synthesize_negclip_caption,
 };
 use crate::text_multiview::TextZoom;
@@ -1226,11 +1226,19 @@ pub fn train_contextual_text_encoder(
         .filter_map(|(i, g)| g.sibling_tokens.is_some().then_some(i))
         .collect();
 
-    let flickr = Flickr30kDataset::load(datasets_root, cfg.max_flickr, 256, 256)?;
-    let flickr_train = flickr.train;
-    let flickr_val = flickr.val;
+    let pv = PermissiveVisionDataset::load(datasets_root, &std::collections::HashSet::new())?;
+    let mut all_pv = pv.stage2;
+    all_pv.extend(pv.stage1);
+    let val_n = (all_pv.len() / 10).min(256);
+    let flickr_val = if all_pv.len() > val_n && val_n > 0 {
+        all_pv.split_off(all_pv.len() - val_n)
+    } else {
+        Vec::new()
+    };
+    all_pv.truncate(cfg.max_flickr);
+    let flickr_train = all_pv;
     println!(
-        "[M41 train-text-encoder] loaded leak-free data: yarowsky_local={} | text_jepa={} | synset_gloss={} (polysemous={}) | flickr_train={} flickr_val={} (0% COCO) | wiki_calib_local={}",
+        "[M41 train-text-encoder] loaded leak-free data: yarowsky_local={} | text_jepa={} | synset_gloss={} (polysemous={}) | pv_train={} pv_val={} (0% COCO) | wiki_calib_local={}",
         yarowsky_triplets.len(),
         jepa_samples.len(),
         gloss_samples.len(),
@@ -1883,7 +1891,9 @@ pub fn calibrate_contextual_text_encoder(
         0,
     );
     let gloss_samples = load_synset_gloss_samples(memory, 1000);
-    let flickr = Flickr30kDataset::load(datasets_root, 16, 256, 16)?;
+    let pv = PermissiveVisionDataset::load(datasets_root, &std::collections::HashSet::new())?;
+    let mut pv_val = pv.stage2;
+    pv_val.truncate(256);
 
     calibrate_loaded_models(
         memory,
@@ -1894,7 +1904,7 @@ pub fn calibrate_contextual_text_encoder(
         &word_pos,
         &gloss_samples,
         &calib_pairs,
-        &flickr.val,
+        &pv_val,
         &ctx_ckpt_path,
         dim,
         &infer_dev,

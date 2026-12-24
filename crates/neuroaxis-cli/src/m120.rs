@@ -1,5 +1,5 @@
 //! Milestone 120 (`VISION-6`) CLI entrypoints:
-//! - `neuroaxis-cli train vision-dual [--corpus permissive|flickr-docci|all] [--ijepa-epochs N] [--siglip-epochs N] [--batch-size N] [--lr F] [--simworld-frames N] [--seed N] [--reuse-ijepa PATH] [--out-dir DIR]`
+//! - `neuroaxis-cli train vision-dual [--ijepa-epochs N] [--siglip-epochs N] [--batch-size N] [--lr F] [--simworld-frames N] [--seed N] [--reuse-ijepa PATH] [--out-dir DIR]`
 //! - `neuroaxis-cli bench m120 [--baseline] [--candidate DIR] [--max-coco N] [--swap-probe] [--json PATH]`
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +15,7 @@ use neuroaxis_grounding::{
     contextual_text_meta_path, encode_raw_glosses_matrix,
 };
 use neuroaxis_workspace::neural_encoders::{
-    CocoImageRecord, CocoValDataset, Flickr30kDataset, FlickrImageRecord, NeuralVisionEncoder,
+    CocoImageRecord, CocoValDataset, FlickrImageRecord, NeuralVisionEncoder,
     PermissiveVisionDataset, compute_coco_val_dhashes, synthesize_negclip_caption,
 };
 use neuroaxis_workspace::vision_dual_tower::{
@@ -302,9 +302,9 @@ fn build_siglip_samples(
 pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     let corpus = parse_string_flag(args, "--corpus")?
         .unwrap_or_else(|| "permissive".to_string());
-    if !matches!(corpus.as_str(), "permissive" | "flickr-docci" | "all") {
+    if corpus != "permissive" {
         return Err(format!(
-            "invalid --corpus '{corpus}': expected permissive|flickr-docci|all"
+            "invalid --corpus '{corpus}': only 'permissive' is supported in H3+"
         ));
     }
     let ijepa_epochs = parse_usize_flag(args, "--ijepa-epochs", 10)?;
@@ -380,43 +380,14 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    // Load corpora per --corpus flag.
+    // Strictly permissive corpus (DOCCI + Open Images CC BY 2.0 + PD12M).
     let perm_corpus = PermissiveVisionDataset::load(&train_dir, &coco_hashes)
         .map_err(|e| format!("PermissiveVisionDataset::load failed: {e}"))?;
-    let mut synthetic_captions = false;
-
-    let stage2_records: Vec<FlickrImageRecord> = match corpus.as_str() {
-        "permissive" => {
-            synthetic_captions = true; // PD12M uses Florence-2 MIT synthetic captions (disclosed)
-            let mut v = Vec::with_capacity(perm_corpus.stage1.len() + perm_corpus.stage2.len());
-            v.extend(perm_corpus.stage1.iter().cloned());
-            v.extend(perm_corpus.stage2.iter().cloned());
-            v
-        }
-        "flickr-docci" => {
-            let flickr = Flickr30kDataset::load(&train_dir, 24_000, 0, 0)
-                .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
-            let (docci, _) = PermissiveVisionDataset::load_docci_train(&train_dir, &coco_hashes)
-                .map_err(|e| format!("load_docci_train failed: {e}"))?;
-            let mut v = Vec::with_capacity(flickr.train.len() + docci.len());
-            v.extend(flickr.train);
-            v.extend(docci);
-            v
-        }
-        "all" => {
-            synthetic_captions = true;
-            let flickr = Flickr30kDataset::load(&train_dir, 24_000, 0, 0)
-                .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
-            let mut v = Vec::with_capacity(
-                perm_corpus.stage1.len() + perm_corpus.stage2.len() + flickr.train.len(),
-            );
-            v.extend(perm_corpus.stage1.iter().cloned());
-            v.extend(perm_corpus.stage2.iter().cloned());
-            v.extend(flickr.train);
-            v
-        }
-        _ => unreachable!(),
-    };
+    let synthetic_captions = true; // PD12M uses Florence-2 MIT synthetic captions (disclosed)
+    let mut stage2_records: Vec<FlickrImageRecord> =
+        Vec::with_capacity(perm_corpus.stage1.len() + perm_corpus.stage2.len());
+    stage2_records.extend(perm_corpus.stage1.iter().cloned());
+    stage2_records.extend(perm_corpus.stage2.iter().cloned());
 
     if stage2_records.len() < 16 {
         return Err(format!(
@@ -618,21 +589,24 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         .valid()
         .to_device(&infer_dev);
 
-    let mut flickr = Flickr30kDataset::load(&train_dir, 25_000, 0, 0)
-        .map_err(|e| format!("Flickr30kDataset::load failed: {e}"))?;
-    let val_records: Vec<FlickrImageRecord> = if flickr.train.len() >= 24_100 {
-        let mut v = flickr.train.split_off(24_000);
-        v.truncate(1_000);
-        v
+    let coco_hashes = load_coco_val_hashes_safe(&data_root);
+    let pv = PermissiveVisionDataset::load(&train_dir, &coco_hashes)
+        .map_err(|e| format!("PermissiveVisionDataset::load failed: {e}"))?;
+    let mut all_pv = pv.stage2;
+    all_pv.extend(pv.stage1);
+    let val_records: Vec<FlickrImageRecord> = if all_pv.len() >= 200 {
+        let take = (all_pv.len() / 10).min(1_000);
+        let split_at = all_pv.len() - take;
+        all_pv.split_off(split_at)
     } else {
         return Err(format!(
-            "need >= 24100 Flickr30k train records for unseen sweep slice, got {}",
-            flickr.train.len()
+            "need >= 200 permissive vision records for merge sweep slice, got {}",
+            all_pv.len()
         ));
     };
     let n = val_records.len();
     println!(
-        "Precomputing strictly unseen Flickr30k[24k..25k] (n={n}) 5-way NegCLIP eval-space embeddings (word_pos={})...",
+        "Precomputing internal permissive val slice (n={n}) 5-way NegCLIP eval-space embeddings (word_pos={})...",
         word_pos.len()
     );
     let mut pos_caps = Vec::with_capacity(n);

@@ -40,8 +40,8 @@ use serde::{Deserialize, Serialize};
 use crate::jepa_geom::fit_ridge_probe_r2;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::neural_encoders::{
-    CocoValDataset, Flickr30kDataset, NeuralVisionEncoder, VISION_INPUT_SIZE, rgb_frame_to_chw,
-    rgb_u8_hwc_to_chw, synthesize_negclip_caption,
+    CocoValDataset, NeuralVisionEncoder, PermissiveVisionDataset, VISION_INPUT_SIZE,
+    rgb_frame_to_chw, rgb_u8_hwc_to_chw, synthesize_negclip_caption,
 };
 use crate::perceptual::RgbImageFrame;
 use crate::vision_dual_tower::{VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder};
@@ -1026,15 +1026,15 @@ pub struct AdaptiveGlimpseOutcome {
 }
 
 /// Sidecar metadata saved next to `vision_bind_{dim}d.bpk` recording the calibrated
-/// compositional slot residual weight (`slot_weight`) and held-out Flickr30k val NegCLIP gain.
+/// compositional slot residual weight (`slot_weight`) and held-out permissive val NegCLIP gain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionBindMeta {
     pub dim: usize,
     pub backbone: String,
     pub slot_weight: f32,
     pub pooled_anchor_cos: f32,
-    pub flickr_val_negclip_base: f32,
-    pub flickr_val_negclip_bound: f32,
+    pub val_negclip_base: f32,
+    pub val_negclip_bound: f32,
 }
 
 impl VisionBindMeta {
@@ -2753,7 +2753,7 @@ pub struct M60TrainConfig {
     pub epochs: usize,
     pub batch_size: usize,
     pub lr: f64,
-    pub max_flickr: usize,
+    pub max_vision_samples: usize,
     pub seed: u64,
     pub checkpoints_dir: Option<PathBuf>,
     pub word_lookup: Option<HashMap<String, Vec<f32>>>,
@@ -2767,7 +2767,7 @@ impl Default for M60TrainConfig {
             epochs: 24,
             batch_size: 32,
             lr: 7.5e-4,
-            max_flickr: 5000,
+            max_vision_samples: 10_000,
             seed: 60,
             checkpoints_dir: None,
             word_lookup: None,
@@ -2967,7 +2967,7 @@ pub fn train_m60_vision_bind(
     let mut syn_cap_zs = encode_captions_with_ctx(&ctx_enc, &syn_caps, word_lookup, &infer_dev)?;
     blend_with_grounding(&syn_caps, &mut syn_cap_zs)?;
 
-    let mut slot_items: Vec<SlotTrainItem> = Vec::with_capacity(n_syn * 2 + cfg.max_flickr * 3);
+    let mut slot_items: Vec<SlotTrainItem> = Vec::with_capacity(n_syn * 2 + cfg.max_vision_samples * 3);
     for i in 0..n_syn {
         // Pair A: Attribute binding
         slot_items.push(SlotTrainItem {
@@ -3033,33 +3033,35 @@ pub fn train_m60_vision_bind(
         if use_5way { "5-way (POS-aware)" } else { "3-way (fallback)" },
         word_pos.map(|m| m.len()).unwrap_or(0)
     );
-    if let Ok(mut flickr) = Flickr30kDataset::load(&ds_root, 25_000, 0, 0) {
+    let coco_hashes = crate::neural_encoders::compute_coco_val_dhashes(
+        &data_root.join("eval").join("coco2017").join("val2017"),
+    );
+    if let Ok(pv) = PermissiveVisionDataset::load(&ds_root, &coco_hashes) {
         let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
-        // Strictly unseen calibration slice: Flickr30k[24_000..25_000] (m120 only trains on 0..24_000).
-        let calib_records = if flickr.train.len() >= 24_100 {
-            let mut c = flickr.train.split_off(24_000);
-            c.truncate(1_000);
-            c
-        } else if flickr.train.len() > 600 {
-            let keep = flickr.train.len() - 500;
-            flickr.train.split_off(keep)
+        let mut all_records = pv.stage2;
+        all_records.extend(pv.stage1);
+        // Deterministic internal held-out calibration slice (last 10%, capped at 1,000; 0% COCO/SugarCrepe).
+        let calib_records = if all_records.len() >= 200 {
+            let calib_n = (all_records.len() / 10).clamp(50, 1_000);
+            let split_at = all_records.len() - calib_n;
+            all_records.split_off(split_at)
         } else {
             Vec::new()
         };
         let train_cap = if cfg.epochs == 0 {
             0
         } else {
-            cfg.max_flickr.min(24_000).min(flickr.train.len())
+            cfg.max_vision_samples.min(all_records.len())
         };
-        flickr.train.truncate(train_cap);
-        let nf = flickr.train.len();
+        all_records.truncate(train_cap);
+        let nf = all_records.len();
         if nf >= 8 {
             let mut f_zs = Vec::with_capacity(nf);
             let mut f_sps = Vec::with_capacity(nf);
             for start in (0..nf).step_by(32) {
                 let end = (start + 32).min(nf);
                 let mut chws = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
-                for rec in &flickr.train[start..end] {
+                for rec in &all_records[start..end] {
                     chws.extend_from_slice(&rgb_u8_hwc_to_chw(&rec.rgb_u8));
                 }
                 let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&chws, end - start, &infer_dev)?;
@@ -3077,11 +3079,11 @@ pub fn train_m60_vision_bind(
             let mut img_cap_counts: Vec<(usize, usize)> = Vec::with_capacity(nf);
             let mut n_neg_modes = 3usize;
             for i in 0..nf {
-                let take = flickr.train[i].captions.len().clamp(1, caps_per_img);
+                let take = all_records[i].captions.len().clamp(1, caps_per_img);
                 img_cap_counts.push((i, take));
                 for c_idx in 0..take {
-                    let pos = flickr.train[i].captions.get(c_idx).cloned().unwrap_or_default();
-                    let donor = flickr.train[(i + 7 + c_idx * 13) % nf].captions.first().cloned().unwrap_or_default();
+                    let pos = all_records[i].captions.get(c_idx).cloned().unwrap_or_default();
+                    let donor = all_records[(i + 7 + c_idx * 13) % nf].captions.first().cloned().unwrap_or_default();
                     let negs: Vec<String> = if let Some(wp) = word_pos {
                         n_neg_modes = 5;
                         crate::text_train::synthesize_negclip_5way_m41(
@@ -3674,7 +3676,7 @@ pub fn train_m60_vision_bind(
             }
         }
         println!(
-            "  [M60 calib] flickr_val_negclip (n={}): base={:.2}% -> bound={:.2}% (slot_weight={:.2})",
+            "  [M60 calib] permissive_val_negclip (n={}): base={:.2}% -> bound={:.2}% (slot_weight={:.2})",
             calib_pairs.len(),
             base_acc * 100.0,
             best_acc * 100.0,
@@ -3690,8 +3692,8 @@ pub fn train_m60_vision_bind(
         backbone: vis_enc.label().to_string(),
         slot_weight: best_slot_weight,
         pooled_anchor_cos,
-        flickr_val_negclip_base: base_acc,
-        flickr_val_negclip_bound: best_acc,
+        val_negclip_base: base_acc,
+        val_negclip_bound: best_acc,
     };
     meta.save_for_ckpt(&out_path)?;
 
@@ -3947,8 +3949,8 @@ mod tests {
             backbone: "VisionDualTowerEncoder (M120)".to_string(),
             slot_weight: 0.15,
             pooled_anchor_cos: 0.952,
-            flickr_val_negclip_base: 0.84,
-            flickr_val_negclip_bound: 0.90,
+            val_negclip_base: 0.84,
+            val_negclip_bound: 0.90,
         };
         meta.save_for_ckpt(&tmp).expect("save meta");
         let loaded = VisionBindMeta::load_for_ckpt(&tmp).expect("load meta");
@@ -3957,8 +3959,8 @@ mod tests {
         assert_eq!(loaded.backbone, meta.backbone);
         assert!((loaded.slot_weight - 0.15).abs() < 1e-6);
         assert!((loaded.pooled_anchor_cos - 0.952).abs() < 1e-6);
-        assert!((loaded.flickr_val_negclip_base - 0.84).abs() < 1e-6);
-        assert!((loaded.flickr_val_negclip_bound - 0.90).abs() < 1e-6);
+        assert!((loaded.val_negclip_base - 0.84).abs() < 1e-6);
+        assert!((loaded.val_negclip_bound - 0.90).abs() < 1e-6);
     }
 
     #[test]

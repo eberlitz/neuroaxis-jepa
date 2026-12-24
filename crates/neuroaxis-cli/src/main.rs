@@ -252,17 +252,17 @@ fn print_soak_usage() {
 
 fn print_train_usage() {
     println!("USAGE: neuroaxis-cli train <target> [flags...]");
-    println!("  grounding      WordNet + CIFAR-100 {DEFAULT_CONCEPT_DIM}d grounding model");
+    println!("  grounding      WordNet 3.0 + openWordnet-PT + permissive_vision {DEFAULT_CONCEPT_DIM}d grounding model");
     println!("  jepa           Self-supervised SIGReg + BPTT WorkspaceModel (Core v3 default, --core-v2 opt-in)");
     println!("  jepa-geom      M59 additive Core v3 causal-geometric + StasisGate hardening");
     println!("  rim            4 competitive RIM specialists");
     println!("  policy         Active Inference Actor-Critic policy head");
-    println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (Flickr30k) + Audio (ESC-50/SpeechCmd) + co-align (opt-in --max-cc3m N --max-vg N)");
-    println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B (saves under checkpoints_research/)");
-    println!("  audio-env      M117 HTS-AT-Tiny (~8.1M) environmental audio encoder on permissive ESC-50-safe FSD50K (--epochs, --batch-size, --lr, --min-lr, --max-clips, --out-dir, --warm-start)");
+    println!("  encoders       {DEFAULT_CONCEPT_DIM}d Vision (permissive DOCCI/OI/PD12M) + Audio (FSD50K/SpeechCmd) + co-align");
+    println!("  fsd50k         M84 ESC-50-safe FSD50K SSL -> joint AudioEncoder{DEFAULT_CONCEPT_DIM} controlled A/B");
+    println!("  audio-env      M117 HTS-AT-Tiny (~8.1M) environmental audio encoder on permissive FSD50K (--epochs, --batch-size, --lr, --min-lr, --max-clips, --out-dir, --warm-start)");
     println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  imagination-lora M94 <1 MiB motion-regime LoRA expert bank on frozen M92 renderer (--epochs, --lr, --sim-episodes, --push-episodes, --horizon, --out)");
-    println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer (--epochs, --batch-size, --lr, --seed, --out)");
+    println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer on permissive FSD50K (--epochs, --batch-size, --lr, --seed, --max-clips, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
@@ -275,10 +275,10 @@ fn print_train_usage() {
     println!("  discourse-director M109 JEPA-2 pure-512d latent Discourse Director (~3.5M)");
     println!("  neural-voice   M64/M87/M88 Matcha-TTS OT-CFM + Vocos NeuralVoice (--expressive, --speaker, --speaker-dropout, --out-dir, --vocos-epochs, --max-librispeech, --max-speechcmd, --seed)");
     println!("  router         M22 sparse multi-decoder OutputRouter");
-    println!("  plausibility   M53a ConceptNet/Wiki/TinyStories PlausibilityScorer");
-    println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses, opt-in (--epochs, --include-pt, --data-root, --out-dir)");
+    println!("  plausibility   M53a/H2 permissive ATOMIC 2020/VG/WordNet/CommonPile PlausibilityScorer");
+    println!("  sense-head     M118 64d late-interaction text SenseHead on WordNet glosses (--epochs, --include-pt, --joint-backbone, --data-root, --out-dir)");
     println!("  fusion-hygiene M119 RMSNorm+alpha, branch dropout & z_shared/z_private adapter (--dropout, --epochs, --batch-size, --lr, --seed, --out)");
-    println!("  vision-dual    M120 compact ConvNeXt-Pico + I-JEPA dual-tower with SigLIP loss (--corpus permissive|flickr-docci|all, --ijepa-epochs, --siglip-epochs, --batch-size, --lr, --reuse-ijepa, --out-dir)");
+    println!("  vision-dual    M120 compact ConvNeXt-Pico + I-JEPA dual-tower with SigLIP loss on permissive vision (--ijepa-epochs, --siglip-epochs, --batch-size, --lr, --reuse-ijepa, --out-dir)");
     println!("  trimodal       M121 synchronized Video+Sound+Text 4-loss pre-training (--arm static|trimodal, --shards-dir, --epochs, --batch-size, --lr, --text-dropout, --out-dir)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
