@@ -22,7 +22,7 @@ use neuroaxis_workspace::vision_dual_tower::{
     DualTowerSigLipConfig, DualTowerSigLipSample, IJepaTrainConfig,
     VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
     collect_unlabeled_rgb_u8, evaluate_dual_tower_val, generate_simworld_rgb_frames_u8,
-    merge_vision_dual_tower, train_dual_tower_siglip, train_ijepa_spatial_ssl,
+    merge_vision_dual_tower, train_dual_tower_siglip,
 };
 use neuroaxis_workspace::{
     AlignedEncoderBridge, AnchorPair, build_word_embedding_lookup, build_word_pos_map,
@@ -294,9 +294,37 @@ fn build_siglip_samples(
             rgb_u8: rec.rgb_u8.clone(),
             pos_embs: p,
             neg_embs: n,
+            image_path: Some(rec.image_path.clone()),
         });
     }
     Ok(samples)
+}
+
+fn parse_input_hw_flag(args: &[String]) -> Result<(usize, usize), String> {
+    let Some(raw) = parse_string_flag(args, "--input-size")? else {
+        return Ok((128, 128));
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    let (h, w) = if let Some((hs, ws)) = lower.split_once('x') {
+        let h: usize = hs
+            .parse()
+            .map_err(|e| format!("invalid --input-size height in '{raw}': {e}"))?;
+        let w: usize = ws
+            .parse()
+            .map_err(|e| format!("invalid --input-size width in '{raw}': {e}"))?;
+        (h, w)
+    } else {
+        let n: usize = lower
+            .parse()
+            .map_err(|e| format!("invalid --input-size '{raw}': {e}"))?;
+        (n, n)
+    };
+    if h < 32 || w < 32 || !h.is_multiple_of(16) || !w.is_multiple_of(16) {
+        return Err(format!(
+            "invalid --input-size '{raw}': height={h}, width={w} must be >= 32 and divisible by 16"
+        ));
+    }
+    Ok((h, w))
 }
 
 pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
@@ -309,6 +337,13 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     }
     let ijepa_epochs = parse_usize_flag(args, "--ijepa-epochs", 10)?;
     let siglip_epochs = parse_usize_flag(args, "--siglip-epochs", 24)?;
+    let input_hw = parse_input_hw_flag(args)?;
+    let multi_scale = args.iter().any(|a| a == "--multi-scale");
+    let multi_scale_hw: Vec<(usize, usize)> = if multi_scale {
+        vec![(128, 128), (256, 256), (224, 384)]
+    } else {
+        Vec::new()
+    };
     let batch_size = parse_usize_flag(args, "--batch-size", 128)?.max(4);
     let lr = parse_f64_flag(args, "--lr", 4e-4)?;
     let lambda_hard_neg = parse_f64_flag(
@@ -327,7 +362,13 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
 
     let data_root = default_data_root();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = if let Some(explicit) = parse_string_flag(args, "--checkpoints-dir")? {
+        PathBuf::from(explicit)
+    } else if out_dir.join("contextual_text_512d.bpk").is_file() {
+        out_dir.clone()
+    } else {
+        data_root.join("checkpoints")
+    };
     let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
@@ -398,32 +439,49 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
 
     // Stage 1: Unlabeled I-JEPA spatial SSL (PD12M/permissive images + procedural SimWorld2D).
     if ijepa_epochs > 0 && reuse_ijepa.is_none() {
-        let mut ssl_imgs = collect_unlabeled_rgb_u8(&perm_corpus.stage1);
-        if ssl_imgs.is_empty() {
-            ssl_imgs = collect_unlabeled_rgb_u8(&stage2_records);
-        }
+        let ssl_records = if !perm_corpus.stage1.is_empty() {
+            &perm_corpus.stage1
+        } else {
+            &stage2_records
+        };
+        let mut ssl_imgs = collect_unlabeled_rgb_u8(ssl_records);
+        let mut ssl_paths: Vec<Option<PathBuf>> = ssl_records
+            .iter()
+            .map(|r| Some(r.image_path.clone()))
+            .collect();
         let sim_frames = generate_simworld_rgb_frames_u8(simworld_frames, seed);
         println!(
-            "\n=== Stage 1: I-JEPA Spatial SSL ({} unlabeled real + {} SimWorld2D frames, {ijepa_epochs} epochs) ===",
+            "\n=== Stage 1: I-JEPA Spatial SSL ({} unlabeled real + {} SimWorld2D frames, {ijepa_epochs} epochs, hw={}x{}, multi_scale={multi_scale}) ===",
             ssl_imgs.len(),
-            sim_frames.len()
+            sim_frames.len(),
+            input_hw.0,
+            input_hw.1
         );
+        ssl_paths.extend(std::iter::repeat_n(None, sim_frames.len()));
         ssl_imgs.extend(sim_frames);
         let ijepa_cfg = IJepaTrainConfig {
             epochs: ijepa_epochs,
             batch_size,
             lr: 5e-4,
             seed,
+            input_hw,
+            multi_scale_hw: multi_scale_hw.clone(),
             ..IJepaTrainConfig::default()
         };
-        let (trained_spatial, _) =
-            train_ijepa_spatial_ssl(dual.spatial, &ssl_imgs, &ijepa_cfg, &device, |r| {
+        let (trained_spatial, _) = neuroaxis_workspace::train_ijepa_spatial_ssl_with_paths(
+            dual.spatial,
+            &ssl_imgs,
+            Some(&ssl_paths),
+            &ijepa_cfg,
+            &device,
+            |r| {
                 println!(
                     "I-JEPA Ep {:02}/{:02} | loss={:.4} (l1={:.4}, cos={:.3}) | ema={:.4} | lr={:.2e} | {:.1}s",
                     r.epoch, ijepa_epochs, r.loss, r.smooth_l1, r.cos_sim, r.ema_m, r.lr, r.elapsed_secs
                 );
-            })
-            .map_err(|e| format!("train_ijepa_spatial_ssl failed: {e}"))?;
+            },
+        )
+        .map_err(|e| format!("train_ijepa_spatial_ssl failed: {e}"))?;
         dual.spatial = trained_spatial;
         let s1_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.stage1_ijepa.bpk"));
         let _ = dual.save_checkpoint(&s1_path);
@@ -465,6 +523,8 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         init_temp,
         init_bias,
         seed,
+        input_hw,
+        multi_scale_hw,
         ..DualTowerSigLipConfig::default()
     };
     let ckpt_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
@@ -522,6 +582,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         best_val_r1: best_rep.map(|r| r.val_r1).unwrap_or(0.0),
         best_val_r10: best_rep.map(|r| r.val_r10).unwrap_or(0.0),
         best_val_negclip_acc: best_rep.map(|r| r.val_negclip_acc).unwrap_or(0.0),
+        default_input_size: [input_hw.0, input_hw.1],
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)
@@ -647,6 +708,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
             rgb_u8: rec.rgb_u8.clone(),
             pos_embs: vec![pos_embs[i].clone()],
             neg_embs: neg_embs[i * 5..(i + 1) * 5].to_vec(),
+            image_path: Some(rec.image_path.clone()),
         })
         .collect();
 
@@ -719,6 +781,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         best_val_r1: best_r1,
         best_val_r10: best_r10,
         best_val_negclip_acc: best_neg5,
+        default_input_size: [128, 128],
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)
@@ -882,19 +945,55 @@ pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
         ("baseline_haar_resse".to_string(), legacy.num_params(), z)
     } else {
         let dir = candidate_dir.as_ref().ok_or("missing candidate dir")?;
+        let ckpt_path = dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
         let dual = VisionDualTowerEncoder::new(dim, &infer_dev)
-            .load_checkpoint(&dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .load_checkpoint(&ckpt_path)
             .map_err(|e| e.to_string())?;
+        let (in_h, in_w) = VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&ckpt_path))
+            .map(|m| (m.default_input_size[0], m.default_input_size[1]))
+            .filter(|&(h, w)| h >= 32 && w >= 32 && h.is_multiple_of(16) && w.is_multiple_of(16))
+            .unwrap_or((128, 128));
         let mut z = Vec::with_capacity(coco_recs.len());
-        for chunk in coco_recs.chunks(64) {
-            let mut flat = Vec::with_capacity(chunk.len() * chunk[0].chw.len());
-            for rec in chunk {
-                flat.extend_from_slice(&rec.chw);
+        if in_h == 128 && in_w == 128 {
+            for chunk in coco_recs.chunks(64) {
+                let mut flat = Vec::with_capacity(chunk.len() * chunk[0].chw.len());
+                for rec in chunk {
+                    flat.extend_from_slice(&rec.chw);
+                }
+                let z_flat = dual
+                    .forward_chw_valid(&flat, chunk.len(), &infer_dev)
+                    .map_err(|e| e.to_string())?;
+                z.extend(z_flat.chunks_exact(dim).map(l2_normalize));
             }
-            let z_flat = dual
-                .forward_chw_valid(&flat, chunk.len(), &infer_dev)
-                .map_err(|e| e.to_string())?;
-            z.extend(z_flat.chunks_exact(dim).map(l2_normalize));
+        } else {
+            for chunk in coco_recs.chunks(32) {
+                let mut flat = Vec::with_capacity(chunk.len() * 3 * in_h * in_w);
+                for rec in chunk {
+                    if let Ok(frame) = neuroaxis_workspace::RgbImageFrame::from_file(&rec.image_path) {
+                        flat.extend_from_slice(&neuroaxis_workspace::neural_encoders::rgb_frame_to_chw_sized(
+                            &frame, in_w, in_h,
+                        ));
+                    } else {
+                        let mut tmp = Vec::with_capacity(3 * in_h * in_w);
+                        let area = 128usize * 128usize;
+                        let mut u8_hwc = vec![0u8; area * 3];
+                        if rec.chw.len() >= area * 3 {
+                            for idx in 0..area {
+                                let base = idx * 3;
+                                u8_hwc[base] = ((rec.chw[idx] * 0.268 + 0.481).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                u8_hwc[base + 1] = ((rec.chw[area + idx] * 0.261 + 0.458).clamp(0.0, 1.0) * 255.0).round() as u8;
+                                u8_hwc[base + 2] = ((rec.chw[2 * area + idx] * 0.276 + 0.408).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        }
+                        neuroaxis_workspace::neural_encoders::rgb_u8_hwc_to_chw_hw_into(&u8_hwc, in_h, in_w, &mut tmp);
+                        flat.extend_from_slice(&tmp);
+                    }
+                }
+                let z_flat = dual
+                    .forward_chw_hw_valid(&flat, chunk.len(), in_h, in_w, &infer_dev)
+                    .map_err(|e| e.to_string())?;
+                z.extend(z_flat.chunks_exact(dim).map(l2_normalize));
+            }
         }
         ("m120_vision_dual_tower".to_string(), dual.param_count(), z)
     };

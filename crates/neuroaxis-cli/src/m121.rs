@@ -218,14 +218,26 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         .transpose()?;
 
     let data_root = default_data_root();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = if let Some(explicit) = parse_optional_path_flag(args, "--checkpoints-dir")? {
+        explicit
+    } else if out_dir.join("contextual_text_512d.bpk").is_file() {
+        out_dir.clone()
+    } else {
+        data_root.join("checkpoints")
+    };
     let train_dir = resolve_train_dir(&data_root);
     let dim = DEFAULT_CONCEPT_DIM;
 
     println!(
-        "=== M121 Synchronized Tri-Modal Training | arm={arm} | epochs={epochs} | bs={batch_size} | lr={lr:.2e} | v_scale={vision_lr_scale:.2} | a_scale={audio_lr_scale:.2} | text_drop={text_dropout_p:.2} ==="
+        "=== M121 Synchronized Tri-Modal Training | arm={arm} | epochs={epochs} | bs={batch_size} | lr={lr:.2e} | v_scale={vision_lr_scale:.2} | a_scale={audio_lr_scale:.2} | text_drop={text_dropout_p:.2} | ckpt_dir={} ===",
+        ckpt_dir.display()
     );
-    copy_frozen_dir(&ckpt_dir, &out_dir)?;
+    if ckpt_dir != out_dir {
+        copy_frozen_dir(&ckpt_dir, &out_dir)?;
+    } else {
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+    }
 
     let coco_dhashes = load_coco_val_hashes_safe(&data_root);
     let esc50_excl = TriModalShardDataset::load_esc50_excluded_ids(&train_dir);

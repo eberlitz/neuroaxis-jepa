@@ -5207,7 +5207,14 @@ pub fn run_train_fsd50k(args: &[String]) -> Result<(), String> {
     let infer_device = gpu_device.clone().without_autodiff();
     let train_device = gpu_device.clone().autodiff();
 
-    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let grounding_ckpt = {
+        let staged = out_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        if staged.is_file() {
+            staged
+        } else {
+            ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM))
+        }
+    };
     let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("load grounding failed: {e}"))?;
@@ -5652,7 +5659,14 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     println!("  Training precision: {train_dtype_label}");
 
-    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let grounding_ckpt = {
+        let staged = out_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+        if staged.is_file() {
+            staged
+        } else {
+            ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM))
+        }
+    };
     let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("load grounding failed: {e}"))?;

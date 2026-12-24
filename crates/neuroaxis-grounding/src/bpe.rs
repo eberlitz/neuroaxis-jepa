@@ -339,14 +339,15 @@ impl ByteBpeTokenizer {
                 let e = s + needle.len();
                 let left_ok = !starts_ident || s == 0 || !is_ident_byte(text_bytes[s - 1]);
                 let right_ok = !ends_ident || e == text_bytes.len() || !is_ident_byte(text_bytes[e]);
+                let next_after_s = s + text[s..].chars().next().map_or(1, char::len_utf8);
                 if left_ok && right_ok && !occupied[s..e].iter().any(|&x| x) {
                     for flag in &mut occupied[s..e] {
                         *flag = true;
                     }
                     matches.push((s, e, slot_idx));
-                    search_from = e.max(s + 1);
+                    search_from = e.max(next_after_s);
                 } else {
-                    search_from = s + 1;
+                    search_from = next_after_s;
                 }
             }
         }
@@ -557,6 +558,18 @@ mod tests {
         let ids = tok.encode_with_copy_spans(src, &syms);
         let copy_hits = ids.iter().filter(|&&id| id == BPE_COPY_BASE_ID).count();
         assert_eq!(copy_hits, 2, "must replace only standalone `p` params, never `package`: {ids:?}");
+        assert_eq!(tok.decode_with_copy_spans(&ids, &syms), src);
+    }
+
+    #[test]
+    fn copy_spans_multibyte_utf8_no_panic() {
+        let tok = ByteBpeTokenizer::train_from_texts(
+            &["A página está disponível em vários idiomas.\n".repeat(10)],
+            512,
+        );
+        let src = "A página está disponível em vários idiomas com água e ação.";
+        let syms = vec!["á".to_string(), "página".to_string(), "ç".to_string()];
+        let ids = tok.encode_with_copy_spans(src, &syms);
         assert_eq!(tok.decode_with_copy_spans(&ids, &syms), src);
     }
 }
