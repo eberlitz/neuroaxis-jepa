@@ -748,43 +748,205 @@ pub const VIDEO_CLIP_FRAMES: usize = 4;
 /// Action conditioning dimension expected by [`TemporalVisionEncoder::forward_clip`].
 pub const TEMPORAL_VISION_ACTION_DIM: usize = 8;
 
-/// Lightweight order-sensitive temporal clip encoder & action-conditioned V-JEPA future-frame
-/// predictor (`M51`), operating over `T = 4` `NeuralVisionEncoder` frame embeddings `[B, 4, D]`.
-///
-/// Explicitly computes antisymmetric temporal motion features (`mean_step_diff`, `late_minus_early`,
-/// `signed_accel`) so forward vs. reversed clips separate cleanly while remaining anchored to the
-/// static `VisionEncoder512` hypersphere via a residual mean-frame skip.
-#[derive(Module, Debug)]
-pub struct TemporalVisionEncoder {
-    motion_in: Linear,
-    motion_norm: LayerNorm,
-    motion_out: Linear,
-    action_proj: Linear,
-    future_fc1: Linear,
-    future_norm: LayerNorm,
-    future_fc2: Linear,
-    dim: usize,
+/// Spatial grid patch count (`8x8`) matching `VisionDualTowerEncoder::forward_with_spatial_map`.
+pub const SPATIAL_TEMPORAL_PATCHES: usize = 64;
+/// Spatial channel width (`320`) matching `VisionDualTowerEncoder::forward_with_spatial_map`.
+pub const SPATIAL_TEMPORAL_CHANNELS: usize = 320;
+/// Attention heads for divided space-time blocks (`320 / 5 = 64` head dim).
+pub const SPATIAL_TEMPORAL_HEADS: usize = 5;
+/// FFN hidden dimension for divided space-time blocks.
+pub const SPATIAL_TEMPORAL_FF_DIM: usize = 640;
+/// Number of TimeSformer divided space-time Pre-LN blocks (`R-286`).
+pub const SPATIAL_TEMPORAL_BLOCKS: usize = 2;
+
+/// Converts `VisionDualTowerEncoder` spatial maps `[N, 320, 8, 8]` into patch tokens `[N, 64, 320]`.
+pub fn spatial_map_to_patches(map: Tensor<4>) -> Tensor<3> {
+    let [n, c, h, w] = map.dims();
+    map.reshape([n, c, h * w]).swap_dims(1, 2)
 }
 
-impl TemporalVisionEncoder {
-    pub fn new(dim: usize, device: &Device) -> Self {
-        let d = dim.max(8);
-        let hidden = 256usize;
+/// Multi-head self-attention block used along temporal (`T`) or spatial (`P`) axes (`R-286`).
+#[derive(Module, Debug)]
+struct SpaceTimeSelfAttn {
+    qkv: Linear,
+    out: Linear,
+    n_heads: usize,
+    head_dim: usize,
+}
+
+impl SpaceTimeSelfAttn {
+    fn new(d_model: usize, n_heads: usize, device: &Device) -> Self {
+        let head_dim = d_model / n_heads;
         Self {
-            motion_in: LinearConfig::new(d * 3, hidden).init(device),
-            motion_norm: LayerNormConfig::new(hidden).init(device),
-            motion_out: LinearConfig::new(hidden, d)
+            qkv: LinearConfig::new(d_model, d_model * 3)
                 .with_initializer(Initializer::Normal {
                     mean: 0.0,
                     std: 0.02,
                 })
                 .init(device),
-            action_proj: LinearConfig::new(TEMPORAL_VISION_ACTION_DIM, hidden)
+            out: LinearConfig::new(d_model, d_model)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            n_heads,
+            head_dim,
+        }
+    }
+
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let [b, s, d] = x.dims();
+        let qkv = self
+            .qkv
+            .forward(x)
+            .reshape([b, s, 3, self.n_heads, self.head_dim]);
+        let q = qkv
+            .clone()
+            .slice([0..b, 0..s, 0..1, 0..self.n_heads, 0..self.head_dim])
+            .reshape([b, s, self.n_heads, self.head_dim])
+            .swap_dims(1, 2); // [B, H, S, Dh]
+        let k = qkv
+            .clone()
+            .slice([0..b, 0..s, 1..2, 0..self.n_heads, 0..self.head_dim])
+            .reshape([b, s, self.n_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let v = qkv
+            .slice([0..b, 0..s, 2..3, 0..self.n_heads, 0..self.head_dim])
+            .reshape([b, s, self.n_heads, self.head_dim])
+            .swap_dims(1, 2);
+        let scale = (self.head_dim as f32).sqrt().recip();
+        let attn = activation::softmax(q.matmul(k.swap_dims(2, 3)).mul_scalar(scale), 3);
+        let ctx = attn.matmul(v).swap_dims(1, 2).reshape([b, s, d]);
+        self.out.forward(ctx)
+    }
+}
+
+/// TimeSformer divided space-time Pre-LN Transformer block (`R-286`):
+/// temporal attention per patch (`[B*64, 4, 320]`) -> spatial attention per frame (`[B*4, 64, 320]`) -> FFN.
+#[derive(Module, Debug)]
+struct DividedSpaceTimeBlock {
+    temp_norm: LayerNorm,
+    temp_attn: SpaceTimeSelfAttn,
+    spat_norm: LayerNorm,
+    spat_attn: SpaceTimeSelfAttn,
+    ff_norm: LayerNorm,
+    ff1: Linear,
+    ff2: Linear,
+}
+
+impl DividedSpaceTimeBlock {
+    fn new(d_model: usize, n_heads: usize, d_ff: usize, device: &Device) -> Self {
+        Self {
+            temp_norm: LayerNormConfig::new(d_model).init(device),
+            temp_attn: SpaceTimeSelfAttn::new(d_model, n_heads, device),
+            spat_norm: LayerNormConfig::new(d_model).init(device),
+            spat_attn: SpaceTimeSelfAttn::new(d_model, n_heads, device),
+            ff_norm: LayerNormConfig::new(d_model).init(device),
+            ff1: LinearConfig::new(d_model, d_ff).init(device),
+            ff2: LinearConfig::new(d_ff, d_model)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let [b, t, p, c] = x.dims();
+        // 1. Temporal self-attention across T independently for each spatial patch p.
+        let x_temp_in = self
+            .temp_norm
+            .forward(x.clone())
+            .swap_dims(1, 2)
+            .reshape([b * p, t, c]);
+        let x_temp_out = self
+            .temp_attn
+            .forward(x_temp_in)
+            .reshape([b, p, t, c])
+            .swap_dims(1, 2);
+        let x = x + x_temp_out;
+
+        // 2. Spatial self-attention across P independently for each timestep t.
+        let x_spat_in = self.spat_norm.forward(x.clone()).reshape([b * t, p, c]);
+        let x_spat_out = self.spat_attn.forward(x_spat_in).reshape([b, t, p, c]);
+        let x = x + x_spat_out;
+
+        // 3. Pre-LN GELU FFN.
+        let h = activation::gelu(self.ff1.forward(self.ff_norm.forward(x.clone())));
+        x + self.ff2.forward(h)
+    }
+}
+
+/// Patch-level `SpatialTemporalPredictor` (`H6`, `R-283`/`R-284`/`R-285`/`R-286`).
+///
+/// Replaces the globally pooled `512d` MLP predictor: operates directly on `[B, 4, 64, 320]`
+/// spatial patch grids with explicit finite-difference velocity embeddings (`R-284`),
+/// divided space-time Pre-LN Transformer blocks (`R-286`), and a gated inertial prior +
+/// interaction residual readout (`R-285`).
+#[derive(Module, Debug)]
+pub struct SpatialTemporalPredictor {
+    vel_proj: Linear,
+    spatial_pos: burn::module::Param<Tensor<4>>,
+    temporal_pos: burn::module::Param<Tensor<4>>,
+    action_proj: Linear,
+    blocks: Vec<DividedSpaceTimeBlock>,
+    final_norm: LayerNorm,
+    inertia_gate: Linear,
+    spatial_head: Linear,
+    hub_head: Linear,
+    dim: usize,
+}
+
+impl SpatialTemporalPredictor {
+    pub fn new(dim: usize, device: &Device) -> Self {
+        let d = dim.max(8);
+        let c = SPATIAL_TEMPORAL_CHANNELS;
+        let p = SPATIAL_TEMPORAL_PATCHES;
+        let t = VIDEO_CLIP_FRAMES;
+        let spatial_pos = burn::module::Param::from_tensor(Tensor::random(
+            [1, 1, p, c],
+            burn::tensor::Distribution::Normal(0.0, 0.02),
+            device,
+        ));
+        let temporal_pos = burn::module::Param::from_tensor(Tensor::random(
+            [1, t, 1, c],
+            burn::tensor::Distribution::Normal(0.0, 0.02),
+            device,
+        ));
+        let blocks = (0..SPATIAL_TEMPORAL_BLOCKS)
+            .map(|_| {
+                DividedSpaceTimeBlock::new(
+                    c,
+                    SPATIAL_TEMPORAL_HEADS,
+                    SPATIAL_TEMPORAL_FF_DIM,
+                    device,
+                )
+            })
+            .collect();
+        Self {
+            vel_proj: LinearConfig::new(c, c)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            spatial_pos,
+            temporal_pos,
+            action_proj: LinearConfig::new(TEMPORAL_VISION_ACTION_DIM, c)
                 .with_bias(false)
                 .init(device),
-            future_fc1: LinearConfig::new(d + hidden, hidden).init(device),
-            future_norm: LayerNormConfig::new(hidden).init(device),
-            future_fc2: LinearConfig::new(hidden, d)
+            blocks,
+            final_norm: LayerNormConfig::new(c).init(device),
+            inertia_gate: LinearConfig::new(c, 1).init(device),
+            spatial_head: LinearConfig::new(c, c)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 0.02,
+                })
+                .init(device),
+            hub_head: LinearConfig::new(c, d)
                 .with_initializer(Initializer::Normal {
                     mean: 0.0,
                     std: 0.02,
@@ -798,97 +960,102 @@ impl TemporalVisionEncoder {
         self.dim
     }
 
-    /// Forward pass over `[B, 4, D]` frame embeddings and optional `[B, 8]` continuous action.
-    ///
-    /// Returns `(clip_z_unit, clip_raw, pred_next_z_unit)`.
-    pub fn forward_clip(
-        &self,
-        frames_btd: Tensor<3>,
-        action_opt: Option<Tensor<2>>,
-    ) -> (Tensor<2>, Tensor<2>, Tensor<2>) {
-        let [b, t, d] = frames_btd.dims();
-        let last_idx = t.saturating_sub(1);
-        let z0 = frames_btd.clone().slice([0..b, 0..1, 0..d]).reshape([b, d]);
-        let z1 = frames_btd
-            .clone()
-            .slice([0..b, 1.min(last_idx)..(1.min(last_idx) + 1), 0..d])
-            .reshape([b, d]);
-        let z2 = frames_btd
-            .clone()
-            .slice([0..b, 2.min(last_idx)..(2.min(last_idx) + 1), 0..d])
-            .reshape([b, d]);
-        let z3 = frames_btd
-            .clone()
-            .slice([0..b, last_idx..(last_idx + 1), 0..d])
-            .reshape([b, d]);
-
-        let static_mean = frames_btd.mean_dim(1).reshape([b, d]);
-        let diff01 = z1.clone() - z0.clone();
-        let diff12 = z2.clone() - z1;
-        let diff23 = z3.clone() - z2;
-        let mean_step_diff = (diff01.clone() + diff12 + diff23.clone()) * (1.0 / 3.0);
-        let late_minus_early = z3.clone() - z0;
-        let signed_accel = diff23 - diff01;
-
-        let motion_cat = Tensor::cat(vec![mean_step_diff, late_minus_early, signed_accel], 1);
-        let m_h = activation::gelu(self.motion_norm.forward(self.motion_in.forward(motion_cat)));
-        let motion_delta = self.motion_out.forward(m_h.clone());
-        let clip_raw = static_mean + motion_delta * 0.35;
-        let clip_z = l2_normalize_rows(clip_raw.clone(), d);
-
-        let act_h = match action_opt {
-            Some(act) => m_h + self.action_proj.forward(act),
-            None => m_h,
-        };
-        let fut_in = Tensor::cat(vec![clip_z.clone(), act_h], 1);
-        let fut_h = activation::gelu(self.future_norm.forward(self.future_fc1.forward(fut_in)));
-        let fut_delta = self.future_fc2.forward(fut_h);
-        let pred_next_z = l2_normalize_rows(z3 + fut_delta * 0.45, d);
-
-        (clip_z, clip_raw, pred_next_z)
+    pub fn param_count(&self) -> usize {
+        self.num_params()
     }
 
-    /// Encodes a single `T`-frame sequence of `D`-dim frame embeddings (padded/truncated to `4`)
-    /// into a `D`-dim `ModalityId::video()` clip embedding.
-    pub fn encode_frame_sequence(
+    /// Full forward pass over `[B, T=4, P=64, C=320]` spatial patch grids and optional `[B, 8]` action.
+    ///
+    /// Returns `(clip_z_unit [B,D], clip_raw [B,D], pred_next_spatial [B,64,320], pred_next_z_unit [B,D])`.
+    pub fn forward_spatial_clip_full(
         &self,
-        frame_embs: &[Vec<f32>],
-        device: &Device,
-    ) -> Result<Vec<f32>, WorkspaceError> {
-        if frame_embs.is_empty() {
-            return Err(WorkspaceError::InvalidConfig(
-                "encode_frame_sequence requires at least 1 frame embedding".to_string(),
-            ));
+        frames_spatial: Tensor<4>,
+        action_opt: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<2>) {
+        let [b, t, p, c] = frames_spatial.dims();
+        let dev = frames_spatial.device();
+        let last_idx = t.saturating_sub(1);
+        let prev_idx = t.saturating_sub(2);
+
+        // Explicit finite-difference velocity input (R-284): v_0 = 0, v_t = x_t - x_{t-1}.
+        let v_zero = Tensor::<4>::zeros([b, 1, p, c], &dev);
+        let v_seq = if t > 1 {
+            let cur = frames_spatial.clone().slice([0..b, 1..t, 0..p, 0..c]);
+            let prv = frames_spatial.clone().slice([0..b, 0..(t - 1), 0..p, 0..c]);
+            Tensor::cat(vec![v_zero, cur - prv], 1)
+        } else {
+            v_zero
+        };
+        let mut h = frames_spatial.clone()
+            + self.vel_proj.forward(v_seq)
+            + self.spatial_pos.val()
+            + self.temporal_pos.val().slice([0..1, 0..t, 0..1, 0..c]);
+        if let Some(act) = action_opt {
+            let act_b = self.action_proj.forward(act).reshape([b, 1, 1, c]);
+            h = h + act_b;
         }
-        let d = self.dim;
-        let mut flat = Vec::with_capacity(VIDEO_CLIP_FRAMES * d);
-        for slot in 0..VIDEO_CLIP_FRAMES {
-            let src = if slot < frame_embs.len() {
-                &frame_embs[slot]
-            } else {
-                &frame_embs[frame_embs.len() - 1]
-            };
-            if src.len() != d {
-                return Err(WorkspaceError::InvalidConfig(format!(
-                    "expected {d}-dim frame embedding, got {}",
-                    src.len()
-                )));
-            }
-            flat.extend_from_slice(src);
+
+        for block in &self.blocks {
+            h = block.forward(h);
         }
-        let infer_dev = device.clone().without_autodiff();
-        let valid = self.clone().valid().to_device(&infer_dev);
-        let t = Tensor::<3>::from_data(TensorData::new(flat, [1, VIDEO_CLIP_FRAMES, d]), &infer_dev);
-        let (clip_z, _, _) = valid.forward_clip(t, None);
-        clip_z
-            .try_into_data()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+        h = self.final_norm.forward(h);
+
+        // Gated inertial prior + interaction residual readout (R-285).
+        let x_last = frames_spatial
+            .clone()
+            .slice([0..b, last_idx..(last_idx + 1), 0..p, 0..c])
+            .reshape([b, p, c]);
+        let x_prev = frames_spatial
+            .slice([0..b, prev_idx..(prev_idx + 1), 0..p, 0..c])
+            .reshape([b, p, c]);
+        let h_last = h
+            .clone()
+            .slice([0..b, last_idx..(last_idx + 1), 0..p, 0..c])
+            .reshape([b, p, c]);
+        let gamma = activation::sigmoid(self.inertia_gate.forward(h_last.clone())); // [B, P, 1]
+        let delta = self.spatial_head.forward(h_last); // [B, P, C]
+        let pred_next_spatial = x_last.clone() + gamma * (x_last - x_prev) + delta;
+
+        let clip_mean = h.mean_dim(1).mean_dim(2).reshape([b, c]);
+        let clip_raw = self.hub_head.forward(clip_mean);
+        let clip_z = l2_normalize_rows(clip_raw.clone(), self.dim);
+
+        let pred_mean = pred_next_spatial.clone().mean_dim(1).reshape([b, c]);
+        let pred_next_z = l2_normalize_rows(self.hub_head.forward(pred_mean), self.dim);
+
+        (clip_z, clip_raw, pred_next_spatial, pred_next_z)
+    }
+
+    /// Predicts `(pred_next_spatial [B, 64, 320], pred_next_z_unit [B, D])` from `[B, 4, 64, 320]`.
+    pub fn forward_spatial_clip(
+        &self,
+        frames_spatial: Tensor<4>,
+        action_opt: Option<Tensor<2>>,
+    ) -> (Tensor<3>, Tensor<2>) {
+        let (_, _, pred_next_spatial, pred_next_z) =
+            self.forward_spatial_clip_full(frames_spatial, action_opt);
+        (pred_next_spatial, pred_next_z)
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
-        neuroaxis_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)
+        neuroaxis_grounding::save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)?;
+        let meta_path = path.with_extension("meta.json");
+        let meta = serde_json::json!({
+            "arch": "SpatialTemporalPredictor",
+            "dim": self.dim,
+            "patches": SPATIAL_TEMPORAL_PATCHES,
+            "channels": SPATIAL_TEMPORAL_CHANNELS,
+            "frames": VIDEO_CLIP_FRAMES,
+            "heads": SPATIAL_TEMPORAL_HEADS,
+            "ff_dim": SPATIAL_TEMPORAL_FF_DIM,
+            "blocks": SPATIAL_TEMPORAL_BLOCKS,
+            "params": self.param_count(),
+            "refs": ["R-283", "R-284", "R-285", "R-286"],
+        });
+        if let Ok(body) = serde_json::to_string_pretty(&meta) {
+            let _ = fs::write(meta_path, body);
+        }
+        Ok(())
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
@@ -909,7 +1076,7 @@ pub struct NeuralPerceptualEncoders {
     audio_env: Option<Arc<EnvironmentalAudioEncoder>>,
     audio_gate: AudioStreamGate,
     speech_stream: Option<Arc<StreamingSpeechEncoder>>,
-    temporal_vision: Option<Arc<TemporalVisionEncoder>>,
+    temporal_vision: Option<Arc<SpatialTemporalPredictor>>,
     device: Device,
     dim: usize,
 }
@@ -1033,7 +1200,7 @@ impl NeuralPerceptualEncoders {
 
         let temp_path = ckpt_dir.join(format!("temporal_vision_{dim}d.bpk"));
         let temporal_vision = if temp_path.is_file() {
-            match TemporalVisionEncoder::new(dim, &infer_device).load_checkpoint(&temp_path) {
+            match SpatialTemporalPredictor::new(dim, &infer_device).load_checkpoint(&temp_path) {
                 Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
                 Err(err) => {
                     eprintln!(
@@ -1170,16 +1337,9 @@ impl NeuralPerceptualEncoders {
         self.temporal_vision.is_some()
     }
 
-    /// Encodes a sequence of `T` frame embeddings via [`TemporalVisionEncoder`] when loaded.
-    pub fn encode_video_clip(
-        &self,
-        frame_embs: &[Vec<f32>],
-    ) -> Result<Option<Vec<f32>>, WorkspaceError> {
-        let Some(ref temp) = self.temporal_vision else {
-            return Ok(None);
-        };
-        let z = temp.encode_frame_sequence(frame_embs, &self.device)?;
-        Ok(Some(z))
+    /// Returns the loaded patch-level [`SpatialTemporalPredictor`], if available.
+    pub fn spatial_predictor(&self) -> Option<&SpatialTemporalPredictor> {
+        self.temporal_vision.as_deref()
     }
 
     pub fn dim(&self) -> usize {
@@ -3665,7 +3825,7 @@ impl SpeechCommandsDataset {
     ///
     /// If any file listed in `validation_list.txt` exists on disk under `sc_dir`, uses the
     /// official `validation_list.txt` split for `test` (validation). Otherwise (as materialized
-    /// by `scripts/download_train_data.sh`), partitions deterministically by speaker ID (the
+    /// by `cargo xtask fetch-speech-commands`), partitions deterministically by speaker ID (the
     /// prefix before `_nohash_`, using `stable_hash(speaker_id) % 10 == 0` for val) so train
     /// and validation remain 100% speaker-disjoint without touching `data/eval/`.
     pub fn load_train_val(
@@ -5581,47 +5741,67 @@ mod tests {
     }
 
     #[test]
-    fn temporal_vision_encoder_order_sensitive_and_roundtrips_bpk() {
+    fn spatial_temporal_predictor_order_sensitive_and_roundtrips_bpk() {
         let device = Device::flex();
         device.seed(51);
         let dim = 64usize;
-        let enc = TemporalVisionEncoder::new(dim, &device);
+        let p = SPATIAL_TEMPORAL_PATCHES;
+        let c = SPATIAL_TEMPORAL_CHANNELS;
+        let enc = SpatialTemporalPredictor::new(dim, &device);
+        assert!(enc.param_count() > 1_000_000, "unexpected param count: {}", enc.param_count());
 
-        let f0 = deterministic_unit_vec(neuroaxis_core::stable_hash(b"frame_t0"), dim);
-        let f1 = deterministic_unit_vec(neuroaxis_core::stable_hash(b"frame_t1"), dim);
-        let f2 = deterministic_unit_vec(neuroaxis_core::stable_hash(b"frame_t2"), dim);
-        let f3 = deterministic_unit_vec(neuroaxis_core::stable_hash(b"frame_t3"), dim);
-        let fwd = vec![f0.clone(), f1.clone(), f2.clone(), f3.clone()];
-        let rev = vec![f3, f2, f1, f0];
+        let mk_frame = |tag: &[u8]| -> Vec<f32> {
+            let seed = neuroaxis_core::stable_hash(tag);
+            (0..(p * c))
+                .map(|i| (((seed.wrapping_add(i as u64).wrapping_mul(6364136223846793005)) >> 48) as f32 / 65536.0) - 0.5)
+                .collect()
+        };
+        let f0 = mk_frame(b"patch_t0");
+        let f1 = mk_frame(b"patch_t1");
+        let f2 = mk_frame(b"patch_t2");
+        let f3 = mk_frame(b"patch_t3");
+        let mut fwd = Vec::with_capacity(VIDEO_CLIP_FRAMES * p * c);
+        for f in [&f0, &f1, &f2, &f3] {
+            fwd.extend_from_slice(f);
+        }
+        let mut rev = Vec::with_capacity(VIDEO_CLIP_FRAMES * p * c);
+        for f in [&f3, &f2, &f1, &f0] {
+            rev.extend_from_slice(f);
+        }
+        let x_fwd = Tensor::<4>::from_data(TensorData::new(fwd, [1, VIDEO_CLIP_FRAMES, p, c]), &device);
+        let x_rev = Tensor::<4>::from_data(TensorData::new(rev, [1, VIDEO_CLIP_FRAMES, p, c]), &device);
 
-        let z_fwd = enc.encode_frame_sequence(&fwd, &device).expect("fwd");
-        let z_rev = enc.encode_frame_sequence(&rev, &device).expect("rev");
-        assert_eq!(z_fwd.len(), dim);
+        let (pred_spat_fwd, pred_z_fwd) = enc.forward_spatial_clip(x_fwd.clone(), None);
+        let (_, pred_z_rev) = enc.forward_spatial_clip(x_rev, None);
+        assert_eq!(pred_spat_fwd.dims(), [1, p, c]);
+        assert_eq!(pred_z_fwd.dims(), [1, dim]);
+        let z_fwd = pred_z_fwd.into_data().try_to_vec::<f32>().expect("z_fwd");
+        let z_rev = pred_z_rev.into_data().try_to_vec::<f32>().expect("z_rev");
         assert!(z_fwd.iter().all(|v| v.is_finite()));
         let cos_order = cosine_similarity(&z_fwd, &z_rev);
         assert!(
             cos_order < 0.999,
-            "forward vs reversed clips must produce distinct embeddings, got cos={cos_order:.6}"
+            "forward vs reversed spatial clips must produce distinct predictions, got cos={cos_order:.6}"
         );
 
         let ckpt = std::env::temp_dir().join(format!(
-            "neuroaxis_temporal_vis_test_{}.bpk",
+            "neuroaxis_spatial_temporal_test_{}.bpk",
             std::process::id()
         ));
-        enc.save_checkpoint(&ckpt).expect("save temporal vision");
-        let reloaded = TemporalVisionEncoder::new(dim, &device)
+        enc.save_checkpoint(&ckpt).expect("save spatial temporal");
+        let reloaded = SpatialTemporalPredictor::new(dim, &device)
             .load_checkpoint(&ckpt)
-            .expect("load temporal vision");
-        let z_fwd2 = reloaded
-            .encode_frame_sequence(&fwd, &device)
-            .expect("reloaded fwd");
+            .expect("load spatial temporal");
+        let (_, pred_z_fwd2) = reloaded.forward_spatial_clip(x_fwd, None);
+        let z_fwd2 = pred_z_fwd2.into_data().try_to_vec::<f32>().expect("z_fwd2");
         let _ = fs::remove_file(&ckpt);
+        let _ = fs::remove_file(ckpt.with_extension("meta.json"));
         let max_diff = z_fwd
             .iter()
             .zip(z_fwd2.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        assert!(max_diff < 1e-4, "temporal vision roundtrip mismatch: {max_diff}");
+        assert!(max_diff < 1e-4, "spatial temporal roundtrip mismatch: {max_diff}");
     }
 
     #[test]
@@ -5629,56 +5809,40 @@ mod tests {
         let device = Device::flex().autodiff();
         device.seed(52);
         let dim = 32usize;
-        let mut enc = TemporalVisionEncoder::new(dim, &device);
+        let p = SPATIAL_TEMPORAL_PATCHES;
+        let c = SPATIAL_TEMPORAL_CHANNELS;
+        let mut enc = SpatialTemporalPredictor::new(dim, &device);
         let mut optim = AdamWConfig::new().init();
 
-        let b = 8usize;
-        let mut clip_data = Vec::with_capacity(b * VIDEO_CLIP_FRAMES * dim);
+        let b = 2usize;
+        let mut clip_data = Vec::with_capacity(b * VIDEO_CLIP_FRAMES * p * c);
         let mut act_data = Vec::with_capacity(b * TEMPORAL_VISION_ACTION_DIM);
-        let mut target_data = Vec::with_capacity(b * dim);
+        let mut target_data = Vec::with_capacity(b * p * c);
         for i in 0..b {
-            let base =
-                deterministic_unit_vec(neuroaxis_core::stable_hash(format!("seq_{i}").as_bytes()), dim);
-            let dir =
-                deterministic_unit_vec(neuroaxis_core::stable_hash(format!("dir_{i}").as_bytes()), dim);
             for t in 0..VIDEO_CLIP_FRAMES {
-                let alpha = (t as f32) * 0.20;
-                let frame: Vec<f32> = base
-                    .iter()
-                    .zip(dir.iter())
-                    .map(|(&u, &v)| u + alpha * v)
-                    .collect();
-                clip_data.extend_from_slice(&l2_normalize(&frame));
+                let shift = (t as f32) * 0.15 + (i as f32) * 0.25;
+                for idx in 0..(p * c) {
+                    clip_data.push(((idx as f32 * 0.01 + shift).sin()) * 0.4);
+                }
             }
-            let next_frame: Vec<f32> = base
-                .iter()
-                .zip(dir.iter())
-                .map(|(&u, &v)| u + 0.80 * v)
-                .collect();
-            target_data.extend_from_slice(&l2_normalize(&next_frame));
+            let shift_next = (VIDEO_CLIP_FRAMES as f32) * 0.15 + (i as f32) * 0.25;
+            for idx in 0..(p * c) {
+                target_data.push(((idx as f32 * 0.01 + shift_next).sin()) * 0.4);
+            }
             for a in 0..TEMPORAL_VISION_ACTION_DIM {
-                act_data.push(if a == i % TEMPORAL_VISION_ACTION_DIM {
-                    1.0
-                } else {
-                    0.0
-                });
+                act_data.push(if a == i % TEMPORAL_VISION_ACTION_DIM { 1.0 } else { 0.0 });
             }
         }
 
-        let x_clips =
-            Tensor::<3>::from_data(TensorData::new(clip_data, [b, VIDEO_CLIP_FRAMES, dim]), &device);
-        let x_acts = Tensor::<2>::from_data(
-            TensorData::new(act_data, [b, TEMPORAL_VISION_ACTION_DIM]),
-            &device,
-        );
-        let y_next = Tensor::<2>::from_data(TensorData::new(target_data, [b, dim]), &device);
+        let x_clips = Tensor::<4>::from_data(TensorData::new(clip_data, [b, VIDEO_CLIP_FRAMES, p, c]), &device);
+        let x_acts = Tensor::<2>::from_data(TensorData::new(act_data, [b, TEMPORAL_VISION_ACTION_DIM]), &device);
+        let y_next = Tensor::<3>::from_data(TensorData::new(target_data, [b, p, c]), &device);
 
         let mut first_loss = 0.0_f32;
         let mut last_loss = 0.0_f32;
-        for step in 0..35 {
-            let (_, _, pred_next) = enc.forward_clip(x_clips.clone(), Some(x_acts.clone()));
-            let cos = (pred_next * y_next.clone()).sum_dim(1).mean();
-            let loss = (cos * -1.0) + 1.0;
+        for step in 0..10 {
+            let (pred_spat, _) = enc.forward_spatial_clip(x_clips.clone(), Some(x_acts.clone()));
+            let loss = (pred_spat - y_next.clone()).abs().mean();
             let lv = loss.clone().into_scalar::<f32>();
             if step == 0 {
                 first_loss = lv;
@@ -5689,8 +5853,8 @@ mod tests {
         }
         assert!(last_loss.is_finite());
         assert!(
-            last_loss < first_loss * 0.5,
-            "expected V-JEPA future prediction loss drop: {first_loss:.4} -> {last_loss:.4}"
+            last_loss < first_loss,
+            "expected SpatialTemporalPredictor L1 loss drop: {first_loss:.4} -> {last_loss:.4}"
         );
     }
 

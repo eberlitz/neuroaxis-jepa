@@ -6374,19 +6374,24 @@ struct M91Report {
     arms: Vec<M91ArmReport>,
 }
 
-/// Milestone 91 (`DATA-5`, `R-182`): zero-shot IntPhys 2 violation-of-expectation probe.
+/// Milestone 91 (`DATA-5`, `R-182`, `H6`, `R-283`/`R-284`/`R-285`): zero-shot IntPhys 2
+/// localized spatial violation-of-expectation probe.
 ///
-/// Eval-only and read-only: frames are encoded by the frozen `NeuralVisionEncoder` (optionally
-/// `VisionBind`-blended), every 4-frame window goes through the frozen `TemporalVisionEncoder`
-/// (no action), and surprise is `1 - cos(pred_next_z, z_{t+4})`. A copy-last control
-/// (`1 - cos(z_{t+3}, z_{t+4})`) separates predictor skill from raw visual change. No session is
-/// opened and no weights are written; checkpoint bytes are compared before/after.
+/// Eval-only and read-only: frames are encoded into `[N, 64, 320]` spatial patch grids by the
+/// frozen vision encoder (`VisionDualTowerEncoder` preferred), every 4-frame window goes through
+/// the frozen `SpatialTemporalPredictor` (1-step or 2-step rollout), and surprise is the mean of
+/// the top-`k` highest-error patches (`|pred_p - target_p|_1`) compared against both `copy_last`
+/// and un-gated linear-inertia (`2*last - prev`) controls.
 pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
-    use neuroaxis_core::cosine_similarity;
-    use neuroaxis_workspace::{NeuralPerceptualEncoders, TemporalVisionEncoder, VIDEO_CLIP_FRAMES};
+    use neuroaxis_workspace::{
+        NeuralPerceptualEncoders, SPATIAL_TEMPORAL_CHANNELS, SPATIAL_TEMPORAL_PATCHES,
+        SpatialTemporalPredictor, VIDEO_CLIP_FRAMES, VISION_INPUT_SIZE, rgb_frame_to_chw,
+    };
 
     let split = parse_string_flag(args, "--split")?.unwrap_or_else(|| "Main".to_string());
-    let fps = parse_usize_flag(args, "--fps", 15)?.max(1);
+    let fps = parse_usize_flag(args, "--fps", 5)?.max(1);
+    let horizon = parse_usize_flag(args, "--horizon", 1)?.clamp(1, 2);
+    let top_k = parse_usize_flag(args, "--top-k", 8)?.clamp(1, SPATIAL_TEMPORAL_PATCHES);
     let max_scenes = parse_usize_flag(args, "--max-scenes", usize::MAX)?;
     let use_vision_bind = args.iter().any(|a| a == "--vision-bind");
     let json_out = parse_optional_path_flag(args, "--json")?;
@@ -6438,19 +6443,37 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
         return Err("--vision-bind requested but vision_bind checkpoint is missing".to_string());
     }
     let infer_device = encoders.device().clone();
-    let temporal = TemporalVisionEncoder::new(dim, &infer_device)
+    let temporal = SpatialTemporalPredictor::new(dim, &infer_device)
         .load_checkpoint(&temp_ckpt)
-        .map_err(|e| format!("failed loading temporal_vision: {e}"))?
+        .map_err(|e| format!("failed loading SpatialTemporalPredictor '{}': {e}", temp_ckpt.display()))?
         .valid()
         .to_device(&infer_device);
 
-    // Per video: [learned_max, learned_mean, copy_last_max, copy_last_mean].
-    let mut surprise: Vec<[Option<f32>; 4]> = vec![[None; 4]; videos.len()];
+    let p_grid = SPATIAL_TEMPORAL_PATCHES;
+    let c_ch = SPATIAL_TEMPORAL_CHANNELS;
+    let patch_stride = p_grid * c_ch;
+    let topk_l1_err = |pred_p: &[f32], tgt_p: &[f32]| -> f32 {
+        let mut errs: Vec<f32> = (0..p_grid)
+            .map(|p| {
+                let off = p * c_ch;
+                let mut sum = 0.0_f32;
+                for c in 0..c_ch {
+                    sum += (pred_p[off + c] - tgt_p[off + c]).abs();
+                }
+                sum / c_ch as f32
+            })
+            .collect();
+        errs.sort_by(|a, b| b.total_cmp(a));
+        errs.iter().take(top_k).sum::<f32>() / top_k.min(errs.len()).max(1) as f32
+    };
+
+    // Per video: [pred_max, pred_mean, copy_last_max, copy_last_mean, inertia_max, inertia_mean, pred_smooth3_max, copy_last_smooth3_max].
+    let mut surprise: Vec<[Option<f32>; 8]> = vec![[None; 8]; videos.len()];
     let mut failed = 0usize;
     let t0 = Instant::now();
     for (vi, v) in videos.iter().enumerate() {
         let frames = match decode_video_frames(&split_dir.join(&v.file_name), fps) {
-            Ok(f) if f.len() > VIDEO_CLIP_FRAMES => f,
+            Ok(f) if f.len() >= VIDEO_CLIP_FRAMES + horizon => f,
             Ok(f) => {
                 eprintln!("[m91] skip {}: only {} frames", v.file_name, f.len());
                 failed += 1;
@@ -6462,51 +6485,88 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
                 continue;
             }
         };
-        let zs: Vec<Vec<f32>> = if use_vision_bind {
-            frames
-                .iter()
-                .map(|f| encoders.encode_rgb_frame(f).map_err(|e| e.to_string())?.ok_or("vision encoder unavailable".to_string()))
-                .collect::<Result<_, _>>()?
-        } else {
-            let mut zs = Vec::with_capacity(frames.len());
-            for chunk in frames.chunks(64) {
-                zs.extend(
-                    encoders
-                        .encode_rgb_batch(chunk)
-                        .map_err(|e| e.to_string())?
-                        .ok_or("vision encoder unavailable")?,
-                );
-            }
-            zs
-        };
 
-        let n_win = zs.len() - VIDEO_CLIP_FRAMES;
-        let mut flat = Vec::with_capacity(n_win * VIDEO_CLIP_FRAMES * dim);
-        for w in 0..n_win {
-            for z in &zs[w..w + VIDEO_CLIP_FRAMES] {
-                flat.extend_from_slice(z);
+        // Extract [N, 64, 320] spatial patch grids (transposed from [N, 320, 8, 8]).
+        let mut patches_all: Vec<f32> = Vec::with_capacity(frames.len() * patch_stride);
+        for chunk in frames.chunks(32) {
+            let mut flat_chw = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+            for f in chunk {
+                flat_chw.extend_from_slice(&rgb_frame_to_chw(f));
+            }
+            let (_z, spatial_chw) = encoders
+                .encode_chw_batch_with_spatial(&flat_chw, chunk.len())
+                .map_err(|e| e.to_string())?
+                .ok_or("vision encoder unavailable")?;
+            for n in 0..chunk.len() {
+                let base = n * patch_stride;
+                for p in 0..p_grid {
+                    for c in 0..c_ch {
+                        patches_all.push(spatial_chw[base + c * p_grid + p]);
+                    }
+                }
             }
         }
-        let x = Tensor::<3>::from_data(TensorData::new(flat, [n_win, VIDEO_CLIP_FRAMES, dim]), &infer_device);
-        let (_, _, pred) = temporal.forward_clip(x, None);
-        let pred = pred
+
+        let n_win = frames.len() - VIDEO_CLIP_FRAMES - (horizon - 1);
+        let mut flat = Vec::with_capacity(n_win * VIDEO_CLIP_FRAMES * patch_stride);
+        for w in 0..n_win {
+            for t in 0..VIDEO_CLIP_FRAMES {
+                let off = (w + t) * patch_stride;
+                flat.extend_from_slice(&patches_all[off..off + patch_stride]);
+            }
+        }
+        let x = Tensor::<4>::from_data(
+            TensorData::new(flat, [n_win, VIDEO_CLIP_FRAMES, p_grid, c_ch]),
+            &infer_device,
+        );
+        let (pred_t, _) = if horizon == 2 {
+            let (p1, _) = temporal.forward_spatial_clip(x.clone(), None);
+            let shifted = x.slice([0..n_win, 1..VIDEO_CLIP_FRAMES, 0..p_grid, 0..c_ch]);
+            let x2 = Tensor::cat(vec![shifted, p1.reshape([n_win, 1, p_grid, c_ch])], 1);
+            temporal.forward_spatial_clip(x2, None)
+        } else {
+            temporal.forward_spatial_clip(x, None)
+        };
+        let pred = pred_t
             .try_into_data()
-            .map_err(|e| format!("read pred_next_z: {e}"))?
+            .map_err(|e| format!("read pred_next_spatial: {e}"))?
             .try_to_vec::<f32>()
-            .map_err(|e| format!("vec pred_next_z: {e}"))?;
-        let learned: Vec<f32> = (0..n_win)
-            .map(|w| 1.0 - cosine_similarity(&pred[w * dim..(w + 1) * dim], &zs[w + VIDEO_CLIP_FRAMES]))
-            .collect();
-        let copy_last: Vec<f32> = (0..n_win)
-            .map(|w| 1.0 - cosine_similarity(&zs[w + VIDEO_CLIP_FRAMES - 1], &zs[w + VIDEO_CLIP_FRAMES]))
-            .collect();
+            .map_err(|e| format!("vec pred_next_spatial: {e}"))?;
+
+        let mut learned = Vec::with_capacity(n_win);
+        let mut copy_last = Vec::with_capacity(n_win);
+        let mut inertia = Vec::with_capacity(n_win);
+        let mut lin_buf = vec![0.0_f32; patch_stride];
+        for w in 0..n_win {
+            let last = &patches_all[(w + VIDEO_CLIP_FRAMES - 1) * patch_stride..(w + VIDEO_CLIP_FRAMES) * patch_stride];
+            let prev = &patches_all[(w + VIDEO_CLIP_FRAMES - 2) * patch_stride..(w + VIDEO_CLIP_FRAMES - 1) * patch_stride];
+            let tgt = &patches_all[(w + VIDEO_CLIP_FRAMES + horizon - 1) * patch_stride..(w + VIDEO_CLIP_FRAMES + horizon) * patch_stride];
+            for i in 0..patch_stride {
+                lin_buf[i] = 2.0 * last[i] - prev[i];
+            }
+            learned.push(topk_l1_err(&pred[w * patch_stride..(w + 1) * patch_stride], tgt));
+            copy_last.push(topk_l1_err(last, tgt));
+            inertia.push(topk_l1_err(&lin_buf, tgt));
+        }
         let max = |s: &[f32]| s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mean = |s: &[f32]| s.iter().sum::<f32>() / s.len() as f32;
+        let smooth3_max = |s: &[f32]| -> f32 {
+            if s.len() < 3 {
+                return max(s);
+            }
+            s.windows(3)
+                .map(|w| (w[0] + w[1] + w[2]) / 3.0)
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
         surprise[vi] = [
             Some(max(&learned)),
             Some(mean(&learned)),
             Some(max(&copy_last)),
             Some(mean(&copy_last)),
+            Some(max(&inertia)),
+            Some(mean(&inertia)),
+            Some(smooth3_max(&learned)),
+            Some(smooth3_max(&copy_last)),
         ]
         .map(|s| s.filter(|x| x.is_finite()));
         if (vi + 1) % 50 == 0 {
@@ -6515,7 +6575,16 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     }
 
     let frozen_checkpoints_unchanged = read_ckpts()? == ckpt_bytes_before;
-    let arm_names = ["temporal_pred_max", "temporal_pred_mean", "copy_last_max", "copy_last_mean"];
+    let arm_names = [
+        "spatial_pred_max",
+        "spatial_pred_mean",
+        "spatial_copy_last_max",
+        "spatial_copy_last_mean",
+        "spatial_inertia_max",
+        "spatial_inertia_mean",
+        "spatial_pred_smooth3_max",
+        "spatial_copy_last_smooth3_max",
+    ];
     let arms: Vec<M91ArmReport> = arm_names
         .iter()
         .enumerate()

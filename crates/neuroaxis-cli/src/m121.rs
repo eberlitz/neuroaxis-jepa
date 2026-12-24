@@ -19,7 +19,7 @@ use neuroaxis_workspace::fusion_hygiene::{
 use neuroaxis_workspace::{
     AUDIO_ENV_CKPT_BASENAME, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioEnvEncoderMeta,
     EnvironmentalAudioEncoder, NeuralAudioEncoder, PermissiveVisionDataset, StaticAudioAnchor,
-    StaticVisionAnchor, TemporalVisionEncoder, TriModalPreparedClip, TriModalTrainConfig,
+    StaticVisionAnchor, SpatialTemporalPredictor, TriModalPreparedClip, TriModalTrainConfig,
     VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, build_m121_audio_env_meta,
     build_word_embedding_lookup, compute_coco_val_dhashes, evaluate_trimodal_val, load_live_session,
     prepare_trimodal_clip, rgb_u8_to_chw_norm, train_trimodal_sync,
@@ -353,9 +353,12 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
     let vision = VisionDualTowerEncoder::new(dim, &device)
         .load_checkpoint(&dual_ckpt)
         .map_err(|e| format!("load vision_dual_tower ({}): {e}", dual_ckpt.display()))?;
-    let temporal = TemporalVisionEncoder::new(dim, &device)
+    let temporal = SpatialTemporalPredictor::new(dim, &device)
         .load_checkpoint(&ckpt_dir.join(ckpt_name("temporal_vision", dim)))
-        .map_err(|e| format!("load temporal_vision: {e}"))?;
+        .unwrap_or_else(|e| {
+            println!("[m121] initializing fresh SpatialTemporalPredictor (previous checkpoint incompatible: {e})");
+            SpatialTemporalPredictor::new(dim, &device)
+        });
     let env_src_path = ckpt_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
     let preserved_gate_meta = AudioEnvEncoderMeta::load_for_ckpt(&env_src_path);
     let audio_env = if env_src_path.is_file() {
@@ -536,7 +539,7 @@ pub(crate) fn run_bench_m121(args: &[String]) -> Result<(), String> {
     let vision = VisionDualTowerEncoder::new(dim, &infer_dev)
         .load_checkpoint(&dual_ckpt)
         .map_err(|e| format!("load vision_dual_tower ({}): {e}", dual_ckpt.display()))?;
-    let temporal = TemporalVisionEncoder::new(dim, &infer_dev)
+    let temporal = SpatialTemporalPredictor::new(dim, &infer_dev)
         .load_checkpoint(&ckpt_dir.join(ckpt_name("temporal_vision", dim)))
         .map_err(|e| format!("load temporal_vision: {e}"))?;
     let env_path = ckpt_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
@@ -611,5 +614,406 @@ pub(crate) fn run_bench_m121(args: &[String]) -> Result<(), String> {
         fs::write(&out_path, body).map_err(|e| format!("write: {e}"))?;
         println!("Wrote M121 report to {}", out_path.display());
     }
+    Ok(())
+}
+
+/// Builds `data/train/trimodal_shards_m121_v3` (`H6`):
+/// `>= 2,000` contact-synchronized 3D `MuJoCo` (`Apache 2.0`) + clean permissive `FSD50K`
+/// (`CC0`/`CC BY 3.0`, `0` ESC-50 IDs) clips (`has_real_audio = true`), merged with existing
+/// `CLEVRER` (`CC BY 4.0`) clips from `data/train/trimodal_shards_m121_v2` (`has_real_audio = false`).
+#[cfg(not(feature = "mujoco"))]
+pub(crate) fn run_build_trimodal_v3(_args: &[String]) -> Result<(), String> {
+    Err("train trimodal-build-v3 requires building with `--features mujoco`".to_string())
+}
+
+#[cfg(feature = "mujoco")]
+pub(crate) fn run_build_trimodal_v3(args: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    use neuroaxis_ingest::{
+        Esc50SourceFilter, Fsd50kManifest, TRIMODAL_DEFAULT_FRAME_SIZE,
+        TRIMODAL_DEFAULT_MEL_BANDS, TRIMODAL_DEFAULT_MEL_FRAMES, TRIMODAL_DEFAULT_NUM_FRAMES,
+        TRIMODAL_SHARD_MAGIC, TriModalShardManifestEntry,
+    };
+    use neuroaxis_mujoco::{MujocoEnv, MujocoTaskKind};
+    use neuroaxis_workspace::neural_encoders::{AUDIO_TARGET_SR, resample_to_target_sr};
+    use neuroaxis_workspace::perceptual::read_wav_mono;
+    use neuroaxis_workspace::waveform_to_log_mel_40x64;
+
+    let data_root = default_data_root();
+    let train_dir = resolve_train_dir(&data_root);
+    let mujoco_clips = parse_usize_flag(args, "--mujoco-clips", 2_400)?;
+    let v2_dir = parse_optional_path_flag(args, "--v2-dir")?
+        .unwrap_or_else(|| train_dir.join("trimodal_shards_m121_v2"));
+    let out_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| train_dir.join("trimodal_shards_m121_v3"));
+    fs::create_dir_all(&out_dir).map_err(|e| format!("create_dir_all {}: {e}", out_dir.display()))?;
+
+    // 1. Load clean permissive FSD50K audio pool (0 ESC-50 IDs; eval CSV used read-only as exclusion).
+    let fsd_dev_csv = train_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
+    let fsd_info = train_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
+    let fsd_audio_dir = train_dir.join("fsd50k/FSD50K.dev_audio");
+    let esc_eval_csv = neuroaxis_ingest::resolve_eval_esc50_dir(&data_root)
+        .join("meta")
+        .join("esc50.csv");
+    let filter = Esc50SourceFilter::from_csv_paths(&[esc_eval_csv])
+        .map_err(|e| format!("ESC-50 exclusion filter: {e}"))?;
+    let manifest = Fsd50kManifest::load_safe(
+        &fsd_dev_csv,
+        fsd_info.exists().then_some(fsd_info.as_path()),
+        &filter,
+        true,
+    )
+    .map_err(|e| format!("load FSD50K manifest: {e}"))?;
+
+    // Bucket permissive FSD50K clips by acoustic motion class so physics contacts match sound class.
+    let mut impact_pool: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+    let mut slide_pool: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+    let mut ambient_pool: Vec<(u64, std::path::PathBuf, String)> = Vec::new();
+    for rec in &manifest.entries {
+        let Ok(fid_u64) = rec.freesound_id.parse::<u64>() else {
+            continue;
+        };
+        let wav = fsd_audio_dir.join(format!("{}.wav", rec.freesound_id));
+        if !wav.is_file() {
+            continue;
+        }
+        let lic = if rec.license.to_ascii_lowercase().contains("cc0") {
+            "CC0-1.0".to_string()
+        } else {
+            "CC-BY-3.0".to_string()
+        };
+        let lbl_lc = rec.labels.join(" ").to_ascii_lowercase();
+        if lbl_lc.contains("thump")
+            || lbl_lc.contains("knock")
+            || lbl_lc.contains("tap")
+            || lbl_lc.contains("hit")
+            || lbl_lc.contains("slam")
+            || lbl_lc.contains("crash")
+            || lbl_lc.contains("drop")
+            || lbl_lc.contains("bounce")
+            || lbl_lc.contains("wood")
+            || lbl_lc.contains("metal")
+        {
+            if impact_pool.len() < 400 {
+                impact_pool.push((fid_u64, wav, lic));
+            }
+        } else if lbl_lc.contains("scrape")
+            || lbl_lc.contains("slide")
+            || lbl_lc.contains("rub")
+            || lbl_lc.contains("squeak")
+            || lbl_lc.contains("roll")
+            || lbl_lc.contains("scratch")
+        {
+            if slide_pool.len() < 400 {
+                slide_pool.push((fid_u64, wav, lic));
+            }
+        } else if ambient_pool.len() < 200 {
+            ambient_pool.push((fid_u64, wav, lic));
+        }
+        if impact_pool.len() >= 400 && slide_pool.len() >= 400 && ambient_pool.len() >= 200 {
+            break;
+        }
+    }
+    if impact_pool.is_empty() {
+        impact_pool.extend(ambient_pool.iter().cloned());
+    }
+    if slide_pool.is_empty() {
+        slide_pool.extend(impact_pool.iter().cloned());
+    }
+    if ambient_pool.is_empty() {
+        ambient_pool.extend(impact_pool.iter().take(32).cloned());
+    }
+    println!(
+        "[trimodal-v3] FSD50K permissive pool: impact={}, slide={}, ambient={} (ESC-50 excluded={})",
+        impact_pool.len(),
+        slide_pool.len(),
+        ambient_pool.len(),
+        manifest.report.dropped_esc50_overlap
+    );
+
+    // Pre-decode a compact cache of 16 kHz waveforms so shard generation runs fast.
+    let load_pool_wavs = |pool: &[(u64, std::path::PathBuf, String)], cap: usize| -> Vec<(u64, Vec<f32>, String)> {
+        let mut out = Vec::new();
+        for (fid, path, lic) in pool.iter().take(cap) {
+            if let Ok((pcm, sr)) = read_wav_mono(path) {
+                let pcm16 = if sr == AUDIO_TARGET_SR {
+                    pcm
+                } else {
+                    resample_to_target_sr(&pcm, sr, AUDIO_TARGET_SR, 2.0)
+                };
+                if pcm16.len() >= 1_600 {
+                    out.push((*fid, pcm16, lic.clone()));
+                }
+            }
+        }
+        out
+    };
+    let impact_wavs = load_pool_wavs(&impact_pool, 160);
+    let slide_wavs = load_pool_wavs(&slide_pool, 160);
+    let ambient_wavs = load_pool_wavs(&ambient_pool, 64);
+    if impact_wavs.is_empty() {
+        return Err("no readable permissive FSD50K impact/ambient WAVs found".to_string());
+    }
+
+    // Helper: write TRI1 shards cleanly.
+    const MAX_CLIPS_PER_SHARD: usize = 512;
+    let manifest_path = out_dir.join("manifest.jsonl");
+    let mut mf = fs::File::create(&manifest_path)
+        .map_err(|e| format!("create {}: {e}", manifest_path.display()))?;
+    let mut shard_idx = 0usize;
+    let mut clips_in_shard = 0usize;
+    let mut shard_file: Option<fs::File> = None;
+    let mut byte_offset = 0u64;
+    let mut shard_name = String::new();
+    let mut write_clip = |mut entry: TriModalShardManifestEntry,
+                          frames_bytes: &[u8],
+                          mel_bytes: &[u8]|
+     -> Result<(), String> {
+        if shard_file.is_none() || clips_in_shard >= MAX_CLIPS_PER_SHARD {
+            shard_name = format!("shard_{shard_idx:04}.tri");
+            let mut f = fs::File::create(out_dir.join(&shard_name))
+                .map_err(|e| format!("create shard {shard_name}: {e}"))?;
+            f.write_all(TRIMODAL_SHARD_MAGIC)
+                .map_err(|e| format!("write magic: {e}"))?;
+            byte_offset = TRIMODAL_SHARD_MAGIC.len() as u64;
+            shard_file = Some(f);
+            clips_in_shard = 0;
+            shard_idx += 1;
+        }
+        let sf = shard_file.as_mut().ok_or("shard file missing")?;
+        entry.shard_file = shard_name.clone();
+        entry.byte_offset = byte_offset;
+        sf.write_all(frames_bytes).map_err(|e| format!("write frames: {e}"))?;
+        sf.write_all(mel_bytes).map_err(|e| format!("write mel: {e}"))?;
+        byte_offset += (frames_bytes.len() + mel_bytes.len()) as u64;
+        clips_in_shard += 1;
+        let line = serde_json::to_string(&entry).map_err(|e| format!("json: {e}"))?;
+        writeln!(mf, "{line}").map_err(|e| format!("write manifest: {e}"))?;
+        Ok(())
+    };
+
+    // 2. Generate contact-synchronized 3D MuJoCo + FSD50K clips (5 frames @ 5 fps = 1.0 s window).
+    let tasks = [
+        (MujocoTaskKind::HopperHop, "hopper"),
+        (MujocoTaskKind::WalkerWalk, "walker"),
+        (MujocoTaskKind::CheetahRun, "cheetah"),
+        (MujocoTaskKind::QuadrupedWalk, "quadruped"),
+        (MujocoTaskKind::CartPole, "cartpole"),
+        (MujocoTaskKind::Reacher, "reacher"),
+        (MujocoTaskKind::PointMass, "pointmass"),
+    ];
+    let fs_sz = TRIMODAL_DEFAULT_FRAME_SIZE;
+    let mut mujoco_written = 0usize;
+    let mut mujoco_train = 0usize;
+    let mut mujoco_val = 0usize;
+    let mut rng: u64 = 0x5EED_C0DE_2026_0006;
+    let next_f32 = |st: &mut u64| -> f32 {
+        *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*st >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    };
+
+    for (ti, &(task, task_name)) in tasks.iter().enumerate() {
+        let target_for_task = mujoco_clips / tasks.len()
+            + usize::from(ti < mujoco_clips % tasks.len());
+        let mut env = MujocoEnv::new(task, true)
+            .map_err(|e| format!("MujocoEnv({task_name}) init failed: {e}"))?;
+        let n_act = env.actuator_count();
+        let mut made = 0usize;
+        let mut ep_idx = 0usize;
+        while made < target_for_task {
+            let seed = 10_000u64 + (ti as u64) * 100_000 + ep_idx as u64;
+            ep_idx += 1;
+            env.reset_dmcontrol(seed);
+            // Warm up 2..12 control steps so clips cover varied poses & mid-stride contacts.
+            let warm = 2 + (ep_idx % 11);
+            let mut ctrl = vec![0.0_f32; n_act];
+            for _ in 0..warm {
+                for c in &mut ctrl {
+                    *c = next_f32(&mut rng);
+                }
+                let _ = env.step_dmcontrol_action(&ctrl, 2, false);
+            }
+            // Capture 5 frames @ ~5 fps (200 ms spacing via action_repeat).
+            let mut frames_bytes = Vec::with_capacity(TRIMODAL_DEFAULT_NUM_FRAMES * fs_sz * fs_sz * 3);
+            let mut impulses = [0.0_f32; TRIMODAL_DEFAULT_NUM_FRAMES];
+            let mut ok = true;
+            for imp_slot in impulses.iter_mut().take(TRIMODAL_DEFAULT_NUM_FRAMES) {
+                for c in &mut ctrl {
+                    *c = (*c * 0.5 + next_f32(&mut rng) * 0.7).clamp(-1.0, 1.0);
+                }
+                match env.step_dmcontrol_action(&ctrl, 4, true) {
+                    Ok((obs, _)) => {
+                        *imp_slot = env.contact_impulse_norm();
+                        if let Some(ref rgb) = obs.rgb_frame {
+                            if rgb.width as usize == fs_sz && rgb.height as usize == fs_sz {
+                                frames_bytes.extend_from_slice(&rgb.rgb);
+                            } else {
+                                let sw = rgb.width as usize;
+                                let sh = rgb.height as usize;
+                                for dy in 0..fs_sz {
+                                    let sy = (dy * sh) / fs_sz;
+                                    for dx in 0..fs_sz {
+                                        let sx = (dx * sw) / fs_sz;
+                                        let off = (sy * sw + sx) * 3;
+                                        frames_bytes.extend_from_slice(&rgb.rgb[off..off + 3]);
+                                    }
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || frames_bytes.len() != TRIMODAL_DEFAULT_NUM_FRAMES * fs_sz * fs_sz * 3 {
+                continue;
+            }
+
+            // Build 1.0s (16 kHz) audio window aligned to peak contact-impulse frame offset!
+            let mut peak_f = 0usize;
+            let mut peak_imp = 0.0_f32;
+            for (fi, &imp) in impulses.iter().enumerate() {
+                if imp > peak_imp {
+                    peak_imp = imp;
+                    peak_f = fi;
+                }
+            }
+            // Build 1.0s (16 kHz) audio window with a consistent, physically grounded
+            // `(task_idx, contact_kind)` FSD50K sound family (2 distinct clips per family)
+            // aligned to the exact `peak_f` contact-impulse frame offset and scaled by `peak_imp`.
+            let mut audio_16k = vec![0.0_f32; AUDIO_TARGET_SR as usize];
+            let amb_slot = (ti * 2 + (made % 2)) % ambient_wavs.len();
+            let (fid, amb_pcm, _) = &ambient_wavs[amb_slot];
+            let mut chosen_fid = *fid;
+            for (i, dst) in audio_16k.iter_mut().enumerate() {
+                *dst = amb_pcm[i % amb_pcm.len()] * 0.08;
+            }
+            let contact_kind = if peak_imp > 1.5 {
+                let imp_slot = (ti * 2 + (made % 2)) % impact_wavs.len();
+                let (imp_fid, imp_pcm, _) = &impact_wavs[imp_slot];
+                chosen_fid = *imp_fid;
+                let offset = (peak_f * AUDIO_TARGET_SR as usize) / TRIMODAL_DEFAULT_NUM_FRAMES;
+                let gain = (0.35 + (peak_imp / 15.0).min(0.65)).clamp(0.35, 1.0);
+                let len = (AUDIO_TARGET_SR as usize / 2).min(imp_pcm.len());
+                for i in 0..len {
+                    if offset + i < audio_16k.len() {
+                        let env_fade = (1.0 - i as f32 / len as f32).max(0.0);
+                        audio_16k[offset + i] += imp_pcm[i] * gain * env_fade;
+                    }
+                }
+                "impact"
+            } else if peak_imp > 0.1 {
+                let sl_slot = (ti * 2 + (made % 2)) % slide_wavs.len();
+                let (sl_fid, sl_pcm, _) = &slide_wavs[sl_slot];
+                chosen_fid = *sl_fid;
+                let offset = (peak_f * AUDIO_TARGET_SR as usize) / TRIMODAL_DEFAULT_NUM_FRAMES;
+                let len = (AUDIO_TARGET_SR as usize * 3 / 5).min(sl_pcm.len());
+                for i in 0..len {
+                    if offset + i < audio_16k.len() {
+                        audio_16k[offset + i] += sl_pcm[i] * 0.45;
+                    }
+                }
+                "slide"
+            } else {
+                "airborne"
+            };
+            let mel = waveform_to_log_mel_40x64(&audio_16k, AUDIO_TARGET_SR);
+            let mut mel_bytes = Vec::with_capacity(mel.len() * 4);
+            for &v in &mel {
+                mel_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+
+            let split = if made.is_multiple_of(10) { "val" } else { "train" };
+            if split == "val" {
+                mujoco_val += 1;
+            } else {
+                mujoco_train += 1;
+            }
+            let entry = TriModalShardManifestEntry {
+                clip_id: format!("mujoco_{task_name}_{made:05}"),
+                source_id: format!("mujoco_{task_name}"),
+                source: "mujoco_fsd50k_sync".to_string(),
+                license: "APACHE-2.0".to_string(),
+                caption: format!(
+                    "3D MuJoCo {task_name} physics clip with {contact_kind} contact at frame {peak_f}"
+                ),
+                timestamp_sec: peak_f as f64 * 0.2,
+                split: split.to_string(),
+                has_real_audio: true,
+                freesound_id: Some(chosen_fid),
+                shard_file: String::new(),
+                byte_offset: 0,
+                num_frames: TRIMODAL_DEFAULT_NUM_FRAMES,
+                frame_size: fs_sz,
+                mel_bands: TRIMODAL_DEFAULT_MEL_BANDS,
+                mel_frames: TRIMODAL_DEFAULT_MEL_FRAMES,
+            };
+            write_clip(entry, &frames_bytes, &mel_bytes)?;
+            made += 1;
+            mujoco_written += 1;
+        }
+        println!("[trimodal-v3] task={task_name}: {made} contact-synced clips written");
+    }
+
+    // 3. Merge existing permissive CLEVRER (CC BY 4.0) clips from v2 (has_real_audio = false).
+    let mut clevrer_written = 0usize;
+    if v2_dir.join("manifest.jsonl").is_file() {
+        let coco_dhashes = load_coco_val_hashes_safe(&data_root);
+        let esc50_excl = TriModalShardDataset::load_esc50_excluded_ids(&train_dir);
+        if let Ok(ds_v2) = TriModalShardDataset::load(&v2_dir, &coco_dhashes, &esc50_excl, None) {
+            for clip in ds_v2.train.into_iter().chain(ds_v2.val) {
+                let mut entry = clip.entry;
+                entry.has_real_audio = false;
+                let mut frames_bytes = Vec::with_capacity(
+                    clip.frames_rgb_u8.len() * entry.frame_size * entry.frame_size * 3,
+                );
+                for f in &clip.frames_rgb_u8 {
+                    frames_bytes.extend_from_slice(f);
+                }
+                let mut mel_bytes = Vec::with_capacity(clip.mel_40x64.len() * 4);
+                for &v in &clip.mel_40x64 {
+                    mel_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                write_clip(entry, &frames_bytes, &mel_bytes)?;
+                clevrer_written += 1;
+            }
+        }
+    }
+
+    // 4. Write ATTRIBUTION.json.
+    let attr = serde_json::json!({
+        "dataset": "trimodal_shards_m121_v3",
+        "license": "Apache-2.0, CC-BY-4.0, CC0-1.0, CC-BY-3.0",
+        "tier": "Permissive",
+        "sources": [
+            "MuJoCo 3D physics simulations (Apache-2.0)",
+            "FSD50K dev permissive subset (CC0-1.0 / CC-BY-3.0, 0 ESC-50 IDs)",
+            "CLEVRER physics clips (CC-BY-4.0, visual-only)"
+        ],
+        "mujoco_clips": mujoco_written,
+        "mujoco_train": mujoco_train,
+        "mujoco_val": mujoco_val,
+        "clevrer_clips": clevrer_written,
+        "total_clips": mujoco_written + clevrer_written,
+        "esc50_excluded_overlap": manifest.report.dropped_esc50_overlap,
+        "fps": 5,
+    });
+    fs::write(
+        out_dir.join("ATTRIBUTION.json"),
+        serde_json::to_string_pretty(&attr).map_err(|e| format!("attr json: {e}"))?,
+    )
+    .map_err(|e| format!("write ATTRIBUTION.json: {e}"))?;
+    println!(
+        "[trimodal-v3] DONE: {} total clips ({} contact-synced MuJoCo+FSD50K + {} CLEVRER) -> {}",
+        mujoco_written + clevrer_written,
+        mujoco_written,
+        clevrer_written,
+        out_dir.display()
+    );
     Ok(())
 }

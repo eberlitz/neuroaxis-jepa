@@ -551,4 +551,17 @@ impl MujocoEnv {
     pub fn nq(&self) -> usize {
         self.model.nq() as usize
     }
+
+    /// Returns the instantaneous contact-impulse activity magnitude (`H6`): combines active
+    /// contact count (`ncon`) with the L2 norm of joint accelerations (`qacc`) so landings,
+    /// collisions, and bounces produce a sharp spike relative to smooth airborne/idle frames.
+    pub fn contact_impulse_norm(&self) -> f32 {
+        let ncon = self.data.ncon() as f32;
+        if ncon <= 0.0 {
+            return 0.0;
+        }
+        let qacc_sq: f64 = self.data.qacc().iter().map(|&a| a * a).sum();
+        let qacc_norm = (qacc_sq.sqrt() as f32).min(500.0);
+        ncon * (1.0 + qacc_norm * 0.05)
+    }
 }

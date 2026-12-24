@@ -112,6 +112,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "vision-dual" => m120::run_train_vision_dual(rest),
         "vision-dual-merge" => m120::run_train_vision_dual_merge(rest),
         "trimodal" => m121::run_train_trimodal(rest),
+        "trimodal-build-v3" => m121::run_build_trimodal_v3(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();

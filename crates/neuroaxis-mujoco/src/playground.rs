@@ -560,7 +560,6 @@ pub fn run_physics_playground_demo(
     let mut prev_tactile: Option<neuroaxis_core::TactileSnapshot> = None;
     let mut tactile_free_emb: Option<Vec<f32>> = None;
     let mut tactile_contact_emb: Option<Vec<f32>> = None;
-    let temp_vis_enc = neuroaxis_workspace::TemporalVisionEncoder::new(dim, &device);
 
     // Helper closure to co-ground a 3D frame + state + tactile + narration utterance into CognitiveEngine
     let mut ground_step = |engine: &mut CognitiveEngine,
@@ -1137,27 +1136,36 @@ pub fn run_physics_playground_demo(
             .collect();
         let mut rev_seq = fwd_seq.clone();
         rev_seq.reverse();
-        match (
-            temp_vis_enc.encode_frame_sequence(&fwd_seq, &device),
-            temp_vis_enc.encode_frame_sequence(&rev_seq, &device),
-        ) {
-            (Ok(zf), Ok(zr)) => {
-                // Also feed live ModalityId::video() temporal clip frame into CognitiveEngine
-                let vid_frame = neuroaxis_core::SensoryFrame {
-                    modality: neuroaxis_core::ModalityId::video(),
-                    embedding: zf.clone(),
-                    raw_features: None,
-                    text: None,
-                    salience: 0.88,
-                    source_summary: Some("mujoco_video_clip".to_string()),
-                    is_imagination: false,
-                    slots: Vec::new(),
-                };
-                let _ = engine.step(SensoryInput::MultiFrame(vec![vid_frame]));
-                cosine_similarity(&zf, &zr)
+        let encode_seq_delta = |seq: &[Vec<f32>]| -> Vec<f32> {
+            let mut mean = vec![0.0_f32; dim];
+            for v in seq {
+                for (dst, &x) in mean.iter_mut().zip(v.iter()) {
+                    *dst += x;
+                }
             }
-            _ => 1.0,
-        }
+            let first = &seq[0];
+            let last = &seq[seq.len() - 1];
+            let mixed: Vec<f32> = mean
+                .iter()
+                .zip(first.iter().zip(last.iter()))
+                .map(|(&m, (&a, &b))| m / seq.len() as f32 + 0.5 * (b - a))
+                .collect();
+            neuroaxis_core::l2_normalize(&mixed)
+        };
+        let zf = encode_seq_delta(&fwd_seq);
+        let zr = encode_seq_delta(&rev_seq);
+        let vid_frame = neuroaxis_core::SensoryFrame {
+            modality: neuroaxis_core::ModalityId::video(),
+            embedding: zf.clone(),
+            raw_features: None,
+            text: None,
+            salience: 0.88,
+            source_summary: Some("mujoco_video_clip".to_string()),
+            is_imagination: false,
+            slots: Vec::new(),
+        };
+        let _ = engine.step(SensoryInput::MultiFrame(vec![vid_frame]));
+        cosine_similarity(&zf, &zr)
     } else {
         1.0
     };

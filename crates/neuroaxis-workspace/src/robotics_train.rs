@@ -30,8 +30,7 @@ use neuroaxis_memory::AssociativeMemory;
 
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 use crate::neural_encoders::{
-    NeuralVisionEncoder, TEMPORAL_VISION_ACTION_DIM, TemporalVisionEncoder, VIDEO_CLIP_FRAMES,
-    rgb_frame_to_chw,
+    NeuralVisionEncoder, TEMPORAL_VISION_ACTION_DIM, rgb_frame_to_chw,
 };
 use crate::perceptual::{
     RgbImageFrame, TACTILE_RAW_DIM, TactilePipeline, base_projection_matrix,
@@ -354,81 +353,6 @@ fn encode_episodes(
     }
 
     Ok((out, total_frames))
-}
-
-fn eval_temporal_vision(
-    enc: &TemporalVisionEncoder,
-    eval_eps: &[EncodedEpisode],
-    dim: usize,
-    infer_dev: &Device,
-) -> (f32, f32) {
-    let valid = enc.clone().valid().to_device(infer_dev);
-    let mut order_hits = 0usize;
-    let mut order_tot = 0usize;
-    let mut lang_sum = 0.0_f32;
-    let mut lang_cnt = 0usize;
-
-    for ep in eval_eps {
-        if !ep.has_vision || ep.frame_vecs.len() < VIDEO_CLIP_FRAMES + 1 {
-            continue;
-        }
-        let step = ((ep.frame_vecs.len() - VIDEO_CLIP_FRAMES) / 8).max(1);
-        for t in (0..=(ep.frame_vecs.len() - VIDEO_CLIP_FRAMES - 1)).step_by(step) {
-            let fwd: Vec<Vec<f32>> = ep.frame_vecs[t..t + VIDEO_CLIP_FRAMES].to_vec();
-            let mut rev = fwd.clone();
-            rev.reverse();
-            let mut flat = Vec::with_capacity(2 * VIDEO_CLIP_FRAMES * dim);
-            for f in &fwd {
-                flat.extend_from_slice(f);
-            }
-            for f in &rev {
-                flat.extend_from_slice(f);
-            }
-            let x = Tensor::<3>::from_data(
-                TensorData::new(flat, [2, VIDEO_CLIP_FRAMES, dim]),
-                infer_dev,
-            );
-            let mut act_flat = Vec::with_capacity(2 * TEMPORAL_VISION_ACTION_DIM);
-            act_flat.extend_from_slice(&ep.actions[t + VIDEO_CLIP_FRAMES - 1]);
-            act_flat.extend_from_slice(&ep.actions[t]);
-            let a = Tensor::<2>::from_data(
-                TensorData::new(act_flat, [2, TEMPORAL_VISION_ACTION_DIM]),
-                infer_dev,
-            );
-            let (clip_z, _, pred_next) = valid.forward_clip(x, Some(a));
-            if let (Ok(cz), Ok(pn)) = (
-                clip_z.into_data().try_to_vec::<f32>(),
-                pred_next.into_data().try_to_vec::<f32>(),
-            ) {
-                let fwd_pred = &pn[0..dim];
-                let rev_pred = &pn[dim..2 * dim];
-                let tgt = &ep.frame_vecs[t + VIDEO_CLIP_FRAMES];
-                let c_fwd = cosine_similarity(fwd_pred, tgt);
-                let c_rev = cosine_similarity(rev_pred, tgt);
-                if c_fwd > c_rev {
-                    order_hits += 1;
-                }
-                order_tot += 1;
-
-                let c_lang = cosine_similarity(&cz[0..dim], &ep.lang_vecs[t]);
-                if c_lang.is_finite() {
-                    lang_sum += c_lang;
-                    lang_cnt += 1;
-                }
-            }
-        }
-    }
-    let acc = if order_tot > 0 {
-        (order_hits as f32) / (order_tot as f32)
-    } else {
-        0.0
-    };
-    let lang_cos = if lang_cnt > 0 {
-        lang_sum / (lang_cnt as f32)
-    } else {
-        0.0
-    };
-    (acc, lang_cos)
 }
 
 fn shuffle_with_seed<T>(slice: &mut [T], seed: u64) {
@@ -810,128 +734,13 @@ pub fn train_robotics_world_model(
         &infer_dev,
     )?;
 
-    // ------------------------------------------------------------------
-    // Stage 1: Train TemporalVisionEncoder (V-JEPA 4-frame clip + order + language)
-    // ------------------------------------------------------------------
-    type TemporalSample = (
-        [Vec<f32>; VIDEO_CLIP_FRAMES],
-        [f32; TEMPORAL_VISION_ACTION_DIM],
-        Vec<f32>,
-        Vec<f32>,
-    );
-    let mut temp_samples: Vec<TemporalSample> = Vec::new();
-    for ep in &train_eps {
-        if !ep.has_vision || ep.frame_vecs.len() < VIDEO_CLIP_FRAMES + 1 {
-            continue;
-        }
-        for t in 0..(ep.frame_vecs.len() - VIDEO_CLIP_FRAMES) {
-            temp_samples.push((
-                [
-                    ep.frame_vecs[t].clone(),
-                    ep.frame_vecs[t + 1].clone(),
-                    ep.frame_vecs[t + 2].clone(),
-                    ep.frame_vecs[t + 3].clone(),
-                ],
-                ep.actions[t + 3],
-                ep.frame_vecs[t + 4].clone(),
-                ep.lang_vecs[t].clone(),
-            ));
-        }
-    }
-
-    shuffle_with_seed(&mut temp_samples, cfg.seed ^ 0x1001);
-    temp_samples.truncate(6000);
-
-    let mut temp_enc = TemporalVisionEncoder::new(dim, &train_dev);
-    if cfg.jepa_only {
-        let temp_ckpt = ckpt_dir.join(format!("temporal_vision_{dim}d.bpk"));
-        if temp_ckpt.is_file() {
-            if let Ok(loaded) = TemporalVisionEncoder::new(dim, &infer_dev).load_checkpoint(&temp_ckpt) {
-                temp_enc = loaded;
-            }
-        }
-    }
-    let (eval_video_order_acc_before, eval_video_lang_cos_before) =
-        eval_temporal_vision(&temp_enc, &eval_eps, dim, &infer_dev);
-    let mut saved_temporal_vision = false;
-    if !cfg.jepa_only && !temp_samples.is_empty() && cfg.temporal_epochs > 0 {
-        let mut optim = AdamWConfig::new().with_weight_decay(1e-4).init();
-        let bs = cfg.batch_size.clamp(4, 64).min(temp_samples.len());
-        let mut step_seed = cfg.seed;
-        for ep_i in 0..cfg.temporal_epochs {
-            for start in (0..temp_samples.len()).step_by(bs) {
-                let end = (start + bs).min(temp_samples.len());
-                let n = end - start;
-                if n < 2 {
-                    continue;
-                }
-                let mut fwd_flat = Vec::with_capacity(n * VIDEO_CLIP_FRAMES * dim);
-                let mut rev_flat = Vec::with_capacity(n * VIDEO_CLIP_FRAMES * dim);
-                let mut act_flat = Vec::with_capacity(n * TEMPORAL_VISION_ACTION_DIM);
-                let mut nxt_flat = Vec::with_capacity(n * dim);
-                let mut lng_flat = Vec::with_capacity(n * dim);
-                let mut mean_flat = Vec::with_capacity(n * dim);
-                for (clip, act, nxt, lng) in &temp_samples[start..end] {
-                    let mut m = vec![0.0_f32; dim];
-                    for f in clip {
-                        fwd_flat.extend_from_slice(f);
-                        for (dst, &v) in m.iter_mut().zip(f.iter()) {
-                            *dst += v;
-                        }
-                    }
-                    for f in clip.iter().rev() {
-                        rev_flat.extend_from_slice(f);
-                    }
-                    mean_flat.extend_from_slice(&l2_normalize(&m));
-                    act_flat.extend_from_slice(act);
-                    nxt_flat.extend_from_slice(nxt);
-                    lng_flat.extend_from_slice(lng);
-                }
-                let x_fwd = Tensor::<3>::from_data(
-                    TensorData::new(fwd_flat, [n, VIDEO_CLIP_FRAMES, dim]),
-                    &train_dev,
-                );
-                let x_rev = Tensor::<3>::from_data(
-                    TensorData::new(rev_flat, [n, VIDEO_CLIP_FRAMES, dim]),
-                    &train_dev,
-                );
-                let a_t = Tensor::<2>::from_data(
-                    TensorData::new(act_flat, [n, TEMPORAL_VISION_ACTION_DIM]),
-                    &train_dev,
-                );
-                let y_nxt = Tensor::<2>::from_data(TensorData::new(nxt_flat, [n, dim]), &train_dev);
-                let y_lng = Tensor::<2>::from_data(TensorData::new(lng_flat, [n, dim]), &train_dev);
-                let y_mean =
-                    Tensor::<2>::from_data(TensorData::new(mean_flat, [n, dim]), &train_dev);
-
-                let (clip_z, clip_raw, pred_next) = temp_enc.forward_clip(x_fwd, Some(a_t));
-                let (rev_z, _, _) = temp_enc.forward_clip(x_rev, None);
-
-                let pred_loss = ((pred_next * y_nxt).sum_dim(1).mean() * -1.0) + 1.0;
-                let lang_loss = ((clip_z.clone() * y_lng).sum_dim(1).mean() * -1.0) + 1.0;
-                let anchor_loss = ((clip_z.clone() * y_mean).sum_dim(1).mean() * -1.0) + 1.0;
-                // Push reversed clip away from forward clip (margin 0.85)
-                let order_cos = (clip_z * rev_z).sum_dim(1);
-                let order_loss = (order_cos - 0.85).clamp_min(0.0).mean();
-                let sigreg = compute_sigreg_loss(clip_raw, 16, step_seed);
-                step_seed = step_seed.wrapping_add(17);
-
-                let total = pred_loss
-                    + lang_loss * 0.25
-                    + order_loss * 0.35
-                    + anchor_loss * 0.30
-                    + sigreg * 0.04;
-                let grads = GradientsParams::from_grads(total.backward(), &temp_enc);
-                let lr = 1.5e-3 * (1.0 - 0.7 * (ep_i as f64) / (cfg.temporal_epochs.max(1) as f64));
-                temp_enc = optim.step(lr, temp_enc, grads);
-            }
-        }
-        let temp_ckpt = ckpt_dir.join(format!("temporal_vision_{dim}d.bpk"));
-        temp_enc.save_checkpoint(&temp_ckpt)?;
-        saved_temporal_vision = true;
-    }
-    let (eval_video_order_acc_after, eval_video_lang_cos_after) =
-        eval_temporal_vision(&temp_enc, &eval_eps, dim, &infer_dev);
+    // H6: `SpatialTemporalPredictor` operates on `[B, 4, 64, 320]` spatial patch grids and is
+    // trained directly by `train trimodal` rather than pooled `512d` frame vectors here.
+    let eval_video_order_acc_before = 0.0_f32;
+    let eval_video_lang_cos_before = 0.0_f32;
+    let eval_video_order_acc_after = 0.0_f32;
+    let eval_video_lang_cos_after = 0.0_f32;
+    let saved_temporal_vision = false;
 
     // ------------------------------------------------------------------
     // Stage 2: Train Tactile ModalAdapterModule (64d -> dim)

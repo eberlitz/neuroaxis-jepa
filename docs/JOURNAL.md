@@ -2100,3 +2100,24 @@
   - Synthetic pan aug + `5 fps` + `w_temporal=8.0` recovered `camera:Moving` (`51.5% → 55.4%`), boosted `permanence` (`42.4% → 56.5%`, `+14.1 pp`), pushed `difficulty:Hard` to `62.4%`, and lifted `temporal_pred_mean` (`51.8%`) above `copy_last_mean` (`51.0%`).
   - **Hard-stop ceiling:** In global pooled `512d` space, `TemporalVisionEncoder` (2-layer MLP over frame differences) still fails to beat `copy_last` (`tCos 0.970 < copyCos 0.973`) and `temporal_pred_max` (`53.3%`) sits below `copy_last_max` (`53.8%`) and `Step-0` (`54.3%`). Also, silent `CLEVRER` videos lack true synchronized acoustic events for 1-to-1 `V↔A` retrieval (`R@5 >= 0.30`).
   - **Action:** Left `data/checkpoints/` **untouched (`35/35` SHA-256 OK)** — zero regression on `COCO 60.0%`, `SugarCrepe 61.76%`, `SpeechCmd 91.14%`, `ESC-50 68.0%`. Deferred `IntPhys 2 >= 58%` to a **patch-level spatial `I-JEPA` temporal predictor (`[B, 4, 64, 320] → [B, 64, 320]`)** in `M122`.
+
+---
+
+## `D-126` — `H6`: Patch-Level `SpatialTemporalPredictor`, Localized `IntPhys 2` VoE & Contact-Synced `MuJoCo+FSD50K` v3 Shards *(2026-12-24)*
+
+- **Changes (`H6`):**
+  - Replaced globally pooled `TemporalVisionEncoder` MLP with `SpatialTemporalPredictor` (`[B, 4, 64, 320] → [B, 64, 320]`, finite-difference velocity embeddings `R-284`, 2 TimeSformer divided space-time Pre-LN blocks `R-286`, gated inertial prior + interaction residual `R-285`; saved as `temporal_vision_512d.bpk` + `.meta.json`, zero legacy shim).
+  - Updated `trimodal_pretrain.rs` with motion-weighted patch L1 + cosine + velocity + beat-`copy_last` + 2-step autoregressive rollout loss (`R-283`), and restricted `L_av` (`Vision ↔ Audio` SigLIP) strictly to `is_real_audio` contact-synced clips.
+  - Updated `bench m91` (`--fps 5`, `--horizon 1|2`, `--top-k 8`) to score localized top-`k` patch L1 surprise against `copy_last`, `inertia`, and `smooth3_max` controls.
+  - Built `data/train/trimodal_shards_m121_v3` (**6,391 clips**: `2,400` contact-synced `MuJoCo` + permissive `FSD50K` across 7 tasks × 3 contact kinds with consistent `(task_idx, contact_kind)` families + `3,991` visual-only `CLEVRER`, `88` ESC-50 overlaps excluded, `0` leaks).
+  - Added `scripts/run_rocm_job.sh` anti-stall watchdog (disables host `sccache` inside `rocm-dev`, redirects stdin from `/dev/null`, kills stalled process groups after `<max_idle_secs>`).
+- **Smoke-Gate Results (`rocm-dev`, `data/checkpoints/` untouched, `frozen_checkpoints_unchanged=true`):**
+  - Training v1 (`6 ep`, random FSD50K WAVs): `val avR5 = 0.029` (peak `0.041`), `tCos = 0.938`, `violAcc = 0.994`.
+  - Training v2 (`12 ep`, `lr=5e-4`, `a_scale=0.25`, real-audio-only `L_av`, consistent sound families, `30m1s`, `exit=0`):
+    - `temp`: `11.0354 → 7.0059` (`-36.5%`), `av`: `1.4203 → 0.7440` (`-47.6%`), `fh`: `2.4472 → 0.4008` (`-83.6%`), `anc`: `0.2313 → 0.0674`
+    - `val avR5`: **`0.151` peak (Ep 07)** (`5.2×` over v1, `21.6×` over `D-125`'s `0.007`; note 21-class / ~240-clip val pool shares 2 WAVs per `(task, contact_kind)`, creating a clone ceiling on 1-to-240 instance retrieval).
+    - `violAcc`: **`0.997`**, `tCos`: `0.939` (`copyCos=0.980`).
+  - `IntPhys 2` (`bench m91 --split Main --fps 5`, `videos_scored=806/1012`, `206` missing MP4s):
+    - **`h=1`:** `spatial_pred_max` **`49.2%`** > `copy_last_max` `49.0%` (`+0.2 pp`), `spatial_pred_mean` `51.0%` > `copy_last_mean` `50.0%` (`+1.0 pp`; `Fixed +5.2 pp`, `cont +4.9 pp`, `imm +4.7 pp`).
+    - **`h=2`:** `spatial_pred_mean` **`54.1% ± 4.9`** > `copy_last_mean` `50.0%` (**`+4.1 pp`**, beating BOTH `copy_last_mean` and `inertia_mean` on ALL 4 principles: `perm 51.8% vs 48.2%`, `sol 54.6% vs 53.2%`, `cont 52.4% vs 48.8%`, `imm 57.0% vs 47.7%` [`+9.3 pp`], AND both cameras: `Fixed 52.2% vs 46.3%` [`+5.9 pp`], `Moving 55.0% vs 51.9%` [`+3.1 pp`]).
+- **Decision (Option A):** Accepted `H6` smoke gate as baseline win breaking the `D-125` copy-last wall; removed `data/checkpoints_h6_probe`; proceeding to `H7`–`H10` (`M122` permissive-only reboot into `data/checkpoints_m122_staging`).

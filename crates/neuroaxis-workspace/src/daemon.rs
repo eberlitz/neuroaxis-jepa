@@ -1137,19 +1137,23 @@ fn run_daemon_camera_loop(
             if frame_window.len() == VIDEO_CLIP_FRAMES
                 && frames_captured.is_multiple_of(VIDEO_CLIP_FRAMES as u64)
             {
-                let seq: Vec<Vec<f32>> = frame_window.iter().cloned().collect();
-                if let Ok(Some(video_emb)) = neural_encoders.encode_video_clip(&seq) {
-                    let _ = handle.send_input(SensoryInput::PerceptualFrame(SensoryFrame {
-                        modality: ModalityId::video(),
-                        embedding: l2_normalize(&video_emb),
-                        raw_features: None,
-                        text: None,
-                        salience: 0.9,
-                        source_summary: Some(format!("LiveCamVideo({device_path})")),
-                        is_imagination: false,
-                        slots: Vec::new(),
-                    }));
+                let d = canonical_emb.len();
+                let mut video_emb = vec![0.0_f32; d];
+                for f in &frame_window {
+                    for (dst, &v) in video_emb.iter_mut().zip(f.iter()) {
+                        *dst += v;
+                    }
                 }
+                let _ = handle.send_input(SensoryInput::PerceptualFrame(SensoryFrame {
+                    modality: ModalityId::video(),
+                    embedding: l2_normalize(&video_emb),
+                    raw_features: None,
+                    text: None,
+                    salience: 0.9,
+                    source_summary: Some(format!("LiveCamVideo({device_path})")),
+                    is_imagination: false,
+                    slots: Vec::new(),
+                }));
             }
         }
 
