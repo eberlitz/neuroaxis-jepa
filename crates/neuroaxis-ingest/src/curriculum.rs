@@ -1,6 +1,7 @@
-//! Resumable streaming dataset ingestors for `neuroaxis`'s Milestone 19 multimodal
-//! internet curriculum across Text (SimpleWiki EN, PtWiki PT, TinyStories, Markdown tech docs),
-//! Vision + Captions (COCO val2017), and Audio + Labels (ESC-50).
+//! Resumable streaming dataset ingestors for `neuroaxis`'s permissive multimodal
+//! curriculum across Text (`childhood_m110`, `common_pile_m122`, `cosmopedia_m122`, `massive`,
+//! `oasst1`, Markdown tech docs), Vision + Captions (`permissive_vision/manifest.jsonl`, COCO),
+//! and Audio (`fsd50k`, `speech_commands_v2`, `librispeech`).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -18,23 +19,23 @@ const MIN_STUDY_TEXT_CHARS: usize = 24;
 /// Persistent curriculum stream specification stored inside daemon study queues.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CurriculumSourceKind {
-    SimpleWikiJsonl { path: PathBuf, lang: LanguageTag },
-    TinyStoriesText { path: PathBuf, lang: LanguageTag },
-    TechMarkdownDocs { path: PathBuf, lang: LanguageTag },
+    PermissiveTextJsonl {
+        path: PathBuf,
+        lang: LanguageTag,
+    },
+    TechMarkdownDocs {
+        path: PathBuf,
+        lang: LanguageTag,
+    },
     CocoCaptions {
         images_dir: PathBuf,
         captions_json: PathBuf,
         lang: LanguageTag,
     },
-    /// Training-only Flickr30k (`split == "train"`) natural images + captions (`M65b`).
-    Flickr30kCaptions {
-        images_dir: PathBuf,
-        captions_csv: PathBuf,
-        lang: LanguageTag,
-    },
-    Esc50Audio {
-        wav_dir: PathBuf,
-        meta_csv: PathBuf,
+    /// Permissive captioned images manifest (`DOCCI` + `Open Images CC BY 2.0` + `PD12M`).
+    PermissiveVisionManifest {
+        root_dir: PathBuf,
+        manifest_jsonl: PathBuf,
         lang: LanguageTag,
     },
     AudioFolder {
@@ -84,9 +85,20 @@ pub struct CurriculumChunk {
 }
 
 #[derive(Deserialize)]
-struct WikiJsonlRecord {
+struct PermissiveJsonlRecord {
     title: Option<String>,
     text: Option<String>,
+    content: Option<String>,
+    body: Option<String>,
+    prompt: Option<String>,
+    response: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PermissiveVisionRecord {
+    image: String,
+    #[serde(default)]
+    captions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -315,8 +327,10 @@ pub fn clean_markdown_paragraphs(raw: &str, max_chars: usize) -> Vec<String> {
     paragraphs
 }
 
-/// Reads a resumable chunk of articles from a Wiki JSONL file (`{"title", "text"}`) sought by `byte_offset`.
-pub fn read_wiki_jsonl_chunk(
+/// Reads a resumable chunk of records from a permissive JSONL file sought by `byte_offset`.
+/// Accepts `"text"`, `"content"`, `"body"`, or `"prompt"`/`"response"` fields so it reads
+/// `childhood_m110`, `common_pile_m122`, `cosmopedia_m122`, `massive`, and `oasst1`.
+pub fn read_permissive_jsonl_chunk(
     path: &Path,
     lang: &LanguageTag,
     start_byte_offset: u64,
@@ -376,10 +390,26 @@ pub fn read_wiki_jsonl_chunk(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(rec) = serde_json::from_str::<WikiJsonlRecord>(trimmed) else {
+        let Ok(rec) = serde_json::from_str::<PermissiveJsonlRecord>(trimmed) else {
             continue;
         };
-        let Some(raw_text) = rec.text.as_deref() else {
+        let combined_pr;
+        let raw_text = if let Some(t) = rec.text.as_deref() {
+            t
+        } else if let Some(c) = rec.content.as_deref() {
+            c
+        } else if let Some(b) = rec.body.as_deref() {
+            b
+        } else if let Some(p) = rec.prompt.as_deref() {
+            if let Some(r) = rec.response.as_deref() {
+                combined_pr = format!("{p} {r}");
+                combined_pr.as_str()
+            } else {
+                p
+            }
+        } else if let Some(r) = rec.response.as_deref() {
+            r
+        } else {
             continue;
         };
         if let Some(study) = extract_lead_study_paragraph(
@@ -405,116 +435,6 @@ pub fn read_wiki_jsonl_chunk(
         next_record_index: record_index,
         exhausted,
     })
-}
-
-/// Reads a resumable chunk of TinyStories separated by `<|endoftext|>` markers, skipping
-/// truncated leading fragments (such as initial mid-sentence validation slices).
-pub fn read_tinystories_chunk(
-    path: &Path,
-    lang: &LanguageTag,
-    start_byte_offset: u64,
-    start_record_index: u64,
-    max_items: usize,
-) -> Result<CurriculumChunk, IngestError> {
-    let file = File::open(path).map_err(|source| IngestError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let total_len = file
-        .metadata()
-        .map_err(|source| IngestError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-        .len();
-    if start_byte_offset >= total_len || max_items == 0 {
-        return Ok(CurriculumChunk {
-            items: Vec::new(),
-            next_byte_offset: start_byte_offset.min(total_len),
-            next_record_index: start_record_index,
-            exhausted: start_byte_offset >= total_len,
-        });
-    }
-
-    let mut reader = BufReader::new(file);
-    reader
-        .seek(SeekFrom::Start(start_byte_offset))
-        .map_err(|source| IngestError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-    let mut byte_offset = start_byte_offset;
-    let mut record_index = start_record_index;
-    let mut items = Vec::with_capacity(max_items);
-    let mut story_buf = String::new();
-    let mut line = String::new();
-    let mut exhausted = false;
-
-    while items.len() < max_items {
-        line.clear();
-        let read_n = reader
-            .read_line(&mut line)
-            .map_err(|source| IngestError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if read_n == 0 {
-            exhausted = true;
-            if let Some(clean) = extract_clean_story(&story_buf) {
-                record_index = record_index.saturating_add(1);
-                items.push(CurriculumItem::TextParagraph {
-                    lang: lang.clone(),
-                    title: None,
-                    text: clean,
-                });
-            }
-            story_buf.clear();
-            break;
-        }
-        byte_offset = byte_offset.saturating_add(read_n as u64);
-        let trimmed = line.trim();
-        if trimmed == "<|endoftext|>" {
-            record_index = record_index.saturating_add(1);
-            if let Some(clean) = extract_clean_story(&story_buf) {
-                items.push(CurriculumItem::TextParagraph {
-                    lang: lang.clone(),
-                    title: None,
-                    text: clean,
-                });
-            }
-            story_buf.clear();
-        } else if !trimmed.is_empty() {
-            if !story_buf.is_empty() {
-                story_buf.push(' ');
-            }
-            story_buf.push_str(trimmed);
-        }
-    }
-
-    if !exhausted && byte_offset >= total_len {
-        exhausted = true;
-    }
-
-    Ok(CurriculumChunk {
-        items,
-        next_byte_offset: byte_offset,
-        next_record_index: record_index,
-        exhausted,
-    })
-}
-
-fn extract_clean_story(raw_story: &str) -> Option<String> {
-    let trimmed = raw_story.trim();
-    if trimmed.len() < MIN_STUDY_TEXT_CHARS {
-        return None;
-    }
-    // Skip truncated mid-word/mid-sentence fragments at offset 0 of validation splits.
-    let first = trimmed.chars().next()?;
-    if first.is_lowercase() {
-        return None;
-    }
-    extract_lead_study_paragraph(None, trimmed, DEFAULT_STUDY_PARAGRAPH_MAX_CHARS)
 }
 
 fn collect_markdown_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), IngestError> {
@@ -720,85 +640,51 @@ impl CocoCurriculumIndex {
     }
 }
 
-/// Deterministic searchable index over Flickr30k `split == "train"` captioned images
-/// (strictly zero held-out Flickr val/test or COCO images, `M65b`).
+/// Deterministic searchable index over permissive captioned images from
+/// `data/train/permissive_vision/manifest.jsonl` (`DOCCI` + `Open Images CC BY 2.0` + `PD12M`).
 #[derive(Debug, Clone)]
-pub struct Flickr30kCurriculumIndex {
+pub struct PermissiveVisionIndex {
     entries: Vec<IndexedCocoItem>,
 }
 
-fn parse_flickr_csv_train_row(line: &str) -> Option<(String, String)> {
-    let mut fields: Vec<String> = Vec::with_capacity(5);
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.trim_end_matches(['\r', '\n']).chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == ',' {
-            fields.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(ch);
-        }
-    }
-    fields.push(cur);
-    if fields.len() < 4 {
-        return None;
-    }
-    let split = fields[2].trim();
-    if !split.eq_ignore_ascii_case("train") {
-        return None;
-    }
-    let filename = fields[3].trim().to_string();
-    if filename.is_empty() || filename.starts_with("._") {
-        return None;
-    }
-    let captions: Vec<String> = serde_json::from_str::<Vec<String>>(fields[0].trim()).ok()?;
-    let caption = captions
-        .iter()
-        .map(|s| s.trim())
-        .find(|s| (20..=140).contains(&s.len()))
-        .or_else(|| captions.first().map(|s| s.trim()))?
-        .to_string();
-    (!caption.is_empty()).then_some((filename, caption))
-}
-
-impl Flickr30kCurriculumIndex {
-    pub fn load(images_dir: &Path, captions_csv: &Path) -> Result<Self, IngestError> {
-        let file = File::open(captions_csv).map_err(|source| IngestError::Io {
-            path: captions_csv.to_path_buf(),
+impl PermissiveVisionIndex {
+    pub fn load(root_dir: &Path, manifest_jsonl: &Path) -> Result<Self, IngestError> {
+        let file = File::open(manifest_jsonl).map_err(|source| IngestError::Io {
+            path: manifest_jsonl.to_path_buf(),
             source,
         })?;
         let reader = BufReader::new(file);
         let mut entries = Vec::new();
-        for (line_idx, line) in reader.lines().enumerate() {
-            if line_idx == 0 {
-                continue;
-            }
+        for line in reader.lines() {
             let Ok(raw) = line else {
                 continue;
             };
-            let Some((fname, caption)) = parse_flickr_csv_train_row(&raw) else {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<PermissiveVisionRecord>(trimmed) else {
                 continue;
             };
-            let image_path = images_dir.join(&fname);
+            let Some(caption) = rec
+                .captions
+                .iter()
+                .map(|s| s.trim())
+                .find(|s| (12..=280).contains(&s.len()))
+                .or_else(|| rec.captions.first().map(|s| s.trim()))
+            else {
+                continue;
+            };
+            if caption.is_empty() {
+                continue;
+            }
+            let image_path = root_dir.join(&rec.image);
             if !image_path.is_file() {
                 continue;
             }
             entries.push(IndexedCocoItem {
                 image_path,
-                caption,
+                caption: caption.to_string(),
             });
         }
         entries.sort_by(|a, b| a.image_path.cmp(&b.image_path));
@@ -826,100 +712,6 @@ impl Flickr30kCurriculumIndex {
             .map(|e| CurriculumItem::CaptionedImage {
                 image_path: e.image_path.clone(),
                 caption: e.caption.clone(),
-                lang: lang.clone(),
-            })
-            .collect();
-        CurriculumChunk {
-            items,
-            next_byte_offset: 0,
-            next_record_index: end as u64,
-            exhausted: end >= self.entries.len(),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct IndexedEsc50Item {
-    wav_path: PathBuf,
-    label: String,
-    category: String,
-    fold: u8,
-}
-
-/// Deterministic index over ESC-50 WAV clips + CSV metadata for resumable streaming.
-#[derive(Debug, Clone)]
-pub struct Esc50CurriculumIndex {
-    entries: Vec<IndexedEsc50Item>,
-}
-
-impl Esc50CurriculumIndex {
-    pub fn load(wav_dir: &Path, meta_csv: &Path) -> Result<Self, IngestError> {
-        let raw = fs::read_to_string(meta_csv).map_err(|source| IngestError::Io {
-            path: meta_csv.to_path_buf(),
-            source,
-        })?;
-        let mut entries = Vec::new();
-        for (line_idx, line) in raw.lines().enumerate() {
-            if line_idx == 0 || line.trim().is_empty() {
-                continue;
-            }
-            let cols: Vec<&str> = line.split(',').collect();
-            if cols.len() < 4 {
-                continue;
-            }
-            let filename = cols[0].trim();
-            let fold = cols[1]
-                .trim()
-                .parse::<u8>()
-                .map_err(|e| IngestError::Parse {
-                    context: format!("{}:{}", meta_csv.display(), line_idx + 1),
-                    message: format!("invalid fold: {e}"),
-                })?;
-            let category_raw = cols[3].trim();
-            if filename.is_empty() || category_raw.is_empty() {
-                continue;
-            }
-            let wav_path = wav_dir.join(filename);
-            if !wav_path.is_file() {
-                continue;
-            }
-            if fold == ESC50_EVAL_FOLD {
-                continue;
-            }
-            let label = category_raw.replace('_', " ");
-            entries.push(IndexedEsc50Item {
-                wav_path,
-                label,
-                category: category_raw.to_string(),
-                fold,
-            });
-        }
-        Ok(Self { entries })
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    pub fn slice(
-        &self,
-        start_record_index: u64,
-        max_items: usize,
-        lang: &LanguageTag,
-    ) -> CurriculumChunk {
-        let start = (start_record_index as usize).min(self.entries.len());
-        let end = start.saturating_add(max_items).min(self.entries.len());
-        let items = self.entries[start..end]
-            .iter()
-            .map(|e| CurriculumItem::LabeledAudio {
-                wav_path: e.wav_path.clone(),
-                label: e.label.clone(),
-                category: e.category.clone(),
-                fold: e.fold,
                 lang: lang.clone(),
             })
             .collect();
@@ -1067,107 +859,84 @@ pub fn discover_curriculum_sources(
     let mut specs = Vec::new();
     let en = LanguageTag::en();
 
-    // Auto-discover all training-only `*_<lang>.jsonl` shards under `<train>/text/`.
-    let text_dir = datasets_dir.join("text");
-    let mut text_shards: Vec<(LanguageTag, String, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&text_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
+    let push_jsonl_dir =
+        |specs: &mut Vec<CurriculumSourceSpec>, dir_name: &str, default_lang: &LanguageTag| {
+            let dir = datasets_dir.join(dir_name);
+            let Ok(entries) = fs::read_dir(&dir) else {
+                return;
             };
-            if !name.ends_with(".jsonl") || name.ends_with("_eval.jsonl") {
-                continue;
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.ends_with(".jsonl") && !n.ends_with("_eval.jsonl"))
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("shard");
+                let lang = match stem {
+                    "pt" | "por" => LanguageTag::new("pt"),
+                    "es" | "spa" => LanguageTag::new("es"),
+                    "de" | "deu" => LanguageTag::new("de"),
+                    "en" | "eng" => LanguageTag::en(),
+                    _ => default_lang.clone(),
+                };
+                specs.push(CurriculumSourceSpec {
+                    source_id: format!("curriculum:{dir_name}_{stem}"),
+                    modality: ModalityId::text(),
+                    kind: CurriculumSourceKind::PermissiveTextJsonl { path, lang },
+                    max_items: max_per_source,
+                });
             }
-            let stem = name.trim_end_matches(".jsonl");
-            let lang_code = stem.rsplit('_').next().unwrap_or("").trim();
-            if (2..=8).contains(&lang_code.len())
-                && lang_code.chars().all(|c| c.is_ascii_alphabetic())
-            {
-                text_shards.push((
-                    LanguageTag::new(lang_code.to_lowercase()),
-                    stem.to_string(),
-                    path,
-                ));
-            }
-        }
-    }
-    text_shards.sort_by(|a, b| {
-        let a_en = a.0.as_str() == "en";
-        let b_en = b.0.as_str() == "en";
-        b_en.cmp(&a_en)
-            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+        };
 
-    // Interleave primary EN wiki (if present) -> Flickr30k Train Vision -> additional langs -> Audio -> Stories -> Docs.
-    let mut pushed_flickr = false;
-    let push_flickr = |specs: &mut Vec<CurriculumSourceSpec>, datasets_dir: &Path, en: &LanguageTag| {
-        let f_imgs = datasets_dir.join("flickr30k").join("images");
-        let f_csv = datasets_dir
-            .join("flickr30k")
-            .join("flickr_annotations_30k.csv");
-        if f_imgs.is_dir() && f_csv.is_file() {
+    // Permissive text corpora (`childhood_m110`, `common_pile_m122`, `cosmopedia_m122`).
+    push_jsonl_dir(&mut specs, "childhood_m110", &en);
+    push_jsonl_dir(&mut specs, "common_pile_m122", &en);
+    push_jsonl_dir(&mut specs, "cosmopedia_m122", &en);
+
+    // Permissive vision manifest (`DOCCI` + `Open Images CC BY 2.0` + `PD12M`).
+    let pv_root = datasets_dir.join("permissive_vision");
+    let pv_manifest = pv_root.join("manifest.jsonl");
+    if pv_root.is_dir() && pv_manifest.is_file() {
+        specs.push(CurriculumSourceSpec {
+            source_id: "curriculum:permissive_vision".to_string(),
+            modality: ModalityId::vision(),
+            kind: CurriculumSourceKind::PermissiveVisionManifest {
+                root_dir: pv_root,
+                manifest_jsonl: pv_manifest,
+                lang: en.clone(),
+            },
+            max_items: max_per_source,
+        });
+    }
+
+    // Permissive audio folders (`fsd50k`, `speech_commands_v2`, `librispeech`).
+    for audio_dir_name in ["fsd50k", "speech_commands_v2", "librispeech"] {
+        let adir = datasets_dir.join(audio_dir_name);
+        if adir.is_dir() {
             specs.push(CurriculumSourceSpec {
-                source_id: "curriculum:flickr30k_train".to_string(),
-                modality: ModalityId::vision(),
-                kind: CurriculumSourceKind::Flickr30kCaptions {
-                    images_dir: f_imgs,
-                    captions_csv: f_csv,
+                source_id: format!("curriculum:{audio_dir_name}_audio"),
+                modality: ModalityId::audio(),
+                kind: CurriculumSourceKind::AudioFolder {
+                    wav_dir: adir,
                     lang: en.clone(),
                 },
                 max_items: max_per_source,
             });
         }
-    };
-
-    for (lang, stem, path) in text_shards {
-        let is_en = lang.as_str() == "en";
-        specs.push(CurriculumSourceSpec {
-            source_id: format!("curriculum:{stem}"),
-            modality: ModalityId::text(),
-            kind: CurriculumSourceKind::SimpleWikiJsonl { path, lang },
-            max_items: max_per_source,
-        });
-        if is_en && !pushed_flickr {
-            push_flickr(&mut specs, datasets_dir, &en);
-            pushed_flickr = true;
-        }
-    }
-    if !pushed_flickr {
-        push_flickr(&mut specs, datasets_dir, &en);
     }
 
-    let esc_wav = datasets_dir.join("esc50").join("audio");
-    let esc_csv = datasets_dir.join("esc50").join("meta").join("esc50.csv");
-    if esc_wav.is_dir() && esc_csv.is_file() {
-        specs.push(CurriculumSourceSpec {
-            source_id: "curriculum:esc50_audio".to_string(),
-            modality: ModalityId::audio(),
-            kind: CurriculumSourceKind::Esc50Audio {
-                wav_dir: esc_wav,
-                meta_csv: esc_csv,
-                lang: en.clone(),
-            },
-            max_items: max_per_source,
-        });
-    }
-
-    let tinystories = datasets_dir.join("text").join("tinystories_valid.txt");
-    if tinystories.is_file() {
-        specs.push(CurriculumSourceSpec {
-            source_id: "curriculum:tinystories_en".to_string(),
-            modality: ModalityId::text(),
-            kind: CurriculumSourceKind::TinyStoriesText {
-                path: tinystories,
-                lang: en.clone(),
-            },
-            max_items: max_per_source,
-        });
-    }
+    // Permissive dialogue / intent JSONLs (`massive`, `oasst1`).
+    push_jsonl_dir(&mut specs, "massive", &en);
+    push_jsonl_dir(&mut specs, "oasst1", &en);
 
     if let Some(docs_path) = tech_docs_dir {
         if docs_path.exists() {
@@ -1212,7 +981,7 @@ mod tests {
         fs::write(&path, lines).expect("write jsonl");
 
         let en = LanguageTag::en();
-        let c1 = read_wiki_jsonl_chunk(&path, &en, 0, 0, 2).expect("chunk 1");
+        let c1 = read_permissive_jsonl_chunk(&path, &en, 0, 0, 2).expect("chunk 1");
         assert_eq!(c1.items.len(), 2);
         assert!(!c1.exhausted);
         match &c1.items[0] {
@@ -1234,7 +1003,7 @@ mod tests {
         }
 
         let c2 =
-            read_wiki_jsonl_chunk(&path, &en, c1.next_byte_offset, c1.next_record_index, 4)
+            read_permissive_jsonl_chunk(&path, &en, c1.next_byte_offset, c1.next_record_index, 4)
                 .expect("chunk 2");
         assert_eq!(c2.items.len(), 1);
         assert!(c2.exhausted);
@@ -1249,41 +1018,19 @@ mod tests {
     }
 
     #[test]
-    fn tinystories_skips_truncated_lead_fragment_and_resumes_cleanly() {
-        let dir = temp_test_dir("stories");
-        let path = dir.join("stories.txt");
-        let content = concat!(
-            "truncated leading fragment without capital.\n",
-            "<|endoftext|>\n",
-            "Once upon a time, Mia found a lantern near the harbor. It glowed warmly in the mist.\n",
-            "<|endoftext|>\n",
-            "Leo climbed the oak tree to watch the clouds drift past the valley.\n",
-            "<|endoftext|>\n"
+    fn permissive_jsonl_reads_content_body_and_prompt_response() {
+        let dir = temp_test_dir("permissive_fields");
+        let path = dir.join("corpus.jsonl");
+        let lines = concat!(
+            "{\"content\": \"Water boils at one hundred degrees Celsius at standard sea level pressure.\"}\n",
+            "{\"prompt\": \"What is gravity?\", \"response\": \"Gravity is the force that pulls objects with mass together.\"}\n"
         );
-        fs::write(&path, content).expect("write stories");
+        fs::write(&path, lines).expect("write jsonl");
 
         let en = LanguageTag::en();
-        let c1 = read_tinystories_chunk(&path, &en, 0, 0, 1).expect("chunk 1");
-        assert_eq!(c1.items.len(), 1);
-        assert!(!c1.exhausted);
-        match &c1.items[0] {
-            CurriculumItem::TextParagraph { text, .. } => {
-                assert!(text.starts_with("Once upon a time"));
-            }
-            other => panic!("unexpected item {other:?}"),
-        }
-
-        let c2 =
-            read_tinystories_chunk(&path, &en, c1.next_byte_offset, c1.next_record_index, 4)
-                .expect("chunk 2");
-        assert_eq!(c2.items.len(), 1);
-        assert!(c2.exhausted);
-        match &c2.items[0] {
-            CurriculumItem::TextParagraph { text, .. } => {
-                assert!(text.starts_with("Leo climbed"));
-            }
-            other => panic!("unexpected item {other:?}"),
-        }
+        let c1 = read_permissive_jsonl_chunk(&path, &en, 0, 0, 4).expect("chunk");
+        assert_eq!(c1.items.len(), 2);
+        assert!(c1.exhausted);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1320,12 +1067,13 @@ mod tests {
     }
 
     #[test]
-    fn coco_and_esc50_indices_load_sort_and_resume_without_duplicates() {
+    fn coco_and_permissive_vision_indices_load_sort_and_resume_without_duplicates() {
         let dir = temp_test_dir("media_idx");
         let coco_imgs = dir.join("coco/val2017");
-        let esc_wavs = dir.join("esc50/audio");
+        let pv_root = dir.join("permissive_vision");
+        let pv_imgs = pv_root.join("images/pd12m");
         fs::create_dir_all(&coco_imgs).expect("mkdir coco");
-        fs::create_dir_all(&esc_wavs).expect("mkdir esc");
+        fs::create_dir_all(&pv_imgs).expect("mkdir pv");
 
         for name in ["001.jpg", "002.jpg", "003.jpg", "004.jpg", "005.jpg"] {
             fs::write(coco_imgs.join(name), b"stub").expect("jpg");
@@ -1373,35 +1121,34 @@ mod tests {
             other => panic!("unexpected coco slices {other:?}"),
         }
 
-        fs::write(esc_wavs.join("a.wav"), b"RIFF").expect("wav a");
-        fs::write(esc_wavs.join("b.wav"), b"RIFF").expect("wav b");
-        fs::write(esc_wavs.join("c.wav"), b"RIFF").expect("wav c");
-        let csv_path = dir.join("esc50.csv");
+        fs::write(pv_imgs.join("a.jpg"), b"stub").expect("pv a");
+        fs::write(pv_imgs.join("b.jpg"), b"stub").expect("pv b");
+        let manifest = pv_root.join("manifest.jsonl");
         fs::write(
-            &csv_path,
-            "filename,fold,target,category,esc10,src_file,take\na.wav,1,14,chirping_birds,False,1,A\nb.wav,5,0,dog,True,2,A\nc.wav,2,10,rain,True,3,A\n",
+            &manifest,
+            concat!(
+                "{\"image\": \"images/pd12m/b.jpg\", \"captions\": [\"A brass compass resting on a wooden map table.\"], \"source\": \"pd12m\"}\n",
+                "{\"image\": \"images/pd12m/a.jpg\", \"captions\": [\"A green leaf glistening with morning dew drops.\"], \"source\": \"pd12m\"}\n"
+            ),
         )
-        .expect("write csv");
+        .expect("write manifest");
 
-        let esc_idx = Esc50CurriculumIndex::load(&esc_wavs, &csv_path).expect("esc index");
-        // Fold 5 (b.wav) is held-out eval and must be excluded from online curriculum.
-        assert_eq!(esc_idx.len(), 2);
-        let ac1 = esc_idx.slice(0, 1, &en);
-        let ac2 = esc_idx.slice(ac1.next_record_index, 4, &en);
-        assert_eq!(ac1.items.len(), 1);
-        assert_eq!(ac2.items.len(), 1);
-        assert!(ac2.exhausted);
-        match (&ac1.items[0], &ac2.items[0]) {
+        let pv_idx = PermissiveVisionIndex::load(&pv_root, &manifest).expect("pv index");
+        assert_eq!(pv_idx.len(), 2);
+        let pv1 = pv_idx.slice(0, 1, &en);
+        let pv2 = pv_idx.slice(pv1.next_record_index, 4, &en);
+        assert_eq!(pv1.items.len(), 1);
+        assert_eq!(pv2.items.len(), 1);
+        assert!(pv2.exhausted);
+        match (&pv1.items[0], &pv2.items[0]) {
             (
-                CurriculumItem::LabeledAudio { label: l1, fold: f1, .. },
-                CurriculumItem::LabeledAudio { label: l2, fold: f2, .. },
+                CurriculumItem::CaptionedImage { caption: c1, .. },
+                CurriculumItem::CaptionedImage { caption: c2, .. },
             ) => {
-                assert_eq!(l1, "chirping birds");
-                assert_eq!(*f1, 1);
-                assert_eq!(l2, "rain");
-                assert_eq!(*f2, 2);
+                assert!(c1.contains("green leaf"));
+                assert!(c2.contains("brass compass"));
             }
-            other => panic!("unexpected esc slices {other:?}"),
+            other => panic!("unexpected pv slices {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
     }

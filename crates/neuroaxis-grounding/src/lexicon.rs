@@ -35,24 +35,24 @@ const CORE_ANCHOR_LEMMAS: &[&str] = &[
     "run",
 ];
 
-/// Bounded WordNet subgraph (`~4,000` synsets) whose first `100` indices correspond 1-to-1
-/// with the 100 aligned CIFAR-100 visual classes.
+/// Bounded WordNet subgraph whose first `visual_indices.len()` indices correspond 1-to-1
+/// with the aligned visual concept classes.
 #[derive(Debug, Clone)]
 pub struct SelectedLexicon {
     pub concepts: Vec<WordNetSynset>,
     pub key_to_idx: HashMap<SynsetKey, usize>,
-    pub cifar_indices: Vec<usize>,
+    pub visual_indices: Vec<usize>,
     pub relation_edges: Vec<(usize, usize, SemanticRelationKind)>,
 }
 
 impl SelectedLexicon {
-    /// Builds a [`SelectedLexicon`] capped at `max_concepts` via BFS from the 100 CIFAR-100
-    /// synsets and core narrative/spatial anchor lemmas.
-    pub fn build(wn: &WordNetCorpus, cifar_keys: &[SynsetKey], max_concepts: usize) -> Self {
+    /// Builds a [`SelectedLexicon`] capped at `max_concepts` via BFS from `visual_seed_keys`
+    /// and core narrative/spatial anchor lemmas.
+    pub fn build(wn: &WordNetCorpus, visual_seed_keys: &[SynsetKey], max_concepts: usize) -> Self {
         let mut concepts = Vec::new();
         let mut key_to_idx = HashMap::new();
         let mut queue = VecDeque::new();
-        let mut cifar_indices = Vec::with_capacity(cifar_keys.len());
+        let mut visual_indices = Vec::with_capacity(visual_seed_keys.len());
 
         let push_key = |k: SynsetKey, concepts: &mut Vec<WordNetSynset>, key_to_idx: &mut HashMap<SynsetKey, usize>, queue: &mut VecDeque<SynsetKey>| -> Option<usize> {
             if let Some(&idx) = key_to_idx.get(&k) {
@@ -91,10 +91,10 @@ impl SelectedLexicon {
             }
         };
 
-        // 1. Reserve indices 0..cifar_keys.len() for the visual CIFAR-100 classes.
-        for &k in cifar_keys {
+        // 1. Reserve indices 0..visual_seed_keys.len() for the visual WordNet classes.
+        for &k in visual_seed_keys {
             if let Some(idx) = push_key(k, &mut concepts, &mut key_to_idx, &mut queue) {
-                cifar_indices.push(idx);
+                visual_indices.push(idx);
             }
         }
 
@@ -173,7 +173,7 @@ impl SelectedLexicon {
         Self {
             concepts,
             key_to_idx,
-            cifar_indices,
+            visual_indices,
             relation_edges,
         }
     }

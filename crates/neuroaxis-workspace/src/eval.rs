@@ -1780,15 +1780,31 @@ pub fn run_cognitive_eval(
             None
         };
         let datasets_dir = neuroaxis_ingest::resolve_train_dir(&cfg.data_root);
-        let cn_cache_tsv = ckpt_dir.join("conceptnet_commonsense_en.tsv");
-        let cn_gz = datasets_dir
-            .join("conceptnet")
-            .join("conceptnet-assertions-5.7.0.csv.gz");
-        let _ = crate::declarative_index::ensure_conceptnet_commonsense_cache(&cn_gz, &cn_cache_tsv);
-        let wiki_jsonl = datasets_dir.join("text").join("simplewiki_en.jsonl");
+        let eval_dir = neuroaxis_ingest::resolve_eval_dir(&cfg.data_root);
+        let wordnet_dir = cfg.data_root.join("cache").join("wordnet30");
+        let cs_cache_tsv = ckpt_dir.join("permissive_commonsense_en.tsv");
+        let _ = crate::declarative_index::ensure_permissive_commonsense_cache(
+            &datasets_dir,
+            wordnet_dir.is_dir().then_some(wordnet_dir.as_path()),
+            eval_dir.is_dir().then_some(eval_dir.as_path()),
+            &cs_cache_tsv,
+        );
+        let prose_candidates = [
+            datasets_dir.join("common_pile_m122").join("libretexts.jsonl"),
+            datasets_dir.join("common_pile_m122").join("pressbooks.jsonl"),
+            datasets_dir.join("common_pile_m122").join("oercommons.jsonl"),
+            datasets_dir.join("cosmopedia_m122").join("openstax.jsonl"),
+            datasets_dir.join("cosmopedia_m122").join("khanacademy.jsonl"),
+            datasets_dir.join("cosmopedia_m122").join("wikihow.jsonl"),
+        ];
+        let prose_refs: Vec<&std::path::Path> = prose_candidates
+            .iter()
+            .filter(|p| p.is_file())
+            .map(|p| p.as_path())
+            .collect();
         let declarative_idx = crate::declarative_index::DeclarativeMemoryIndex::load_from_paths(
-            cn_cache_tsv.is_file().then_some(cn_cache_tsv.as_path()),
-            wiki_jsonl.is_file().then_some(wiki_jsonl.as_path()),
+            cs_cache_tsv.is_file().then_some(cs_cache_tsv.as_path()),
+            &prose_refs,
         )
         .ok()
         .filter(|d| !d.is_empty());

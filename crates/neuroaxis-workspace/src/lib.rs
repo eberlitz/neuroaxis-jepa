@@ -122,7 +122,7 @@ pub use decoders::{
     LlmTalkerRequest, LlmTalkerResponse, LlmTalkerStats, MockUnixTalkerHandle,
     spawn_mock_unix_talker_server,
 };
-pub use declarative_index::{DeclarativeMemoryIndex, ensure_conceptnet_commonsense_cache};
+pub use declarative_index::{DeclarativeMemoryIndex, ensure_permissive_commonsense_cache};
 pub use deep_sleep::{
     DeepSleepConfig, DeepSleepDistiller, DeepSleepReport, GroundedAnchorSample, RoleDistillExample,
     SpeechDistillSample, role_prototype_vec,

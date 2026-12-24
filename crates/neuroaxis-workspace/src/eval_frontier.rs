@@ -1723,9 +1723,9 @@ fn evaluate_mcq_items_with_graph(
 
                 if let Some(didx) = declarative_index {
                     if !item.is_fill_in_blank {
-                        raw_wiki[ci] = didx.score_wiki_coevidence(&prompt_texts[qi], choice_span);
+                        raw_wiki[ci] = didx.score_prose_coevidence(&prompt_texts[qi], choice_span);
                     }
-                    raw_cn[ci] = didx.score_conceptnet_support(
+                    raw_cn[ci] = didx.score_commonsense_support(
                         &prompt_texts[qi],
                         &prompt_lower,
                         choice_span,

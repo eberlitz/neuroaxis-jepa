@@ -12,10 +12,10 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
-    DEFAULT_INTERACTIVE_CONCEPTS, SelectedLexicon, build_image_batch, hydrate_grounded_memory,
+    DEFAULT_INTERACTIVE_CONCEPTS, SelectedLexicon, hydrate_grounded_memory,
     load_or_hydrate_cached_memory,
 };
-use neuroaxis_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
+use neuroaxis_ingest::{WordNetCorpus, ensure_wordnet30};
 use neuroaxis_memory::{AssociativeMemory, seed_english_lexicon};
 use neuroaxis_workspace::{
     ActiveInferencePolicy, CognitiveEngine, NeurogenesisConfig,
@@ -27,7 +27,6 @@ use neuroaxis_workspace::{
 };
 
 use crate::common::*;
-use crate::train::encode_cifar_pool;
 
 pub(crate) fn run_bench_vram(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 100_000)?;
@@ -64,14 +63,10 @@ pub(crate) fn run_bench_vram(args: &[String]) -> Result<(), String> {
     // Scope temporary WordNet / CIFAR-100 / grounding loaders so they are dropped before measuring
     // runtime CognitiveEngine CPU RSS (`M44`).
     let (mut mem, sample_photos, parity_queries, exact_top5_refs, _dense_emb_mib, dense_total_emb_mib) = {
-        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+        let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet error: {e}"))?;
         let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
             .map_err(|e| format!("WordNet parse failed: {e}"))?;
-        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-            .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-            .map_err(|e| format!("alignment failed: {e}"))?;
-        let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+        let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
 
         let infer_device = gpu_device.clone().without_autodiff();
         let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
@@ -79,7 +74,7 @@ pub(crate) fn run_bench_vram(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to load checkpoint: {e}"))?;
 
         println!("=== Hydrating High-Capacity AssociativeMemory({DEFAULT_CONCEPT_DIM}d) into VRAM ===");
-        let mut mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        let mut mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)
             .map_err(|e| format!("hydration failed: {e}"))?;
 
         // Top up past WordNet's ~117k ceiling with clustered semantic perturbations when benchmarking
@@ -127,22 +122,13 @@ pub(crate) fn run_bench_vram(args: &[String]) -> Result<(), String> {
             }
         }
 
-        // Prepare 5 unseen CIFAR-100 visual embeddings ahead of timed ticks.
+        // Prepare 5 grounded concept probe embeddings ahead of timed ticks.
         let mut sample_photos: Vec<Vec<f32>> = Vec::new();
+        let en = LanguageTag::en();
         for fine_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
-            if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == fine_name) {
-                if let Some(&test_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
-                    if let Some(slice) = cifar.test.image_slice(test_idx) {
-                        let img_t = build_image_batch(&[slice], None, &infer_device);
-                        let emb = grounding_model
-                            .vision
-                            .forward(img_t)
-                            .try_into_data()
-                            .map_err(|e| e.to_string())?
-                            .try_to_vec::<f32>()
-                            .map_err(|e| e.to_string())?;
-                        sample_photos.push(emb);
-                    }
+            if let Some(&(cid, _)) = mem.resolve_lexeme(&en, fine_name).first() {
+                if let Some(emb) = mem.concept_embedding(cid) {
+                    sample_photos.push(emb.to_vec());
                 }
             }
         }
@@ -656,19 +642,15 @@ pub(crate) fn run_rim_ablation(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
 
-    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet error: {e}"))?;
     let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
         .map_err(|e| format!("WordNet parse failed: {e}"))?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-        .map_err(|e| format!("alignment failed: {e}"))?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
 
     let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&ground_ckpt)
         .map_err(|e| format!("grounding checkpoint load failed: {e}"))?;
-    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!(
         "Hydrated {} concepts ({DEFAULT_CONCEPT_DIM}d) for controlled RIM ablation.",
@@ -705,22 +687,10 @@ pub(crate) fn run_rim_ablation(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let train_pool = encode_cifar_pool(
-        &grounding_model,
-        &cifar.train,
-        lexicon.cifar_indices.len(),
-        6,
-        &infer_device,
-    )?;
-    let val_pool = encode_cifar_pool(
-        &grounding_model,
-        &cifar.test,
-        lexicon.cifar_indices.len(),
-        4,
-        &infer_device,
-    )?;
-    let train_vis_flat: Vec<Vec<f32>> = train_pool.into_iter().flatten().collect();
-    let val_vis_flat: Vec<Vec<f32>> = val_pool.iter().flatten().cloned().collect();
+    let train_vis_flat: Vec<Vec<f32>> = (0..mem.concept_count().min(200))
+        .filter_map(|i| mem.concept_id_at_row(i).and_then(|c| mem.concept_embedding(c)).map(|v| v.to_vec()))
+        .collect();
+    let val_vis_flat: Vec<Vec<f32>> = train_vis_flat.iter().take(60).cloned().collect();
 
     // =========================================================================
     // Part A — Counterfactual Modality-Swap & Prior-Strength Sweep

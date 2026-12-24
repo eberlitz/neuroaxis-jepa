@@ -1,15 +1,13 @@
-//! Milestone 53a: Strictly Leak-Free Trainer for [`PlausibilityScorer`] (`train-plausibility`).
+//! Milestone 53a / H2: Strictly Leak-Free Permissive Trainer for [`PlausibilityScorer`] (`train-plausibility`).
 //!
 //! Trains an additive `< 5 MiB` `PlausibilityScorer` (`data/checkpoints/plausibility_{dim}d.bpk`)
-//! over frozen `ContextualTextEncoder` (`512d`) sentence representations using ONLY four offline
-//! leak-free knowledge sources (0% `PIQA`, 0% `CommonsenseQA`, 0% `WinoGrande`, 0% `ARC`):
-//! 1. **ConceptNet 5.7.0** (`conceptnet-assertions-5.7.0.csv.gz`): verbalized `Causes`, `UsedFor`,
-//!    `AtLocation`, `CapableOf`, `HasPrerequisite`, `MotivatedByGoal`, `HasProperty`, `IsA`,
-//!    `PartOf`, `MadeOf`, `ReceivesAction` assertions paired with same-relation & antonym hard negatives.
-//! 2. **SimpleWiki EN** (`simplewiki_en.jsonl`, strictly `art_idx % 10 != 0`): consecutive sentence
-//!    pairs `(S_t, S_{t+1})` with same-article non-adjacent hard negatives.
-//! 3. **TinyStories** (`tinystories_valid.txt`): consecutive everyday causal sentences `(S_t, S_{t+1})`
-//!    with same-story hard negatives.
+//! over frozen `ContextualTextEncoder` (`512d`) sentence representations using ONLY four permissive
+//! leak-free knowledge sources (0% `PIQA`, 0% `CommonsenseQA`, 0% `WinoGrande`, 0% `ARC`,
+//! 0% Share-Alike / NC data):
+//! 1. **ATOMIC 2020** (`train.tsv`, `CC BY 4.0`): verbalized causal/social commonsense edges.
+//! 2. **Visual Genome scene graphs** (`relationships.json`, `attributes.json`, `CC BY 4.0`).
+//! 3. **Common Pile / Cosmopedia** (`common_pile_m122` + `cosmopedia_m122`, `art_idx % 10 != 0`):
+//!    consecutive sentence pairs `(S_t, S_{t+1})` with cross-article hard negatives.
 //! 4. **WordNet 3.0** clean glosses from `AssociativeMemory` (stripped at `;`) with same-POS hard negatives.
 
 use std::collections::{HashMap, HashSet};
@@ -26,10 +24,12 @@ use neuroaxis_core::{LanguageTag, l2_normalize};
 use neuroaxis_grounding::{
     ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer,
 };
-use neuroaxis_ingest::{ConceptNetRel, stream_conceptnet_edges};
+use neuroaxis_ingest::{
+    EvalLeakIndex, load_coco_val_image_ids, stream_vg_attributes, stream_vg_relationships,
+};
 use neuroaxis_memory::AssociativeMemory;
 
-use crate::declarative_index::ensure_conceptnet_commonsense_cache;
+use crate::declarative_index::ensure_permissive_commonsense_cache;
 use crate::model::WorkspaceError;
 use crate::text_train::build_word_embedding_lookup;
 
@@ -39,9 +39,8 @@ pub struct PlausibilityTrainConfig {
     pub dim: usize,
     pub epochs: usize,
     pub batch_size: usize,
-    pub max_conceptnet: usize,
-    pub max_wiki: usize,
-    pub max_stories: usize,
+    pub max_visual_genome: usize,
+    pub max_common_pile: usize,
     pub max_wordnet: usize,
     pub max_atomic2020: usize,
     pub lr: f64,
@@ -54,11 +53,10 @@ impl Default for PlausibilityTrainConfig {
             dim: neuroaxis_core::DEFAULT_CONCEPT_DIM,
             epochs: 14,
             batch_size: 256,
-            max_conceptnet: 14_000,
-            max_wiki: 12_000,
-            max_stories: 6_000,
+            max_visual_genome: 10_000,
+            max_common_pile: 16_000,
             max_wordnet: 4_000,
-            max_atomic2020: 0,
+            max_atomic2020: 14_000,
             lr: 1.5e-3,
             seed: 53,
         }
@@ -71,9 +69,8 @@ pub struct PlausibilityTrainReport {
     pub total_triplets: usize,
     pub train_triplets: usize,
     pub val_triplets: usize,
-    pub conceptnet_triplets: usize,
-    pub wiki_triplets: usize,
-    pub stories_triplets: usize,
+    pub visual_genome_triplets: usize,
+    pub common_pile_triplets: usize,
     pub wordnet_triplets: usize,
     pub atomic2020_triplets: usize,
     pub atomic2020_eval_overlaps_dropped: usize,
@@ -117,135 +114,6 @@ fn shuffle_deterministic<T>(items: &mut [T], seed: u64) {
     }
 }
 
-fn verbalize_conceptnet(rel: ConceptNetRel, subj: &str, obj: &str) -> Option<(String, String, u8)> {
-    let s = subj.replace('_', " ");
-    let o = obj.replace('_', " ");
-    let s = s.trim();
-    let o = o.trim();
-    if s.len() < 2 || o.len() < 2 || s.eq_ignore_ascii_case(o) {
-        return None;
-    }
-    let (premise, group) = match rel {
-        ConceptNetRel::AtLocation => (format!("Where would you find {s}?"), 0u8),
-        ConceptNetRel::UsedFor => (format!("What is {s} used for?"), 1u8),
-        ConceptNetRel::Causes => (format!("What does {s} cause?"), 2u8),
-        ConceptNetRel::CausesDesire => (format!("What does {s} make someone want?"), 2u8),
-        ConceptNetRel::CapableOf => (format!("What is {s} capable of doing?"), 3u8),
-        ConceptNetRel::HasPrerequisite => (format!("What is needed before {s}?"), 4u8),
-        ConceptNetRel::HasSubevent => (format!("What happens during {s}?"), 4u8),
-        ConceptNetRel::MotivatedByGoal => (format!("Why would someone {s}?"), 5u8),
-        ConceptNetRel::HasProperty => (format!("What property describes {s}?"), 6u8),
-        ConceptNetRel::PartOf => (format!("What is {s} part of?"), 7u8),
-        ConceptNetRel::HasA => (format!("What does {s} have?"), 7u8),
-        ConceptNetRel::MadeOf => (format!("What is {s} made of?"), 8u8),
-        ConceptNetRel::IsA => (format!("What kind of thing is {s}?"), 9u8),
-        ConceptNetRel::ReceivesAction => (format!("What can be done to {s}?"), 10u8),
-        _ => return None,
-    };
-    Some((premise, o.to_string(), group))
-}
-
-fn collect_conceptnet_triplets(
-    cn_path: &Path,
-    max_triplets: usize,
-    seed: u64,
-) -> Vec<TextTriplet> {
-    if !cn_path.is_file() || max_triplets == 0 {
-        return Vec::new();
-    }
-    let mut by_group: HashMap<u8, Vec<(String, String)>> = HashMap::new();
-    let mut antonyms: HashMap<String, Vec<String>> = HashMap::new();
-    let cap_raw = max_triplets.saturating_mul(3).max(4000);
-    let mut total_collected = 0usize;
-
-    let _ = stream_conceptnet_edges(cn_path, 1.5, &["en"], |edge| {
-        if edge.start.lang != "en" || edge.end.lang != "en" {
-            return;
-        }
-        if edge.rel == ConceptNetRel::Antonym || edge.rel == ConceptNetRel::DistinctFrom {
-            if antonyms.len() < 12_000 {
-                let s = edge.start.lemma.replace('_', " ");
-                let o = edge.end.lemma.replace('_', " ");
-                if s.len() >= 2 && o.len() >= 2 {
-                    antonyms.entry(s.clone()).or_default().push(o.clone());
-                    antonyms.entry(o).or_default().push(s);
-                }
-            }
-            return;
-        }
-        if total_collected >= cap_raw {
-            return;
-        }
-        if let Some((prem, obj, grp)) =
-            verbalize_conceptnet(edge.rel, &edge.start.lemma, &edge.end.lemma)
-        {
-            let bucket = by_group.entry(grp).or_default();
-            if bucket.len() < cap_raw / 4 {
-                bucket.push((prem, obj));
-                total_collected += 1;
-            }
-        }
-    });
-
-    let mut out = Vec::new();
-    let mut state = seed ^ 0xC0CE_CAFE;
-    for (grp, mut pairs) in by_group {
-        if pairs.len() < 3 {
-            continue;
-        }
-        let mut valid_targets: HashMap<String, HashSet<String>> = HashMap::new();
-        for (prem, obj) in &pairs {
-            valid_targets
-                .entry(prem.clone())
-                .or_default()
-                .insert(obj.to_ascii_lowercase());
-        }
-        shuffle_deterministic(&mut pairs, state ^ (grp as u64));
-        state = state.wrapping_add(37);
-        let n = pairs.len();
-        for (i, (prem, pos)) in pairs.iter().enumerate() {
-            let true_set = valid_targets.get(prem);
-            // Prefer antonym hard negative when available, else another object from the SAME relation group
-            // that is guaranteed NOT to be another valid true target for `prem`.
-            let neg = antonyms
-                .get(&pos.to_ascii_lowercase())
-                .and_then(|ants| {
-                    ants.iter().find(|a| {
-                        let al = a.to_ascii_lowercase();
-                        !a.eq_ignore_ascii_case(pos) && true_set.is_none_or(|s| !s.contains(&al))
-                    })
-                })
-                .cloned()
-                .unwrap_or_else(|| {
-                    let mut chosen = None;
-                    for attempt in 0..8 {
-                        let j = (i + 1 + ((state as usize) % (n - 1)) + attempt) % n;
-                        state = state
-                            .wrapping_mul(6_364_136_223_846_793_005)
-                            .wrapping_add(1_442_695_040_888_963_407);
-                        let cand = &pairs[j].1;
-                        let cl = cand.to_ascii_lowercase();
-                        if !cand.eq_ignore_ascii_case(pos)
-                            && true_set.is_none_or(|s| !s.contains(&cl))
-                        {
-                            chosen = Some(cand.clone());
-                            break;
-                        }
-                    }
-                    chosen.unwrap_or_else(|| pairs[(i + 1) % n].1.clone())
-                });
-            out.push(TextTriplet {
-                premise: prem.clone(),
-                pos_choice: pos.clone(),
-                neg_choice: neg,
-            });
-        }
-    }
-    shuffle_deterministic(&mut out, seed ^ 0x1111);
-    out.truncate(max_triplets);
-    out
-}
-
 fn split_sentences_clean(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text.split(['.', '!', '?', '\n']) {
@@ -258,60 +126,66 @@ fn split_sentences_clean(text: &str) -> Vec<String> {
     out
 }
 
-fn collect_simplewiki_triplets(
-    wiki_path: &Path,
+fn collect_visual_genome_triplets(
+    vg_dir: &Path,
+    eval_dir: Option<&Path>,
     max_triplets: usize,
     seed: u64,
 ) -> Vec<TextTriplet> {
-    if !wiki_path.is_file() || max_triplets == 0 {
+    if !vg_dir.is_dir() || max_triplets == 0 {
         return Vec::new();
     }
-    let Ok(file) = File::open(wiki_path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    // Collect (article_id, premise, pos_choice) first, then pair negatives strictly from a DIFFERENT article.
-    let mut raw_pairs: Vec<(usize, String, String)> = Vec::with_capacity(max_triplets.min(24_000));
+    let eval_dedup = eval_dir
+        .filter(|d| d.is_dir())
+        .and_then(|d| EvalLeakIndex::from_eval_dir(d).ok());
+    let coco_val_ids = eval_dir
+        .map(|ed| load_coco_val_image_ids(&ed.join("coco2017").join("annotations").join("captions_val2017.json")))
+        .unwrap_or_default();
+    let empty_dhash = HashSet::new();
+    let cap_raw = max_triplets.saturating_mul(2);
 
-    for (cur_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
-        // Strictly hold out art_idx % 10 == 0 (matching M41/M50 SimpleWiki hygiene)
-        if cur_idx.is_multiple_of(10) {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let sents = split_sentences_clean(text);
-        if sents.len() < 2 {
-            continue;
-        }
-        let take_pairs = (sents.len() - 1).min(4);
-        for i in 0..take_pairs {
-            raw_pairs.push((cur_idx, sents[i].clone(), sents[i + 1].clone()));
-            if raw_pairs.len() >= max_triplets * 2 {
-                break;
+    let mut pairs: Vec<(u8, String, String)> = Vec::new();
+    let rels_path = vg_dir.join("relationships.json");
+    if rels_path.is_file() {
+        let _ = stream_vg_relationships(&rels_path, &coco_val_ids, &empty_dhash, eval_dedup.as_ref(), |t| {
+            if pairs.len() >= cap_raw {
+                return;
             }
-        }
-        if raw_pairs.len() >= max_triplets * 2 {
-            break;
-        }
+            let s = t.subject.trim();
+            let p = t.predicate.trim();
+            let o = t.object.trim();
+            if s.len() >= 2 && p.len() >= 2 && o.len() >= 2 && !s.eq_ignore_ascii_case(o) {
+                pairs.push((0, format!("Where is {s} {p}?"), o.to_string()));
+            }
+        });
     }
-    shuffle_deterministic(&mut raw_pairs, seed ^ 0x2222);
-    let n = raw_pairs.len();
-    let mut out = Vec::with_capacity(max_triplets.min(n));
+    let attrs_path = vg_dir.join("attributes.json");
+    if attrs_path.is_file() {
+        let attr_cap = pairs.len().saturating_add(max_triplets);
+        let _ = stream_vg_attributes(&attrs_path, &coco_val_ids, &empty_dhash, eval_dedup.as_ref(), |a| {
+            if pairs.len() >= attr_cap {
+                return;
+            }
+            let o = a.object.trim();
+            let attr = a.attribute.trim();
+            if o.len() >= 2 && attr.len() >= 2 && !o.eq_ignore_ascii_case(attr) {
+                pairs.push((1, format!("What property describes {o}?"), attr.to_string()));
+            }
+        });
+    }
+    shuffle_deterministic(&mut pairs, seed ^ 0x5647);
+    let mut out = Vec::with_capacity(max_triplets.min(pairs.len()));
+    let n = pairs.len();
     if n >= 4 {
         for i in 0..n.min(max_triplets) {
-            let (art_i, ref prem, ref pos) = raw_pairs[i];
-            for step in 1..=8 {
-                let j = (i + step * 13) % n;
-                if raw_pairs[j].0 != art_i && raw_pairs[j].2 != *pos && raw_pairs[j].2 != *prem {
+            let (grp, ref prem, ref pos) = pairs[i];
+            for step in 1..=12 {
+                let j = (i + step * 7) % n;
+                if pairs[j].0 == grp && !pairs[j].2.eq_ignore_ascii_case(pos) {
                     out.push(TextTriplet {
                         premise: prem.clone(),
                         pos_choice: pos.clone(),
-                        neg_choice: raw_pairs[j].2.clone(),
+                        neg_choice: pairs[j].2.clone(),
                     });
                     break;
                 }
@@ -321,50 +195,74 @@ fn collect_simplewiki_triplets(
     out
 }
 
-fn collect_tinystories_triplets(
-    stories_path: &Path,
+fn collect_common_pile_triplets(
+    train_dir: &Path,
     max_triplets: usize,
     seed: u64,
 ) -> Vec<TextTriplet> {
-    if !stories_path.is_file() || max_triplets == 0 {
+    if max_triplets == 0 {
         return Vec::new();
     }
-    let Ok(file) = File::open(stories_path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    let mut raw_pairs: Vec<(usize, String, String)> = Vec::with_capacity(max_triplets.min(12_000));
-    let mut cur_story = String::new();
-    let mut story_id = 0usize;
+    let candidates = [
+        train_dir.join("common_pile_m122").join("libretexts.jsonl"),
+        train_dir.join("common_pile_m122").join("pressbooks.jsonl"),
+        train_dir.join("common_pile_m122").join("oercommons.jsonl"),
+        train_dir.join("cosmopedia_m122").join("openstax.jsonl"),
+        train_dir.join("cosmopedia_m122").join("khanacademy.jsonl"),
+        train_dir.join("cosmopedia_m122").join("wikihow.jsonl"),
+    ];
+    let per_file_cap = (max_triplets * 2 / candidates.len().max(1)).max(500);
+    let mut raw_pairs: Vec<(usize, String, String)> = Vec::new();
+    let mut doc_id = 0usize;
 
-    for line in reader.lines().map_while(Result::ok) {
-        if line.contains("<|endoftext|>") {
-            let sents = split_sentences_clean(&cur_story);
-            cur_story.clear();
-            story_id += 1;
-            if sents.len() >= 2 {
-                let take_pairs = (sents.len() - 1).min(3);
-                for i in 0..take_pairs {
-                    raw_pairs.push((story_id, sents[i].clone(), sents[i + 1].clone()));
+    for path in &candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(file) = File::open(path) else { continue };
+        let reader = BufReader::new(file);
+        let mut from_file = 0usize;
+        for (art_idx, line) in reader.lines().map_while(Result::ok).enumerate() {
+            if art_idx.is_multiple_of(10) {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            let text = val
+                .get("text")
+                .or_else(|| val.get("content"))
+                .or_else(|| val.get("body"))
+                .and_then(|v| v.as_str());
+            let Some(text) = text else { continue };
+            let sents = split_sentences_clean(text);
+            if sents.len() < 2 {
+                continue;
+            }
+            doc_id += 1;
+            let take_pairs = (sents.len() - 1).min(4);
+            for i in 0..take_pairs {
+                raw_pairs.push((doc_id, sents[i].clone(), sents[i + 1].clone()));
+                from_file += 1;
+                if from_file >= per_file_cap {
+                    break;
                 }
             }
-            if raw_pairs.len() >= max_triplets * 2 {
+            if from_file >= per_file_cap {
                 break;
             }
-        } else {
-            cur_story.push(' ');
-            cur_story.push_str(line.trim());
         }
     }
-    shuffle_deterministic(&mut raw_pairs, seed ^ 0x3333);
+
+    shuffle_deterministic(&mut raw_pairs, seed ^ 0x4350);
     let n = raw_pairs.len();
     let mut out = Vec::with_capacity(max_triplets.min(n));
     if n >= 4 {
         for i in 0..n.min(max_triplets) {
-            let (sid_i, ref prem, ref pos) = raw_pairs[i];
+            let (art_i, ref prem, ref pos) = raw_pairs[i];
             for step in 1..=8 {
-                let j = (i + step * 11) % n;
-                if raw_pairs[j].0 != sid_i && raw_pairs[j].2 != *pos && raw_pairs[j].2 != *prem {
+                let j = (i + step * 13) % n;
+                if raw_pairs[j].0 != art_i && raw_pairs[j].2 != *pos && raw_pairs[j].2 != *prem {
                     out.push(TextTriplet {
                         premise: prem.clone(),
                         pos_choice: pos.clone(),
@@ -517,43 +415,42 @@ pub fn train_plausibility_scorer(
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
     let word_lookup = build_word_embedding_lookup(memory);
 
-    let cn_path = datasets_root
-        .join("conceptnet")
-        .join("conceptnet-assertions-5.7.0.csv.gz");
-    let cn_cache_tsv = ckpt_dir.join("conceptnet_commonsense_en.tsv");
-    let _ = ensure_conceptnet_commonsense_cache(&cn_path, &cn_cache_tsv);
-    let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
-    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+    let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
+    let wordnet_dir = datasets_root.parent().map(|p| p.join("cache").join("wordnet30"));
+    let cs_cache_tsv = ckpt_dir.join("permissive_commonsense_en.tsv");
+    let _ = ensure_permissive_commonsense_cache(
+        datasets_root,
+        wordnet_dir.as_deref().filter(|p| p.is_dir()),
+        eval_dir.as_deref().filter(|p| p.is_dir()),
+        &cs_cache_tsv,
+    );
 
-    let cn_triplets = collect_conceptnet_triplets(&cn_path, cfg.max_conceptnet, cfg.seed);
-    let wiki_triplets = collect_simplewiki_triplets(&wiki_path, cfg.max_wiki, cfg.seed);
-    let stories_triplets = collect_tinystories_triplets(&stories_path, cfg.max_stories, cfg.seed);
+    let vg_triplets = collect_visual_genome_triplets(
+        &datasets_root.join("visual_genome"),
+        eval_dir.as_deref(),
+        cfg.max_visual_genome,
+        cfg.seed,
+    );
+    let cp_triplets = collect_common_pile_triplets(datasets_root, cfg.max_common_pile, cfg.seed);
     let wn_triplets = collect_wordnet_gloss_triplets(memory, cfg.max_wordnet, cfg.seed);
     let atomic_path = datasets_root.join("atomic2020").join("train.tsv");
-    let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
     let (atomic_triplets, atomic_stats) = if cfg.max_atomic2020 > 0 && atomic_path.is_file() {
         collect_atomic2020_triplets(&atomic_path, eval_dir.as_deref(), cfg.max_atomic2020, cfg.seed)
     } else {
         (Vec::new(), neuroaxis_ingest::Atomic2020StreamStats::default())
     };
 
-    let conceptnet_triplets = cn_triplets.len();
-    let wiki_triplets_n = wiki_triplets.len();
-    let stories_triplets_n = stories_triplets.len();
+    let visual_genome_triplets = vg_triplets.len();
+    let common_pile_triplets = cp_triplets.len();
     let wordnet_triplets_n = wn_triplets.len();
     let atomic2020_triplets = atomic_triplets.len();
     let atomic2020_eval_overlaps_dropped = atomic_stats.skipped_eval_overlap;
 
     let mut all_triplets = Vec::with_capacity(
-        conceptnet_triplets
-            + wiki_triplets_n
-            + stories_triplets_n
-            + wordnet_triplets_n
-            + atomic2020_triplets,
+        visual_genome_triplets + common_pile_triplets + wordnet_triplets_n + atomic2020_triplets,
     );
-    all_triplets.extend(cn_triplets);
-    all_triplets.extend(wiki_triplets);
-    all_triplets.extend(stories_triplets);
+    all_triplets.extend(vg_triplets);
+    all_triplets.extend(cp_triplets);
     all_triplets.extend(wn_triplets);
     all_triplets.extend(atomic_triplets);
     if all_triplets.len() < 16 {
@@ -713,9 +610,8 @@ pub fn train_plausibility_scorer(
         total_triplets: indexed.len(),
         train_triplets: train_set.len(),
         val_triplets: val_slice.len(),
-        conceptnet_triplets,
-        wiki_triplets: wiki_triplets_n,
-        stories_triplets: stories_triplets_n,
+        visual_genome_triplets,
+        common_pile_triplets,
         wordnet_triplets: wordnet_triplets_n,
         atomic2020_triplets,
         atomic2020_eval_overlaps_dropped,

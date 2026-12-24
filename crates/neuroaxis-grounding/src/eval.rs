@@ -1,12 +1,13 @@
 //! Evaluation metrics and Top-K retrieval diagnostics for `ConceptualGroundingModel`.
 
 use burn::prelude::*;
-use neuroaxis_ingest::{Cifar100Split, WordNetSynset};
+use neuroaxis_ingest::WordNetSynset;
 
 use crate::GroundingError;
 use crate::features::{build_concept_text_batch, build_image_batch, build_raw_gloss_batch};
 use crate::lexicon::SelectedLexicon;
 use crate::model::ConceptualGroundingModel;
+use crate::train::VisualGroundingSplit;
 
 /// Held-out evaluation metrics for visual and headword-masked dictionary grounding.
 #[derive(Debug, Clone)]
@@ -81,17 +82,17 @@ pub fn encode_raw_glosses_matrix(
 pub fn evaluate_grounding(
     model: &ConceptualGroundingModel,
     lexicon: &SelectedLexicon,
-    test_split: &Cifar100Split,
+    test_split: &VisualGroundingSplit,
     device: &Device,
 ) -> Result<GroundingMetrics, GroundingError> {
     let dim = model.dim();
     let infer_device = device.clone().without_autodiff();
     let valid_model = model.clone().valid().to_device(&infer_device);
 
-    // 1. Encode all selected concepts (unmasked canonical concept targets) & visual subset (100 classes).
+    // 1. Encode all selected concepts (unmasked canonical concept targets) & visual subset.
     let all_refs: Vec<&WordNetSynset> = lexicon.concepts.iter().collect();
     let vis_refs: Vec<&WordNetSynset> = lexicon
-        .cifar_indices
+        .visual_indices
         .iter()
         .map(|&idx| &lexicon.concepts[idx])
         .collect();
@@ -103,10 +104,10 @@ pub fn evaluate_grounding(
     let num_vis = vis_refs.len();
     let num_all = all_refs.len();
 
-    // 2. Evaluate masked-headword raw gloss retrieval on the 100 visual concepts & full subgraph.
+    // 2. Evaluate masked-headword raw gloss retrieval on the visual concepts & full subgraph.
     let mut masked_100_top1 = 0usize;
     let mut masked_100_top5 = 0usize;
-    for (i, &lex_idx) in lexicon.cifar_indices.iter().enumerate() {
+    for (i, &lex_idx) in lexicon.visual_indices.iter().enumerate() {
         let q = &all_masked_vecs[lex_idx * dim..(lex_idx + 1) * dim];
         let hits = top_k_cosine(q, &vis_concept_vecs, dim, 5);
         if hits.first().map(|&(idx, _)| idx) == Some(i) {
@@ -130,45 +131,47 @@ pub fn evaluate_grounding(
         }
     }
 
-    // 3. Evaluate all held-out test images against the 100 visual WordNet concept vectors on GPU.
-    let vis_matrix = Tensor::<2>::from_data(
-        burn::tensor::TensorData::new(vis_concept_vecs, [num_vis, dim]),
-        &infer_device,
-    )
-    .transpose();
-
+    // 3. Evaluate held-out test images against the visual WordNet concept vectors on GPU.
     let mut img_top1 = 0usize;
     let mut img_top5 = 0usize;
     let total_imgs = test_split.num_images;
 
-    for start in (0..total_imgs).step_by(256) {
-        let end = (start + 256).min(total_imgs);
-        let mut slices = Vec::with_capacity(end - start);
-        for idx in start..end {
-            if let Some(s) = test_split.image_slice(idx) {
-                slices.push(s);
-            }
-        }
-        let batch_n = slices.len();
-        let img_t = build_image_batch(&slices, None, &infer_device);
-        let img_emb = valid_model.vision.forward(img_t);
-        let logits = img_emb.matmul(vis_matrix.clone()); // [B, num_vis]
-        let scores = logits
-            .try_into_data()
-            .map_err(|e| GroundingError::TensorRead(e.to_string()))?
-            .try_to_vec::<f32>()
-            .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+    if num_vis > 0 && total_imgs > 0 {
+        let vis_matrix = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(vis_concept_vecs, [num_vis, dim]),
+            &infer_device,
+        )
+        .transpose();
 
-        for row in 0..batch_n {
-            let target = usize::from(test_split.fine_labels[start + row]);
-            let row_scores = &scores[row * num_vis..(row + 1) * num_vis];
-            let mut ranked: Vec<(usize, f32)> = row_scores.iter().copied().enumerate().collect();
-            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-            if ranked.first().map(|&(idx, _)| idx) == Some(target) {
-                img_top1 += 1;
+        for start in (0..total_imgs).step_by(256) {
+            let end = (start + 256).min(total_imgs);
+            let mut slices = Vec::with_capacity(end - start);
+            for idx in start..end {
+                if let Some(s) = test_split.image_slice(idx) {
+                    slices.push(s);
+                }
             }
-            if ranked.iter().take(5).any(|&(idx, _)| idx == target) {
-                img_top5 += 1;
+            let batch_n = slices.len();
+            let img_t = build_image_batch(&slices, None, &infer_device);
+            let img_emb = valid_model.vision.forward(img_t);
+            let logits = img_emb.matmul(vis_matrix.clone()); // [B, num_vis]
+            let scores = logits
+                .try_into_data()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| GroundingError::TensorRead(e.to_string()))?;
+
+            for row in 0..batch_n {
+                let target = test_split.concept_labels[start + row] as usize;
+                let row_scores = &scores[row * num_vis..(row + 1) * num_vis];
+                let mut ranked: Vec<(usize, f32)> = row_scores.iter().copied().enumerate().collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                if ranked.first().map(|&(idx, _)| idx) == Some(target) {
+                    img_top1 += 1;
+                }
+                if ranked.iter().take(5).any(|&(idx, _)| idx == target) {
+                    img_top5 += 1;
+                }
             }
         }
     }

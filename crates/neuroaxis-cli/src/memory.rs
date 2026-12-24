@@ -12,16 +12,15 @@ use neuroaxis_grounding::{
     ConceptualGroundingModel,
     DEFAULT_INTERACTIVE_CONCEPTS,
 };
-use neuroaxis_ingest::{Cifar100Dataset, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
 use neuroaxis_memory::WalConfig;
 use neuroaxis_workspace::{
-    NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE, save_live_session,
+    NeuralAudioEncoder, save_live_session,
 };
 
 use crate::common::*;
 
 pub(crate) fn run_shadow_read(args: &[String]) -> Result<(), String> {
-    use neuroaxis_ingest::curriculum::{CurriculumItem, read_tinystories_chunk, read_wiki_jsonl_chunk};
+    use neuroaxis_ingest::curriculum::{CurriculumItem, read_permissive_jsonl_chunk};
     use neuroaxis_workspace::{merge_shadow_summary_in_sleep, shadow_read_text_shards_with_grammar};
 
     let data_root = default_data_root();
@@ -53,7 +52,7 @@ pub(crate) fn run_shadow_read(args: &[String]) -> Result<(), String> {
         let mut rec_idx = 0u64;
         while docs.len() < max_docs {
             let want = (max_docs - docs.len()).min(1024);
-            let ch = read_wiki_jsonl_chunk(&file_path, &lang, offset, rec_idx, want)
+            let ch = read_permissive_jsonl_chunk(&file_path, &lang, offset, rec_idx, want)
                 .map_err(|e| format!("failed reading JSONL '{}': {e}", file_path.display()))?;
             let got = ch.items.len();
             for item in ch.items {
@@ -68,22 +67,15 @@ pub(crate) fn run_shadow_read(args: &[String]) -> Result<(), String> {
             }
         }
     } else {
-        let mut offset = 0u64;
-        let mut rec_idx = 0u64;
-        while docs.len() < max_docs {
-            let want = (max_docs - docs.len()).min(1024);
-            let ch = read_tinystories_chunk(&file_path, &lang, offset, rec_idx, want)
-                .map_err(|e| format!("failed reading text '{}': {e}", file_path.display()))?;
-            let got = ch.items.len();
-            for item in ch.items {
-                if let CurriculumItem::TextParagraph { lang: l, text, .. } = item {
-                    docs.push((l, text));
+        let raw = fs::read_to_string(&file_path)
+            .map_err(|e| format!("failed reading text '{}': {e}", file_path.display()))?;
+        for para in raw.split("\n\n") {
+            let trimmed = para.trim();
+            if trimmed.len() >= 24 {
+                docs.push((lang.clone(), trimmed.to_string()));
+                if docs.len() >= max_docs {
+                    break;
                 }
-            }
-            offset = ch.next_byte_offset;
-            rec_idx = ch.next_record_index;
-            if ch.exhausted || got == 0 {
-                break;
             }
         }
     }
@@ -150,12 +142,10 @@ pub(crate) fn run_shadow_read(args: &[String]) -> Result<(), String> {
 
 pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     use neuroaxis_grounding::{
-        ConceptNetHydrationConfig, compute_wordnet_anchor_embeddings,
-        expand_wordnet_multisense_coverage, hydrate_conceptnet_and_collect_features,
-        hydrate_wordnet_lexical_relations,
+        expand_wordnet_multisense_coverage, hydrate_wordnet_lexical_relations,
     };
     use neuroaxis_ingest::{OpenWordNetPt, WordNetCorpus};
-    use neuroaxis_memory::{AttractRepelConfig, SpectralGeometryConfig};
+    use neuroaxis_memory::AttractRepelConfig;
 
     let data_root = default_data_root();
     let session_dir = parse_string_flag(args, "--session")?
@@ -167,20 +157,8 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     let iterations = parse_usize_flag(args, "--iterations", 20)?;
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let expand_wordnet = parse_usize_flag(args, "--expand-wordnet", 0)?;
-    let rank = parse_usize_flag(args, "--rank", 128)?;
-    let spectral_blend = parse_f32_flag(args, "--spectral-blend", 0.60)?;
     let min_vsp = parse_f32_flag(args, "--min-vsp", 0.50)?;
-    let use_conceptnet = args.iter().any(|a| a == "--use-conceptnet");
     let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
-    let conceptnet_path = match parse_string_flag(args, "--conceptnet")? {
-        Some(p) => Some(PathBuf::from(p)),
-        None if use_conceptnet => Some(
-            train_dir
-                .join("conceptnet")
-                .join("conceptnet-assertions-5.7.0.csv.gz"),
-        ),
-        None => None,
-    };
     let starter = args.iter().any(|a| a == "--starter");
     let dry_run = args.iter().any(|a| a == "--dry-run");
 
@@ -189,14 +167,6 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
             "missing WordNet 3.0 directory '{}'.",
             wordnet_dir.display()
         ));
-    }
-    if let Some(ref cn_path) = conceptnet_path {
-        if !cn_path.is_file() {
-            return Err(format!(
-                "missing ConceptNet archive '{}'. Run `bash scripts/download_train_data.sh` first.",
-                cn_path.display()
-            ));
-        }
     }
 
     let t0 = Instant::now();
@@ -212,9 +182,7 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
     let grounding_ckpt = data_root
         .join("checkpoints")
         .join(format!("grounding_{dim}d.bpk"));
-    let grounding_model = if (expand_wordnet > 0 || conceptnet_path.is_some())
-        && grounding_ckpt.is_file()
-    {
+    let grounding_model = if expand_wordnet > 0 && grounding_ckpt.is_file() {
         Some(
             ConceptualGroundingModel::new(dim, &infer_device)
                 .load_checkpoint(&grounding_ckpt)
@@ -260,66 +228,12 @@ pub(crate) fn run_specialize_lexicon(args: &[String]) -> Result<(), String> {
 
     let rel_rep = hydrate_wordnet_lexical_relations(engine.memory_mut(), &wn);
 
-    let ar_rep = if let Some(ref cn_path) = conceptnet_path {
-        let anchors = if let Some(ref gm) = grounding_model {
-            Some(
-                compute_wordnet_anchor_embeddings(engine.memory(), gm, &wn, &infer_device)
-                    .map_err(|e| format!("anchor embedding computation failed: {e}"))?,
-            )
-        } else {
-            None
-        };
-        let cn_cfg = ConceptNetHydrationConfig::default();
-        let (cn_rep, ppmi_triples) =
-            hydrate_conceptnet_and_collect_features(engine.memory_mut(), cn_path, &cn_cfg)
-                .map_err(|e| format!("ConceptNet hydration failed: {e}"))?;
-        println!(
-            "  ConceptNet 5.7: scanned={} | kept={} (en={}, pt={}, xling={}) | rels(sim={}, hyp={}, ant={}, cs={}) | pt_xling={} | disamb={} | ppmi_triples={}",
-            cn_rep.stream_stats.lines_scanned,
-            cn_rep.stream_stats.edges_kept,
-            cn_rep.stream_stats.en_en_edges,
-            cn_rep.stream_stats.pt_pt_edges,
-            cn_rep.stream_stats.cross_lingual_edges,
-            cn_rep.similar_edges_added,
-            cn_rep.hypernym_edges_added,
-            cn_rep.antonym_edges_added,
-            cn_rep.commonsense_edges_added,
-            cn_rep.pt_cross_lingual_bindings_added,
-            cn_rep.sense_disambiguated_edges,
-            cn_rep.ppmi_triples_collected
-        );
-        let spec_cfg = SpectralGeometryConfig {
-            rank,
-            spectral_blend,
-            attract_repel: AttractRepelConfig {
-                iterations,
-                min_anchor_cosine: min_vsp,
-                vsp_anchor_weight: 0.30,
-                ..AttractRepelConfig::default()
-            },
-            ..SpectralGeometryConfig::default()
-        };
-        let spec_rep = engine.memory_mut().specialize_with_spectral_features(
-            &ppmi_triples,
-            anchors.as_ref(),
-            &spec_cfg,
-        );
-        println!(
-            "  Spectral PPMI-SVD + Procrustes: concepts={} | features={} | nnz_ppmi={} | mean_proc_cos={:.4}",
-            spec_rep.concepts_with_spectral,
-            spec_rep.unique_features,
-            spec_rep.nnz_ppmi,
-            spec_rep.mean_procrustes_cos
-        );
-        spec_rep.attract_repel
-    } else {
-        let cfg = AttractRepelConfig {
-            iterations,
-            min_anchor_cosine: min_vsp,
-            ..AttractRepelConfig::default()
-        };
-        engine.memory_mut().specialize_relational_geometry(&cfg)
+    let cfg = AttractRepelConfig {
+        iterations,
+        min_anchor_cosine: min_vsp,
+        ..AttractRepelConfig::default()
     };
+    let ar_rep = engine.memory_mut().specialize_relational_geometry(&cfg);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     println!(
@@ -453,37 +367,6 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
 }
 
 
-fn resize_cifar32_chw_to_128(src_chw: &[u8], out_chw: &mut Vec<f32>) {
-    let dst_size = VISION_INPUT_SIZE;
-    let src_size = 32usize;
-    let plane = src_size * src_size;
-    let scale = (src_size as f32) / (dst_size as f32);
-    for c in 0..3usize {
-        let ch = &src_chw[c * plane..(c + 1) * plane];
-        for y in 0..dst_size {
-            let sy = ((y as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
-            let y0 = sy.floor() as usize;
-            let y1 = (y0 + 1).min(src_size - 1);
-            let wy = sy - (y0 as f32);
-            for x in 0..dst_size {
-                let sx = ((x as f32 + 0.5) * scale - 0.5).clamp(0.0, (src_size - 1) as f32);
-                let x0 = sx.floor() as usize;
-                let x1 = (x0 + 1).min(src_size - 1);
-                let wx = sx - (x0 as f32);
-                let v00 = f32::from(ch[y0 * src_size + x0]);
-                let v01 = f32::from(ch[y0 * src_size + x1]);
-                let v10 = f32::from(ch[y1 * src_size + x0]);
-                let v11 = f32::from(ch[y1 * src_size + x1]);
-                let top = v00 * (1.0 - wx) + v01 * wx;
-                let bot = v10 * (1.0 - wx) + v11 * wx;
-                let val = (top * (1.0 - wy) + bot * wy) / 255.0;
-                out_chw.push(val);
-            }
-        }
-    }
-}
-
-
 fn resolve_ground_concept_for_label(
     memory: &neuroaxis_memory::AssociativeMemory,
     label: &str,
@@ -518,7 +401,6 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
         .map(PathBuf::from)
         .unwrap_or_else(|| data_root.join("sessions").join("live"));
     let do_backup = args.iter().any(|a| a == "--backup");
-    let max_cifar_per_class = parse_usize_flag(args, "--max-cifar-per-class", 64)?.max(8);
     let max_speech_per_class = parse_usize_flag(args, "--max-speech-per-class", 64)?.max(8);
 
     if do_backup && session_dir.is_dir() {
@@ -545,7 +427,6 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
     let ckpt_dir = data_root.join("checkpoints");
-    let cache_dir = data_root.join("cache");
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
 
     let (mut engine, resumed) =
@@ -559,126 +440,9 @@ pub(crate) fn run_refresh_prototypes(args: &[String]) -> Result<(), String> {
     let dim = engine.workspace_config().dim;
     let concepts_before = engine.memory().concept_count();
 
-    // Build synset_key -> ConceptId index for exact CIFAR-100 -> WordNet alignment.
-    let mut synset_to_cid: std::collections::HashMap<String, neuroaxis_core::ConceptId> =
-        std::collections::HashMap::new();
-    for &cid in engine.memory().concept_order() {
-        if let Some(node) = engine.memory().concept(cid) {
-            if let Some(ref sk) = node.synset_key {
-                synset_to_cid.entry(sk.clone()).or_insert(cid);
-            }
-        }
-    }
-
-    // 1. Refresh Vision prototypes strictly from CIFAR-100 TRAIN split (0% COCO).
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", dim));
-    let mut vision_direct = 0usize;
-    let mut vision_sdc = 0usize;
-    if vis_ckpt.is_file() {
-        let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
-            .load_checkpoint(&vis_ckpt)
-            .map_err(|e| format!("failed loading M50 vision checkpoint: {e}"))?
-            .valid()
-            .to_device(&infer_dev);
-        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset check failed: {e}"))?;
-        let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
-            .map_err(|e| format!("WordNet load failed: {e}"))?;
-        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-            .map_err(|e| format!("CIFAR-100 load failed: {e}"))?;
-        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-            .map_err(|e| format!("CIFAR-WordNet alignment failed: {e}"))?;
-
-        let num_classes = cifar.fine_names.len();
-        let mut class_sums = vec![vec![0.0_f32; dim]; num_classes];
-        let mut class_counts = vec![0usize; num_classes];
-        let mut batch_chw = Vec::with_capacity(64 * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
-        let mut batch_labels = Vec::with_capacity(64);
-        let img_bytes = 3 * 32 * 32;
-
-        for idx in 0..cifar.train.num_images {
-            let cls = usize::from(cifar.train.fine_labels[idx]);
-            if cls >= num_classes || class_counts[cls] >= max_cifar_per_class {
-                continue;
-            }
-            let src = &cifar.train.pixels_chw[idx * img_bytes..(idx + 1) * img_bytes];
-            resize_cifar32_chw_to_128(src, &mut batch_chw);
-            batch_labels.push(cls);
-            class_counts[cls] += 1;
-
-            if batch_labels.len() == 64 {
-                let embs = vis_enc
-                    .forward_chw_valid(&batch_chw, batch_labels.len(), &infer_dev)
-                    .map_err(|e| format!("vision batch encode failed: {e}"))?;
-                for (bi, &c) in batch_labels.iter().enumerate() {
-                    let row = &embs[bi * dim..(bi + 1) * dim];
-                    for (dst, &val) in class_sums[c].iter_mut().zip(row.iter()) {
-                        *dst += val;
-                    }
-                }
-                batch_chw.clear();
-                batch_labels.clear();
-            }
-        }
-        if !batch_labels.is_empty() {
-            let embs = vis_enc
-                .forward_chw_valid(&batch_chw, batch_labels.len(), &infer_dev)
-                .map_err(|e| format!("vision tail batch encode failed: {e}"))?;
-            for (bi, &c) in batch_labels.iter().enumerate() {
-                let row = &embs[bi * dim..(bi + 1) * dim];
-                for (dst, &val) in class_sums[c].iter_mut().zip(row.iter()) {
-                    *dst += val;
-                }
-            }
-        }
-
-        let existing_vis: std::collections::HashMap<neuroaxis_core::ConceptId, Vec<f32>> = engine
-            .memory()
-            .modality_prototypes_for(&ModalityId::vision())
-            .into_iter()
-            .collect();
-        let mut direct_updates: Vec<(neuroaxis_core::ConceptId, Vec<f32>)> = Vec::new();
-        let mut sdc_anchors: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
-
-        for cls in 0..num_classes {
-            if class_counts[cls] == 0 {
-                continue;
-            }
-            let proto = neuroaxis_core::l2_normalize(&class_sums[cls]);
-            if proto.iter().any(|v| !v.is_finite()) || neuroaxis_core::l2_norm(&proto) <= 1e-4 {
-                continue;
-            }
-            let cid_opt = cifar_keys
-                .get(cls)
-                .and_then(|sk| synset_to_cid.get(&sk.to_string()).copied())
-                .or_else(|| resolve_ground_concept_for_label(engine.memory(), &cifar.fine_names[cls]));
-            if let Some(cid) = cid_opt {
-                if let Some(old_p) = existing_vis.get(&cid) {
-                    if old_p.len() == dim {
-                        sdc_anchors.push((old_p.clone(), proto.clone()));
-                    }
-                }
-                direct_updates.push((cid, proto));
-            }
-        }
-
-        if sdc_anchors.len() >= 4 {
-            let sdc_rep = semantic_drift_compensation(
-                engine.memory_mut(),
-                &ModalityId::vision(),
-                &sdc_anchors,
-                0.35,
-            )
-            .map_err(|e| format!("vision SDC failed: {e}"))?;
-            vision_sdc = sdc_rep.prototypes_updated;
-        }
-        for (cid, proto) in direct_updates {
-            engine
-                .memory_mut()
-                .update_perceptual_embedding(cid, ModalityId::vision(), proto, false)
-                .map_err(|e| format!("vision prototype update failed: {e}"))?;
-            vision_direct += 1;
-        }
-    }
+    // 1. CIFAR-100 vision prototype refresh removed in H1 (non-permissive).
+    let vision_direct = 0usize;
+    let vision_sdc = 0usize;
 
     // 2. Refresh Audio prototypes strictly from ESC-50 Folds 1..4 + SpeechCmd v2 TRAIN (0% eval).
     let aud_ckpt = ckpt_dir.join(ckpt_name("audio_encoder", dim));

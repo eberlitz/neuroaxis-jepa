@@ -1,10 +1,8 @@
-//! Dataset download, parsing, and alignment for `neuroaxis`:
+//! Permissive dataset download, parsing, and alignment for `neuroaxis`:
 //! - Princeton WordNet 3.0 (`WNdb-3.0.tar.gz`)
-//! - CIFAR-100 Binary (`cifar-100-binary.tar.gz`)
+//! - ATOMIC 2020, Visual Genome scene graphs, FSD50K, LibriSpeech, OpenWordNet-PT, and Tri-Modal shards
 
 pub mod atomic2020;
-pub mod cifar100;
-pub mod conceptnet;
 pub mod curriculum;
 pub mod download;
 pub mod fsd50k;
@@ -31,19 +29,13 @@ pub use librispeech::{
     ReadSpeechClip, load_librispeech_wav_clips, resolve_librispeech_split_dir,
     verify_speaker_disjoint,
 };
-pub use cifar100::{Cifar100Dataset, Cifar100Split, align_cifar100_to_wordnet};
-pub use conceptnet::{
-    ConceptNetEdge, ConceptNetNode, ConceptNetRel, ConceptNetStreamStats,
-    extract_conceptnet_weight, parse_conceptnet_node, stream_conceptnet_edges,
-};
 pub use curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumChunk, CurriculumItem,
-    CurriculumSourceKind, CurriculumSourceSpec, Esc50CurriculumIndex, Flickr30kCurriculumIndex,
+    CurriculumSourceKind, CurriculumSourceSpec, PermissiveVisionIndex,
     clean_markdown_paragraphs, clean_wiki_text, discover_curriculum_sources,
-    extract_lead_study_paragraph, read_tech_docs_chunk, read_tinystories_chunk,
-    read_wiki_jsonl_chunk,
+    extract_lead_study_paragraph, read_permissive_jsonl_chunk, read_tech_docs_chunk,
 };
-pub use download::{DatasetPaths, ensure_datasets};
+pub use download::{WordNetPaths, ensure_wordnet30};
 pub use trimodal_shards::{
     TRIMODAL_DEFAULT_FRAME_SIZE, TRIMODAL_DEFAULT_MEL_BANDS, TRIMODAL_DEFAULT_MEL_FRAMES,
     TRIMODAL_DEFAULT_NUM_FRAMES, TRIMODAL_PERMISSIVE_ALLOWLIST, TRIMODAL_SHARD_MAGIC,
@@ -208,9 +200,4 @@ pub enum IngestError {
     Parse { context: String, message: String },
     #[error("missing expected archive entry '{name}'")]
     MissingArchiveEntry { name: String },
-    #[error("failed to align CIFAR-100 class '{fine_name}' ({coarse_name}) to a WordNet noun synset")]
-    AlignmentFailed {
-        fine_name: String,
-        coarse_name: String,
-    },
 }

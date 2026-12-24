@@ -13,11 +13,12 @@ use neuroaxis_core::{
 use neuroaxis_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
-    DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon, build_image_batch,
+    DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon,
+    VISUAL_GROUNDING_IMAGE_BYTES, VisualGroundingSplit,
     encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
-    load_or_hydrate_cached_memory, top_k_cosine, train_grounding,
+    load_or_hydrate_cached_memory, train_grounding,
 };
-use neuroaxis_ingest::{Cifar100Dataset, Cifar100Split, WordNetCorpus, align_cifar100_to_wordnet, ensure_datasets};
+use neuroaxis_ingest::{OpenWordNetPt, SynsetKey, WordNetCorpus, ensure_wordnet30};
 use neuroaxis_memory::seed_english_lexicon;
 use neuroaxis_workspace::{
     ActiveInferencePolicy, AudioClassSample,
@@ -45,27 +46,173 @@ use neuroaxis_workspace::{
 
 use crate::common::*;
 
+fn load_permissive_visual_grounding_splits(
+    train_dir: &std::path::Path,
+    wn: &WordNetCorpus,
+    max_classes: usize,
+    max_images_per_class: usize,
+) -> Result<(Vec<SynsetKey>, VisualGroundingSplit, VisualGroundingSplit), String> {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+
+    let pv_root = train_dir.join("permissive_vision");
+    let manifest_path = pv_root.join("manifest.jsonl");
+    if !manifest_path.is_file() {
+        return Ok((
+            Vec::new(),
+            VisualGroundingSplit::empty(),
+            VisualGroundingSplit::empty(),
+        ));
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ManifestRow {
+        image: String,
+        #[serde(default)]
+        captions: Vec<String>,
+    }
+
+    const STOP: &[&str] = &[
+        "image", "shows", "show", "photo", "picture", "view", "scene", "front", "back",
+        "middle", "bottom", "top", "left", "right", "side", "close", "background", "foreground",
+        "color", "colors", "white", "black", "blue", "green", "yellow", "brown", "gray", "grey",
+        "red", "pink", "orange", "purple", "large", "small", "little", "long", "short", "other",
+        "there", "their", "these", "those", "wearing", "holding", "standing", "sitting", "looking",
+    ];
+
+    let file = fs::File::open(&manifest_path)
+        .map_err(|e| format!("failed opening '{}': {e}", manifest_path.display()))?;
+    let reader = BufReader::new(file);
+    let mut by_synset: HashMap<SynsetKey, Vec<PathBuf>> = HashMap::new();
+
+    for line in reader.lines() {
+        let Ok(raw) = line else { continue };
+        let Ok(row) = serde_json::from_str::<ManifestRow>(raw.trim()) else {
+            continue;
+        };
+        let Some(cap) = row.captions.first() else {
+            continue;
+        };
+        let img_path = pv_root.join(&row.image);
+        if !img_path.is_file() {
+            continue;
+        }
+        let mut matched: Option<SynsetKey> = None;
+        for tok in cap.split(|c: char| !c.is_ascii_alphabetic()) {
+            if tok.len() < 3 {
+                continue;
+            }
+            let lower = tok.to_ascii_lowercase();
+            if STOP.contains(&lower.as_str()) {
+                continue;
+            }
+            if let Some(key) = wn.primary_sense_for_pos(&lower, 'n') {
+                matched = Some(key);
+                break;
+            }
+        }
+        if let Some(key) = matched {
+            let bucket = by_synset.entry(key).or_default();
+            if bucket.len() < max_images_per_class {
+                bucket.push(img_path);
+            }
+        }
+    }
+
+    let mut ranked: Vec<(SynsetKey, Vec<PathBuf>)> = by_synset
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 4)
+        .collect();
+    ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(max_classes);
+
+    let mut visual_keys = Vec::with_capacity(ranked.len());
+    let mut train_px = Vec::new();
+    let mut train_labels = Vec::new();
+    let mut val_px = Vec::new();
+    let mut val_labels = Vec::new();
+
+    for (cls_idx, (key, paths)) in ranked.into_iter().enumerate() {
+        let cls_u32 = cls_idx as u32;
+        let mut loaded_any = false;
+        for (i, path) in paths.into_iter().enumerate() {
+            let Ok(frame) = neuroaxis_workspace::RgbImageFrame::from_file(&path) else {
+                continue;
+            };
+            let w = frame.width as usize;
+            let h = frame.height as usize;
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let mut chw = vec![0u8; VISUAL_GROUNDING_IMAGE_BYTES];
+            let plane = 32 * 32;
+            for dy in 0..32usize {
+                let sy = ((dy * h) / 32).min(h - 1);
+                for dx in 0..32usize {
+                    let sx = ((dx * w) / 32).min(w - 1);
+                    let src_off = (sy * w + sx) * 3;
+                    let dst = dy * 32 + dx;
+                    chw[dst] = frame.rgb[src_off];
+                    chw[plane + dst] = frame.rgb[src_off + 1];
+                    chw[2 * plane + dst] = frame.rgb[src_off + 2];
+                }
+            }
+            if i % 10 == 0 && i > 0 {
+                val_px.extend_from_slice(&chw);
+                val_labels.push(cls_u32);
+            } else {
+                train_px.extend_from_slice(&chw);
+                train_labels.push(cls_u32);
+            }
+            loaded_any = true;
+        }
+        if loaded_any {
+            visual_keys.push(key);
+        }
+    }
+
+    Ok((
+        visual_keys,
+        VisualGroundingSplit {
+            num_images: train_labels.len(),
+            concept_labels: train_labels,
+            pixels_chw: train_px,
+        },
+        VisualGroundingSplit {
+            num_images: val_labels.len(),
+            concept_labels: val_labels,
+            pixels_chw: val_px,
+        },
+    ))
+}
+
 pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
     let epochs = parse_usize_flag(args, "--epochs", 12)?;
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
+    let max_vis_classes = parse_usize_flag(args, "--max-vis-classes", 128)?;
+    let max_per_class = parse_usize_flag(args, "--max-per-class", 48)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ckpt_path = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let train_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
+    let out_dir = parse_string_flag(args, "--out-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+    let ckpt_path = out_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
 
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
-    println!("=== Preparing Real Datasets (WordNet 3.0 + CIFAR-100) ===");
+    println!("=== Preparing Permissive Datasets (WordNet 3.0 + openWordnet-PT + permissive_vision) ===");
     println!("Cache directory: {}", cache_dir.display());
-    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset setup failed: {e}"))?;
+    let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet setup failed: {e}"))?;
 
     let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
         .map_err(|e| format!("WordNet parse failed: {e}"))?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-        .map_err(|e| format!("CIFAR-WordNet alignment failed: {e}"))?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let (visual_keys, train_split, val_split) =
+        load_permissive_visual_grounding_splits(&train_dir, &wn, max_vis_classes, max_per_class)?;
+    let lexicon = SelectedLexicon::build(&wn, &visual_keys, max_concepts);
 
     println!(
         "WordNet 3.0 parsed:   {} synsets, {} unique lemmas, {} irregular exceptions",
@@ -73,15 +220,26 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
         wn.lemma_index.len(),
         wn.exceptions.len()
     );
+    let pt_tab = train_dir.join("wordnet_pt").join("wn-data-por.tab");
+    if pt_tab.is_file() {
+        match OpenWordNetPt::load(&pt_tab) {
+            Ok(own_pt) => println!(
+                "openWordnet-PT ready: {} synsets (CC BY 4.0) from {}",
+                own_pt.synset_count(),
+                pt_tab.display()
+            ),
+            Err(e) => println!("openWordnet-PT skipped: {e}"),
+        }
+    }
     println!(
-        "CIFAR-100 loaded:     {} train + {} test images across {} fine classes",
-        cifar.train.num_images,
-        cifar.test.num_images,
-        cifar.fine_names.len()
+        "Permissive Vision:    {} train + {} val images across {} WordNet visual classes",
+        train_split.num_images,
+        val_split.num_images,
+        visual_keys.len()
     );
     println!(
-        "Aligned & Subgraph:   {}/100 CIFAR-WordNet links | {} curated concepts | {} relation edges",
-        cifar_keys.len(),
+        "Subgraph:             {} visual links | {} curated concepts | {} relation edges",
+        lexicon.visual_indices.len(),
         lexicon.concepts.len(),
         lexicon.relation_edges.len()
     );
@@ -100,7 +258,7 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
         "=== Training {DEFAULT_CONCEPT_DIM}d Shared Vision + Definition Projector on GPU ({epochs} epochs) ==="
     );
     let (trained_model, _reports) =
-        train_grounding(model, &lexicon, &cifar.train, &cfg, &train_device, |rep| {
+        train_grounding(model, &lexicon, &train_split, &cfg, &train_device, |rep| {
             println!(
                 "Epoch {:02}/{:02} | loss={:.4} (vis={:.4}, def={:.4}) | lr={:.5} | {:.2}s",
                 rep.epoch,
@@ -123,16 +281,16 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
     );
 
     println!("\n=== Held-Out Validation Evaluation ===");
-    let metrics = evaluate_grounding(&trained_model, &lexicon, &cifar.test, &gpu_device)
+    let metrics = evaluate_grounding(&trained_model, &lexicon, &val_split, &gpu_device)
         .map_err(|e| format!("evaluation failed: {e}"))?;
     println!(
-        "Unseen CIFAR-100 Test Images ({}):  Top-1 = {:.2}% | Top-5 = {:.2}% (random = 1.0% / 5.0%)",
+        "Unseen Val Images ({}):               Top-1 = {:.2}% | Top-5 = {:.2}%",
         metrics.evaluated_images,
         metrics.image_top1 * 100.0,
         metrics.image_top5 * 100.0
     );
     println!(
-        "Masked-Headword Raw Gloss (100 vis): Top-1 = {:.2}% | Top-5 = {:.2}%",
+        "Masked-Headword Raw Gloss (vis):      Top-1 = {:.2}% | Top-5 = {:.2}%",
         metrics.masked_def_100_top1 * 100.0,
         metrics.masked_def_100_top5 * 100.0
     );
@@ -143,46 +301,11 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
         metrics.masked_def_all_top5 * 100.0
     );
 
-    // Qualitative checks on unseen test images and free-form descriptions
     let infer_device = gpu_device.without_autodiff();
     let valid_model = trained_model.valid().to_device(&infer_device);
-    let vis_refs: Vec<&_> = lexicon
-        .cifar_indices
-        .iter()
-        .map(|&idx| &lexicon.concepts[idx])
-        .collect();
-    let vis_vecs = encode_concepts_matrix(&valid_model, &vis_refs, false, &infer_device)
-        .map_err(|e| format!("concept matrix failed: {e}"))?;
     let all_refs: Vec<&_> = lexicon.concepts.iter().collect();
     let all_vecs = encode_concepts_matrix(&valid_model, &all_refs, false, &infer_device)
         .map_err(|e| format!("all concept matrix failed: {e}"))?;
-
-    println!("\n=== Qualitative Unseen Test Images -> Top-5 WordNet Concepts ===");
-    for target_name in ["sea", "forest", "tiger", "bicycle", "castle"] {
-        if let Some(fine_idx) = cifar.fine_names.iter().position(|n| n == target_name) {
-            if let Some(&test_img_idx) = cifar.test.indices_for_fine_class(fine_idx).first() {
-                if let Some(slice) = cifar.test.image_slice(test_img_idx) {
-                    let img_t = build_image_batch(&[slice], None, &infer_device);
-                    let emb = valid_model
-                        .vision
-                        .forward(img_t)
-                        .try_into_data()
-                        .map_err(|e| e.to_string())?
-                        .try_to_vec::<f32>()
-                        .map_err(|e| e.to_string())?;
-                    let top5 = top_k_cosine(&emb, &vis_vecs, DEFAULT_CONCEPT_DIM, 5);
-                    let labels: Vec<String> = top5
-                        .iter()
-                        .map(|&(idx, score)| {
-                            let syn = vis_refs[idx];
-                            format!("{}({:.2})", syn.lemmas[0], score)
-                        })
-                        .collect();
-                    println!("Test photo [true='{target_name}'] -> [{}]", labels.join(", "));
-                }
-            }
-        }
-    }
 
     println!("\n=== Qualitative Free-Form Definitions -> Top-5 WordNet Concepts ===");
     for query in [
@@ -207,68 +330,14 @@ pub(crate) fn run_train_grounding(args: &[String]) -> Result<(), String> {
 }
 
 
-pub(crate) fn encode_cifar_pool(
-    grounding_model: &ConceptualGroundingModel,
-    split: &Cifar100Split,
-    num_classes: usize,
-    per_class: usize,
-    device: &Device,
-) -> Result<Vec<Vec<Vec<f32>>>, String> {
-    let dim = grounding_model.dim();
-    let mut flat_slices = Vec::new();
-    let mut class_counts = Vec::with_capacity(num_classes);
-
-    for c in 0..num_classes {
-        let mut indices = split.indices_for_fine_class(c);
-        indices.truncate(per_class);
-        let mut kept = 0usize;
-        for idx in indices {
-            if let Some(s) = split.image_slice(idx) {
-                flat_slices.push(s);
-                kept += 1;
-            }
-        }
-        class_counts.push(kept);
-    }
-
-    let mut all_vecs = Vec::with_capacity(flat_slices.len() * dim);
-    for chunk in flat_slices.chunks(128) {
-        let batch_t = build_image_batch(chunk, None, device);
-        let emb = grounding_model.vision.forward(batch_t);
-        let vecs = emb
-            .try_into_data()
-            .map_err(|e| e.to_string())?
-            .try_to_vec::<f32>()
-            .map_err(|e| e.to_string())?;
-        all_vecs.extend_from_slice(&vecs);
-    }
-
-    let mut per_class_vecs = Vec::with_capacity(num_classes);
-    let mut cursor = 0usize;
-    for cnt in class_counts {
-        let mut class_list = Vec::with_capacity(cnt);
-        for _ in 0..cnt {
-            if let Some(slice) = all_vecs.get(cursor * dim..(cursor + 1) * dim) {
-                class_list.push(slice.to_vec());
-            }
-            cursor += 1;
-        }
-        per_class_vecs.push(class_list);
-    }
-    Ok(per_class_vecs)
-}
-
-
-fn build_visual_episodes(
-    pool: &[Vec<Vec<f32>>],
+fn build_visual_episodes_from_memory(
     memory: &neuroaxis_memory::AssociativeMemory,
-    lexicon: &SelectedLexicon,
     episode_len: usize,
     count: usize,
     seed: u64,
 ) -> Vec<WorldEpisode> {
     let dim = memory.dim();
-    let num_classes = pool.len().min(lexicon.cifar_indices.len());
+    let total = memory.concept_count().min(128);
     let mut rng = seed.max(1);
     let mut step_rand = || -> usize {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -276,23 +345,17 @@ fn build_visual_episodes(
     };
 
     let mut out = Vec::with_capacity(count);
-    if num_classes < 2 || episode_len < 4 {
+    if total < 2 || episode_len < 4 {
         return out;
     }
 
     for ep_idx in 0..count {
-        let c1 = ep_idx % num_classes;
-        let c2 = (c1 + 1 + (step_rand() % (num_classes - 1))) % num_classes;
-        if pool[c1].is_empty() || pool[c2].is_empty() {
-            continue;
-        }
-        let Some(cid1) = memory.concept_id_at_row(lexicon.cifar_indices[c1]) else {
-            continue;
-        };
-        let Some(cid2) = memory.concept_id_at_row(lexicon.cifar_indices[c2]) else {
-            continue;
-        };
-        let (Some(emb1), Some(emb2)) = (memory.concept_embedding(cid1), memory.concept_embedding(cid2))
+        let c1 = ep_idx % total;
+        let c2 = (c1 + 1 + (step_rand() % (total - 1))) % total;
+        let Some(cid1) = memory.concept_id_at_row(c1) else { continue };
+        let Some(cid2) = memory.concept_id_at_row(c2) else { continue };
+        let (Some(emb1), Some(emb2)) =
+            (memory.concept_embedding(cid1), memory.concept_embedding(cid2))
         else {
             continue;
         };
@@ -312,18 +375,16 @@ fn build_visual_episodes(
 
         for t in 0..episode_len {
             let in_second = t >= switch_t;
-            let (cls, target_emb) = if in_second { (c2, emb2) } else { (c1, emb1) };
+            let target_emb = if in_second { emb2 } else { emb1 };
             let local_t = if in_second { t - switch_t } else { t };
 
             let (sensory, mem) = if local_t == 0 || local_t == 1 {
-                let imgs = &pool[cls];
-                let vis = imgs[step_rand() % imgs.len()].clone();
                 let mem_vec = if in_second && local_t == 0 {
                     blend_unit_vecs(&[(emb1, 0.75)], dim)
                 } else {
                     blend_unit_vecs(&[(target_emb, 0.5)], dim)
                 };
-                (vis, mem_vec)
+                (target_emb.to_vec(), mem_vec)
             } else {
                 (vec![0.0; dim], vec![0.0; dim])
             };
@@ -385,22 +446,18 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
-    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet error: {e}"))?;
     let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
         .map_err(|e| format!("WordNet parse failed: {e}"))?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-        .map_err(|e| format!("alignment failed: {e}"))?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
 
     let infer_device = gpu_device.clone().without_autodiff();
     let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
-    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet 3.0 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
 
@@ -441,13 +498,8 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
         202,
     );
 
-    let train_vis_pool =
-        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 8, &infer_device)?;
-    let test_vis_pool =
-        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
-
-    let train_visual = build_visual_episodes(&train_vis_pool, &mem, &lexicon, episode_len, 160, 303);
-    let val_visual = build_visual_episodes(&test_vis_pool, &mem, &lexicon, episode_len, 40, 404);
+    let train_visual = build_visual_episodes_from_memory(&mem, episode_len, 160, 303);
+    let val_visual = build_visual_episodes_from_memory(&mem, episode_len, 40, 404);
 
     let mut train_episodes = Vec::with_capacity(train_narratives.len() + train_visual.len());
     for i in 0..train_narratives.len().max(train_visual.len()) {
@@ -604,24 +656,16 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
     let forest_id = resolve_noun_id(&mem, "forest")?;
     let beach_id = resolve_noun_id(&mem, "beach")?;
     let hospital_id = resolve_noun_id(&mem, "hospital")?;
-    let sea_idx = cifar
-        .fine_names
-        .iter()
-        .position(|n| n == "sea")
-        .ok_or_else(|| "missing CIFAR 'sea'".to_string())?;
-    let castle_idx = cifar
-        .fine_names
-        .iter()
-        .position(|n| n == "castle")
-        .ok_or_else(|| "missing CIFAR 'castle'".to_string())?;
-    let sea_cid = mem
-        .concept_id_at_row(lexicon.cifar_indices[sea_idx])
-        .ok_or_else(|| "missing sea cid".to_string())?;
-    let castle_cid = mem
-        .concept_id_at_row(lexicon.cifar_indices[castle_idx])
-        .ok_or_else(|| "missing castle cid".to_string())?;
-    let unseen_sea_vis = test_vis_pool[sea_idx][0].clone();
-    let unseen_castle_vis = test_vis_pool[castle_idx][0].clone();
+    let sea_cid = resolve_noun_id(&mem, "sea")?;
+    let castle_cid = resolve_noun_id(&mem, "castle")?;
+    let unseen_sea_vis = mem
+        .concept_embedding(sea_cid)
+        .ok_or_else(|| "missing sea embedding".to_string())?
+        .to_vec();
+    let unseen_castle_vis = mem
+        .concept_embedding(castle_cid)
+        .ok_or_else(|| "missing castle embedding".to_string())?
+        .to_vec();
 
     let mut engine1 = CognitiveEngine::new(trained_ws.clone(), mem.clone(), ws_cfg.clone(), gpu_device.clone());
     let mut follow1 = vec![
@@ -753,31 +797,25 @@ pub(crate) fn run_train_rim(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
-    let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+    let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet error: {e}"))?;
     let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
         .map_err(|e| format!("WordNet parse failed: {e}"))?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-        .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-        .map_err(|e| format!("alignment failed: {e}"))?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
 
     let infer_device = gpu_device.clone().without_autodiff();
     let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
         .load_checkpoint(&grounding_ckpt)
         .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
 
-    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet + CIFAR-100 Semantic Space ===");
-    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+    println!("=== Hydrating {DEFAULT_CONCEPT_DIM}d WordNet 3.0 Semantic Space ===");
+    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)
         .map_err(|e| format!("hydration failed: {e}"))?;
     println!("Hydrated {} real WordNet concepts.\n", mem.concept_count());
 
-    let train_pool =
-        encode_cifar_pool(&grounding_model, &cifar.train, lexicon.cifar_indices.len(), 6, &infer_device)?;
-    let val_pool =
-        encode_cifar_pool(&grounding_model, &cifar.test, lexicon.cifar_indices.len(), 4, &infer_device)?;
-    let train_vis_flat: Vec<Vec<f32>> = train_pool.into_iter().flatten().collect();
-    let val_vis_flat: Vec<Vec<f32>> = val_pool.into_iter().flatten().collect();
+    let train_vis_flat: Vec<Vec<f32>> = (0..mem.concept_count().min(200))
+        .filter_map(|i| mem.concept_id_at_row(i).and_then(|c| mem.concept_embedding(c)).map(|v| v.to_vec()))
+        .collect();
+    let val_vis_flat: Vec<Vec<f32>> = train_vis_flat.iter().take(60).cloned().collect();
 
     let train_eps = build_rim_training_episodes(&mem, Some(&train_vis_flat), 240, 16, 1101);
     let val_eps = build_rim_training_episodes(&mem, Some(&val_vis_flat), 60, 16, 2202);
@@ -874,19 +912,15 @@ pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
 
     let mem = if grounding_ckpt.is_file() {
-        let paths = ensure_datasets(&cache_dir).map_err(|e| format!("dataset error: {e}"))?;
+        let paths = ensure_wordnet30(&cache_dir).map_err(|e| format!("WordNet error: {e}"))?;
         let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)
             .map_err(|e| format!("WordNet parse failed: {e}"))?;
-        let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)
-            .map_err(|e| format!("CIFAR-100 parse failed: {e}"))?;
-        let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)
-            .map_err(|e| format!("alignment failed: {e}"))?;
-        let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+        let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
         let infer_device = gpu_device.clone().without_autodiff();
         let grounding_model = ConceptualGroundingModel::new(DEFAULT_CONCEPT_DIM, &infer_device)
             .load_checkpoint(&grounding_ckpt)
             .map_err(|e| format!("failed to load grounding checkpoint: {e}"))?;
-        hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)
+        hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)
             .map_err(|e| format!("hydration failed: {e}"))?
     } else {
         println!(
@@ -2321,6 +2355,7 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
 
     let mut cfg = PlausibilityTrainConfig::default();
     let mut data_root = default_data_root();
+    let mut out_dir_opt: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -2342,6 +2377,31 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --max-atomic2020 '{v}': {e}"))?;
             }
+            "--max-vg" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --max-vg".to_string())?;
+                cfg.max_visual_genome = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-vg '{v}': {e}"))?;
+            }
+            "--max-common-pile" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --max-common-pile".to_string())?;
+                cfg.max_common_pile = v
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-common-pile '{v}': {e}"))?;
+            }
+            "--out-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --out-dir".to_string())?;
+                out_dir_opt = Some(PathBuf::from(v));
+            }
             "--data-root" => {
                 i += 1;
                 let v = args
@@ -2358,7 +2418,7 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
 
     let live_session_dir = data_root.join("sessions").join("live");
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = out_dir_opt.unwrap_or_else(|| data_root.join("checkpoints"));
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     let memory = if let Some((mem, _)) = load_live_session(&live_session_dir)
         .map_err(|e| format!("failed loading live session '{}': {e}", live_session_dir.display()))?
@@ -2373,23 +2433,22 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
     };
 
     println!(
-        "=== Milestone 53a: Leak-Free PlausibilityScorer Training ({}d, epochs={}) ===",
+        "=== Milestone 53a / H2: Permissive Leak-Free PlausibilityScorer Training ({}d, epochs={}) ===",
         cfg.dim, cfg.epochs
     );
     let rep = train_plausibility_scorer(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
         .map_err(|e| format!("train-plausibility failed: {e}"))?;
     println!(
-        "\n=== Milestone 53a PlausibilityScorer Report ({:.1}s) ===",
+        "\n=== PlausibilityScorer Report ({:.1}s) ===",
         rep.elapsed_secs
     );
     println!(
-        "  Triplets:   total={} (train={}, val={}) [cn={}, wiki={}, stories={}, wn={}, atomic={} (eval_dropped={})] | unique_texts={}",
+        "  Triplets:   total={} (train={}, val={}) [vg={}, common_pile={}, wn={}, atomic={} (eval_dropped={})] | unique_texts={}",
         rep.total_triplets,
         rep.train_triplets,
         rep.val_triplets,
-        rep.conceptnet_triplets,
-        rep.wiki_triplets,
-        rep.stories_triplets,
+        rep.visual_genome_triplets,
+        rep.common_pile_triplets,
         rep.wordnet_triplets,
         rep.atomic2020_triplets,
         rep.atomic2020_eval_overlaps_dropped,

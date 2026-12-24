@@ -1,4 +1,4 @@
-//! Streaming download and safe extraction for WordNet 3.0 and CIFAR-100 archives.
+//! Streaming download and safe extraction for Princeton WordNet 3.0.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -12,7 +12,6 @@ use ureq::Agent;
 use crate::IngestError;
 
 pub const WORDNET_URL: &str = "https://wordnetcode.princeton.edu/3.0/WNdb-3.0.tar.gz";
-pub const CIFAR100_URL: &str = "https://www.cs.toronto.edu/~kriz/cifar-100-binary.tar.gz";
 
 const WORDNET_FILES: &[&str] = &[
     "data.noun",
@@ -25,25 +24,15 @@ const WORDNET_FILES: &[&str] = &[
     "index.adv",
 ];
 
-const CIFAR100_FILES: &[&str] = &[
-    "train.bin",
-    "test.bin",
-    "fine_label_names.txt",
-    "coarse_label_names.txt",
-];
-
-/// Paths to the extracted local dataset directories.
+/// Paths to the extracted local WordNet 3.0 directory.
 #[derive(Debug, Clone)]
-pub struct DatasetPaths {
+pub struct WordNetPaths {
     pub wordnet_dir: PathBuf,
-    pub cifar100_dir: PathBuf,
 }
 
-/// Ensures Princeton WordNet 3.0 and CIFAR-100 binary files are downloaded, cached,
-/// and extracted under `cache_dir`.
-pub fn ensure_datasets(cache_dir: &Path) -> Result<DatasetPaths, IngestError> {
+/// Ensures Princeton WordNet 3.0 files are downloaded, cached, and extracted under `cache_dir`.
+pub fn ensure_wordnet30(cache_dir: &Path) -> Result<WordNetPaths, IngestError> {
     let wordnet_dir = cache_dir.join("wordnet30");
-    let cifar100_dir = cache_dir.join("cifar100");
     let downloads_dir = cache_dir.join("downloads");
     fs::create_dir_all(&downloads_dir).map_err(|source| IngestError::Io {
         path: downloads_dir.clone(),
@@ -57,17 +46,7 @@ pub fn ensure_datasets(cache_dir: &Path) -> Result<DatasetPaths, IngestError> {
         WORDNET_FILES,
     )?;
 
-    ensure_archive_files(
-        CIFAR100_URL,
-        &downloads_dir.join("cifar-100-binary.tar.gz"),
-        &cifar100_dir,
-        CIFAR100_FILES,
-    )?;
-
-    Ok(DatasetPaths {
-        wordnet_dir,
-        cifar100_dir,
-    })
+    Ok(WordNetPaths { wordnet_dir })
 }
 
 fn ensure_archive_files(

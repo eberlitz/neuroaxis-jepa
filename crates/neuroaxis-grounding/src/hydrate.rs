@@ -1,4 +1,4 @@
-//! Hydrates [`AssociativeMemory`] with trained `256d` WordNet concepts, visual prototypes,
+//! Hydrates [`AssociativeMemory`] with trained `512d` WordNet concepts, optional visual prototypes,
 //! WordNet relations, irregular morphology tables, and functional grammar words.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,8 +12,8 @@ use neuroaxis_core::{
     SemanticRelationKind, blend_unit_vecs,
 };
 use neuroaxis_ingest::{
-    Cifar100Dataset, Cifar100Split, OpenWordNetPt, SynsetKey, WordNetCorpus, WordNetSynset,
-    align_cifar100_to_wordnet, ensure_datasets, extended_pointer_to_relation, pointer_to_relation,
+    OpenWordNetPt, SynsetKey, WordNetCorpus, WordNetSynset, ensure_wordnet30,
+    extended_pointer_to_relation, pointer_to_relation,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use crate::eval::encode_concepts_matrix;
 use crate::features::build_image_batch;
 use crate::lexicon::SelectedLexicon;
 use crate::model::ConceptualGroundingModel;
+use crate::train::VisualGroundingSplit;
 
 fn refine_hydrated_category(wn: &WordNetCorpus, syn: &WordNetSynset) -> SemanticCategory {
     if syn.pos != PartOfSpeech::Noun
@@ -82,10 +83,10 @@ fn refine_hydrated_category(wn: &WordNetCorpus, syn: &WordNetSynset) -> Semantic
     syn.category
 }
 
-/// Computes normalized `256d` visual prototype vectors per CIFAR-100 class from `VisionBackbone`.
+/// Computes normalized visual prototype vectors per visual concept class from `VisionBackbone`.
 pub fn compute_visual_prototypes(
     model: &ConceptualGroundingModel,
-    split: &Cifar100Split,
+    split: &VisualGroundingSplit,
     num_classes: usize,
     samples_per_class: usize,
     device: &Device,
@@ -96,7 +97,7 @@ pub fn compute_visual_prototypes(
 
     let mut protos = Vec::with_capacity(num_classes);
     for class_idx in 0..num_classes {
-        let mut indices = split.indices_for_fine_class(class_idx);
+        let mut indices = split.indices_for_class(class_idx);
         indices.truncate(samples_per_class);
         if indices.is_empty() {
             protos.push(vec![0.0; dim]);
@@ -126,7 +127,7 @@ pub fn compute_visual_prototypes(
 /// Default WordNet concept capacity hydrated for interactive `neuroaxis chat` / Inspector sessions.
 pub const DEFAULT_INTERACTIVE_CONCEPTS: usize = 30_000;
 
-const LEXICON_CACHE_SCHEMA_VERSION: u32 = 4;
+const LEXICON_CACHE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct LexiconCacheMeta {
@@ -148,12 +149,12 @@ fn preferred_display_lemma(lemmas: &[String]) -> Option<&str> {
 }
 
 /// Hydrates a fresh [`AssociativeMemory`] (`dim = model.dim()`) from the trained
-/// [`ConceptualGroundingModel`], WordNet [`SelectedLexicon`], and CIFAR-100 prototypes.
+/// [`ConceptualGroundingModel`], WordNet [`SelectedLexicon`], and optional visual prototypes.
 pub fn hydrate_grounded_memory(
     model: &ConceptualGroundingModel,
     wn: &WordNetCorpus,
     lexicon: &SelectedLexicon,
-    train_split: &Cifar100Split,
+    visual_split: Option<&VisualGroundingSplit>,
     device: &Device,
 ) -> Result<AssociativeMemory, GroundingError> {
     let dim = model.dim();
@@ -163,24 +164,25 @@ pub fn hydrate_grounded_memory(
 
     let syn_refs: Vec<&WordNetSynset> = lexicon.concepts.iter().collect();
     let concept_vecs = encode_concepts_matrix(model, &syn_refs, false, device)?;
-    let visual_protos = compute_visual_prototypes(
-        model,
-        train_split,
-        lexicon.cifar_indices.len(),
-        32,
-        device,
-    )?;
+    let visual_protos = match visual_split {
+        Some(split) if split.num_images > 0 && !lexicon.visual_indices.is_empty() => {
+            compute_visual_prototypes(model, split, lexicon.visual_indices.len(), 32, device)?
+        }
+        _ => Vec::new(),
+    };
 
-    let mut cifar_lookup = vec![None; lexicon.concepts.len()];
-    for (vis_class, &lex_idx) in lexicon.cifar_indices.iter().enumerate() {
-        cifar_lookup[lex_idx] = Some(vis_class);
+    let mut vis_lookup = vec![None; lexicon.concepts.len()];
+    if !visual_protos.is_empty() {
+        for (vis_class, &lex_idx) in lexicon.visual_indices.iter().enumerate() {
+            vis_lookup[lex_idx] = Some(vis_class);
+        }
     }
 
     let mut lex_to_cid: Vec<ConceptId> = Vec::with_capacity(lexicon.concepts.len());
 
     for (lex_idx, syn) in lexicon.concepts.iter().enumerate() {
         let emb = concept_vecs[lex_idx * dim..(lex_idx + 1) * dim].to_vec();
-        let vis_proto = cifar_lookup[lex_idx].map(|c| visual_protos[c].clone());
+        let vis_proto = vis_lookup[lex_idx].map(|c| visual_protos[c].clone());
 
         let cid = mem.insert_concept_with_synset(
             refine_hydrated_category(wn, syn),
@@ -205,7 +207,7 @@ pub fn hydrate_grounded_memory(
                 .map(|hits| hits.iter().all(|&(_, w)| w < 0.90))
                 .unwrap_or(true);
             let base_conf: f32 = if lemma_idx == 0 {
-                let head_conf: f32 = if cifar_lookup[lex_idx].is_some() {
+                let head_conf: f32 = if vis_lookup[lex_idx].is_some() {
                     0.96
                 } else if is_primary_wn {
                     0.94
@@ -492,13 +494,47 @@ pub fn load_or_hydrate_cached_memory_for_dim(
     }
 
     let infer_device = device.clone().without_autodiff();
-    let paths = ensure_datasets(cache_dir)?;
+    let paths = ensure_wordnet30(cache_dir)?;
     let wn = WordNetCorpus::load_from_dir(&paths.wordnet_dir)?;
-    let cifar = Cifar100Dataset::load_from_dir(&paths.cifar100_dir)?;
-    let cifar_keys = align_cifar100_to_wordnet(&cifar, &wn)?;
-    let lexicon = SelectedLexicon::build(&wn, &cifar_keys, max_concepts);
+    let lexicon = SelectedLexicon::build(&wn, &[], max_concepts);
     let grounding_model = ConceptualGroundingModel::new(dim, &infer_device).load_checkpoint(ckpt_path)?;
-    let mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, &cifar.train, &infer_device)?;
+    let mut mem = hydrate_grounded_memory(&grounding_model, &wn, &lexicon, None, &infer_device)?;
+
+    if let Some(data_root) = cache_dir.parent() {
+        let train_dir = data_root.join("train");
+        let eval_dir = data_root.join("eval");
+        let eval_opt = eval_dir.is_dir().then_some(eval_dir.as_path());
+        let pt_tab = train_dir.join("wordnet_pt").join("wn-data-por.tab");
+        if pt_tab.is_file() {
+            if let Ok(own_pt) = OpenWordNetPt::load(&pt_tab) {
+                let _ = hydrate_openwordnet_pt(&mut mem, &own_pt);
+            }
+        }
+        let atomic_tsv = train_dir.join("atomic2020").join("train.tsv");
+        if atomic_tsv.is_file() {
+            let _ = crate::atomic2020_hydrate::hydrate_atomic2020(
+                &mut mem,
+                &atomic_tsv,
+                eval_opt,
+                &crate::atomic2020_hydrate::Atomic2020HydrationConfig::default(),
+            );
+        }
+        let vg_dir = train_dir.join("visual_genome");
+        if vg_dir.join("relationships.json").is_file() && vg_dir.join("image_data.json").is_file() {
+            let coco_val_ids = neuroaxis_ingest::load_coco_val_image_ids(
+                &eval_dir.join("coco2017").join("annotations").join("captions_val2017.json"),
+            );
+            let empty_dhash = HashSet::new();
+            let _ = crate::visual_genome_hydrate::hydrate_visual_genome(
+                &mut mem,
+                &vg_dir,
+                &coco_val_ids,
+                &empty_dhash,
+                eval_opt,
+                &crate::visual_genome_hydrate::VgHydrationConfig::default(),
+            );
+        }
+    }
 
     if fs::create_dir_all(cache_dir).is_ok() && mem.save_cbor(&cbor_path).is_ok() {
         if let Ok(meta_json) = serde_json::to_vec(&expected_meta) {
@@ -554,14 +590,7 @@ mod tests {
         let lexicon = SelectedLexicon::build(&wn, &[], 32);
         let device = Device::flex();
         let model = ConceptualGroundingModel::new(64, &device);
-        let empty_split = Cifar100Split {
-            num_images: 0,
-            coarse_labels: Vec::new(),
-            fine_labels: Vec::new(),
-            pixels_chw: Vec::new(),
-        };
-
-        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, None, &device)
             .expect("hydrate synthetic memory");
         let en = LanguageTag::en();
 
@@ -605,13 +634,7 @@ mod tests {
 
         let device = Device::flex();
         let model = ConceptualGroundingModel::new(64, &device);
-        let empty_split = Cifar100Split {
-            num_images: 0,
-            coarse_labels: Vec::new(),
-            fine_labels: Vec::new(),
-            pixels_chw: Vec::new(),
-        };
-        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+        let mem = hydrate_grounded_memory(&model, &wn, &lexicon, None, &device)
             .expect("hydrate memory");
         let en = LanguageTag::en();
         let cat_id = mem
@@ -638,13 +661,7 @@ mod tests {
         let lexicon = SelectedLexicon::build(&wn, &[], 16);
         let device = Device::flex();
         let model = ConceptualGroundingModel::new(64, &device);
-        let empty_split = Cifar100Split {
-            num_images: 0,
-            coarse_labels: Vec::new(),
-            fine_labels: Vec::new(),
-            pixels_chw: Vec::new(),
-        };
-        let mut mem = hydrate_grounded_memory(&model, &wn, &lexicon, &empty_split, &device)
+        let mut mem = hydrate_grounded_memory(&model, &wn, &lexicon, None, &device)
             .expect("hydrate memory");
         let en = LanguageTag::en();
         let cat_id = mem.resolve_lexeme_with_hint(&en, "cat", Some(PartOfSpeech::Noun))[0].0;

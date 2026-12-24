@@ -8,7 +8,43 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData};
 use neuroaxis_core::DEFAULT_CONCEPT_DIM;
-use neuroaxis_ingest::{Cifar100Split, WordNetSynset};
+use neuroaxis_ingest::WordNetSynset;
+
+/// Bytes per `32×32` RGB CHW image stored in [`VisualGroundingSplit`].
+pub const VISUAL_GROUNDING_IMAGE_BYTES: usize = 3 * 32 * 32;
+
+/// Pure-Rust dataset split of `32×32` RGB CHW images paired with visual WordNet concept class IDs
+/// indexing into `SelectedLexicon::visual_indices`.
+#[derive(Debug, Clone, Default)]
+pub struct VisualGroundingSplit {
+    pub pixels_chw: Vec<u8>,
+    pub concept_labels: Vec<u32>,
+    pub num_images: usize,
+}
+
+impl VisualGroundingSplit {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    pub fn image_slice(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.num_images {
+            return None;
+        }
+        let start = idx * VISUAL_GROUNDING_IMAGE_BYTES;
+        let end = start + VISUAL_GROUNDING_IMAGE_BYTES;
+        self.pixels_chw.get(start..end)
+    }
+
+    pub fn indices_for_class(&self, class_idx: usize) -> Vec<usize> {
+        let target = class_idx as u32;
+        self.concept_labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &label)| (label == target).then_some(i))
+            .collect()
+    }
+}
 
 use crate::GroundingError;
 use crate::features::{
@@ -94,17 +130,18 @@ pub struct GroundingEpochReport {
 pub fn train_grounding(
     mut model: ConceptualGroundingModel,
     lexicon: &SelectedLexicon,
-    train_split: &Cifar100Split,
+    train_split: &VisualGroundingSplit,
     config: &GroundingTrainConfig,
     device: &Device,
     mut on_epoch: impl FnMut(&GroundingEpochReport),
 ) -> Result<(ConceptualGroundingModel, Vec<GroundingEpochReport>), GroundingError> {
-    if config.epochs == 0 || train_split.num_images == 0 || lexicon.cifar_indices.is_empty() {
+    if config.epochs == 0 || lexicon.concepts.is_empty() {
         return Err(GroundingError::InvalidConfig(
-            "epochs, training images, and visual concepts must be non-empty".to_string(),
+            "epochs and lexicon concepts must be non-empty".to_string(),
         ));
     }
 
+    let has_visual = train_split.num_images > 0 && !lexicon.visual_indices.is_empty();
     let train_device = device.clone().autodiff();
     model = model.to_device(&train_device);
 
@@ -115,13 +152,17 @@ pub fn train_grounding(
     let ce = CrossEntropyLossConfig::new().init(&train_device);
 
     let vis_synsets: Vec<&WordNetSynset> = lexicon
-        .cifar_indices
+        .visual_indices
         .iter()
         .map(|&idx| &lexicon.concepts[idx])
         .collect();
     let total_concepts = lexicon.concepts.len();
 
-    let mut order: Vec<usize> = (0..train_split.num_images).collect();
+    let mut order: Vec<usize> = if has_visual {
+        (0..train_split.num_images).collect()
+    } else {
+        (0..total_concepts).collect()
+    };
     let mut concept_order: Vec<usize> = (0..total_concepts).collect();
     let mut rng = 0x5eed_1234_cafe_beefu64;
     let mut reports = Vec::with_capacity(config.epochs);
@@ -153,35 +194,40 @@ pub fn train_grounding(
         let mut step_count = 0usize;
 
         for (step_idx, batch_indices) in order.chunks(config.batch_size).enumerate() {
-            let mut img_slices = Vec::with_capacity(batch_indices.len());
-            let mut labels = Vec::with_capacity(batch_indices.len());
-            for &img_i in batch_indices {
-                if let Some(slice) = train_split.image_slice(img_i) {
-                    img_slices.push(slice);
-                    labels.push(i32::from(train_split.fine_labels[img_i]));
-                }
-            }
-            if img_slices.is_empty() {
-                continue;
-            }
-            let b = img_slices.len();
-
             // 1. Visual -> WordNet Concept contrastive loss (masking headword 50% per concept per step).
-            let aug_seed = next_u64(&mut rng);
-            let images_t = build_image_batch(&img_slices, Some(aug_seed), &train_device);
-            let img_emb = model.vision.forward(images_t); // [B, D]
+            let loss_vis = if has_visual {
+                let mut img_slices = Vec::with_capacity(batch_indices.len());
+                let mut labels = Vec::with_capacity(batch_indices.len());
+                for &img_i in batch_indices {
+                    if let Some(slice) = train_split.image_slice(img_i) {
+                        img_slices.push(slice);
+                        labels.push(train_split.concept_labels[img_i] as i32);
+                    }
+                }
+                if img_slices.is_empty() {
+                    continue;
+                }
+                let b = img_slices.len();
 
-            let vis_concept_items: Vec<(&WordNetSynset, bool)> = vis_synsets
-                .iter()
-                .map(|&s| (s, (next_u64(&mut rng) & 1) == 1))
-                .collect();
-            let vis_text_batch = build_concept_text_batch(&vis_concept_items, &train_device);
-            let vis_concept_emb = model.definition.forward(&vis_text_batch); // [num_vis, D]
+                let aug_seed = next_u64(&mut rng);
+                let images_t = build_image_batch(&img_slices, Some(aug_seed), &train_device);
+                let img_emb = model.vision.forward(images_t); // [B, D]
 
-            let logits_vis = img_emb.matmul(vis_concept_emb.transpose()) * config.temperature_inv;
-            let targets_vis =
-                Tensor::<1, Int>::from_ints(TensorData::new(labels, [b]), &train_device);
-            let loss_vis = ce.forward(logits_vis, targets_vis);
+                let vis_concept_items: Vec<(&WordNetSynset, bool)> = vis_synsets
+                    .iter()
+                    .map(|&s| (s, (next_u64(&mut rng) & 1) == 1))
+                    .collect();
+                let vis_text_batch = build_concept_text_batch(&vis_concept_items, &train_device);
+                let vis_concept_emb = model.definition.forward(&vis_text_batch); // [num_vis, D]
+
+                let logits_vis =
+                    img_emb.matmul(vis_concept_emb.transpose()) * config.temperature_inv;
+                let targets_vis =
+                    Tensor::<1, Int>::from_ints(TensorData::new(labels, [b]), &train_device);
+                ce.forward(logits_vis, targets_vis)
+            } else {
+                Tensor::<1>::zeros([1], &train_device)
+            };
 
             // 2. Definition alignment across full WordNet subgraph:
             //    symmetric InfoNCE between full concepts and headword-masked raw glosses
@@ -326,12 +372,12 @@ mod tests {
 
         let mut concepts = Vec::new();
         let mut key_to_idx = std::collections::HashMap::new();
-        let mut cifar_indices = Vec::new();
+        let mut visual_indices = Vec::new();
 
         for (i, (lemma, gloss, cat, _rgb)) in classes.iter().enumerate() {
             let key = SynsetKey::new('n', (i as u32) + 1);
             key_to_idx.insert(key, i);
-            cifar_indices.push(i);
+            visual_indices.push(i);
             concepts.push(WordNetSynset {
                 key,
                 lex_filenum: 17,
@@ -347,16 +393,16 @@ mod tests {
         let lexicon = SelectedLexicon {
             concepts,
             key_to_idx,
-            cifar_indices,
+            visual_indices,
             relation_edges: vec![(0, 1, SemanticRelationKind::Associated)],
         };
 
         // 8 textured images per class = 48 synthetic images
-        let mut raw = Vec::new();
+        let mut pixels_chw = Vec::new();
+        let mut concept_labels = Vec::new();
         for rep in 0..8usize {
             for (c_idx, (_, _, _, rgb)) in classes.iter().enumerate() {
-                raw.push(0u8);
-                raw.push(c_idx as u8);
+                concept_labels.push(c_idx as u32);
                 for &base_ch in rgb {
                     for y in 0..32usize {
                         for x in 0..32usize {
@@ -366,13 +412,17 @@ mod tests {
                                 -25i16
                             };
                             let val = (i16::from(base_ch) + stripe).clamp(0, 255) as u8;
-                            raw.push(val);
+                            pixels_chw.push(val);
                         }
                     }
                 }
             }
         }
-        let split = Cifar100Split::from_bytes(&raw, "synthetic").unwrap();
+        let split = VisualGroundingSplit {
+            num_images: concept_labels.len(),
+            concept_labels,
+            pixels_chw,
+        };
 
         let cfg = GroundingTrainConfig {
             dim,

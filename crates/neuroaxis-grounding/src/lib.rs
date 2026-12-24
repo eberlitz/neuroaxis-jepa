@@ -1,14 +1,13 @@
-//! Multimodal `256d` conceptual grounding for `neuroaxis`:
+//! Multimodal `512d` conceptual grounding for `neuroaxis`:
 //! - Single shared [`VisionBackbone`] (`Conv2d` + `GroupNorm` residual network)
 //! - Dictionary/POS [`DefinitionProjector`]
-//! - Dual InfoNCE contrastive alignment over WordNet 3.0 + CIFAR-100
-//! - Hydration of `AssociativeMemory(256)` with real concepts, relations, and visual prototypes
+//! - Dual InfoNCE contrastive alignment over WordNet 3.0 + permissive captioned vision
+//! - Hydration of `AssociativeMemory(512)` with real concepts, relations, and optional visual prototypes
 
 pub mod atomic2020_hydrate;
 pub mod bpe;
 pub mod code_grammar;
 pub mod code_lang_spec;
-pub mod conceptnet_hydrate;
 pub mod contextual_text;
 pub mod eval;
 pub mod features;
@@ -48,10 +47,6 @@ pub use code_grammar::{
 };
 pub use code_lang_spec::{
     CodeLangRegistry, CodeLangSpec, DiagMatch, ToolchainSpec, extract_diag_line, match_diag_regex,
-};
-pub use conceptnet_hydrate::{
-    ConceptNetHydrationConfig, ConceptNetHydrationReport, hydrate_conceptnet_and_collect_features,
-    hydrate_conceptnet_en_pt, hydrate_conceptnet_for_langs,
 };
 pub use contextual_text::{
     CTX_CLS_ID, CTX_MASK_ID, CTX_MAX_SEQ_LEN, CTX_PAD_ID, CTX_SEQ_WITH_CLS, CTX_VOCAB_BUCKETS,
@@ -98,7 +93,10 @@ pub use text_vocoder::{
     VOCODER_MAX_PREFIX_BLOCKS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderBucketMasks,
     VocoderDecodeConfig, VocoderDecodeResult, build_vocoder_cond_vec,
 };
-pub use train::{GroundingEpochReport, GroundingTrainConfig, train_grounding};
+pub use train::{
+    GroundingEpochReport, GroundingTrainConfig, VISUAL_GROUNDING_IMAGE_BYTES, VisualGroundingSplit,
+    train_grounding,
+};
 
 /// Errors raised during grounding model training, evaluation, checkpointing, or hydration.
 #[derive(Debug, Error)]

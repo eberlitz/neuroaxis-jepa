@@ -20,8 +20,7 @@ use neuroaxis_core::{
 };
 use neuroaxis_ingest::curriculum::{
     AudioFolderCurriculumIndex, CocoCurriculumIndex, CurriculumItem, CurriculumSourceKind,
-    CurriculumSourceSpec, Esc50CurriculumIndex, Flickr30kCurriculumIndex, read_tech_docs_chunk,
-    read_tinystories_chunk, read_wiki_jsonl_chunk,
+    CurriculumSourceSpec, PermissiveVisionIndex, read_permissive_jsonl_chunk, read_tech_docs_chunk,
 };
 use neuroaxis_memory::{
     AssociativeMemory, IngestionCursorStore, RelationSource, StudyCursor, WalConfig,
@@ -761,13 +760,11 @@ fn initial_cursor_for_job(job: &StudyJobSpec) -> StudyCursor {
         StudyJobKind::AudioFile { .. } => ModalityId::audio(),
         StudyJobKind::TelemetryCsv { .. } => ModalityId::sensor(),
         StudyJobKind::CurriculumStream { source } => match source {
-            CurriculumSourceKind::SimpleWikiJsonl { .. }
-            | CurriculumSourceKind::TinyStoriesText { .. }
+            CurriculumSourceKind::PermissiveTextJsonl { .. }
             | CurriculumSourceKind::TechMarkdownDocs { .. } => ModalityId::text(),
             CurriculumSourceKind::CocoCaptions { .. }
-            | CurriculumSourceKind::Flickr30kCaptions { .. } => ModalityId::vision(),
-            CurriculumSourceKind::Esc50Audio { .. }
-            | CurriculumSourceKind::AudioFolder { .. } => ModalityId::audio(),
+            | CurriculumSourceKind::PermissiveVisionManifest { .. } => ModalityId::vision(),
+            CurriculumSourceKind::AudioFolder { .. } => ModalityId::audio(),
         },
     };
     StudyCursor {
@@ -2020,8 +2017,7 @@ fn should_drop_paired_text(job_id: &str, record_idx: u64, dropout_prob: f32) -> 
 #[derive(Default)]
 struct CurriculumCaches {
     coco: HashMap<PathBuf, CocoCurriculumIndex>,
-    flickr30k: HashMap<PathBuf, Flickr30kCurriculumIndex>,
-    esc50: HashMap<PathBuf, Esc50CurriculumIndex>,
+    permissive_vision: HashMap<PathBuf, PermissiveVisionIndex>,
     audio_folders: HashMap<PathBuf, AudioFolderCurriculumIndex>,
     tech_docs: HashMap<(PathBuf, String), Vec<CurriculumItem>>,
 }
@@ -2416,9 +2412,9 @@ fn run_scheduler_loop(
                         let mut is_byte_stream = false;
 
                         let fetched_items: Vec<CurriculumItem> = match source {
-                            CurriculumSourceKind::SimpleWikiJsonl { path, lang } => {
+                            CurriculumSourceKind::PermissiveTextJsonl { path, lang } => {
                                 is_byte_stream = true;
-                                match read_wiki_jsonl_chunk(
+                                match read_permissive_jsonl_chunk(
                                     path,
                                     lang,
                                     cursor.byte_offset,
@@ -2433,32 +2429,7 @@ fn run_scheduler_loop(
                                     }
                                     Err(e) => {
                                         eprintln!(
-                                            "[daemon] wiki curriculum error '{}': {e}",
-                                            path.display()
-                                        );
-                                        job_done = true;
-                                        Vec::new()
-                                    }
-                                }
-                            }
-                            CurriculumSourceKind::TinyStoriesText { path, lang } => {
-                                is_byte_stream = true;
-                                match read_tinystories_chunk(
-                                    path,
-                                    lang,
-                                    cursor.byte_offset,
-                                    cursor.record_index,
-                                    fetch_count,
-                                ) {
-                                    Ok(ch) => {
-                                        next_byte_offset = ch.next_byte_offset;
-                                        next_record_index = ch.next_record_index;
-                                        stream_exhausted = ch.exhausted;
-                                        ch.items
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[daemon] tinystories curriculum error '{}': {e}",
+                                            "[daemon] permissive text curriculum error '{}': {e}",
                                             path.display()
                                         );
                                         job_done = true;
@@ -2520,54 +2491,29 @@ fn run_scheduler_loop(
                                     Vec::new()
                                 }
                             }
-                            CurriculumSourceKind::Flickr30kCaptions {
-                                images_dir,
-                                captions_csv,
+                            CurriculumSourceKind::PermissiveVisionManifest {
+                                root_dir,
+                                manifest_jsonl,
                                 lang,
                             } => {
-                                if !caches.flickr30k.contains_key(captions_csv) {
-                                    match Flickr30kCurriculumIndex::load(images_dir, captions_csv) {
+                                if !caches.permissive_vision.contains_key(manifest_jsonl) {
+                                    match PermissiveVisionIndex::load(root_dir, manifest_jsonl) {
                                         Ok(idx) => {
-                                            caches.flickr30k.insert(captions_csv.clone(), idx);
+                                            caches
+                                                .permissive_vision
+                                                .insert(manifest_jsonl.clone(), idx);
                                         }
                                         Err(e) => {
                                             eprintln!(
-                                                "[daemon] Flickr30k index error '{}': {e}",
-                                                captions_csv.display()
+                                                "[daemon] permissive vision index error '{}': {e}",
+                                                manifest_jsonl.display()
                                             );
                                             job_done = true;
                                         }
                                     }
                                 }
-                                if let Some(idx_ref) = caches.flickr30k.get(captions_csv) {
-                                    let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
-                                    next_record_index = ch.next_record_index;
-                                    stream_exhausted = ch.exhausted;
-                                    ch.items
-                                } else {
-                                    Vec::new()
-                                }
-                            }
-                            CurriculumSourceKind::Esc50Audio {
-                                wav_dir,
-                                meta_csv,
-                                lang,
-                            } => {
-                                if !caches.esc50.contains_key(meta_csv) {
-                                    match Esc50CurriculumIndex::load(wav_dir, meta_csv) {
-                                        Ok(idx) => {
-                                            caches.esc50.insert(meta_csv.clone(), idx);
-                                        }
-                                        Err(e) => {
-                                            eprintln!(
-                                                "[daemon] ESC-50 index error '{}': {e}",
-                                                meta_csv.display()
-                                            );
-                                            job_done = true;
-                                        }
-                                    }
-                                }
-                                if let Some(idx_ref) = caches.esc50.get(meta_csv) {
+                                if let Some(idx_ref) = caches.permissive_vision.get(manifest_jsonl)
+                                {
                                     let ch = idx_ref.slice(cursor.record_index, fetch_count, lang);
                                     next_record_index = ch.next_record_index;
                                     stream_exhausted = ch.exhausted;
@@ -2870,11 +2816,8 @@ fn run_scheduler_loop(
                     CurriculumSourceKind::CocoCaptions { captions_json, .. } => {
                         caches.coco.remove(captions_json);
                     }
-                    CurriculumSourceKind::Flickr30kCaptions { captions_csv, .. } => {
-                        caches.flickr30k.remove(captions_csv);
-                    }
-                    CurriculumSourceKind::Esc50Audio { meta_csv, .. } => {
-                        caches.esc50.remove(meta_csv);
+                    CurriculumSourceKind::PermissiveVisionManifest { manifest_jsonl, .. } => {
+                        caches.permissive_vision.remove(manifest_jsonl);
                     }
                     CurriculumSourceKind::AudioFolder { wav_dir, .. } => {
                         caches.audio_folders.remove(wav_dir);
@@ -3791,26 +3734,32 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let ds_dir = root.join("datasets");
-        let text_dir = ds_dir.join("text");
+        let childhood_dir = ds_dir.join("childhood_m110");
+        let common_pile_dir = ds_dir.join("common_pile_m122");
         let docs_dir = root.join("docs");
-        let flickr_imgs = ds_dir.join("flickr30k/images");
-        let flickr_root = ds_dir.join("flickr30k");
-        let esc_wavs = ds_dir.join("esc50/audio");
-        let esc_meta = ds_dir.join("esc50/meta");
+        let pv_root = ds_dir.join("permissive_vision");
+        let pv_imgs = pv_root.join("images/pd12m");
+        let fsd_dir = ds_dir.join("fsd50k");
         let ckpt_dir = root.join("ckpts");
         let session_dir = root.join("session");
         let sock_path = root.join("neuroaxis.sock");
         for d in [
-            &text_dir, &docs_dir, &flickr_imgs, &flickr_root, &esc_wavs, &esc_meta, &ckpt_dir,
+            &childhood_dir,
+            &common_pile_dir,
+            &docs_dir,
+            &pv_root,
+            &pv_imgs,
+            &fsd_dir,
+            &ckpt_dir,
             &session_dir,
         ] {
             fs::create_dir_all(d).expect("mkdir");
         }
 
-        // 1. Text sources (EN wiki, PT wiki, TinyStories, TechDocs)
+        // 1. Permissive text sources (EN/PT childhood, Common Pile, TechDocs)
         let mut en_lines = String::new();
         let mut pt_lines = String::new();
-        let mut ts_lines = String::new();
+        let mut cp_lines = String::new();
         for i in 0..4 {
             en_lines.push_str(&format!(
                 "{{\"title\": \"Topic{i}\", \"text\": \"Topic{i} travels toward the forest harbor in clean air.\"}}\n"
@@ -3818,20 +3767,20 @@ mod tests {
             pt_lines.push_str(&format!(
                 "{{\"title\": \"Tema{i}\", \"text\": \"Tema{i} descreve uma arvore verde perto do rio calmo.\"}}\n"
             ));
-            ts_lines.push_str(&format!(
-                "Story {i} began when Maya walked into the quiet garden and smiled.\n<|endoftext|>\n"
+            cp_lines.push_str(&format!(
+                "{{\"text\": \"Section {i} explains how coastal currents warm the nearby harbor.\"}}\n"
             ));
         }
-        fs::write(text_dir.join("simplewiki_en.jsonl"), en_lines).expect("write en wiki");
-        fs::write(text_dir.join("ptwiki_pt.jsonl"), pt_lines).expect("write pt wiki");
-        fs::write(text_dir.join("tinystories_valid.txt"), ts_lines).expect("write tinystories");
+        fs::write(childhood_dir.join("en.jsonl"), en_lines).expect("write en");
+        fs::write(childhood_dir.join("pt.jsonl"), pt_lines).expect("write pt");
+        fs::write(common_pile_dir.join("libretexts.jsonl"), cp_lines).expect("write common pile");
         fs::write(
             docs_dir.join("architecture.md"),
             "The workspace loop integrates memory anchors cleanly. Sleep plasticity preserves retention.\n\nEach sensory pipeline emits normalized unit vectors.\n\nThe retention gate monitors every modality bucket.\n",
         )
         .expect("write doc");
 
-        // 2. Paired Vision (Flickr30k train) & Audio (ESC-50 Folds 1-4) with neural 32d encoders
+        // 2. Paired Vision (permissive_vision manifest) & Audio (fsd50k folder) with neural 32d encoders
         let device = Device::flex();
         device.seed(99);
         let dim = 32usize;
@@ -3842,8 +3791,7 @@ mod tests {
             .save_checkpoint(&ckpt_dir.join(format!("audio_encoder_{dim}d.bpk")))
             .expect("save audio");
 
-        let mut flickr_rows = vec!["raw,sentids,split,filename,img_id".to_string()];
-        let mut esc_csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
+        let mut pv_manifest_lines = String::new();
         let sr = 16_000u32;
         for i in 0..4 {
             let mut rgb = vec![0u8; 64 * 64 * 3];
@@ -3858,10 +3806,10 @@ mod tests {
             let fname = format!("img_{i}.png");
             RgbImageFrame::new(64, 64, rgb)
                 .expect("rgb")
-                .save_png(&flickr_imgs.join(&fname))
+                .save_png(&pv_imgs.join(&fname))
                 .expect("save png");
-            flickr_rows.push(format!(
-                "\"[\"\"A wooden boat beside coastal pine trees in scene {i}.\"\"]\",\"[{i}]\",train,{fname},{i}"
+            pv_manifest_lines.push_str(&format!(
+                "{{\"image\": \"images/pd12m/{fname}\", \"captions\": [\"A wooden boat beside coastal pine trees in scene {i}.\"], \"source\": \"pd12m\"}}\n"
             ));
 
             let freq = 350.0 + (i as f32) * 180.0;
@@ -3869,16 +3817,10 @@ mod tests {
                 .map(|s| 0.4 * (TAU * freq * (s as f32) / (sr as f32)).sin())
                 .collect();
             let wname = format!("clip_{i}.wav");
-            write_wav_pcm16(&esc_wavs.join(&wname), &wave, sr).expect("write wav");
-            let cat = if i % 2 == 0 { "chirping_birds" } else { "water_drops" };
-            esc_csv.push_str(&format!("{wname},1,{i},{cat},True,1,A\n"));
+            write_wav_pcm16(&fsd_dir.join(&wname), &wave, sr).expect("write wav");
         }
-        fs::write(
-            flickr_root.join("flickr_annotations_30k.csv"),
-            flickr_rows.join("\n"),
-        )
-        .expect("write flickr30k train captions");
-        fs::write(esc_meta.join("esc50.csv"), esc_csv).expect("write esc50");
+        fs::write(pv_root.join("manifest.jsonl"), pv_manifest_lines)
+            .expect("write permissive vision manifest");
 
         let cfg_ws = WorkspaceConfig {
             num_slots: 4,
