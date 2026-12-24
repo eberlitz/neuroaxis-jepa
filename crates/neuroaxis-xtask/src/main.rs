@@ -10,8 +10,14 @@
 //! - `cargo xtask fetch-code-m122 [--data-root data] [--sc2-rows 20000]`
 //! - `cargo xtask fetch-common-pile-m122 [--data-root data]`
 //! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--sc2-rows 20000] [--skip-videos]`
+//! - `cargo xtask fetch-coco-eval [--data-root data]`
+//! - `cargo xtask fetch-speech-commands [--data-root data]`
+//! - `cargo xtask fetch-vg-graphs [--data-root data]`
+//! - `cargo xtask fetch-atomic2020 [--data-root data] [--max-rows 200000]`
+//! - `cargo xtask fetch-base-datasets [--data-root data]`
 //! - `cargo xtask audit-licenses [--data-root data]`
 
+mod downloaders;
 mod trimodal;
 
 use std::env;
@@ -106,6 +112,347 @@ enum XtaskError {
     LowDisk { free_gib: f64, min_gib: f64 },
     #[error("license audit failed with {0} violation(s)")]
     LicenseAudit(usize),
+}
+
+fn download_url_atomic(url: &str, dest: &Path) -> Result<(), XtaskError> {
+    if dest.is_file() && fs::metadata(dest).map(|m| m.len() > 0).unwrap_or(false) {
+        println!("[xtask] skip existing {}", dest.display());
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part = dest.with_extension(format!(
+        "{}.part",
+        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
+    ));
+    println!("[xtask] downloading {url} -> {}", dest.display());
+    let status = Command::new("curl")
+        .args([
+            "-fSL",
+            "-C",
+            "-",
+            "--retry",
+            "5",
+            "--retry-delay",
+            "5",
+            "--connect-timeout",
+            "30",
+            "--user-agent",
+            USER_AGENT,
+            "-o",
+        ])
+        .arg(&part)
+        .arg(url)
+        .status()
+        .map_err(|e| XtaskError::Cmd {
+            cmd: "curl".to_string(),
+            msg: e.to_string(),
+        })?;
+    if !status.success() {
+        return Err(XtaskError::Cmd {
+            cmd: "curl".to_string(),
+            msg: format!("exit={status} for {url}"),
+        });
+    }
+    fs::rename(&part, dest)?;
+    Ok(())
+}
+
+fn sanitize_atomic_tsv_field(raw: &str) -> String {
+    raw.replace(['\t', '\n', '\r'], " ").trim().to_string()
+}
+
+fn is_speech_command_excluded(rel_path: &str, excluded: &std::collections::HashSet<String>) -> bool {
+    let norm = rel_path.trim().replace('\\', "/");
+    if norm.starts_with("_background_noise_/") {
+        return false;
+    }
+    excluded.contains(&norm)
+}
+
+fn fetch_coco_eval(data_root: &Path) -> Result<(), XtaskError> {
+    let coco_dir = data_root.join("eval").join("coco2017");
+    let archive_dir = data_root.join("cache").join("datasets").join("archives");
+    fs::create_dir_all(&coco_dir)?;
+    fs::create_dir_all(&archive_dir)?;
+
+    let ann_dir = coco_dir.join("annotations");
+    if !ann_dir.join("captions_val2017.json").is_file()
+        || !ann_dir.join("instances_val2017.json").is_file()
+    {
+        let ann_zip = archive_dir.join("annotations_trainval2017.zip");
+        download_url_atomic(
+            "http://images.cocodataset.org/annotations/annotations_trainval2017.zip",
+            &ann_zip,
+        )?;
+        let st = Command::new("unzip")
+            .args(["-q", "-o"])
+            .arg(&ann_zip)
+            .args(["annotations/captions_val2017.json", "annotations/instances_val2017.json", "-d"])
+            .arg(&coco_dir)
+            .status()
+            .map_err(|e| XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: e.to_string(),
+            })?;
+        if !st.success() {
+            return Err(XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: format!("exit={st} unpacking COCO annotations"),
+            });
+        }
+    } else {
+        println!("[xtask] COCO val2017 annotations already present");
+    }
+
+    let val_dir = coco_dir.join("val2017");
+    let jpg_count = fs::read_dir(&val_dir)
+        .ok()
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jpg"))
+                .count()
+        })
+        .unwrap_or(0);
+    if jpg_count < 4900 {
+        let val_zip = archive_dir.join("val2017.zip");
+        download_url_atomic("http://images.cocodataset.org/zips/val2017.zip", &val_zip)?;
+        let st = Command::new("unzip")
+            .args(["-q", "-o"])
+            .arg(&val_zip)
+            .args(["val2017/*.jpg", "-d"])
+            .arg(&coco_dir)
+            .status()
+            .map_err(|e| XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: e.to_string(),
+            })?;
+        if !st.success() {
+            return Err(XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: format!("exit={st} unpacking COCO val2017 images"),
+            });
+        }
+    } else {
+        println!("[xtask] COCO val2017 images already present ({jpg_count} JPGs)");
+    }
+    Ok(())
+}
+
+fn fetch_speech_commands(data_root: &Path) -> Result<(), XtaskError> {
+    let out_dir = data_root.join("train").join("speech_commands_v2");
+    if out_dir.join("validation_list.txt").is_file() && out_dir.join("testing_list.txt").is_file() {
+        println!("[xtask] Speech Commands v2 already present at {}", out_dir.display());
+        return Ok(());
+    }
+    let tmp_dir = data_root.join("cache").join(".tmp_speech_cmd");
+    let archive = tmp_dir.join("speech_commands_v0.02.tar.gz");
+    let extract_dir = tmp_dir.join("extract");
+    fs::create_dir_all(&extract_dir)?;
+    download_url_atomic(
+        "https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz",
+        &archive,
+    )?;
+    let st = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&archive)
+        .args(["-C"])
+        .arg(&extract_dir)
+        .status()
+        .map_err(|e| XtaskError::Cmd {
+            cmd: "tar".to_string(),
+            msg: e.to_string(),
+        })?;
+    if !st.success() {
+        return Err(XtaskError::Cmd {
+            cmd: "tar".to_string(),
+            msg: format!("exit={st} extracting Speech Commands v2"),
+        });
+    }
+
+    let mut excluded = std::collections::HashSet::new();
+    fs::create_dir_all(&out_dir)?;
+    for list_name in ["testing_list.txt", "validation_list.txt"] {
+        let lp = extract_dir.join(list_name);
+        if lp.is_file() {
+            let content = fs::read_to_string(&lp)?;
+            for line in content.lines() {
+                let rel = line.trim().replace('\\', "/");
+                if !rel.is_empty() {
+                    excluded.insert(rel);
+                }
+            }
+            fs::copy(&lp, out_dir.join(list_name))?;
+        }
+    }
+
+    let mut kept = 0usize;
+    for entry in fs::read_dir(&extract_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let cat = entry.file_name().to_string_lossy().into_owned();
+        let dst_cat = out_dir.join(&cat);
+        fs::create_dir_all(&dst_cat)?;
+        for wav in fs::read_dir(entry.path())? {
+            let wav = wav?;
+            let wp = wav.path();
+            if wp.extension().and_then(|e| e.to_str()) != Some("wav") {
+                continue;
+            }
+            let fname = wav.file_name().to_string_lossy().into_owned();
+            let rel = format!("{cat}/{fname}");
+            if is_speech_command_excluded(&rel, &excluded) {
+                continue;
+            }
+            fs::rename(&wp, dst_cat.join(&fname))?;
+            kept += 1;
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    write_attribution(
+        &out_dir.join("ATTRIBUTION.json"),
+        &AttributionMeta {
+            dataset: "Google Speech Commands v2 (train split only)",
+            source_url: "https://arxiv.org/abs/1804.03209",
+            license: "CC-BY-4.0",
+            tier: "Permissive",
+            synthetic_model: None,
+            disclosure: "testing_list.txt and validation_list.txt excluded from training",
+            item_count: kept,
+        },
+    )?;
+    println!("[xtask] Speech Commands v2 ready: {kept} train WAVs");
+    Ok(())
+}
+
+fn fetch_vg_graphs(data_root: &Path) -> Result<(), XtaskError> {
+    let vg_dir = data_root.join("train").join("visual_genome");
+    fs::create_dir_all(&vg_dir)?;
+    let files = [
+        "image_data.json",
+        "relationships.json",
+        "attributes.json",
+        "region_descriptions.json",
+    ];
+    for base in files {
+        let json_path = vg_dir.join(base);
+        if json_path.is_file() && fs::metadata(&json_path).map(|m| m.len() > 0).unwrap_or(false) {
+            println!("[xtask] visual_genome/{base}: already present");
+            continue;
+        }
+        let zip_path = vg_dir.join(format!("{base}.zip"));
+        let url = format!("https://homes.cs.washington.edu/~ranjay/visualgenome/data/dataset/{base}.zip");
+        download_url_atomic(&url, &zip_path)?;
+        let st = Command::new("unzip")
+            .args(["-o", "-q"])
+            .arg(&zip_path)
+            .args(["-d"])
+            .arg(&vg_dir)
+            .status()
+            .map_err(|e| XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: e.to_string(),
+            })?;
+        if !st.success() {
+            return Err(XtaskError::Cmd {
+                cmd: "unzip".to_string(),
+                msg: format!("exit={st} unpacking visual_genome/{base}.zip"),
+            });
+        }
+        let _ = fs::remove_file(&zip_path);
+        println!("[xtask] visual_genome/{base}: extracted (zip removed)");
+    }
+    write_attribution(
+        &vg_dir.join("ATTRIBUTION.json"),
+        &AttributionMeta {
+            dataset: "Visual Genome scene graphs (JSON only, zero raw images)",
+            source_url: "https://homes.cs.washington.edu/~ranjay/visualgenome/about.html",
+            license: "CC-BY-4.0",
+            tier: "Permissive",
+            synthetic_model: None,
+            disclosure: "scene graph annotations only; zero raw image pixels downloaded",
+            item_count: files.len(),
+        },
+    )?;
+    Ok(())
+}
+
+fn fetch_atomic2020(data_root: &Path, max_rows: usize) -> Result<(), XtaskError> {
+    let out_dir = data_root.join("train").join("atomic2020");
+    let out_tsv = out_dir.join("train.tsv");
+    if out_tsv.is_file() && fs::metadata(&out_tsv).map(|m| m.len() > 0).unwrap_or(false) {
+        println!("[xtask] atomic2020/train.tsv already present");
+        return Ok(());
+    }
+    fs::create_dir_all(&out_dir)?;
+    let tmp_tsv = out_dir.join("train.tsv.tmp");
+    let mut writer = BufWriter::new(File::create(&tmp_tsv)?);
+    writeln!(writer, "head\trelation\ttail")?;
+
+    let mut offset = 0usize;
+    let mut written = 0usize;
+    let page_len = 100usize;
+    while written < max_rows {
+        let len = page_len.min(max_rows - written);
+        let url = format!(
+            "https://datasets-server.huggingface.co/rows?dataset=Estwld%2Fatomic2020-origin&config=default&split=train&offset={offset}&length={len}"
+        );
+        let val = fetch_json_with_retry(&url, 5)?;
+        let Some(rows) = val.get("rows").and_then(|r| r.as_array()) else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for item in rows {
+            let Some(row) = item.get("row") else {
+                continue;
+            };
+            let head = row
+                .get("event")
+                .or_else(|| row.get("head"))
+                .and_then(|v| v.as_str())
+                .map(sanitize_atomic_tsv_field)
+                .unwrap_or_default();
+            let rel = row
+                .get("relation")
+                .and_then(|v| v.as_str())
+                .map(sanitize_atomic_tsv_field)
+                .unwrap_or_default();
+            let tail = row
+                .get("tail")
+                .and_then(|v| v.as_str())
+                .map(sanitize_atomic_tsv_field)
+                .unwrap_or_default();
+            if head.is_empty() || rel.is_empty() || tail.is_empty() {
+                continue;
+            }
+            writeln!(writer, "{head}\t{rel}\t{tail}")?;
+            written += 1;
+        }
+        offset += rows.len();
+        thread::sleep(Duration::from_millis(HF_DATASETS_SERVER_SLEEP_MS));
+    }
+    writer.flush()?;
+    drop(writer);
+    fs::rename(&tmp_tsv, &out_tsv)?;
+    write_attribution(
+        &out_dir.join("ATTRIBUTION.json"),
+        &AttributionMeta {
+            dataset: "ATOMIC 2020 (train split only)",
+            source_url: "https://huggingface.co/datasets/Estwld/atomic2020-origin",
+            license: "CC-BY-4.0",
+            tier: "Permissive",
+            synthetic_model: None,
+            disclosure: "train split only; dev/test excluded",
+            item_count: written,
+        },
+    )?;
+    println!("[xtask] atomic2020/train.tsv: wrote {written} rows");
+    Ok(())
 }
 
 const BANNED_PATH_TOKENS: &[&str] = &[
@@ -1474,6 +1821,56 @@ fn main() -> Result<(), XtaskError> {
         "build-trimodal-shards" => {
             trimodal::build_trimodal_shards(&data_root, &out_dir, max_videos, clips_per_video, fps)
         }
+        "fetch-coco-eval" => fetch_coco_eval(&data_root),
+        "fetch-speech-commands" => fetch_speech_commands(&data_root),
+        "fetch-vg-graphs" => fetch_vg_graphs(&data_root),
+        "fetch-atomic2020" => {
+            let max_rows = parse_flag_value(rest, "--max-rows")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(200_000);
+            fetch_atomic2020(&data_root, max_rows)
+        }
+        "fetch-base-datasets" => {
+            fetch_vg_graphs(&data_root)?;
+            fetch_atomic2020(&data_root, 200_000)?;
+            fetch_speech_commands(&data_root)?;
+            Ok(())
+        }
+        "fetch-eval-benchmarks" => downloaders::fetch_eval_benchmarks(&data_root),
+        "fetch-eval-data" => downloaders::fetch_eval_data(&data_root),
+        "fetch-fsd50k" => {
+            let include_audio = rest.iter().any(|a| a == "--audio");
+            downloaders::fetch_fsd50k(&data_root, include_audio)
+        }
+        "fetch-intphys2" => {
+            let include_debug = rest.iter().any(|a| a == "--debug");
+            downloaders::fetch_intphys2(&data_root, include_debug)
+        }
+        "fetch-childhood-m110" => downloaders::fetch_childhood_m110(&data_root),
+        "fetch-permissive-code-m115" => downloaders::fetch_permissive_code_m115(&data_root),
+        "fetch-massive" => downloaders::fetch_massive(&data_root),
+        "fetch-mujoco" => {
+            let ver = parse_flag_value(rest, "--version")?.unwrap_or_else(|| "3.17.0".to_string());
+            downloaders::fetch_mujoco(&data_root, &ver)
+        }
+        "fetch-oasst1" => downloaders::fetch_oasst1(&data_root),
+        "fetch-permissive-vision" => downloaders::fetch_permissive_vision(&data_root),
+        "fetch-read-speech" => {
+            let include_100h = rest.iter().any(|a| a == "--librispeech-100");
+            downloaders::fetch_read_speech(&data_root, include_100h)
+        }
+        "fetch-robotics" => {
+            let libero_eps = parse_flag_value(rest, "--libero-episodes")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(100);
+            let tactile_eps = parse_flag_value(rest, "--tactile-episodes")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(80);
+            downloaders::fetch_robotics(&data_root, libero_eps, tactile_eps)
+        }
         "audit-licenses" => run_audit_licenses(&data_root),
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
@@ -1618,5 +2015,15 @@ mod tests {
             "expected >= 4 violations (flickr30k, esc50, cifar100, BY-SA), got {bad:?}"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base_dataset_helpers_sanitize_tsv_and_exclude_eval_wavs() {
+        assert_eq!(sanitize_atomic_tsv_field("  PersonX\tbuys\nfood\r "), "PersonX buys food");
+        let mut excl = std::collections::HashSet::new();
+        excl.insert("yes/00f0204f_nohash_0.wav".to_string());
+        assert!(is_speech_command_excluded("yes/00f0204f_nohash_0.wav", &excl));
+        assert!(!is_speech_command_excluded("yes/other_nohash_0.wav", &excl));
+        assert!(!is_speech_command_excluded("_background_noise_/pink_noise.wav", &excl));
     }
 }

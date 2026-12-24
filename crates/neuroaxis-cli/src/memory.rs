@@ -604,7 +604,7 @@ pub(crate) fn run_ingest_atomic2020(args: &[String]) -> Result<(), String> {
 
     if !atomic_path.is_file() {
         return Err(format!(
-            "missing ATOMIC2020 train split '{}'. Run `bash scripts/download_train_data.sh` first.",
+            "missing ATOMIC2020 train split '{}'. Run `cargo xtask fetch-atomic2020` first.",
             atomic_path.display()
         ));
     }
@@ -709,7 +709,7 @@ pub(crate) fn run_ingest_vg(args: &[String]) -> Result<(), String> {
 
     if !vg_dir.join("image_data.json").is_file() || !vg_dir.join("relationships.json").is_file() {
         return Err(format!(
-            "missing Visual Genome JSON files in '{}'. Run `bash scripts/download_train_data.sh --vg-triples-only` first.",
+            "missing Visual Genome JSON files in '{}'. Run `cargo xtask fetch-vg-graphs` first.",
             vg_dir.display()
         ));
     }
