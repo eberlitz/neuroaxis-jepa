@@ -10,6 +10,7 @@
 //! - `cargo xtask fetch-code-m122 [--data-root data] [--sc2-rows 20000]`
 //! - `cargo xtask fetch-common-pile-m122 [--data-root data]`
 //! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--sc2-rows 20000] [--skip-videos]`
+//! - `cargo xtask audit-licenses [--data-root data]`
 
 mod trimodal;
 
@@ -103,6 +104,117 @@ enum XtaskError {
     Cmd { cmd: String, msg: String },
     #[error("insufficient disk space: {free_gib:.1} GiB free (minimum {min_gib:.1} GiB)")]
     LowDisk { free_gib: f64, min_gib: f64 },
+    #[error("license audit failed with {0} violation(s)")]
+    LicenseAudit(usize),
+}
+
+const BANNED_PATH_TOKENS: &[&str] = &[
+    "cc3m",
+    "flickr30k",
+    "conceptnet",
+    "polyglot_code",
+    "cifar100",
+    "simplewiki",
+    "ptwiki",
+    "eswiki",
+    "dewiki",
+    "tinystories",
+    "sciq",
+    "openbookqa",
+    "trimodal_downloads",
+    "rosetta",
+];
+
+const BANNED_LICENSE_TOKENS: &[&str] = &[
+    "by-sa",
+    "by-nc",
+    "gfdl",
+    "gpl",
+    "lgpl",
+    "agpl",
+    "synthetic-restricted",
+    "unclear",
+];
+
+fn audit_licenses_in_root(data_root: &Path) -> Result<Vec<String>, XtaskError> {
+    let mut violations = Vec::new();
+    let train_dir = data_root.join("train");
+    let cache_dir = data_root.join("cache");
+    for root in [&train_dir, &cache_dir] {
+        if !root.exists() {
+            continue;
+        }
+        walk_audit_dir(root, &train_dir, &mut violations)?;
+    }
+    violations.sort();
+    Ok(violations)
+}
+
+fn walk_audit_dir(
+    dir: &Path,
+    train_dir: &Path,
+    violations: &mut Vec<String>,
+) -> Result<(), XtaskError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name_lc = entry.file_name().to_string_lossy().to_ascii_lowercase();
+
+        // Check banned tokens in directory/file names
+        if BANNED_PATH_TOKENS.iter().any(|tok| name_lc.contains(tok)) {
+            violations.push(format!("banned path token in '{}'", path.display()));
+        }
+        // Specific rule: data/train/esc50 is forbidden (eval/esc50 is outside train/cache)
+        if path == train_dir.join("esc50") {
+            violations.push(format!("banned training dataset '{}'", path.display()));
+        }
+
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            walk_audit_dir(&path, train_dir, violations)?;
+        } else if name_lc == "attribution.json" {
+            let raw = fs::read_to_string(&path)?;
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                XtaskError::Cli(format!("invalid JSON in '{}': {e}", path.display()))
+            })?;
+            for field in ["license", "tier"] {
+                if let Some(val) = parsed.get(field).and_then(|v| v.as_str()) {
+                    let val_lc = val.to_ascii_lowercase();
+                    if let Some(hit) = BANNED_LICENSE_TOKENS
+                        .iter()
+                        .find(|tok| val_lc.contains(**tok))
+                    {
+                        violations.push(format!(
+                            "banned {field} token '{hit}' (value='{val}') in '{}'",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_audit_licenses(data_root: &Path) -> Result<(), XtaskError> {
+    let violations = audit_licenses_in_root(data_root)?;
+    if violations.is_empty() {
+        println!(
+            "[audit-licenses] PASS: 0 violations under '{}/train' and '{}/cache'",
+            data_root.display(),
+            data_root.display()
+        );
+        Ok(())
+    } else {
+        eprintln!(
+            "[audit-licenses] FAIL: {} violation(s) found:",
+            violations.len()
+        );
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
+        Err(XtaskError::LicenseAudit(violations.len()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1362,6 +1474,7 @@ fn main() -> Result<(), XtaskError> {
         "build-trimodal-shards" => {
             trimodal::build_trimodal_shards(&data_root, &out_dir, max_videos, clips_per_video, fps)
         }
+        "audit-licenses" => run_audit_licenses(&data_root),
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
             fetch_code_m122(&data_root, sc2_rows)?;
@@ -1467,5 +1580,43 @@ mod tests {
         for meta in &rejected {
             assert!(!is_common_pile_permissive(meta), "expected rejected: {meta}");
         }
+    }
+
+    #[test]
+    fn audit_licenses_allows_permissive_and_rejects_banned() {
+        let base = std::env::temp_dir().join(format!(
+            "neuroaxis_xtask_audit_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let clean_dir = base.join("clean");
+        fs::create_dir_all(clean_dir.join("train/atomic2020")).expect("mkdir clean");
+        fs::write(
+            clean_dir.join("train/atomic2020/ATTRIBUTION.json"),
+            r#"{"dataset":"atomic2020","license":"CC-BY-4.0","tier":"Permissive"}"#,
+        )
+        .expect("write clean attr");
+        let ok = audit_licenses_in_root(&clean_dir).expect("audit clean");
+        assert!(ok.is_empty(), "expected 0 violations, got {ok:?}");
+
+        let dirty_dir = base.join("dirty");
+        fs::create_dir_all(dirty_dir.join("train/flickr30k")).expect("mkdir flickr");
+        fs::create_dir_all(dirty_dir.join("train/esc50")).expect("mkdir esc50");
+        fs::create_dir_all(dirty_dir.join("train/bad_attr")).expect("mkdir bad_attr");
+        fs::write(
+            dirty_dir.join("train/bad_attr/ATTRIBUTION.json"),
+            r#"{"dataset":"x","license":"CC-BY-SA-4.0","tier":"Share-alike"}"#,
+        )
+        .expect("write bad attr");
+        fs::create_dir_all(dirty_dir.join("cache/cifar100")).expect("mkdir cifar");
+        let bad = audit_licenses_in_root(&dirty_dir).expect("audit dirty");
+        assert!(
+            bad.len() >= 4,
+            "expected >= 4 violations (flickr30k, esc50, cifar100, BY-SA), got {bad:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
