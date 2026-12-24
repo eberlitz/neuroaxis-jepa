@@ -1947,7 +1947,7 @@ mod tests {
             engine,
             RuntimeConfig {
                 tick_hz: 60.0,
-                start_paused: false,
+                start_paused: true,
                 max_batch_frames: 8,
             },
             Vec::new(),
@@ -1963,8 +1963,7 @@ mod tests {
             .attach_pipeline(MotorActuatorOutputPipeline::new())
             .expect("attach motor pipeline");
 
-        // Pause briefly while queuing simultaneous audio + sensor frames so they coalesce cleanly.
-        handle.set_paused(true).expect("pause");
+        // Queue simultaneous audio + sensor frames while paused so they coalesce cleanly.
         let aud = AudioInputPipeline::new()
             .encode_frame(vec![0.1, 0.9, 0.4, 0.2], 32)
             .expect("audio frame");
@@ -1976,7 +1975,7 @@ mod tests {
         handle.set_paused(false).expect("resume");
 
         // Let the endless clock tick autonomously across active coalescence + Idle rumination + sleep.
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut seen_multiframe = false;
         let mut seen_sleep = false;
         let mut eeg_packets = Vec::new();

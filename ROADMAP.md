@@ -602,9 +602,9 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M67` + `M68` (CPU-only) or `M70` (TypeScript on Node 26 `v26.12.0`):** zero install prerequisites, no GPU contention.
-2. **`M74` (Visual Genome triple ingestion):** uses the retained `region_descriptions.json` (CC BY 4.0) without raw images or retraining.
-3. **`M66` (detached imagination renderer) / `M73`–`M75` (vision quality):** after `M67` quarantine; full `M76b` permissive retrains + `M76c` starter pack run near the end before public release (swapping corpora opportunistically as milestones retrain components).
+1. **`P0-C` (`M121` v2 tri-modal 3D physics):** refactor `trimodal_pretrain.rs` onto `VisionDualTowerEncoder` and build `TRI1` shards in pure-Rust `cargo xtask` from `CLEVRER` (`12 GiB` already fetched) + self-rendered `MuJoCo` + `FSD50K` foley.
+2. **`M122` (Unified v1.0 Clean Permissive Reboot):** single clean from-scratch Stages 1–4 run unlocking fluent `TextVocoder`, Python multi-line `CodeVocoder`, joint `64d` `SenseHead` (`WiC >= 60%`), and 100% permissive Vision/Audio/Sound weights.
+3. **`M76c` (Starter-Pack Export):** publish the verified permissive v1.0 checkpoint pack and clean seed session.
 
 ## Open Questions for the User
 

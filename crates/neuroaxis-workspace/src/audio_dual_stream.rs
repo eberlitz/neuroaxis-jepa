@@ -631,6 +631,31 @@ pub struct DualStreamAudioOutput {
     pub gate: AudioGateDecision,
 }
 
+impl DualStreamAudioOutput {
+    /// Returns grounded per-stream Plane-1 slots (`M119`) for live `JEPA-2` ingestion.
+    ///
+    /// When both Encoder A (speech) and Encoder B (environmental) are present:
+    /// - Both active (overlap): `[l2_normalize(speech), l2_normalize(env)]`.
+    /// - Env only: `[l2_normalize(env)]`.
+    /// - Speech only: `[l2_normalize(speech)]`.
+    ///
+    /// Single-stream fallback returns an empty `Vec` (covered by `frame.embedding`).
+    pub fn plane1_slots(&self) -> Vec<Vec<f32>> {
+        match (self.speech_embedding.as_deref(), self.env_embedding.as_deref()) {
+            (Some(s), Some(e)) => {
+                if self.gate.speech_active && self.gate.env_active {
+                    vec![l2_normalize(s), l2_normalize(e)]
+                } else if self.gate.env_active {
+                    vec![l2_normalize(e)]
+                } else {
+                    vec![l2_normalize(s)]
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 /// Deterministic DSP VAD / spectral-entropy gate routing `40×64` log-mel spectrograms between
 /// Encoder A (frozen speech `BcResNet`) and Encoder B (environmental `HTS-AT-Tiny`).
 #[derive(Debug, Clone, Default)]

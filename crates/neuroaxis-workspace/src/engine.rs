@@ -1938,13 +1938,91 @@ impl CognitiveEngine {
             .prune_low_utility_in_sleep(epoch, 200)
     }
 
-    /// Runs up to `max_rollouts` bounded, quarantined `M114` mental rehearsal rollouts (`P1-B`).
+    /// Runs up to `max_rollouts` bounded, quarantined `M114` multi-step mental rehearsal rollouts (`P1-B`).
     ///
-    /// Guarantees zero mutations to episodic memory, concept count, or semantic edges; only
-    /// verified rehearsed skills (with `rehearsed = true` and zero imaginary successes) may be
-    /// added to the [`neuroaxis_core::ProceduralSkillLibrary`] while honoring the `R-075` real-skill
-    /// floor.
+    /// Pool 1 walks confirmed, non-thought 2-hop relational chains (`a --r1--> b --r2--> c`) seeded
+    /// from recent episodes and compiles structural 2-step macros via
+    /// [`crate::scientist::rehearse_skill_in_imagination`].
+    /// Pool 2 (fallback when Pool 1 yields fewer than `budget` candidates) composes two existing
+    /// non-rehearsed [`neuroaxis_core::ProceduralSkill`]s whose `add_effects` feed the second
+    /// skill's `preconditions`.
+    ///
+    /// On empty/unlinked memory, returns `RehearsalReport::default()` honestly without fabricating
+    /// synthetic 1-step dummy ops. Guarantees zero mutations to episodic memory, concepts,
+    /// synapses, or semantic relations.
     pub fn rehearse_in_imagination(&mut self, max_rollouts: usize) -> RehearsalReport {
+        const CHAIN_STATE_PRED: ConceptId = ConceptId(u32::MAX - 101);
+        const CHAIN_EDGE_PRED: ConceptId = ConceptId(u32::MAX - 102);
+        const REL_ACTION_BASE: u32 = u32::MAX - 256;
+
+        fn is_rehearsable_relation(kind: SemanticRelationKind) -> bool {
+            matches!(
+                kind,
+                SemanticRelationKind::Causes
+                    | SemanticRelationKind::UsedFor
+                    | SemanticRelationKind::PartOf
+                    | SemanticRelationKind::LocatedIn
+                    | SemanticRelationKind::Hypernym
+            )
+        }
+
+        fn relation_action_id(kind: SemanticRelationKind) -> ConceptId {
+            let offset: u32 = match kind {
+                SemanticRelationKind::Causes => 1,
+                SemanticRelationKind::UsedFor => 2,
+                SemanticRelationKind::PartOf => 3,
+                SemanticRelationKind::LocatedIn => 4,
+                SemanticRelationKind::Hypernym => 5,
+                _ => 0,
+            };
+            ConceptId(REL_ACTION_BASE + offset)
+        }
+
+        fn at_atom(cid: ConceptId) -> neuroaxis_core::GroundedAtom {
+            neuroaxis_core::GroundedAtom {
+                predicate: CHAIN_STATE_PRED,
+                args: vec![cid],
+            }
+        }
+
+        fn edge_atom(
+            kind: SemanticRelationKind,
+            src: ConceptId,
+            dst: ConceptId,
+        ) -> neuroaxis_core::GroundedAtom {
+            neuroaxis_core::GroundedAtom {
+                predicate: CHAIN_EDGE_PRED,
+                args: vec![relation_action_id(kind), src, dst],
+            }
+        }
+
+        fn instantiate_symbolic_atom(
+            atom: &neuroaxis_core::SymbolicAtom,
+            bindings: &std::collections::BTreeMap<u8, ConceptId>,
+            next_fresh: &mut u32,
+        ) -> neuroaxis_core::GroundedAtom {
+            let args = atom
+                .args
+                .iter()
+                .map(|arg| match arg {
+                    neuroaxis_core::SkillArg::Const(c) => *c,
+                    neuroaxis_core::SkillArg::Var(v) => {
+                        if let Some(&cid) = bindings.get(v) {
+                            cid
+                        } else {
+                            let fresh = ConceptId(*next_fresh);
+                            *next_fresh = next_fresh.saturating_add(1);
+                            fresh
+                        }
+                    }
+                })
+                .collect();
+            neuroaxis_core::GroundedAtom {
+                predicate: atom.predicate,
+                args,
+            }
+        }
+
         let budget = max_rollouts.clamp(0, 4);
         if budget == 0 {
             return RehearsalReport::default();
@@ -1952,56 +2030,126 @@ impl CognitiveEngine {
         let ep_before = self.memory.episodes().len();
         let concepts_before = self.memory.concept_count();
         let synapses_before = self.memory.total_synapse_count();
+        let relations_before = self.memory.relations().len();
         let epoch = self.epoch;
 
-        // Collect up to `budget` distinct recent episode seeds (read-only).
-        let mut seeds: Vec<ConceptId> = Vec::with_capacity(budget);
-        for ep in self.memory.episodes().iter().rev().take(budget * 4) {
+        // Collect distinct seed concepts from recent episodes (read-only).
+        let mut seeds: Vec<ConceptId> = Vec::with_capacity(budget * 4);
+        for ep in self.memory.episodes().iter().rev().take(budget * 8) {
             for &(cid, _) in &ep.active_concepts {
                 let canon = self.memory.canonical_id(cid);
                 if !seeds.contains(&canon) {
                     seeds.push(canon);
-                    break;
                 }
             }
-            if seeds.len() >= budget {
+            if seeds.len() >= budget * 4 {
                 break;
             }
         }
-        if seeds.is_empty() {
-            seeds.push(ConceptId(1));
+
+        // Pool 1: confirmed, non-thought 2-hop chains `a --r1--> b --r2--> c` ranked by novelty.
+        let mut chains: Vec<(f32, ConceptId, SemanticRelationKind, ConceptId, SemanticRelationKind, ConceptId)> =
+            Vec::new();
+        let mut seen_chains: std::collections::HashSet<(ConceptId, SemanticRelationKind, ConceptId, SemanticRelationKind, ConceptId)> =
+            std::collections::HashSet::new();
+        for a in seeds {
+            for r1 in self.memory.all_relations_for(a) {
+                if !r1.is_confirmed()
+                    || matches!(
+                        r1.source,
+                        RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+                    )
+                    || !is_rehearsable_relation(r1.relation)
+                {
+                    continue;
+                }
+                let src1 = self.memory.canonical_id(r1.subject);
+                let b = self.memory.canonical_id(r1.target);
+                if src1 != a || b == a {
+                    continue;
+                }
+                for r2 in self.memory.all_relations_for(b) {
+                    if !r2.is_confirmed()
+                        || matches!(
+                            r2.source,
+                            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+                        )
+                        || !is_rehearsable_relation(r2.relation)
+                    {
+                        continue;
+                    }
+                    let src2 = self.memory.canonical_id(r2.subject);
+                    let c = self.memory.canonical_id(r2.target);
+                    if src2 != b || c == b || c == a {
+                        continue;
+                    }
+                    if !seen_chains.insert((a, r1.relation, b, r2.relation, c)) {
+                        continue;
+                    }
+                    let novelty = match (
+                        self.memory.concept_embedding(a),
+                        self.memory.concept_embedding(c),
+                    ) {
+                        (Some(ea), Some(ec)) if ea.len() == ec.len() && !ea.is_empty() => {
+                            (1.0 - cosine_similarity(ea, ec)).clamp(0.0, 2.0)
+                        }
+                        _ => 0.5,
+                    };
+                    chains.push((novelty, a, r1.relation, b, r2.relation, c));
+                    if chains.len() >= budget * 16 {
+                        break;
+                    }
+                }
+                if chains.len() >= budget * 16 {
+                    break;
+                }
+            }
+            if chains.len() >= budget * 16 {
+                break;
+            }
         }
+        chains.sort_by(|x, y| y.0.total_cmp(&x.0));
 
         let mut rollouts_run = 0usize;
         let mut skills_rehearsed = 0usize;
 
-        for (i, seed) in seeds.into_iter().take(budget).enumerate() {
-            let init_atom = neuroaxis_core::GroundedAtom {
-                predicate: seed,
-                args: vec![ConceptId(0)],
-            };
-            let goal_atom = neuroaxis_core::GroundedAtom {
-                predicate: seed,
-                args: vec![ConceptId(1)],
-            };
-            let op = crate::scientist::PrimitiveOp {
-                step: neuroaxis_core::GroundedActionStep {
-                    action_kind: seed,
-                    args: vec![ConceptId(1)],
-                    pre: vec![init_atom.clone()],
-                    add: vec![goal_atom.clone()],
-                    del: Vec::new(),
+        for (i, (_, a, r1, b, r2, c)) in chains.into_iter().take(budget).enumerate() {
+            let init_atom = at_atom(a);
+            let e1 = edge_atom(r1, a, b);
+            let e2 = edge_atom(r2, b, c);
+            let mid_atom = at_atom(b);
+            let goal_atom = at_atom(c);
+            let ops = [
+                crate::scientist::PrimitiveOp {
+                    step: neuroaxis_core::GroundedActionStep {
+                        action_kind: relation_action_id(r1),
+                        args: vec![a, b],
+                        pre: vec![init_atom.clone(), e1.clone()],
+                        add: vec![mid_atom.clone()],
+                        del: Vec::new(),
+                    },
                 },
-            };
+                crate::scientist::PrimitiveOp {
+                    step: neuroaxis_core::GroundedActionStep {
+                        action_kind: relation_action_id(r2),
+                        args: vec![b, c],
+                        pre: vec![mid_atom, e2.clone()],
+                        add: vec![goal_atom.clone()],
+                        del: Vec::new(),
+                    },
+                },
+            ];
             let mut imagined_state = std::collections::BTreeSet::new();
             imagined_state.insert(init_atom);
+            imagined_state.insert(e1);
+            imagined_state.insert(e2);
             let before_skills = self.memory.procedural_skills().len();
             let _ = crate::scientist::rehearse_skill_in_imagination(
                 self.memory.procedural_skills_mut(),
                 &imagined_state,
                 &[goal_atom],
-                &[op],
-                32,
+                &ops,
+                256,
                 epoch.saturating_add(i as u64),
             );
             let after_skills = self.memory.procedural_skills().len();
@@ -2011,9 +2159,174 @@ impl CognitiveEngine {
             rollouts_run = rollouts_run.saturating_add(1);
         }
 
+        // Pool 2 fallback: compose two existing real (non-rehearsed) procedural skills when
+        // skill 1's `add_effects` satisfy skill 2's `preconditions`.
+        if rollouts_run < budget {
+            let remaining = budget - rollouts_run;
+            let real_skills: Vec<neuroaxis_core::ProceduralSkill> = self
+                .memory
+                .procedural_skills()
+                .skills
+                .iter()
+                .filter(|s| !s.rehearsed && !s.steps.is_empty())
+                .cloned()
+                .collect();
+            let mut composed_candidates: Vec<(
+                std::collections::BTreeSet<neuroaxis_core::GroundedAtom>,
+                Vec<neuroaxis_core::GroundedAtom>,
+                Vec<crate::scientist::PrimitiveOp>,
+            )> = Vec::new();
+            'outer: for (i, s1) in real_skills.iter().enumerate() {
+                for (j, s2) in real_skills.iter().enumerate() {
+                    if i == j {
+                        continue;
+                    }
+                    let links = s1.add_effects.iter().any(|eff| {
+                        s2.preconditions
+                            .iter()
+                            .any(|pre| pre.predicate == eff.predicate && pre.args.len() == eff.args.len())
+                    });
+                    if !links {
+                        continue;
+                    }
+                    let mut next_fresh = 900_000u32 + ((i * 100 + j) as u32) * 16;
+                    let mut b1 = std::collections::BTreeMap::new();
+                    for atom in s1.preconditions.iter().chain(s1.add_effects.iter()).chain(s1.del_effects.iter()) {
+                        for arg in &atom.args {
+                            if let neuroaxis_core::SkillArg::Var(v) = arg {
+                                b1.entry(*v).or_insert_with(|| {
+                                    let cid = ConceptId(next_fresh);
+                                    next_fresh = next_fresh.saturating_add(1);
+                                    cid
+                                });
+                            }
+                        }
+                    }
+                    let s1_pre: Vec<_> = s1
+                        .preconditions
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b1, &mut next_fresh))
+                        .collect();
+                    let s1_add: Vec<_> = s1
+                        .add_effects
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b1, &mut next_fresh))
+                        .collect();
+                    let s1_del: Vec<_> = s1
+                        .del_effects
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b1, &mut next_fresh))
+                        .collect();
+                    let mut b2 = std::collections::BTreeMap::new();
+                    for pre in &s2.preconditions {
+                        if let Some(eff) = s1
+                            .add_effects
+                            .iter()
+                            .zip(s1_add.iter())
+                            .find(|(e, _)| e.predicate == pre.predicate && e.args.len() == pre.args.len())
+                            .map(|(_, g)| g)
+                        {
+                            for (p_arg, g_arg) in pre.args.iter().zip(eff.args.iter()) {
+                                if let neuroaxis_core::SkillArg::Var(v) = p_arg {
+                                    b2.entry(*v).or_insert(*g_arg);
+                                }
+                            }
+                        }
+                    }
+                    let s2_pre: Vec<_> = s2
+                        .preconditions
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b2, &mut next_fresh))
+                        .collect();
+                    let s2_add: Vec<_> = s2
+                        .add_effects
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b2, &mut next_fresh))
+                        .collect();
+                    let s2_del: Vec<_> = s2
+                        .del_effects
+                        .iter()
+                        .map(|a| instantiate_symbolic_atom(a, &b2, &mut next_fresh))
+                        .collect();
+                    if s1_add.is_empty() || s2_add.is_empty() {
+                        continue;
+                    }
+                    let mut imagined_state: std::collections::BTreeSet<_> =
+                        s1_pre.iter().cloned().collect();
+                    for p in &s2_pre {
+                        if !s1_add.contains(p) {
+                            imagined_state.insert(p.clone());
+                        }
+                    }
+                    let op1_args: Vec<ConceptId> = s1.steps[0]
+                        .args
+                        .iter()
+                        .map(|arg| match arg {
+                            neuroaxis_core::SkillArg::Const(c) => *c,
+                            neuroaxis_core::SkillArg::Var(v) => {
+                                b1.get(v).copied().unwrap_or(ConceptId(next_fresh))
+                            }
+                        })
+                        .collect();
+                    let op2_args: Vec<ConceptId> = s2.steps[0]
+                        .args
+                        .iter()
+                        .map(|arg| match arg {
+                            neuroaxis_core::SkillArg::Const(c) => *c,
+                            neuroaxis_core::SkillArg::Var(v) => {
+                                b2.get(v).copied().unwrap_or(ConceptId(next_fresh))
+                            }
+                        })
+                        .collect();
+                    let ops = vec![
+                        crate::scientist::PrimitiveOp {
+                            step: neuroaxis_core::GroundedActionStep {
+                                action_kind: s1.steps[0].action_kind,
+                                args: op1_args,
+                                pre: s1_pre,
+                                add: s1_add,
+                                del: s1_del,
+                            },
+                        },
+                        crate::scientist::PrimitiveOp {
+                            step: neuroaxis_core::GroundedActionStep {
+                                action_kind: s2.steps[0].action_kind,
+                                args: op2_args,
+                                pre: s2_pre,
+                                add: s2_add.clone(),
+                                del: s2_del,
+                            },
+                        },
+                    ];
+                    composed_candidates.push((imagined_state, s2_add, ops));
+                    if composed_candidates.len() >= remaining {
+                        break 'outer;
+                    }
+                }
+            }
+            for (k, (imagined_state, goals, ops)) in composed_candidates.into_iter().enumerate() {
+                let before_skills = self.memory.procedural_skills().len();
+                let _ = crate::scientist::rehearse_skill_in_imagination(
+                    self.memory.procedural_skills_mut(),
+                    &imagined_state,
+                    &goals,
+                    &ops,
+                    256,
+                    epoch.saturating_add(rollouts_run as u64 + k as u64),
+                );
+                let after_skills = self.memory.procedural_skills().len();
+                if after_skills > before_skills {
+                    skills_rehearsed =
+                        skills_rehearsed.saturating_add(after_skills - before_skills);
+                }
+                rollouts_run = rollouts_run.saturating_add(1);
+            }
+        }
+
         let memory_mutations = self.memory.episodes().len().abs_diff(ep_before)
             + self.memory.concept_count().abs_diff(concepts_before)
-            + self.memory.total_synapse_count().abs_diff(synapses_before);
+            + self.memory.total_synapse_count().abs_diff(synapses_before)
+            + self.memory.relations().len().abs_diff(relations_before);
         debug_assert_eq!(
             memory_mutations, 0,
             "mental rehearsal must remain quarantined from episodic/semantic memory"

@@ -914,6 +914,12 @@ pub struct NeuralPerceptualEncoders {
     dim: usize,
 }
 
+/// `(fused_embedding, plane1_slots)` returned by single-pass multi-slot vision encoding (`M119`).
+pub type EmbeddingWithSlots = (Vec<f32>, Vec<Vec<f32>>);
+
+/// `(fused_embedding, transcript, confidence, plane1_slots)` returned by dual-stream audio encoding (`M117`/`M119`).
+pub type AudioTranscriptWithSlots = (Vec<f32>, String, f32, Vec<Vec<f32>>);
+
 impl NeuralPerceptualEncoders {
     /// Returns the loaded neural vision encoder, if available.
     pub fn vision_encoder(&self) -> Option<&NeuralVisionEncoder> {
@@ -1253,6 +1259,108 @@ impl NeuralPerceptualEncoders {
         Ok(None)
     }
 
+    /// Encodes a single RGB frame and returns `(fused_embedding, plane1_slots)` in one GPU pass.
+    /// When [`VisionDualTowerEncoder`] is active, `plane1_slots` contains `[z_sem, z_spat]`.
+    pub fn encode_rgb_frame_with_slots(
+        &self,
+        frame: &RgbImageFrame,
+    ) -> Result<Option<EmbeddingWithSlots>, WorkspaceError> {
+        if !self.has_vision() {
+            return Ok(None);
+        }
+        if let Some(ref dual) = self.vision_dual {
+            let chw = rgb_frame_to_chw(frame);
+            let (z_vec, z_sem, z_spat, tok_vec) =
+                dual.forward_chw_valid_with_streams(&chw, 1, &self.device)?;
+            let emb = if let Some(ref vb) = self.vision_bind {
+                if tok_vec.len() == CANVAS_CELLS * SPATIAL_FEAT_DIM {
+                    let sp_t = Tensor::<3>::from_data(
+                        TensorData::new(tok_vec, [1, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                        &self.device,
+                    );
+                    let bound = vb.binder.bind_slots(sp_t);
+                    if let Ok(anchor_vec) = bound
+                        .pooled_anchor
+                        .into_data()
+                        .convert::<f32>()
+                        .try_to_vec::<f32>()
+                    {
+                        if anchor_vec.len() == z_vec.len() {
+                            let blended: Vec<f32> = z_vec
+                                .iter()
+                                .zip(anchor_vec.iter())
+                                .map(|(&z, &a)| 0.85 * z + 0.15 * a)
+                                .collect();
+                            l2_normalize(&blended)
+                        } else {
+                            l2_normalize(&z_vec)
+                        }
+                    } else {
+                        l2_normalize(&z_vec)
+                    }
+                } else {
+                    l2_normalize(&z_vec)
+                }
+            } else {
+                l2_normalize(&z_vec)
+            };
+            let slots = vec![l2_normalize(&z_sem), l2_normalize(&z_spat)];
+            return Ok(Some((emb, slots)));
+        }
+        Ok(self.encode_rgb_frame(frame)?.map(|e| (e, Vec::new())))
+    }
+
+    /// Encodes a batch of CHW tensors and returns `(fused_embedding, plane1_slots)` per item
+    /// in a single GPU pass (`[z_sem, z_spat]` when [`VisionDualTowerEncoder`] is active).
+    pub fn encode_chw_batch_with_slots(
+        &self,
+        chws: &[Vec<f32>],
+    ) -> Result<Option<Vec<EmbeddingWithSlots>>, WorkspaceError> {
+        if self.vision_dual.is_none() && self.vision.is_none() {
+            return Ok(None);
+        }
+        if chws.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(ref dual) = self.vision_dual {
+            let per_frame = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+            let mut flat = Vec::with_capacity(chws.len() * per_frame);
+            for (idx, chw) in chws.iter().enumerate() {
+                if chw.len() != per_frame {
+                    return Err(WorkspaceError::InvalidConfig(format!(
+                        "encode_chw_batch_with_slots item {idx} length {} != expected {per_frame}",
+                        chw.len()
+                    )));
+                }
+                flat.extend_from_slice(chw);
+            }
+            let (z_shared, z_sem, z_spat, _tok_vec) =
+                dual.forward_chw_valid_with_streams(&flat, chws.len(), &self.device)?;
+            let d = self.dim.max(1);
+            if z_shared.len() != chws.len() * d
+                || z_sem.len() != chws.len() * d
+                || z_spat.len() != chws.len() * d
+            {
+                return Err(WorkspaceError::TensorRead(format!(
+                    "expected {} floats from dual vision CHW batch",
+                    chws.len() * d
+                )));
+            }
+            let mut out = Vec::with_capacity(chws.len());
+            for i in 0..chws.len() {
+                let s = i * d;
+                let e = s + d;
+                let emb = l2_normalize(&z_shared[s..e]);
+                let slots = vec![l2_normalize(&z_sem[s..e]), l2_normalize(&z_spat[s..e])];
+                out.push((emb, slots));
+            }
+            return Ok(Some(out));
+        }
+        Ok(self
+            .encode_chw_batch(chws)?
+            .map(|embs| embs.into_iter().map(|e| (e, Vec::new())).collect()))
+    }
+
     /// Encodes a batch of RGB frames in one forward pass when [`NeuralVisionEncoder`] is loaded.
     pub fn encode_rgb_batch(
         &self,
@@ -1432,6 +1540,41 @@ impl NeuralPerceptualEncoders {
             None => ss_emb,
         };
         Ok(Some((merged, text, conf)))
+    }
+
+    /// Encodes AND transcribes a mono waveform, also returning grounded per-stream Plane-1 slots
+    /// (`M119`) when both Encoder A (speech) and Encoder B (environmental) are loaded.
+    pub fn encode_and_transcribe_waveform_with_slots(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<Option<AudioTranscriptWithSlots>, WorkspaceError> {
+        if self.audio.is_some() && self.audio_env.is_some() {
+            let mel = waveform_to_log_mel_40x64(samples, sample_rate);
+            let Some(dual) = self.encode_mel_dual_stream(&mel)? else {
+                return Ok(None);
+            };
+            let slots = dual.plane1_slots();
+            let base_emb = dual.fused_embedding;
+            let Some(ref ss) = self.speech_stream else {
+                return Ok(Some((base_emb, String::new(), 0.0, slots)));
+            };
+            let (ss_emb, text, conf) = ss.encode_waveform(samples, sample_rate, &self.device)?;
+            let merged = if base_emb.len() == ss_emb.len() {
+                let mix: Vec<f32> = base_emb
+                    .iter()
+                    .zip(ss_emb.iter())
+                    .map(|(&a, &s)| 0.85 * a + 0.15 * s)
+                    .collect();
+                l2_normalize(&mix)
+            } else {
+                base_emb
+            };
+            return Ok(Some((merged, text, conf, slots)));
+        }
+        Ok(self
+            .encode_and_transcribe_waveform(samples, sample_rate)?
+            .map(|(emb, text, conf)| (emb, text, conf, Vec::new())))
     }
 
     /// Encodes a batch of precomputed `40 × 64` log-Mel spectrograms in one GPU forward pass
@@ -6173,5 +6316,106 @@ mod tests {
             .expect("encode_rgb_frame Some");
         assert_eq!(emb.len(), dim);
         assert!(emb.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn live_dual_stream_vision_and_audio_emit_plane1_slots_into_engine() {
+        use crate::audio_dual_stream::{
+            AudioGateDecision, AudioStreamGateConfig, DualStreamAudioOutput,
+            EnvironmentalAudioEncoder,
+        };
+        use crate::fusion_hygiene::{FusionHygieneAdapter, FusionHygieneConfig, HostFusionHygieneCache};
+        use crate::perceptual::VisionFileOrFramePipeline;
+
+        let dev = Device::flex();
+        dev.seed(7);
+        let dim = 32usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_test_live_slots_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. Dual-stream Vision emits 2 unit slots `[z_sem, z_spat]`.
+        let dual = VisionDualTowerEncoder::new(dim, &dev);
+        dual.save_checkpoint(&tmp.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .expect("save dual tower");
+        let audio_a = NeuralAudioEncoder::new(dim, &dev);
+        audio_a
+            .save_checkpoint(&tmp.join(format!("audio_encoder_{dim}d.bpk")))
+            .expect("save audio A");
+        let audio_b = EnvironmentalAudioEncoder::new(dim, &dev);
+        let encs = NeuralPerceptualEncoders::load_from_checkpoint_dir(&tmp, dim, &dev)
+            .with_audio_env(Some(audio_b), Some(AudioStreamGateConfig::default()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let vis_pipe = VisionFileOrFramePipeline::with_neural(encs.clone());
+        let rgb = RgbImageFrame {
+            width: 16,
+            height: 16,
+            rgb: vec![96u8; 16 * 16 * 3],
+        };
+        let vis_frame = vis_pipe.encode_rgb_frame(&rgb, dim).expect("encode rgb");
+        assert_eq!(vis_frame.slots.len(), 2, "dual-tower vision must emit [z_sem, z_spat]");
+        for s in &vis_frame.slots {
+            assert_eq!(s.len(), dim);
+            assert!(s.iter().all(|v| v.is_finite()));
+            let n = neuroaxis_core::l2_norm(s);
+            assert!((n - 1.0).abs() < 1e-3, "slot must be unit norm, got {n}");
+        }
+
+        // 2. Dual-stream Audio overlap gate emits 2 unit slots `[speech, env]`.
+        let overlap_out = DualStreamAudioOutput {
+            fused_embedding: neuroaxis_core::deterministic_unit_vec(1, dim),
+            speech_embedding: Some(neuroaxis_core::deterministic_unit_vec(2, dim)),
+            env_embedding: Some(neuroaxis_core::deterministic_unit_vec(3, dim)),
+            gate: AudioGateDecision {
+                speech_activity: 0.9,
+                env_activity: 0.9,
+                spectral_entropy: 0.5,
+                speech_band_ratio: 0.5,
+                syllabic_mod: 0.5,
+                speech_active: true,
+                env_active: true,
+                speech_weight: 0.5,
+                env_weight: 0.5,
+            },
+        };
+        let aud_slots = overlap_out.plane1_slots();
+        assert_eq!(aud_slots.len(), 2);
+
+        // 3. Single-pass audio dual-stream waveform wrapper returns non-empty slots.
+        let wave: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+        let (a_emb, _, _, a_slots) = encs
+            .encode_and_transcribe_waveform_with_slots(&wave, 16_000)
+            .expect("audio slots ok")
+            .expect("audio slots Some");
+        assert_eq!(a_emb.len(), dim);
+        assert!(!a_slots.is_empty(), "dual-stream audio must emit >= 1 Plane-1 slot");
+
+        // 4. Feed multi-slot vision frame into CognitiveEngine with FusionHygiene enabled.
+        let ws_cfg = crate::model::WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &dev);
+        let mem = neuroaxis_memory::AssociativeMemory::new(dim);
+        let fh_cfg = FusionHygieneConfig {
+            dim,
+            private_dim: 16,
+            hidden_dim: 32,
+            num_streams: 3,
+            ..Default::default()
+        };
+        let fh_adapter = FusionHygieneAdapter::new(&fh_cfg, &dev);
+        let fh_cache = HostFusionHygieneCache::from_module(&fh_adapter).expect("fh cache");
+        let mut engine = crate::engine::CognitiveEngine::new(model, mem, ws_cfg, dev)
+            .with_fusion_hygiene(fh_cache);
+        let tel = engine
+            .step(neuroaxis_core::SensoryInput::PerceptualFrame(vis_frame))
+            .expect("engine step with multi-slot vision");
+        assert!(tel.epistemic_dispersion.is_finite());
     }
 }

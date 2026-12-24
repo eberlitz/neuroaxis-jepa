@@ -629,6 +629,9 @@ pub struct VisionDualTowerEncoder {
     dim: usize,
 }
 
+/// Flattened single-pass output `(z_shared, z_sem, z_spat, spatial_tokens)` from [`VisionDualTowerEncoder`].
+pub type DualTowerStreamBatch = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 impl VisionDualTowerEncoder {
     pub fn new(dim: usize, device: &Device) -> Self {
         Self {
@@ -718,6 +721,61 @@ impl VisionDualTowerEncoder {
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
         Ok((z_vec, tok_vec))
+    }
+
+    /// Single-pass forward returning `(z_shared_flat, z_sem_flat, z_spat_flat, spatial_tok_flat)`
+    /// for live multi-slot Plane-1 ingestion (`M119`) without adding an extra GPU forward pass.
+    pub fn forward_chw_valid_with_streams(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<DualTowerStreamBatch, WorkspaceError> {
+        if batch_n == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        if flat_chw.len() != expected_len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                flat_chw.len()
+            )));
+        }
+        let images = Tensor::<4>::from_data(
+            TensorData::new(
+                flat_chw.to_vec(),
+                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
+            ),
+            infer_device,
+        );
+        let (z_sem, map_sem) = self.semantic.forward(images.clone());
+        let (z_spat, map_spat, tokens) = self.spatial.forward_all(images);
+        let [b, _, d] = tokens.dims();
+        let spatial_target = tokens.mean_dim(1).reshape([b, d]).detach();
+        let out = self
+            .fusion
+            .forward_with_masks(z_sem.clone(), z_spat.clone(), None, None, spatial_target);
+        let feat = map_sem + map_spat.mul_scalar(0.25);
+        let [fb, fc, hh, ww] = feat.dims();
+        let feat_tokens = feat.reshape([fb, fc, hh * ww]).swap_dims(1, 2);
+
+        let to_vec_2d = |t: Tensor<2>| -> Result<Vec<f32>, WorkspaceError> {
+            t.try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+        };
+        let z_shared_vec = to_vec_2d(out.z_shared)?;
+        let z_sem_vec = to_vec_2d(z_sem)?;
+        let z_spat_vec = to_vec_2d(z_spat)?;
+        let tok_vec = feat_tokens
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        Ok((z_shared_vec, z_sem_vec, z_spat_vec, tok_vec))
     }
 
     pub fn forward_chw_valid(

@@ -17,7 +17,7 @@ use neuroaxis_core::{ConceptId, LanguageTag, cosine_similarity, l2_norm, l2_norm
 use serde::{Deserialize, Serialize};
 
 use crate::text_multiview::{
-    ByteTrigramIndex, RRF_WEIGHTS_2VIEW, RRF_WEIGHTS_3VIEW, rrf_rank, rrf_rank_weighted,
+    ByteTrigramIndex, RRF_WEIGHTS_2VIEW_SOFT, RRF_WEIGHTS_3VIEW, rrf_rank, rrf_rank_weighted,
 };
 
 /// Default capacity of [`TextDetailBank`] (detached from JEPA autodiff).
@@ -687,42 +687,46 @@ impl TextDetailBank {
             }
         }
 
-        let Some(zoom_fn) = zoom else {
-            // Default path (no SenseHead installed): zero trigram overhead and exact ±1e-5 tie-break.
-            let mut best: Option<(f32, &VerbatimSpan, &str)> = None;
-            for (score, span, raw) in found {
-                if best.is_none_or(|(bs, _, _)| score > bs + 1e-5) {
-                    best = Some((score, span, raw));
-                }
-            }
-            let (_, span, raw) = best?;
-            return Some((span.clone(), raw.to_string()));
-        };
-
-        if found.len() <= 1 {
-            let (_, span, raw) = found.first()?;
+        if found.is_empty() {
+            return None;
+        }
+        if found.len() == 1 {
+            let (_, span, raw) = &found[0];
             return Some(((*span).clone(), (*raw).to_string()));
         }
 
         // shortcut: the trigram index is rebuilt per lookup, fine for a 512-entry bank; keep it
         // incrementally if DEFAULT_TEXT_DETAIL_CAPACITY grows.
         let index = ByteTrigramIndex::build(found.iter().map(|f| f.2));
-        // Scores within 1e-5 count as equal, so the most recent mention wins.
+        // Scores within 1e-5 count as equal, so the most recent mention wins when views agree.
         let base: Vec<f32> = found.iter().map(|f| (f.0 * 1e5).round()).collect();
-        let views = [base, index.scores(query_text)];
+        let tri_scores = index.scores(query_text);
+        let max_base = base.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_base = base.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_tri = tri_scores.iter().copied().fold(0.0f32, f32::max);
+        let views = [base, tri_scores];
         let mut order = rrf_rank(&views[..1]);
         let confident = order.first() == rrf_rank(&views[1..]).first();
         if uncertain || !confident {
-            let mut leading = rrf_rank_weighted(&views, &RRF_WEIGHTS_2VIEW);
-            leading.truncate(ZOOM_CANDIDATES);
-            let texts: Vec<&str> = leading.iter().map(|&i| found[i].2).collect();
-            if let Some(zoomed) = zoom_fn(query_text, &texts).filter(|z| z.len() == texts.len()) {
-                let pick = |v: &Vec<f32>| leading.iter().map(|&i| v[i]).collect();
-                let fused = [pick(&views[0]), pick(&views[1]), zoomed];
-                order = rrf_rank_weighted(&fused, &RRF_WEIGHTS_3VIEW)
-                    .into_iter()
-                    .map(|r| leading[r])
-                    .collect();
+            let weights_2view = if max_base - min_base <= 1.0 && max_tri > 0.0 {
+                [0.35, 1.0]
+            } else {
+                RRF_WEIGHTS_2VIEW_SOFT
+            };
+            let mut leading = rrf_rank_weighted(&views, &weights_2view);
+            order = leading.clone();
+            if let Some(zoom_fn) = zoom {
+                leading.truncate(ZOOM_CANDIDATES);
+                let texts: Vec<&str> = leading.iter().map(|&i| found[i].2).collect();
+                if let Some(zoomed) = zoom_fn(query_text, &texts).filter(|z| z.len() == texts.len())
+                {
+                    let pick = |v: &Vec<f32>| leading.iter().map(|&i| v[i]).collect();
+                    let fused = [pick(&views[0]), pick(&views[1]), zoomed];
+                    order = rrf_rank_weighted(&fused, &RRF_WEIGHTS_3VIEW)
+                        .into_iter()
+                        .map(|r| leading[r])
+                        .collect();
+                }
             }
         }
         let (_, span, raw) = found.get(*order.first()?)?;
@@ -861,6 +865,37 @@ mod tests {
         assert_eq!(ask("how much is the museum in Gdańsk", true, "museum"), ("$18.75".to_string(), true));
         // The misspelled name matches no whole word, so the views disagree and the zoom decides.
         assert_eq!(ask("how much did Katarzina pay", false, "Katarzyna"), ("$64.20".to_string(), true));
+    }
+
+    #[test]
+    fn verbatim_lookup_uses_byte_trigrams_without_sense_head() {
+        let mut bank = TextDetailBank::new(8);
+        for (epoch, text) in [
+            (1, "Katarzyna paid $64.20 for the train"),
+            (2, "the hotel in Kraków costs $120.50"),
+            (3, "the museum in Gdańsk costs $18.75"),
+        ] {
+            assert!(bank.insert(TextDetailEntry {
+                semantic_key: deterministic_unit_vec(epoch, 32),
+                concept_ids: Vec::new(),
+                raw_text: text.to_string(),
+                exact_spans: extract_verbatim_spans(text),
+                lang: LanguageTag::en(),
+                epoch,
+                document_seq: 0,
+            }));
+        }
+        let (span, _) = bank
+            .lookup_verbatim_for_query(
+                "how much did Katarzina pay",
+                &[],
+                &[],
+                Some(VerbatimSpanKind::Number),
+                false,
+                None::<fn(&str, &[&str]) -> Option<Vec<f32>>>,
+            )
+            .expect("a number is stored");
+        assert_eq!(span.text, "$64.20");
     }
 
     #[test]

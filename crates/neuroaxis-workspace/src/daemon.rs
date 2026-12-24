@@ -1116,16 +1116,17 @@ fn run_daemon_camera_loop(
             continue;
         };
         frames_captured = frames_captured.saturating_add(1);
-        let (raw_emb, raw_feat_opt) = match neural_encoders.encode_rgb_frame(&frame) {
-            Ok(Some(emb)) => (l2_normalize(&emb), None),
-            _ => {
-                let desc = extract_vision_descriptor_96(&frame);
-                let Ok(emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
-                    continue;
-                };
-                (emb, Some(desc))
-            }
-        };
+        let (raw_emb, raw_feat_opt, vision_slots) =
+            match neural_encoders.encode_rgb_frame_with_slots(&frame) {
+                Ok(Some((emb, slots))) => (l2_normalize(&emb), None, slots),
+                _ => {
+                    let desc = extract_vision_descriptor_96(&frame);
+                    let Ok(emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
+                        continue;
+                    };
+                    (emb, Some(desc), Vec::new())
+                }
+            };
         let pose = CameraPose::default();
         let (canonical_emb, _revisit, alpha) = pose_canvas.observe(&raw_emb, &pose);
         alpha_sum += alpha;
@@ -1176,7 +1177,7 @@ fn run_daemon_camera_loop(
             salience: 1.0,
             source_summary: Some(format!("LiveCam({device_path})")),
             is_imagination: false,
-            slots: Vec::new(),
+            slots: vision_slots,
         };
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
         if let Some(ref snap) = snap_cam {
@@ -3133,9 +3134,9 @@ fn encode_image_block_parallel(
     }
 
     if !chws.is_empty() {
-        match encoders.encode_chw_batch(&chws) {
-            Ok(Some(embs)) => {
-                for ((idx, width, height, fname), emb) in meta.into_iter().zip(embs) {
+        match encoders.encode_chw_batch_with_slots(&chws) {
+            Ok(Some(items)) => {
+                for ((idx, width, height, fname), (emb, slots)) in meta.into_iter().zip(items) {
                     let text = specs
                         .get(idx)
                         .and_then(|(_, cap, lang, _)| {
@@ -3155,7 +3156,7 @@ fn encode_image_block_parallel(
                                 "VisionNeuralFile({width}x{height}, {fname})"
                             )),
                             is_imagination: false,
-                            slots: Vec::new(),
+                            slots,
                         }));
                     }
                 }
@@ -3355,9 +3356,26 @@ fn encode_audio_block_parallel(
     }
 
     if !all_mels.is_empty() {
-        match encoders.encode_mels_batch(&all_mels) {
-            Ok(Some(embs)) => {
-                for ((idx, w_idx, summary), emb) in owners.into_iter().zip(embs) {
+        let batch_res = if encoders.has_audio_env() {
+            encoders.encode_mels_dual_stream_batch(&all_mels).map(|opt| {
+                opt.map(|items| {
+                    items
+                        .into_iter()
+                        .map(|d| {
+                            let slots = d.plane1_slots();
+                            (d.fused_embedding, slots)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+        } else {
+            encoders.encode_mels_batch(&all_mels).map(|opt| {
+                opt.map(|embs| embs.into_iter().map(|e| (e, Vec::new())).collect::<Vec<_>>())
+            })
+        };
+        match batch_res {
+            Ok(Some(items)) => {
+                for ((idx, w_idx, summary), (emb, slots)) in owners.into_iter().zip(items) {
                     let text = if w_idx == 0 {
                         specs.get(idx).and_then(|(_, lbl, lang, _)| {
                             lbl.as_deref()
@@ -3377,7 +3395,7 @@ fn encode_audio_block_parallel(
                             salience: 1.0,
                             source_summary: Some(summary),
                             is_imagination: false,
-                            slots: Vec::new(),
+                            slots,
                         });
                     }
                 }
@@ -3884,7 +3902,7 @@ mod tests {
         // Run Phase 1 bounded by max_epochs to force mid-curriculum checkpoint & cursor save.
         let mut cfg1 = DaemonConfig::for_paths(session_dir.clone(), sock_path.clone());
         cfg1.checkpoint_dir = Some(ckpt_dir.clone());
-        cfg1.tick_hz = 40.0;
+        cfg1.tick_hz = 1.0;
         cfg1.study_block_items = 2;
         cfg1.sleep_every_study_items = 6;
         cfg1.sleep_ticks = 6;
@@ -3896,7 +3914,11 @@ mod tests {
 
         let daemon1 = NeuroaxisDaemon::start(engine, cfg1, jobs).expect("start phase 1");
         let s1 = daemon1.wait_until_stopped().expect("phase 1 stop");
-        assert!(s1.items_studied_total >= 4 && s1.items_studied_total < 18);
+        assert!(
+            s1.items_studied_total >= 4 && s1.items_studied_total < 18,
+            "expected mid-curriculum stop in [4, 18), got {}",
+            s1.items_studied_total
+        );
         assert!(s1.wrote_final_checkpoint);
 
         // Phase 2: reload session without passing any jobs and finish via persisted queue & cursors.
@@ -4436,14 +4458,138 @@ mod wiring_tests {
 
     #[test]
     fn p1b_daemon_rehearsal_hook_runs_quarantined_with_zero_memory_mutations() {
+        use neuroaxis_core::{GroundedActionStep, GroundedAtom, PartOfSpeech, SemanticCategory};
+        use neuroaxis_memory::RelationSource;
+
         let device = burn::prelude::Device::flex();
         let dim = 64usize;
         let ws_cfg = crate::model::WorkspaceConfig {
             dim,
             ..Default::default()
         };
+
+        // 1. Empty memory: honest no-op, zero dummy 1-step skills fabricated.
+        {
+            let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
+            let mem = AssociativeMemory::new(dim);
+            let engine = CognitiveEngine::new(model, mem, ws_cfg.clone(), device.clone());
+            let runtime = CognitiveRuntime::spawn(
+                engine,
+                RuntimeConfig {
+                    tick_hz: 0.0,
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .expect("spawn empty runtime");
+            let rep = runtime
+                .handle()
+                .rehearse_in_imagination(2)
+                .expect("empty rehearse_in_imagination");
+            assert_eq!(rep.rollouts_run, 0, "empty memory must not fabricate rollouts");
+            assert_eq!(rep.skills_rehearsed, 0, "empty memory must not fabricate dummy skills");
+            assert_eq!(rep.memory_mutations, 0);
+            let eng = runtime.shutdown().expect("shutdown empty runtime");
+            assert_eq!(eng.memory().procedural_skills().len(), 0);
+        }
+
+        // 2. Seeded memory with real confirmed 2-hop causal chain + 2 baseline real skills.
         let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
-        let mem = AssociativeMemory::new(dim);
+        let mut mem = AssociativeMemory::new(dim);
+        let cid_a = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("storm".to_string()),
+                neuroaxis_core::deterministic_unit_vec(101, dim),
+                None,
+                1,
+            )
+            .expect("insert a");
+        let cid_b = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("flood".to_string()),
+                neuroaxis_core::deterministic_unit_vec(202, dim),
+                None,
+                1,
+            )
+            .expect("insert b");
+        let cid_c = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("erosion".to_string()),
+                neuroaxis_core::deterministic_unit_vec(303, dim),
+                None,
+                1,
+            )
+            .expect("insert c");
+        mem.learn_relation_with_source(
+            cid_a,
+            SemanticRelationKind::Causes,
+            cid_b,
+            0.9,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            cid_b,
+            SemanticRelationKind::Causes,
+            cid_c,
+            0.9,
+            1,
+            RelationSource::HumanDirect,
+        );
+        // Seed an episode mentioning `cid_a`.
+        mem.store_episodic_trace(
+            neuroaxis_core::deterministic_unit_vec(101, dim),
+            vec![(cid_a, 1.0)],
+            0.0,
+            1,
+        );
+        // Seed 2 real 2-step baseline skills so the R-075 floor permits compiling a rehearsed macro.
+        for base in 0..2u32 {
+            let p = ConceptId(80_000 + base);
+            let x = ConceptId(81_000 + base * 3);
+            let y = ConceptId(81_001 + base * 3);
+            let z = ConceptId(81_002 + base * 3);
+            let compiled = mem.procedural_skills_mut().compile_trace_to_skill(
+                format!("real_base_{base}"),
+                &[
+                    GroundedActionStep {
+                        action_kind: ConceptId(82_000 + base),
+                        args: vec![x, y],
+                        pre: vec![GroundedAtom {
+                            predicate: p,
+                            args: vec![x],
+                        }],
+                        add: vec![GroundedAtom {
+                            predicate: p,
+                            args: vec![y],
+                        }],
+                        del: Vec::new(),
+                    },
+                    GroundedActionStep {
+                        action_kind: ConceptId(82_100 + base),
+                        args: vec![y, z],
+                        pre: vec![GroundedAtom {
+                            predicate: p,
+                            args: vec![y],
+                        }],
+                        add: vec![GroundedAtom {
+                            predicate: p,
+                            args: vec![z],
+                        }],
+                        del: Vec::new(),
+                    },
+                ],
+                1,
+            );
+            assert!(compiled.is_some(), "expected real baseline skill {base} to compile");
+        }
+
         let engine = CognitiveEngine::new(model, mem, ws_cfg, device);
         let runtime = CognitiveRuntime::spawn(
             engine,
@@ -4460,7 +4606,8 @@ mod wiring_tests {
         let rep = handle
             .rehearse_in_imagination(2)
             .expect("rehearse_in_imagination");
-        assert!(rep.rollouts_run > 0, "expected at least one rehearsal rollout");
+        assert!(rep.rollouts_run > 0, "expected at least one multi-hop rollout");
+        assert!(rep.skills_rehearsed > 0, "expected a rehearsed 2-step macro compiled");
         assert_eq!(rep.memory_mutations, 0, "rehearsal must not mutate memory");
 
         let after = handle.engine_snapshot().expect("snapshot after");
@@ -4468,6 +4615,73 @@ mod wiring_tests {
         assert_eq!(after.episodes, before.episodes, "0 leaked episodes");
         assert_eq!(after.synapses, before.synapses, "0 leaked synapses");
 
-        let _ = runtime.shutdown();
+        let mut returned = runtime.shutdown().expect("shutdown seeded runtime");
+        assert!(
+            returned
+                .memory()
+                .procedural_skills()
+                .skills
+                .iter()
+                .any(|s| s.rehearsed && s.steps.len() >= 2),
+            "expected rehearsed macro with >= 2 steps"
+        );
+
+        // Unseen 2-hop task with identical `Causes -> Causes` structural pattern must expand fewer nodes.
+        let chain_pred = ConceptId(u32::MAX - 101);
+        let chain_edge_pred = ConceptId(u32::MAX - 102);
+        let causes_action = ConceptId(u32::MAX - 256 + 1);
+        let (x, y, z) = (ConceptId(99_001), ConceptId(99_002), ConceptId(99_003));
+        let at = |c: ConceptId| GroundedAtom {
+            predicate: chain_pred,
+            args: vec![c],
+        };
+        let edge = |s: ConceptId, t: ConceptId| GroundedAtom {
+            predicate: chain_edge_pred,
+            args: vec![causes_action, s, t],
+        };
+        let e_xy = edge(x, y);
+        let e_yz = edge(y, z);
+        let mut init = std::collections::BTreeSet::new();
+        init.insert(at(x));
+        init.insert(e_xy.clone());
+        init.insert(e_yz.clone());
+        let goal = [at(z)];
+        let ops = [
+            crate::scientist::PrimitiveOp {
+                step: GroundedActionStep {
+                    action_kind: causes_action,
+                    args: vec![x, y],
+                    pre: vec![at(x), e_xy],
+                    add: vec![at(y)],
+                    del: Vec::new(),
+                },
+            },
+            crate::scientist::PrimitiveOp {
+                step: GroundedActionStep {
+                    action_kind: causes_action,
+                    args: vec![y, z],
+                    pre: vec![at(y), e_yz],
+                    add: vec![at(z)],
+                    del: Vec::new(),
+                },
+            },
+        ];
+        let without_skill = crate::scientist::plan_symbolic_task(&init, &goal, &ops, None, 64, 0.2, 2);
+        let with_skill = crate::scientist::plan_symbolic_task(
+            &init,
+            &goal,
+            &ops,
+            Some(returned.memory_mut().procedural_skills_mut()),
+            64,
+            0.2,
+            2,
+        );
+        assert!(without_skill.solved && with_skill.solved);
+        assert!(
+            with_skill.nodes_expanded < without_skill.nodes_expanded,
+            "expected rehearsed macro to prune search depth: with={} vs without={}",
+            with_skill.nodes_expanded,
+            without_skill.nodes_expanded
+        );
     }
 }

@@ -22,9 +22,7 @@ use std::time::Instant;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use neuroaxis_core::scientist::VerifiedCodeWitness;
-use neuroaxis_core::{
-    ConceptId, LanguageTag, PartOfSpeech, SemanticCategory, SemanticRelationKind, l2_normalize,
-};
+use neuroaxis_core::{ConceptId, LanguageTag, SemanticRelationKind, l2_normalize};
 use neuroaxis_grounding::code_grammar::{CodeLang, locate_failing_line_span_with_spec};
 use neuroaxis_grounding::code_lang_spec::CodeLangSpec;
 use neuroaxis_grounding::contextual_text::ContextualTextEncoder;
@@ -722,74 +720,60 @@ pub struct DeliberativeCodeOutcome {
     pub elapsed_ms: f32,
 }
 
-fn ensure_concept_for_label(
-    memory: &mut AssociativeMemory,
-    label: &str,
-    dim: usize,
-    epoch: u64,
-) -> Option<ConceptId> {
-    let lang = LanguageTag::en();
-    if let Some(&(id, _)) = memory.resolve_lexeme(&lang, label).first() {
-        return Some(id);
-    }
-    let d = dim.max(1);
-    let mut emb = vec![0.0f32; d];
-    for (i, &b) in label.as_bytes().iter().enumerate() {
-        emb[i % d] += (b as f32) / 255.0;
-    }
-    let emb = l2_normalize(&emb);
-    let id = memory
-        .insert_concept(
-            SemanticCategory::Abstract,
-            PartOfSpeech::Noun,
-            Some(label.to_string()),
-            emb,
-            None,
-            epoch,
-        )
-        .ok()?;
-    let _ = memory.bind_lexeme_hebbian(label, lang, id, 1.0);
-    Some(id)
+enum StagedCodeDiagnosis {
+    MemoryHypothesis((ConceptId, SemanticRelationKind, ConceptId)),
+    Ephemeral,
 }
 
-fn ensure_diagnosis_concepts(
-    memory: &mut AssociativeMemory,
-    lang_id: &str,
-    failure_label: &str,
-    dim: usize,
-    epoch: u64,
-) -> Option<(ConceptId, ConceptId)> {
-    let subj_label = format!("code_task:{lang_id}");
-    let tgt_label = format!("code_diag:{failure_label}");
-    let subj = ensure_concept_for_label(memory, &subj_label, dim, epoch)?;
-    let tgt = ensure_concept_for_label(memory, &tgt_label, dim, epoch)?;
-    Some((subj, tgt))
-}
-
+/// Stages a diagnosis hypothesis strictly against existing grounded concepts and an existing
+/// confirmed non-thought premise relation. Never mints ASCII-hashed concepts or fabricates
+/// `RelationSource::HumanDirect` premises into live `AssociativeMemory`.
 fn stage_diagnosis_hypothesis(
     memory: &mut AssociativeMemory,
     lang_id: &str,
-    failure_label: &str,
+    _failure_label: &str,
     epoch: u64,
-    dim: usize,
-) -> Option<(ConceptId, SemanticRelationKind, ConceptId)> {
-    let (subj, tgt) = ensure_diagnosis_concepts(memory, lang_id, failure_label, dim, epoch)?;
-    let rel = SemanticRelationKind::Causes;
-    let witness_tgt = ensure_concept_for_label(memory, "code_oracle:sandbox", dim, epoch)?;
-    let premise = (subj, SemanticRelationKind::Associated, witness_tgt);
-    let _ = memory.learn_relation_with_source(
-        subj,
-        SemanticRelationKind::Associated,
-        witness_tgt,
-        0.55,
-        epoch,
-        RelationSource::HumanDirect,
-    );
-    if memory.stage_thought_hypothesis(subj, rel, tgt, &[premise], epoch) {
-        Some((subj, rel, tgt))
-    } else {
-        None
+) -> Option<StagedCodeDiagnosis> {
+    let en = LanguageTag::en();
+    let subj = memory
+        .resolve_lexeme(&en, lang_id)
+        .first()
+        .copied()
+        .or_else(|| memory.resolve_lexeme(&en, "code").first().copied())
+        .map(|(c, _)| memory.canonical_id(c));
+    let tgt = memory
+        .resolve_lexeme(&en, "error")
+        .first()
+        .copied()
+        .or_else(|| memory.resolve_lexeme(&en, "bug").first().copied())
+        .map(|(c, _)| memory.canonical_id(c));
+    if let (Some(subj), Some(tgt)) = (subj, tgt) {
+        if subj != tgt {
+            let premise = memory.all_relations_for(subj).into_iter().find_map(|r| {
+                if r.is_confirmed()
+                    && !matches!(
+                        r.source,
+                        RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+                    )
+                {
+                    Some((
+                        memory.canonical_id(r.subject),
+                        r.relation,
+                        memory.canonical_id(r.target),
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some(prem) = premise {
+                let rel = SemanticRelationKind::Causes;
+                if memory.stage_thought_hypothesis(subj, rel, tgt, &[prem], epoch) {
+                    return Some(StagedCodeDiagnosis::MemoryHypothesis((subj, rel, tgt)));
+                }
+            }
+        }
     }
+    Some(StagedCodeDiagnosis::Ephemeral)
 }
 
 fn maybe_graduate_skill(
@@ -821,15 +805,26 @@ fn maybe_graduate_skill(
 
 fn apply_oracle_verdict(
     engine: &mut CognitiveEngine,
-    triple: Option<(ConceptId, SemanticRelationKind, ConceptId)>,
+    staged: Option<StagedCodeDiagnosis>,
     ver: &SandboxedVerifyResult,
 ) -> (usize, usize) {
-    let Some(t) = triple else {
-        return (0, 0);
-    };
-    match engine.verify_thought_with_code(t, ver) {
-        Some(true) => (1, 0),
-        Some(false) => (0, 1),
+    match staged {
+        Some(StagedCodeDiagnosis::MemoryHypothesis(triple)) => {
+            match engine.verify_thought_with_code(triple, ver) {
+                Some(true) => (1, 0),
+                Some(false) => (0, 1),
+                None => (0, 0),
+            }
+        }
+        Some(StagedCodeDiagnosis::Ephemeral) => {
+            if !ver.compiled {
+                (0, 0)
+            } else if ver.tests_passed {
+                (1, 0)
+            } else {
+                (0, 1)
+            }
+        }
         None => (0, 0),
     }
 }
@@ -866,7 +861,7 @@ pub fn deliberative_synthesize_code(
         })?;
     let ws_model = engine.model().clone();
     let device = Device::default();
-    let dim = ws_model.dim();
+    let _dim = ws_model.dim();
 
     let traj = run_code_design_trajectory(
         &spec.id,
@@ -1004,7 +999,6 @@ pub fn deliberative_synthesize_code(
             &spec.id,
             label,
             epoch,
-            dim,
         );
         if triple.is_some() {
             hypotheses_staged += 1;
@@ -1149,7 +1143,7 @@ pub fn deliberative_repair_code(
         })?;
     let ws_model = engine.model().clone();
     let device = Device::default();
-    let dim = ws_model.dim();
+    let _dim = ws_model.dim();
 
     let diag = parse_code_diagnostic(
         &spec,
@@ -1191,7 +1185,6 @@ pub fn deliberative_repair_code(
         &spec.id,
         label,
         epoch,
-        dim,
     );
     let hypotheses_staged = usize::from(triple.is_some());
 
@@ -2209,6 +2202,8 @@ mod tests {
         let probe = build_m116_heldout_probe();
         let mut mem = AssociativeMemory::new(64);
         let ep_before = mem.episode_count();
+        let concepts_before = mem.concept_count();
+        let rels_before = mem.relations().len();
         for adv in &probe.suite_d_adversarial {
             assert!(
                 VerifiedCodeWitness::from_oracle(
@@ -2221,11 +2216,85 @@ mod tests {
                 adv.name
             );
         }
-        let triple = stage_diagnosis_hypothesis(&mut mem, "rust", "assertion_mismatch", 5, 64);
-        assert!(triple.is_some());
+        let staged = stage_diagnosis_hypothesis(&mut mem, "rust", "assertion_mismatch", 5);
+        assert!(matches!(staged, Some(StagedCodeDiagnosis::Ephemeral)));
         assert_eq!(mem.procedural_skills().verified_code_skill_count(), 0);
         assert_eq!(mem.procedural_skills().unverified_code_skill_count(), 0);
         assert_eq!(mem.episode_count(), ep_before);
+        assert_eq!(mem.concept_count(), concepts_before, "diagnosis must not mint concepts");
+        assert_eq!(mem.relations().len(), rels_before, "diagnosis must not fabricate relations");
+    }
+
+    #[test]
+    fn m116_diagnosis_uses_existing_grounded_concepts_without_minting() {
+        use neuroaxis_core::{PartOfSpeech, SemanticCategory};
+        let dim = 64usize;
+        let device = burn::prelude::Device::flex();
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
+        let mut mem = AssociativeMemory::new(dim);
+        let lang = LanguageTag::en();
+        let rust_cid = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("rust".to_string()),
+                neuroaxis_core::deterministic_unit_vec(1, dim),
+                None,
+                1,
+            )
+            .expect("rust");
+        let _ = mem.bind_lexeme_hebbian("rust", lang.clone(), rust_cid, 1.0);
+        let err_cid = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("error".to_string()),
+                neuroaxis_core::deterministic_unit_vec(2, dim),
+                None,
+                1,
+            )
+            .expect("error");
+        let _ = mem.bind_lexeme_hebbian("error", lang.clone(), err_cid, 1.0);
+        let prog_cid = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("program".to_string()),
+                neuroaxis_core::deterministic_unit_vec(3, dim),
+                None,
+                1,
+            )
+            .expect("program");
+        let _ = mem.bind_lexeme_hebbian("program", lang, prog_cid, 1.0);
+        mem.learn_relation_with_source(
+            rust_cid,
+            SemanticRelationKind::UsedFor,
+            prog_cid,
+            0.9,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let concepts_before = mem.concept_count();
+        let staged = stage_diagnosis_hypothesis(&mut mem, "rust", "assertion_mismatch", 2);
+        assert!(matches!(staged, Some(StagedCodeDiagnosis::MemoryHypothesis(_))));
+        assert_eq!(mem.concept_count(), concepts_before, "must not mint new concepts");
+
+        let mut engine = CognitiveEngine::new(model, mem, ws_cfg, device);
+        let pass_ver = SandboxedVerifyResult {
+            syntax_valid: true,
+            compiled: true,
+            tests_passed: true,
+            toolchain_unavailable: false,
+            stderr: String::new(),
+            stdout: String::new(),
+        };
+        let (c, r) = apply_oracle_verdict(&mut engine, staged, &pass_ver);
+        assert_eq!((c, r), (1, 0));
+        assert_eq!(engine.memory().concept_count(), concepts_before);
     }
 
     #[test]

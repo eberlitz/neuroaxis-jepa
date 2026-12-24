@@ -504,7 +504,7 @@ impl VisionFileOrFramePipeline {
             .as_ref()
             .filter(|e| e.has_vision() && e.dim() == dim)
         {
-            if let Some(raw_emb) = enc.encode_rgb_frame(frame)? {
+            if let Some((raw_emb, slots)) = enc.encode_rgb_frame_with_slots(frame)? {
                 return Ok(SensoryFrame {
                     modality,
                     embedding: l2_normalize(&raw_emb),
@@ -513,7 +513,7 @@ impl VisionFileOrFramePipeline {
                     salience: 1.0,
                     source_summary: Some(format_summary(true)),
                     is_imagination: false,
-                    slots: Vec::new(),
+                    slots,
                 });
             }
         }
@@ -1285,7 +1285,9 @@ impl AudioSpectrogramPipeline {
             .as_ref()
             .filter(|e| (e.has_audio() || e.has_speech_stream()) && e.dim() == dim)
         {
-            if let Some((raw_emb, text, conf)) = enc.encode_and_transcribe_waveform(samples, sample_rate)? {
+            if let Some((raw_emb, text, conf, slots)) =
+                enc.encode_and_transcribe_waveform_with_slots(samples, sample_rate)?
+            {
                 let text_opt = (!text.trim().is_empty() && conf >= 0.35)
                     .then(|| (LanguageTag::en(), text));
                 return Ok(SensoryFrame {
@@ -1296,7 +1298,7 @@ impl AudioSpectrogramPipeline {
                     salience: 1.0,
                     source_summary: Some(format!("AudioNeural{kind}({meta})")),
                     is_imagination: false,
-                    slots: Vec::new(),
+                    slots,
                 });
             }
         }
@@ -1366,7 +1368,30 @@ impl AudioSpectrogramPipeline {
                     crate::neural_encoders::waveform_to_log_mel_40x64(&samples[s..e], sample_rate)
                 })
                 .collect();
-            if let Some(embs) = enc.encode_mels_batch(&mels)? {
+            if enc.has_audio_env() {
+                if let Some(duals) = enc.encode_mels_dual_stream_batch(&mels)? {
+                    let mut frames = Vec::with_capacity(duals.len());
+                    for (idx, (dual, &(s, e))) in duals.into_iter().zip(ranges.iter()).enumerate() {
+                        let t0 = s as f32 / sr_f;
+                        let t1 = e as f32 / sr_f;
+                        let slots = dual.plane1_slots();
+                        frames.push(SensoryFrame {
+                            modality: modality.clone(),
+                            embedding: l2_normalize(&dual.fused_embedding),
+                            raw_features: None,
+                            text: None,
+                            salience: 1.0,
+                            source_summary: Some(format!(
+                                "AudioNeuralWavWin({}/{total}, {t0:.1}s-{t1:.1}s, {fname})",
+                                idx + 1
+                            )),
+                            is_imagination: false,
+                            slots,
+                        });
+                    }
+                    return Ok(frames);
+                }
+            } else if let Some(embs) = enc.encode_mels_batch(&mels)? {
                 let mut frames = Vec::with_capacity(embs.len());
                 for (idx, (emb, &(s, e))) in embs.into_iter().zip(ranges.iter()).enumerate() {
                     let t0 = s as f32 / sr_f;
