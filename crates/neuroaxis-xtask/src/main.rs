@@ -8,13 +8,14 @@
 //! - `cargo xtask fetch-cosmopedia [--data-root data] [--rows-per-config 6000]`
 //! - `cargo xtask fetch-clevrer [--data-root data] [--qa-rows 5000] [--skip-videos]`
 //! - `cargo xtask fetch-code-m122 [--data-root data] [--sc2-rows 20000]`
+//! - `cargo xtask fetch-common-pile-m122 [--data-root data]`
 //! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--sc2-rows 20000] [--skip-videos]`
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,47 @@ const COMMITPACKFT_BASE_URL: &str =
     "https://huggingface.co/datasets/bigcode/commitpackft/resolve/main/data";
 const BACKOFF_429_SECS: &[u64] = &[15, 30, 60, 90, 120];
 const HF_DATASETS_SERVER_SLEEP_MS: u64 = 1100;
+
+const COMMON_PILE_LIBRETEXTS_URL: &str =
+    "https://huggingface.co/datasets/common-pile/libretexts_filtered/resolve/main/libretexts-0000.json.gz";
+const COMMON_PILE_PRESSBOOKS_URL: &str =
+    "https://huggingface.co/datasets/common-pile/pressbooks_filtered/resolve/main/pressbooks-0000.json.gz";
+const COMMON_PILE_OERCOMMONS_URL: &str =
+    "https://huggingface.co/datasets/common-pile/oercommons_filtered/resolve/main/oercommons-0000.json.gz";
+const COMMON_PILE_PEPS_URL: &str =
+    "https://huggingface.co/datasets/common-pile/python_enhancement_proposals_filtered/resolve/main/peps-dolma-0000.json.gz";
+const COMMON_PILE_DPI_URL: &str =
+    "https://huggingface.co/datasets/common-pile/data_provenance_initiative_filtered/resolve/main/dpi-common-pile-0000.json.gz";
+const COMMON_PILE_GHARCHIVE_URL: &str =
+    "https://huggingface.co/datasets/common-pile/github_archive_filtered/resolve/main/gharchive-dolma-0000.json.gz";
+const COMMON_PILE_STACKV2_EDU_SHARDS: &[(&str, &str, &str)] = &[
+    (
+        "rust",
+        "Rust",
+        "https://huggingface.co/datasets/common-pile/stackv2_edu_filtered/resolve/main/stack-edu-0086.json.gz",
+    ),
+    (
+        "python",
+        "Python",
+        "https://huggingface.co/datasets/common-pile/stackv2_edu_filtered/resolve/main/stack-edu-0080.json.gz",
+    ),
+    (
+        "go",
+        "Go",
+        "https://huggingface.co/datasets/common-pile/stackv2_edu_filtered/resolve/main/stack-edu-0035.json.gz",
+    ),
+    (
+        "javascript",
+        "JavaScript",
+        "https://huggingface.co/datasets/common-pile/stackv2_edu_filtered/resolve/main/stack-edu-0050.json.gz",
+    ),
+    (
+        "typescript",
+        "TypeScript",
+        "https://huggingface.co/datasets/common-pile/stackv2_edu_filtered/resolve/main/stack-edu-0094.json.gz",
+    ),
+];
+const MIB: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 enum XtaskError {
@@ -137,6 +179,138 @@ fn is_permissive_spdx(lic: &str) -> bool {
             | "0bsd"
             | "zlib"
     )
+}
+
+fn is_permissive_common_pile_token(tok: &str) -> bool {
+    let s = tok.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return false;
+    }
+    // Hard denylist FIRST (fail closed against share-alike, non-commercial, ND, and copyleft).
+    const DENY: &[&str] = &[
+        "share-alike",
+        "sharealike",
+        "by-sa",
+        "cc-by-sa",
+        "non-commercial",
+        "noncommercial",
+        "by-nc",
+        "cc-by-nc",
+        "by-nd",
+        "no-deriv",
+        "gpl",
+        "lgpl",
+        "agpl",
+        "gfdl",
+        "copyleft",
+        "mpl-",
+        "mpl ",
+        "epl-",
+        "cddl",
+        "open publication",
+        "proprietary",
+        "all rights reserved",
+        "unknown",
+        "unspecified",
+    ];
+    if DENY.iter().any(|pat| s.contains(pat)) {
+        return false;
+    }
+    if is_permissive_spdx(&s) {
+        return true;
+    }
+    if matches!(
+        s.as_str(),
+        "public domain"
+            | "cc0"
+            | "cc0 1.0"
+            | "cc-0"
+            | "cc-by-4.0"
+            | "cc-by-3.0"
+            | "cc-by-2.5"
+            | "cc-by-2.0"
+            | "cc-by-1.0"
+            | "cc by 4.0"
+            | "cc by 3.0"
+            | "cc by 2.5"
+            | "cc by 2.0"
+            | "cc by 1.0"
+            | "cc by"
+            | "cc-by"
+            | "mit license"
+            | "apache 2.0"
+            | "apache-2"
+            | "apache 2"
+            | "apache 2 license"
+            | "bsd"
+            | "bsd-3-clause-clear"
+            | "bsd-2-clause-freebsd"
+            | "bsd-2-clause-netbsd"
+            | "artistic-2.0"
+            | "bsl-1.0"
+            | "postgresql"
+            | "odc-by"
+            | "odc-by-1.0"
+            | "pddl"
+            | "pddl-1.0"
+    ) {
+        return true;
+    }
+    const ALLOW_PREFIXES: &[&str] = &[
+        "creative commons - attribution -",
+        "creative commons - cc0",
+        "creative commons zero",
+        "public domain",
+        "apache 2 license",
+        "apache license 2",
+        "mit license",
+        "bsd ",
+    ];
+    if ALLOW_PREFIXES.iter().any(|p| s.starts_with(p)) {
+        return true;
+    }
+    s.contains("creativecommons.org/licenses/by/")
+        || s.contains("creativecommons.org/publicdomain/")
+}
+
+fn push_license_str(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !trimmed.contains("://") && trimmed.contains(',') {
+        for part in trimmed.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    } else {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn extract_common_pile_licenses(meta: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for field in ["license", "detected_licenses"] {
+        match meta.get(field) {
+            Some(Value::String(s)) => push_license_str(s, &mut out),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        push_license_str(s, &mut out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_common_pile_permissive(meta: &Value) -> bool {
+    let tokens = extract_common_pile_licenses(meta);
+    !tokens.is_empty() && tokens.iter().all(|t| is_permissive_common_pile_token(t))
 }
 
 fn fetch_json_with_retry(url: &str, max_retries: usize) -> Result<Value, XtaskError> {
@@ -811,6 +985,318 @@ fn fetch_code_m122(data_root: &Path, sc2_rows: usize) -> Result<(), XtaskError> 
     Ok(())
 }
 
+fn stream_gz_jsonl_filtered(
+    label: &str,
+    url: &str,
+    out_path: &Path,
+    max_rows: usize,
+    max_bytes: usize,
+    mut transform: impl FnMut(&Value) -> Option<Value>,
+) -> Result<usize, XtaskError> {
+    let existing = count_existing_lines(out_path);
+    if existing > 0 {
+        println!("[xtask] {label}: already has {existing} rows, skipping");
+        return Ok(existing);
+    }
+    println!(
+        "[xtask] streaming {label} (cap={max_rows} rows / {:.0} MiB)...",
+        max_bytes as f64 / MIB as f64
+    );
+
+    let mut curl_child = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--connect-timeout",
+            "20",
+            "-A",
+            USER_AGENT,
+            url,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| XtaskError::Cmd {
+            cmd: "curl".to_string(),
+            msg: e.to_string(),
+        })?;
+    let curl_stdout = curl_child.stdout.take().ok_or_else(|| XtaskError::Cmd {
+        cmd: "curl".to_string(),
+        msg: "missing stdout pipe".to_string(),
+    })?;
+
+    let mut gzip_child = Command::new("gzip")
+        .args(["-dc"])
+        .stdin(Stdio::from(curl_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = curl_child.kill();
+            let _ = curl_child.wait();
+            XtaskError::Cmd {
+                cmd: "gzip".to_string(),
+                msg: e.to_string(),
+            }
+        })?;
+    let gzip_stdout = gzip_child.stdout.take().ok_or_else(|| {
+        let _ = gzip_child.kill();
+        let _ = curl_child.kill();
+        let _ = gzip_child.wait();
+        let _ = curl_child.wait();
+        XtaskError::Cmd {
+            cmd: "gzip".to_string(),
+            msg: "missing stdout pipe".to_string(),
+        }
+    })?;
+
+    let tmp_path = out_path.with_extension("jsonl.tmp");
+    let mut kept = 0usize;
+    let mut dropped = 0usize;
+    let mut written_bytes = 0usize;
+    let mut hit_cap = false;
+
+    let stream_res: Result<(), XtaskError> = (|| {
+        let reader = BufReader::new(gzip_stdout);
+        let mut writer = BufWriter::new(File::create(&tmp_path)?);
+        for line_res in reader.lines() {
+            let line = line_res?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(row) = serde_json::from_str::<Value>(&line) else {
+                dropped += 1;
+                continue;
+            };
+            let Some(clean) = transform(&row) else {
+                dropped += 1;
+                continue;
+            };
+            let serialized = serde_json::to_string(&clean)?;
+            writeln!(writer, "{serialized}")?;
+            kept += 1;
+            written_bytes += serialized.len() + 1;
+            if kept >= max_rows || written_bytes >= max_bytes {
+                hit_cap = true;
+                break;
+            }
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+
+    if stream_res.is_err() || hit_cap {
+        let _ = gzip_child.kill();
+        let _ = curl_child.kill();
+        let _ = gzip_child.wait();
+        let _ = curl_child.wait();
+        if let Err(e) = stream_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    } else {
+        let gz_st = gzip_child.wait().map_err(|e| XtaskError::Cmd {
+            cmd: "gzip".to_string(),
+            msg: e.to_string(),
+        })?;
+        let curl_st = curl_child.wait().map_err(|e| XtaskError::Cmd {
+            cmd: "curl".to_string(),
+            msg: e.to_string(),
+        })?;
+        if !curl_st.success() || !gz_st.success() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(XtaskError::Cmd {
+                cmd: "stream_gz_jsonl_filtered".to_string(),
+                msg: format!("{label} failed (curl={curl_st}, gzip={gz_st})"),
+            });
+        }
+    }
+
+    fs::rename(&tmp_path, out_path)?;
+    println!(
+        "[xtask] {label}: kept={kept} dropped={dropped} ({:.1} MiB)",
+        written_bytes as f64 / MIB as f64
+    );
+    Ok(kept)
+}
+
+fn transform_common_pile_text(row: &Value, source: &str, min_text_bytes: usize) -> Option<Value> {
+    let meta = row.get("metadata")?;
+    if !is_common_pile_permissive(meta) {
+        return None;
+    }
+    let text = row.get("text")?.as_str()?.trim();
+    if text.len() < min_text_bytes {
+        return None;
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("source".to_string(), Value::String(source.to_string()));
+    if let Some(id) = row.get("id") {
+        obj.insert("id".to_string(), id.clone());
+    }
+    let lics = extract_common_pile_licenses(meta);
+    obj.insert(
+        "license".to_string(),
+        Value::Array(lics.into_iter().map(Value::String).collect()),
+    );
+    if let Some(title) = meta.get("title") {
+        obj.insert("title".to_string(), title.clone());
+    }
+    if let Some(dataset_id) = meta.get("dataset_id") {
+        obj.insert("dataset_id".to_string(), dataset_id.clone());
+    }
+    obj.insert("text".to_string(), Value::String(text.to_string()));
+    Some(Value::Object(obj))
+}
+
+fn fetch_common_pile_m122(data_root: &Path) -> Result<(), XtaskError> {
+    let free = free_disk_gib(data_root)?;
+    if free < MIN_FREE_DISK_GIB {
+        return Err(XtaskError::LowDisk {
+            free_gib: free,
+            min_gib: MIN_FREE_DISK_GIB,
+        });
+    }
+    let out_dir = data_root.join("train").join("common_pile_m122");
+    let stack_dir = out_dir.join("stackv2_edu");
+    fs::create_dir_all(&stack_dir)?;
+
+    let mut total_rows = 0usize;
+    let text_sources: &[(&str, &str, &str, usize, usize, usize)] = &[
+        (
+            "libretexts",
+            COMMON_PILE_LIBRETEXTS_URL,
+            "libretexts.jsonl",
+            25_000,
+            120 * MIB,
+            1,
+        ),
+        (
+            "pressbooks",
+            COMMON_PILE_PRESSBOOKS_URL,
+            "pressbooks.jsonl",
+            25_000,
+            120 * MIB,
+            1,
+        ),
+        (
+            "oercommons",
+            COMMON_PILE_OERCOMMONS_URL,
+            "oercommons.jsonl",
+            10_000,
+            40 * MIB,
+            1,
+        ),
+        (
+            "peps",
+            COMMON_PILE_PEPS_URL,
+            "peps.jsonl",
+            2_000,
+            20 * MIB,
+            1,
+        ),
+        (
+            "dpi",
+            COMMON_PILE_DPI_URL,
+            "dpi.jsonl",
+            40_000,
+            120 * MIB,
+            1,
+        ),
+        (
+            "github_archive",
+            COMMON_PILE_GHARCHIVE_URL,
+            "github_archive.jsonl",
+            25_000,
+            120 * MIB,
+            200,
+        ),
+    ];
+
+    for &(src, url, filename, max_rows, max_bytes, min_len) in text_sources {
+        let path = out_dir.join(filename);
+        let n = stream_gz_jsonl_filtered(
+            &format!("common-pile/{src}"),
+            url,
+            &path,
+            max_rows,
+            max_bytes,
+            |row| transform_common_pile_text(row, src, min_len),
+        )?;
+        total_rows += n;
+    }
+
+    for &(slug, expected_lang, url) in COMMON_PILE_STACKV2_EDU_SHARDS {
+        let path = stack_dir.join(format!("{slug}.jsonl"));
+        let n = stream_gz_jsonl_filtered(
+            &format!("common-pile/stackv2_edu/{slug}"),
+            url,
+            &path,
+            8_000,
+            35 * MIB,
+            |row| {
+                let meta = row.get("metadata")?;
+                if !is_common_pile_permissive(meta) {
+                    return None;
+                }
+                if let Some(lang) = meta.get("language").and_then(Value::as_str) {
+                    if !lang.eq_ignore_ascii_case(expected_lang) {
+                        return None;
+                    }
+                }
+                let text = row.get("text")?.as_str()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let lics = extract_common_pile_licenses(meta);
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "source".to_string(),
+                    Value::String("stackv2_edu".to_string()),
+                );
+                if let Some(id) = row.get("id") {
+                    obj.insert("id".to_string(), id.clone());
+                }
+                obj.insert(
+                    "language".to_string(),
+                    Value::String(
+                        meta.get("language")
+                            .and_then(Value::as_str)
+                            .unwrap_or(expected_lang)
+                            .to_string(),
+                    ),
+                );
+                obj.insert(
+                    "license".to_string(),
+                    Value::Array(lics.into_iter().map(Value::String).collect()),
+                );
+                if let Some(int_score) = row.get("int_score") {
+                    obj.insert("int_score".to_string(), int_score.clone());
+                }
+                obj.insert("text".to_string(), Value::String(text.to_string()));
+                Some(Value::Object(obj))
+            },
+        )?;
+        total_rows += n;
+    }
+
+    let meta = AttributionMeta {
+        dataset: "Common Pile v0.1 non-SA slice (libretexts_filtered, pressbooks_filtered, oercommons_filtered, python_enhancement_proposals_filtered, data_provenance_initiative_filtered, github_archive_filtered, stackv2_edu_filtered [rust/python/go/javascript/typescript])",
+        source_url: "https://huggingface.co/common-pile",
+        license: "Per-document non-SA permissive allowlist (PD, CC0, CC BY, MIT, Apache-2.0, BSD, ISC, Unlicense, ODC-By, PDDL)",
+        tier: "Permissive",
+        synthetic_model: None,
+        disclosure: "Stream-filtered fail-closed per row on metadata.license and metadata.detected_licenses; all CC BY-SA, NC, ND, and copyleft rows rejected. Excluded wikimedia_filtered, stackexchange_filtered, wikiteam_filtered, and comma_v0.1_training_dataset.",
+        item_count: total_rows,
+    };
+    write_attribution(&out_dir.join("ATTRIBUTION.json"), &meta)?;
+    println!("[xtask] common-pile total kept rows={total_rows}");
+    Ok(())
+}
+
 fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, XtaskError> {
     let mut i = 0usize;
     while i < args.len() {
@@ -829,7 +1315,7 @@ fn main() -> Result<(), XtaskError> {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Err(XtaskError::Cli(
-            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-code-m122|fetch-m122-all> [flags]".to_string(),
+            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-code-m122|fetch-common-pile-m122|fetch-m122-all> [flags]".to_string(),
         ));
     };
     let rest = &args[2..];
@@ -855,9 +1341,11 @@ fn main() -> Result<(), XtaskError> {
         "fetch-cosmopedia" => fetch_cosmopedia(&data_root, rows_per_config),
         "fetch-clevrer" => fetch_clevrer(&data_root, qa_rows, skip_videos),
         "fetch-code-m122" => fetch_code_m122(&data_root, sc2_rows),
+        "fetch-common-pile-m122" => fetch_common_pile_m122(&data_root),
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
             fetch_code_m122(&data_root, sc2_rows)?;
+            fetch_common_pile_m122(&data_root)?;
             fetch_cosmopedia(&data_root, rows_per_config)?;
             fetch_clevrer(&data_root, qa_rows, skip_videos)?;
             Ok(())
@@ -931,6 +1419,33 @@ mod tests {
         }
         for lic in ["GPL-3.0", "AGPL-3.0", "GFDL-1.2", "CC-BY-NC-4.0", "CC-BY-SA-4.0", "LGPL-2.1", ""] {
             assert!(!is_permissive_spdx(lic), "expected rejected: {lic}");
+        }
+    }
+
+    #[test]
+    fn common_pile_license_filter_enforces_strict_non_sa_permissive() {
+        let accepted = [
+            serde_json::json!({"license": "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/"}),
+            serde_json::json!({"license": "Public Domain"}),
+            serde_json::json!({"license": "MIT"}),
+            serde_json::json!({"license": "BSD-2-Clause,Apache-2.0"}),
+            serde_json::json!({"detected_licenses": ["Unlicense"]}),
+            serde_json::json!({"license": ["Apache 2 License - https://www.apache.org/licenses/LICENSE-2.0"]}),
+        ];
+        for meta in &accepted {
+            assert!(is_common_pile_permissive(meta), "expected permissive: {meta}");
+        }
+
+        let rejected = [
+            serde_json::json!({"license": ["Apache 2 License - https://www.apache.org/licenses/LICENSE-2.0", "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/3.0/"]}),
+            serde_json::json!({"license": "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/"}),
+            serde_json::json!({"license": "CC-BY-NC-4.0"}),
+            serde_json::json!({"license": "GPL-3.0"}),
+            serde_json::json!({"license": ""}),
+            serde_json::json!({}),
+        ];
+        for meta in &rejected {
+            assert!(!is_common_pile_permissive(meta), "expected rejected: {meta}");
         }
     }
 }
