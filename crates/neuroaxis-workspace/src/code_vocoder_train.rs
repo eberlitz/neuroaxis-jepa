@@ -51,13 +51,11 @@ pub struct CodeVocoderTrainConfig {
     pub seed: u64,
     pub warm_start: bool,
     pub optimizer: VocoderOptimizerKind,
-    /// Milestone 85: enable polyglot 7-language training + Rosetta Code (GFDL-1.2) slice.
+    /// Milestone 85: enable polyglot 7-language training (strictly permissive, zero Rosetta GFDL-1.2).
     pub polyglot: bool,
     /// Optional output directory for `code_vocoder_{dim}d.bpk` & `code_vocoder_bpe.json`
-    /// (defaults to `ckpt_dir`; set for isolated Arm A/B or research-tier checkpoints).
+    /// (defaults to `ckpt_dir`; set for isolated Arm A/B or staging checkpoints).
     pub out_dir: Option<PathBuf>,
-    /// Optional path to `data/train/polyglot_code/rosetta_code.jsonl`.
-    pub rosetta_path: Option<PathBuf>,
     /// Number of procedural polyglot `ExprBody` samples per language when `polyglot = true`.
     pub polyglot_samples_per_lang: usize,
     /// Milestone 115: model size profile (`Compact19M` default for legacy, `Desktop60M` for M115).
@@ -90,7 +88,6 @@ impl Default for CodeVocoderTrainConfig {
             optimizer: VocoderOptimizerKind::default(),
             polyglot: false,
             out_dir: None,
-            rosetta_path: None,
             polyglot_samples_per_lang: 4_000,
             profile: TextVocoderProfile::Compact19M,
             block_size: VOCODER_BLOCK_SIZE,
@@ -1002,6 +999,172 @@ fn build_procedural_code_docs(count: usize, seed: u64) -> Vec<RawCodeDoc> {
     out
 }
 
+/// P1-A / H4: generates untyped & typed multi-line Python functions featuring loops,
+/// conditionals, accumulators, and local helpers (zero eval overlap) so Python training
+/// allocates >= 35% weight to realistic multi-line code.
+fn build_python_multiline_rebalance_docs(count: usize) -> Vec<RawCodeDoc> {
+    let py_cond = build_vocoder_cond_vec(
+        VOCODER_LANG_CODE,
+        VOCODER_INTENT_CODE,
+        0.0,
+        0.1,
+        0.0,
+        0.2,
+        0.1,
+        0.0,
+        0.05,
+    );
+    let py_multiline_templates: &[(&str, &str)] = &[
+        (
+            "python: sum positive values from a list using a loop accumulator",
+            "def sum_pos(xs):\n    total = 0\n    for x in xs:\n        if x > 0:\n            total += x\n    return total",
+        ),
+        (
+            "python: count items matching threshold with an accumulator",
+            "def count_above(values, limit):\n    hits = 0\n    for v in values:\n        if v >= limit:\n            hits += 1\n    return hits",
+        ),
+        (
+            "python: filter even integers preserving input order",
+            "def only_evens(nums):\n    res = []\n    for n in nums:\n        if n % 2 == 0:\n            res.append(n)\n    return res",
+        ),
+        (
+            "python: compute running prefix sums for a numeric sequence",
+            "def prefix_sums(seq: list[int]) -> list[int]:\n    acc = 0\n    out = []\n    for item in seq:\n        acc += item\n        out.append(acc)\n    return out",
+        ),
+        (
+            "python: group words by length using a dictionary accumulator",
+            "def group_by_len(words):\n    buckets = {}\n    for w in words:\n        k = len(w)\n        if k not in buckets:\n            buckets[k] = []\n        buckets[k].append(w)\n    return buckets",
+        ),
+        (
+            "python: return first index satisfying helper predicate or -1",
+            "def find_first_big(items, cutoff):\n    def is_big(val):\n        return val > cutoff\n    for i, x in enumerate(items):\n        if is_big(x):\n            return i\n    return -1",
+        ),
+        (
+            "python: compute integer power by repeated multiplication",
+            "def int_pow(base: int, exp: int) -> int:\n    res = 1\n    for _ in range(exp):\n        res *= base\n    return res",
+        ),
+        (
+            "python: deduplicate sequence while preserving first-seen order",
+            "def unique_ordered(xs):\n    seen = set()\n    out = []\n    for x in xs:\n        if x not in seen:\n            seen.add(x)\n            out.append(x)\n    return out",
+        ),
+    ];
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let (goal, code) = py_multiline_templates[i % py_multiline_templates.len()];
+        out.push(RawCodeDoc {
+            lang_id: "python".to_string(),
+            goal: goal.to_string(),
+            code: code.to_string(),
+            body_parts: None,
+            symbols: Vec::new(),
+            cond: py_cond,
+        });
+    }
+    out
+}
+
+/// Loads strictly permissive external `M122` code slices (`commitpackft`, `mbpp_train.jsonl`,
+/// `self_oss_instruct_sc2.jsonl`, `common_pile_m122/stackv2_edu`), deduplicated against eval tasks.
+fn load_permissive_m122_code_docs(
+    train_dir: &Path,
+    dedup: &crate::code_vocoder_polyglot::EvalDedupIndex,
+    max_per_source: usize,
+) -> Vec<RawCodeDoc> {
+    use std::io::{BufRead, BufReader};
+    let cond = build_vocoder_cond_vec(VOCODER_LANG_CODE, VOCODER_INTENT_CODE, 0.0, 0.1, 0.0, 0.2, 0.1, 0.0, 0.05);
+    let mut out = Vec::new();
+    let mut push_doc = |lang: &str, goal: &str, code: &str| {
+        let code_t = code.trim();
+        if code_t.len() < 16 || code_t.len() > 2400 || dedup.is_leaked("", code_t) {
+            return;
+        }
+        out.push(RawCodeDoc {
+            lang_id: lang.to_string(),
+            goal: goal.trim().chars().take(240).collect(),
+            code: code_t.to_string(),
+            body_parts: None,
+            symbols: Vec::new(),
+            cond,
+        });
+    };
+
+    // 1. MBPP train-only (CC BY 4.0)
+    let mbpp_p = train_dir.join("code_m122/mbpp_train.jsonl");
+    if let Ok(f) = std::fs::File::open(&mbpp_p) {
+        let mut n = 0usize;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if n >= max_per_source {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if let (Some(text), Some(code)) = (
+                    v.get("text").and_then(|x| x.as_str()),
+                    v.get("code").and_then(|x| x.as_str()),
+                ) {
+                    push_doc("python", text, code);
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    // 2. self_oss_instruct_sc2 (ODC-By 1.0, disclosed synthetic-distillable)
+    let sc2_p = train_dir.join("code_m122/self_oss_instruct_sc2.jsonl");
+    if let Ok(f) = std::fs::File::open(&sc2_p) {
+        let mut n = 0usize;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if n >= max_per_source {
+                break;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                if let (Some(inst), Some(resp)) = (
+                    v.get("instruction").and_then(|x| x.as_str()),
+                    v.get("response").and_then(|x| x.as_str()),
+                ) {
+                    push_doc("python", inst, resp);
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    // 3. commitpackft (MIT + per-repo permissive SPDX) & stackv2_edu
+    for (dir_rel, langs) in [
+        ("code_m122/commitpackft", &["rust", "python", "go", "typescript", "javascript", "html", "css"][..]),
+        ("common_pile_m122/stackv2_edu", &["rust", "python", "go", "typescript", "javascript"][..]),
+    ] {
+        for &lang in langs {
+            let p = train_dir.join(dir_rel).join(format!("{lang}.jsonl"));
+            let Ok(f) = std::fs::File::open(&p) else { continue };
+            let mut n = 0usize;
+            for line in BufReader::new(f).lines().map_while(Result::ok) {
+                if n >= max_per_source / 2 {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    let code = v
+                        .get("new_contents")
+                        .or_else(|| v.get("code"))
+                        .or_else(|| v.get("content"))
+                        .or_else(|| v.get("text"))
+                        .and_then(|x| x.as_str());
+                    let goal = v
+                        .get("subject")
+                        .or_else(|| v.get("message"))
+                        .or_else(|| v.get("title"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("implement function");
+                    if let Some(c) = code {
+                        push_doc(lang, goal, c);
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Constructs an exact canonical fixed-alignment `ExprBody` canvas block matching
 /// `compile_ast_template` bit-for-bit (`pref_len = 16` left-padded with `BPE_PAD_ID`,
 /// `block[0..14]` = 14 tokens before body, `block[14..30]` = 16-token `ExprBody` hole at
@@ -1167,6 +1330,9 @@ pub fn train_code_vocoder(
         cfg.num_procedural_samples,
         cfg.seed,
     ));
+    docs.extend(build_python_multiline_rebalance_docs(
+        (cfg.num_procedural_samples * 35) / 100,
+    ));
     if cfg.polyglot {
         let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_eval();
         let poly_docs = crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
@@ -1176,17 +1342,13 @@ pub fn train_code_vocoder(
         );
         let n_poly = poly_docs.len();
         docs.extend(poly_docs);
-        if let Some(ref rosetta_p) = cfg.rosetta_path {
-            let (rdocs, rstats) = crate::code_vocoder_polyglot::load_rosetta_code_docs(
-                rosetta_p,
-                None,
-                &dedup,
-            );
+        if let Some(train_dir) = workspace_root.join("data/train").is_dir().then(|| workspace_root.join("data/train")) {
+            let m122_docs = load_permissive_m122_code_docs(&train_dir, &dedup, 4_000);
             println!(
-                "[M85 Data] Rosetta Code (GFDL-1.2): loaded={} dropped_dedup={} dropped_len={} per_lang={:?}",
-                rstats.loaded, rstats.dropped_dedup, rstats.dropped_len, rstats.per_lang
+                "[H4 Data] permissive code_m122 + stackv2_edu loaded={} docs (0 Rosetta GFDL-1.2)",
+                m122_docs.len()
             );
-            docs.extend(rdocs);
+            docs.extend(m122_docs);
         }
         println!(
             "[M85 Data] polyglot enabled: {} procedural polyglot docs added ({} total docs)",
@@ -2081,6 +2243,7 @@ fn train_code_vocoder_permissive_streaming(
 
     // 1. Prepare balanced permissive replay pool (`ExprBody` 32-tok canvases + 12-family free multi-block docs).
     let mut replay_expr_docs = build_procedural_code_docs(6_000, cfg.seed);
+    replay_expr_docs.extend(build_python_multiline_rebalance_docs((6_000 * 35) / 100));
     let poly_expr = crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
         3_000,
         cfg.seed ^ 0x115A_0007,
@@ -3255,5 +3418,25 @@ mod tests {
         assert_eq!(docs.len(), 1);
         assert!(toks > 0);
         assert!(docs[0].code.contains("safe_unique_helper_771"));
+    }
+
+    #[test]
+    fn python_multiline_rebalance_docs_have_loops_and_conditionals() {
+        let docs = build_python_multiline_rebalance_docs(16);
+        assert_eq!(docs.len(), 16);
+        for d in &docs {
+            assert_eq!(d.lang_id, "python");
+            assert!(d.code.starts_with("def "), "expected def header: {}", d.code);
+            assert!(
+                d.code.lines().count() >= 4,
+                "expected multi-line function: {}",
+                d.code
+            );
+            assert!(
+                d.code.contains("for ") && (d.code.contains("if ") || d.code.contains("+=") || d.code.contains("*=")),
+                "expected loop/conditional/accumulator in: {}",
+                d.code
+            );
+        }
     }
 }

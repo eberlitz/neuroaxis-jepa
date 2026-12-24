@@ -76,7 +76,7 @@ impl Default for SenseHeadTrainConfig {
             batch_size: 64,
             lr: 5e-4,
             seed: 118,
-            include_pt: false,
+            include_pt: true,
             max_dialogue_pairs: MAX_DIALOGUE_PAIRS,
             data_root: None,
             joint_backbone: false,
@@ -1295,6 +1295,31 @@ pub fn train_sense_head(
         cfg.seed,
     );
 
+    if cfg.include_pt {
+        let attr_path = data_root.join("train/wordnet_pt/ATTRIBUTION.json");
+        let attr_raw = std::fs::read_to_string(&attr_path).map_err(|e| {
+            WorkspaceError::InvalidConfig(format!(
+                "include_pt requires verified CC-BY-4.0 '{}': {e}",
+                attr_path.display()
+            ))
+        })?;
+        let attr_val: serde_json::Value = serde_json::from_str(&attr_raw).map_err(|e| {
+            WorkspaceError::InvalidConfig(format!(
+                "invalid JSON in '{}': {e}",
+                attr_path.display()
+            ))
+        })?;
+        let lic = attr_val
+            .get("license")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if lic != "CC-BY-4.0" {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "refusing non-CC-BY-4.0 wordnet_pt license '{lic}' in '{}'",
+                attr_path.display()
+            )));
+        }
+    }
     if collected.train_gloss.len() < cfg.batch_size || collected.val_gloss.is_empty() {
         return Err(WorkspaceError::InvalidConfig(format!(
             "too few WordNet gloss pairs for train sense-head ({} train, {} val)",

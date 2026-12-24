@@ -428,7 +428,9 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     let ws_ckpt_path = if core_v3 {
         ckpt_dir.join(ckpt_name("workspace_jepa_v3", DEFAULT_CONCEPT_DIM))
@@ -784,8 +786,11 @@ pub(crate) fn run_train_rim(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
-    let rim_ckpt_path = data_root.join("checkpoints").join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let rim_ckpt_path = ckpt_dir.join(ckpt_name("rim_specialists", DEFAULT_CONCEPT_DIM));
 
     if !grounding_ckpt.is_file() {
         return Err(format!(
@@ -905,8 +910,11 @@ pub(crate) fn run_train_policy(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", 4000)?;
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let grounding_ckpt = data_root.join("checkpoints").join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
-    let policy_ckpt_path = data_root.join("checkpoints").join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
+    let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let policy_ckpt_path = ckpt_dir.join(ckpt_name("policy", DEFAULT_CONCEPT_DIM));
 
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
@@ -1720,9 +1728,10 @@ pub(crate) fn run_train_router(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let cache_dir = data_root.join("cache");
-    let ground_ckpt = data_root
-        .join("checkpoints")
-        .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
+    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing grounding checkpoint '{}'; run `neuroaxis-cli train grounding` first",
@@ -1776,9 +1785,7 @@ pub(crate) fn run_train_router(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("router training failed: {e}"))?;
 
-    let ckpt_path = data_root
-        .join("checkpoints")
-        .join(ckpt_name("output_router", dim));
+    let ckpt_path = ckpt_dir.join(ckpt_name("output_router", dim));
     trained
         .save_checkpoint(&ckpt_path)
         .map_err(|e| format!("failed saving router checkpoint: {e}"))?;
@@ -2090,6 +2097,7 @@ pub(crate) fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
     let mut long_cfg = neuroaxis_workspace::LongContextTextTrainConfig::default();
     let mut long_context = false;
     let mut data_root = default_data_root();
+    let mut out_dir_opt: Option<PathBuf> = None;
     let mut calibrate_only = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2139,10 +2147,18 @@ pub(crate) fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
                     cfg.max_wiki_sents = v.parse().map_err(|_| format!("invalid --max-wiki '{v}'"))?;
                 }
             }
-            "--max-flickr" => {
+            "--max-vision-captions" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    cfg.max_flickr = v.parse().map_err(|_| format!("invalid --max-flickr '{v}'"))?;
+                    cfg.max_vision_captions = v
+                        .parse()
+                        .map_err(|_| format!("invalid --max-vision-captions '{v}'"))?;
+                }
+            }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_dir_opt = Some(PathBuf::from(v));
                 }
             }
             "--max-gloss" => {
@@ -2164,7 +2180,9 @@ pub(crate) fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
 
     let device = Device::default();
     let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = out_dir_opt.unwrap_or_else(|| data_root.join("checkpoints"));
+    fs::create_dir_all(&ckpt_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", ckpt_dir.display()))?;
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
@@ -2259,6 +2277,7 @@ pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
 
     let mut cfg = RoboticsTrainConfig::default();
     let mut data_root = default_data_root();
+    let mut out_dir_opt: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2277,6 +2296,12 @@ pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     data_root = PathBuf::from(v);
+                }
+            }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_dir_opt = Some(PathBuf::from(v));
                 }
             }
             "--core-v3" => {
@@ -2298,7 +2323,8 @@ pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
     let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = out_dir_opt.unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let robotics_root = data_root.join("cache").join("robotics");
     let session_dir = data_root.join("sessions").join("live");
 
@@ -2502,7 +2528,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
     cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
     cfg.max_dialogue_pairs =
         parse_usize_flag(args, "--max-dialogue-pairs", cfg.max_dialogue_pairs)?;
-    cfg.include_pt = args.iter().any(|a| a == "--include-pt");
+    cfg.include_pt = !args.iter().any(|a| a == "--no-pt");
     cfg.joint_backbone = args.iter().any(|a| a == "--joint-backbone");
     let data_root = parse_string_flag(args, "--data-root")?
         .map_or_else(default_data_root, PathBuf::from);
@@ -2521,9 +2547,10 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
         format!("failed loading WordNet '{}' (fetched by `train grounding`): {e}", wn_dir.display())
     })?;
     let own_pt = if cfg.include_pt {
-        let pt_tab = data_root.join("cache/datasets/wordnet_pt/wn-data-por.tab");
+        let pt_tab = neuroaxis_ingest::resolve_train_dir(&data_root)
+            .join("wordnet_pt/wn-data-por.tab");
         Some(OpenWordNetPt::load(&pt_tab).map_err(|e| {
-            format!("failed loading '{}' (run scripts/download_datasets.sh or omit --include-pt): {e}", pt_tab.display())
+            format!("failed loading verified CC-BY-4.0 '{}' (pass --no-pt to skip): {e}", pt_tab.display())
         })?)
     } else {
         None
@@ -2540,7 +2567,12 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
         cfg.include_pt,
         cfg.joint_backbone
     );
-    let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &data_root.join("checkpoints"), &out_dir, &cfg, &device)
+    let upstream_ckpt_dir = if out_dir.join("contextual_text_512d.bpk").is_file() {
+        out_dir.clone()
+    } else {
+        data_root.join("checkpoints")
+    };
+    let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &upstream_ckpt_dir, &out_dir, &cfg, &device)
         .map_err(|e| format!("train sense-head failed: {e}"))?;
     println!(
         "Summary: gloss={} (pt={}) ctx_gloss={} ctx_sent={} dialogue={} val={} | dropped_wic=(exact={}, 5g={}) eval_overlap=({}, {}) | loss={:.4} ({:.1}s)",
@@ -2761,7 +2793,14 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     }
     print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = cfg
+        .out_ckpt
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
@@ -2956,7 +2995,8 @@ pub(crate) fn run_train_vocoder_adapters(args: &[String]) -> Result<(), String> 
     }
     print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = cfg.out_dir.clone().unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
@@ -3041,12 +3081,6 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.out_dir = Some(PathBuf::from(v));
-                }
-            }
-            "--rosetta-path" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.rosetta_path = Some(PathBuf::from(v));
                 }
             }
             "--seed" => {
@@ -3134,7 +3168,8 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
     }
     print_hardware_report(&adapter_desc);
     let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = cfg.out_dir.clone().unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
@@ -3194,7 +3229,9 @@ pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
     let batch_size = parse_usize_flag(args, "--batch-size", 32)?;
     let lr = parse_f32_flag(args, "--lr", 1.2e-4)? as f64;
     let seed = parse_usize_flag(args, "--seed", 59)? as u64;
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let robotics_root = data_root.join("cache").join("robotics");
     let session_dir = data_root.join("sessions").join("live");
 
@@ -3320,6 +3357,7 @@ pub(crate) fn run_train_vision_bind_cli(args: &[String]) -> Result<(), String> {
 pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::SpeechStreamTrainConfig::default();
     let mut data_root = default_data_root();
+    let mut out_dir_opt: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -3347,6 +3385,12 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
                     data_root = PathBuf::from(v);
                 }
             }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    out_dir_opt = Some(PathBuf::from(v));
+                }
+            }
             other => return Err(format!("unknown option for `train speech-stream`: '{other}'")),
         }
         i += 1;
@@ -3354,7 +3398,8 @@ pub(crate) fn run_train_speech_stream_cli(args: &[String]) -> Result<(), String>
     let (device, dtype_label, adapter_desc) = init_training_gpu()?;
     print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = out_dir_opt.unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
     let session_dir = data_root.join("sessions").join("live");
     let memory = if let Some((mem, _)) = load_live_session(&session_dir)
@@ -3654,7 +3699,9 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     let sim_frames = 512usize;
 
     let data_root = default_data_root();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     if !vis_ckpt.is_file() {
         return Err(format!(
@@ -3970,13 +4017,16 @@ pub fn run_train_sound_imagination(args: &[String]) -> Result<(), String> {
     let lr = parse_f32_flag(args, "--lr", 3e-4)? as f64;
     let seed = parse_usize_flag(args, "--seed", 93)? as u64;
     let max_clips = parse_usize_flag(args, "--max-clips", 2_400)?;
+    let data_root = default_data_root();
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let out_ckpt = parse_optional_path_flag(args, "--out")?
-        .unwrap_or_else(|| PathBuf::from("data/checkpoints/sound_imagination_512d.bpk"));
-    let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
+        .unwrap_or_else(|| ckpt_dir.join("sound_imagination_512d.bpk"));
+    let audio_ckpt = ckpt_dir.join("audio_encoder_512d.bpk");
     if !audio_ckpt.is_file() {
         return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
     }
-    let data_root = default_data_root();
     let datasets_dir = neuroaxis_ingest::resolve_train_dir(&data_root);
     let fsd_dev_csv = datasets_dir.join("fsd50k/FSD50K.ground_truth/dev.csv");
     let fsd_info = datasets_dir.join("fsd50k/FSD50K.metadata/dev_clips_info_FSD50K.json");
@@ -4384,7 +4434,9 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
     let out_override = parse_optional_path_flag(args, "--out")?;
 
     let data_root = default_data_root();
-    let ckpt_dir = data_root.join("checkpoints");
+    let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| data_root.join("checkpoints"));
+    let _ = std::fs::create_dir_all(&ckpt_dir);
     let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let arm_c_ckpt = ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"));
     let out_ckpt = out_override.unwrap_or_else(|| {
@@ -4757,9 +4809,18 @@ pub fn run_train_wernicke_cli(args: &[String]) -> Result<(), String> {
                     out_path = PathBuf::from(v);
                 }
             }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let dir = PathBuf::from(v);
+                    let _ = std::fs::create_dir_all(&dir);
+                    out_path = dir.join("wernicke_512d.bpk");
+                    ctx_path = dir.join("contextual_text_512d.bpk");
+                }
+            }
             "--help" | "-h" => {
                 println!(
-                    "USAGE: neuroaxis-cli train wernicke [--epochs N] [--batch-size N] [--lr F] [--max-massive N] [--synthetic N] [--seed N] [--ctx-ckpt PATH] [--out PATH]"
+                    "USAGE: neuroaxis-cli train wernicke [--epochs N] [--batch-size N] [--lr F] [--max-massive N] [--synthetic N] [--seed N] [--ctx-ckpt PATH] [--out PATH] [--out-dir DIR]"
                 );
                 return Ok(());
             }
@@ -4843,9 +4904,17 @@ pub fn run_train_discourse_director_cli(args: &[String]) -> Result<(), String> {
                     out_path = PathBuf::from(v);
                 }
             }
+            "--out-dir" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let dir = PathBuf::from(v);
+                    let _ = std::fs::create_dir_all(&dir);
+                    out_path = dir.join("discourse_director_512d.bpk");
+                }
+            }
             "--help" | "-h" => {
                 println!(
-                    "USAGE: neuroaxis-cli train discourse-director [--epochs N] [--batch-size N] [--lr F] [--max-per-lang N] [--seed N] [--out PATH]"
+                    "USAGE: neuroaxis-cli train discourse-director [--epochs N] [--batch-size N] [--lr F] [--max-per-lang N] [--seed N] [--out PATH] [--out-dir DIR]"
                 );
                 return Ok(());
             }

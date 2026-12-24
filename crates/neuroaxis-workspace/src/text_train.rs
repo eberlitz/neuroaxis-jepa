@@ -48,7 +48,7 @@ pub struct ContextualTextTrainConfig {
     pub max_wiki_sents: usize,
     pub max_story_sents: usize,
     pub max_glosses: usize,
-    pub max_flickr: usize,
+    pub max_vision_captions: usize,
     pub batch_size_s1: usize,
     pub batch_size_s2: usize,
     pub lr_s1: f64,
@@ -66,7 +66,7 @@ impl Default for ContextualTextTrainConfig {
             max_wiki_sents: 60_000,
             max_story_sents: 18_000,
             max_glosses: 48_000,
-            max_flickr: 29_000,
+            max_vision_captions: 29_000,
             batch_size_s1: 160,
             batch_size_s2: 80,
             lr_s1: 1.0e-3,
@@ -1198,13 +1198,13 @@ pub fn train_contextual_text_encoder(
     let word_pos = build_word_pos_map(memory);
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
-    let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
-    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
+    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
 
     let polysemous = collect_polysemous_words(memory);
     let (mut jepa_samples, mut yarowsky_triplets, calib_pairs) = load_yarowsky_and_jepa(
-        &wiki_path,
-        &stories_path,
+        &primary_prose_path,
+        &secondary_prose_path,
         &word_lookup,
         (!polysemous.is_empty()).then_some(&polysemous),
         cfg.dim,
@@ -1235,7 +1235,7 @@ pub fn train_contextual_text_encoder(
     } else {
         Vec::new()
     };
-    all_pv.truncate(cfg.max_flickr);
+    all_pv.truncate(cfg.max_vision_captions);
     let flickr_train = all_pv;
     println!(
         "[M41 train-text-encoder] loaded leak-free data: yarowsky_local={} | text_jepa={} | synset_gloss={} (polysemous={}) | pv_train={} pv_val={} (0% COCO) | wiki_calib_local={}",
@@ -1878,12 +1878,12 @@ pub fn calibrate_contextual_text_encoder(
 
     let word_lookup = build_word_embedding_lookup(memory);
     let word_pos = build_word_pos_map(memory);
-    let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
-    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
+    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
     let polysemous = collect_polysemous_words(memory);
     let (_, _, calib_pairs) = load_yarowsky_and_jepa(
-        &wiki_path,
-        &stories_path,
+        &primary_prose_path,
+        &secondary_prose_path,
         &word_lookup,
         (!polysemous.is_empty()).then_some(&polysemous),
         dim,
@@ -2267,36 +2267,28 @@ struct AnchorReplaySample {
     teacher_tok: Vec<f32>,
 }
 
-fn load_flickr_train_captions_only(datasets_root: &Path, max_captions: usize) -> Vec<Vec<String>> {
-    let csv_path = datasets_root
-        .join("flickr30k")
-        .join("flickr_annotations_30k.csv");
-    let Ok(file) = File::open(&csv_path) else {
+fn load_permissive_vision_captions(datasets_root: &Path, max_captions: usize) -> Vec<Vec<String>> {
+    let manifest_path = datasets_root.join("permissive_vision").join("manifest.jsonl");
+    let Ok(file) = File::open(&manifest_path) else {
         return Vec::new();
     };
     let reader = BufReader::new(file);
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(default)]
+        captions: Vec<String>,
+    }
     let mut out = Vec::with_capacity(max_captions.min(8_000));
-    for (line_idx, line) in reader.lines().enumerate() {
+    for line in reader.lines().map_while(Result::ok) {
         if out.len() >= max_captions {
             break;
         }
-        if line_idx == 0 {
-            continue;
-        }
-        let Ok(raw) = line else {
+        let Ok(row) = serde_json::from_str::<Row>(line.trim()) else {
             continue;
         };
-        if !raw.contains(",train,") {
-            continue;
-        }
-        let Some(start) = raw.find("[\"\"") else {
+        let Some(cap) = row.captions.first() else {
             continue;
         };
-        let rest = &raw[start + 3..];
-        let Some(end) = rest.find("\"\"") else {
-            continue;
-        };
-        let cap = &rest[..end];
         let toks = neuroaxis_grounding::features::tokenize_ordered_words(cap);
         if toks.len() >= 4 && toks.len() <= 32 {
             out.push(toks);
@@ -2508,61 +2500,55 @@ fn load_long_context_wiki_and_stories(
     (jepa_samples, triplets)
 }
 
-fn load_conceptnet_multiclause_chains(
-    ckpt_dir: &Path,
+fn load_atomic2020_multiclause_chains(
+    datasets_root: &Path,
+    eval_dir: Option<&Path>,
     word_lookup: &HashMap<String, Vec<f32>>,
     dim: usize,
     max_chains: usize,
     seed: u64,
 ) -> Vec<MaskedTokenSample> {
-    let tsv_path = ckpt_dir.join("conceptnet_commonsense_en.tsv");
-    let Ok(file) = File::open(&tsv_path) else {
+    let tsv_path = datasets_root.join("atomic2020").join("train.tsv");
+    if !tsv_path.is_file() || max_chains == 0 {
         return Vec::new();
-    };
-    let reader = BufReader::new(file);
+    }
+    let eval_dedup = eval_dir
+        .filter(|d| d.is_dir())
+        .and_then(|d| neuroaxis_ingest::EvalLeakIndex::from_eval_dir(d).ok());
     let mut by_subj: HashMap<String, Vec<(&'static str, String)>> = HashMap::new();
     let mut total_loaded = 0usize;
-    for line in reader.lines() {
+    let _ = neuroaxis_ingest::stream_atomic2020_edges(&tsv_path, eval_dedup.as_ref(), |edge| {
         if total_loaded >= 250_000 {
-            break;
+            return;
         }
-        let Ok(raw) = line else {
-            continue;
+        let rel_phrase: &'static str = match edge.relation.as_str() {
+            "AtLocation" => "is located at",
+            "ObjectUse" => "is used for",
+            "xEffect" | "oEffect" => "causes",
+            "CapableOf" => "is capable of",
+            "xNeed" => "requires",
+            "isBefore" | "isAfter" => "leads to",
+            "xIntent" => "is motivated by",
+            "xAttr" | "xReact" | "oReact" => "has the property",
+            "MadeUpOf" => "is made of",
+            "IsA" => "is a kind of",
+            _ => return,
         };
-        let mut parts = raw.split('\t');
-        let Some(code) = parts.next() else {
-            continue;
-        };
-        let Some(subj) = parts.next() else {
-            continue;
-        };
-        let Some(obj) = parts.next() else {
-            continue;
-        };
-        let rel_phrase: &'static str = match code {
-            "1" => "is located at",
-            "2" => "is used for",
-            "3" => "causes",
-            "5" => "is capable of",
-            "6" => "requires",
-            "7" => "includes",
-            "8" => "is motivated by",
-            "9" => "has the property",
-            "13" => "is made of",
-            "14" => "is a kind of",
-            _ => continue,
-        };
-        let s_clean = subj.replace('_', " ").trim().to_ascii_lowercase();
-        let o_clean = obj.replace('_', " ").trim().to_ascii_lowercase();
+        let s_clean = neuroaxis_ingest::clean_atomic_text(&edge.head)
+            .trim()
+            .to_ascii_lowercase();
+        let o_clean = neuroaxis_ingest::clean_atomic_text(&edge.tail)
+            .trim()
+            .to_ascii_lowercase();
         if s_clean.len() < 3 || o_clean.len() < 3 {
-            continue;
+            return;
         }
         let e = by_subj.entry(s_clean).or_default();
         if e.len() < 8 {
             e.push((rel_phrase, o_clean));
             total_loaded += 1;
         }
-    }
+    });
 
     let mut subjects: Vec<String> = by_subj
         .iter()
@@ -2570,7 +2556,7 @@ fn load_conceptnet_multiclause_chains(
         .map(|(k, _)| k.clone())
         .collect();
     subjects.sort();
-    deterministic_shuffle(&mut subjects, seed ^ 0xC0CE_7E75);
+    deterministic_shuffle(&mut subjects, seed ^ 0xA70C_7E75);
 
     let mut out = Vec::with_capacity(max_chains);
     let mut rng = seed ^ 0x9E37_79B9;
@@ -2581,8 +2567,6 @@ fn load_conceptnet_multiclause_chains(
         let Some(facts) = by_subj.get(subj) else {
             continue;
         };
-        // Compose 3..=6 related assertions (including 2-hop chains when an object is also a subject)
-        // into a rich `20..=96`-token physical/causal paragraph.
         let mut clauses: Vec<String> = Vec::with_capacity(6);
         let mut hop_obj: Option<String> = None;
         for (rel, obj) in facts.iter().take(4) {
@@ -2673,12 +2657,13 @@ pub fn train_contextual_text_long_context(
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
     let polysemous = collect_polysemous_words(memory);
 
-    let wiki_path = datasets_root.join("text").join("simplewiki_en.jsonl");
-    let stories_path = datasets_root.join("text").join("tinystories_valid.txt");
+    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
+    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
+    let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
 
     let (mut long_jepa, mut long_yar) = load_long_context_wiki_and_stories(
-        &wiki_path,
-        &stories_path,
+        &primary_prose_path,
+        &secondary_prose_path,
         &word_lookup,
         (!polysemous.is_empty()).then_some(&polysemous),
         cfg.dim,
@@ -2686,8 +2671,9 @@ pub fn train_contextual_text_long_context(
         cfg.max_long_stories,
         cfg.seed,
     );
-    let cn_chains = load_conceptnet_multiclause_chains(
-        ckpt_dir,
+    let cn_chains = load_atomic2020_multiclause_chains(
+        datasets_root,
+        eval_dir.as_deref(),
         &word_lookup,
         cfg.dim,
         cfg.max_cn_chains,
@@ -2696,10 +2682,10 @@ pub fn train_contextual_text_long_context(
     let cn_chain_samples = cn_chains.len();
     long_jepa.extend(cn_chains);
 
-    // Held-out SimpleWiki (`art_idx % 10 == 0`) calibration pairs (strictly leak-free).
+    // Held-out permissive prose (`art_idx % 10 == 0`) calibration pairs (strictly leak-free).
     let (_, _, calib_pairs) = load_yarowsky_and_jepa(
-        &wiki_path,
-        &stories_path,
+        &primary_prose_path,
+        &secondary_prose_path,
         &word_lookup,
         (!polysemous.is_empty()).then_some(&polysemous),
         cfg.dim,
@@ -2707,18 +2693,18 @@ pub fn train_contextual_text_long_context(
         0,
     );
 
-    // Anchor replay pool: WordNet clean glosses + Flickr30k train captions (pre-encoded by teacher).
+    // Anchor replay pool: WordNet clean glosses + permissive vision captions (pre-encoded by teacher).
     let gloss_samples = load_synset_gloss_samples(memory, 4_000);
-    let flickr_caps = load_flickr_train_captions_only(datasets_root, 4_000);
+    let pv_caps = load_permissive_vision_captions(datasets_root, 4_000);
     let mut raw_anchors: Vec<(Vec<String>, usize)> =
-        Vec::with_capacity(gloss_samples.len() + flickr_caps.len());
+        Vec::with_capacity(gloss_samples.len() + pv_caps.len());
     for g in &gloss_samples {
         if g.tokens.len() >= 3 {
             let mp = (g.tokens.len() / 2).min(g.tokens.len() - 1);
             raw_anchors.push((g.tokens.clone(), mp));
         }
     }
-    for cap in flickr_caps {
+    for cap in pv_caps {
         let mp = (cap.len() / 2).min(cap.len().saturating_sub(1));
         raw_anchors.push((cap, mp));
     }

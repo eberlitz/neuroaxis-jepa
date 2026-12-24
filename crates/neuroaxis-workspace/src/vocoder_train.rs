@@ -29,7 +29,7 @@ use neuroaxis_grounding::{
     ContextualTextConfig, ContextualTextEncoder, TextVocoder, TextVocoderProfile,
     VOCODER_BLOCK_SIZE, VOCODER_COND_DIM, VOCODER_INTENT_ANSWER,
     VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN,
-    VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
+    VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPORT_FACT,
     VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_OTHER, VOCODER_LANG_PT,
     VOCODER_MAX_COPY_SLOTS, VOCODER_MAX_SLOTS, VocoderBucketMasks, VocoderOptimizerKind,
     build_vocoder_cond_vec, sparse_cross_entropy_nll,
@@ -449,109 +449,56 @@ fn clean_paragraph(raw: &str, max_chars: usize) -> Option<String> {
     Some(sub.trim().to_string())
 }
 
-fn load_wiki_docs(
+/// Loads permissive educational/dialogue prose JSONLs (`common_pile_m122`, `cosmopedia_m122`,
+/// `childhood_m110`) with strict `art_idx % 10 != 0` holdout and optional 13-gram `EvalLeakIndex`
+/// deduplication.
+fn load_permissive_prose_docs(
     path: &Path,
     lang_id: usize,
-    skip_mod10_zero: bool,
+    intent_id: usize,
     max_docs: usize,
+    eval_dedup: Option<&neuroaxis_ingest::EvalLeakIndex>,
 ) -> Vec<RawVocoderDoc> {
     let Ok(file) = File::open(path) else {
         return Vec::new();
     };
     let reader = BufReader::new(file);
-    let mut out = Vec::with_capacity(max_docs);
-    let cond = build_vocoder_cond_vec(
-        lang_id,
-        VOCODER_INTENT_STATEMENT,
-        0.05,
-        0.15,
-        0.0,
-        0.10,
-        0.20,
-        0.0,
-        0.10,
-    );
-    for (idx, line) in reader.lines().enumerate() {
+    let mut out = Vec::with_capacity(max_docs.min(4096));
+    let cond = build_vocoder_cond_vec(lang_id, intent_id, 0.15, 0.20, 0.0, 0.20, 0.15, 0.0, 0.08);
+    for (idx, line) in reader.lines().map_while(Result::ok).enumerate() {
         if out.len() >= max_docs {
             break;
         }
-        if skip_mod10_zero && idx % 10 == 0 {
+        if idx.is_multiple_of(10) {
             continue;
         }
-        let Ok(raw) = line else {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let raw_text = val
+            .get("text")
+            .or_else(|| val.get("content"))
+            .or_else(|| val.get("body"))
+            .and_then(|v| v.as_str());
+        let Some(raw) = raw_text else {
             continue;
         };
-        let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Some(clean) = clean_paragraph(text, 480) else {
-            continue;
-        };
-        let mut spans: Vec<String> = extract_verbatim_spans(&clean)
-            .into_iter()
-            .map(|s| s.text)
-            .filter(|s| s.len() >= 3 && s.len() <= 32)
-            .collect();
-        spans.sort();
-        spans.dedup();
-        spans.truncate(BPE_MAX_COPY_SLOTS);
-        out.push(RawVocoderDoc {
-            text: clean,
-            cond,
-            copy_spans: spans,
-            explicit_slots: None,
-            is_grounded: false,
-        });
-    }
-    out
-}
-
-fn load_tinystories_docs(path: &Path, max_docs: usize) -> Vec<RawVocoderDoc> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    let mut out = Vec::with_capacity(max_docs);
-    let mut buf = String::new();
-    let cond = build_vocoder_cond_vec(
-        VOCODER_LANG_EN,
-        VOCODER_INTENT_NARRATIVE,
-        0.15,
-        0.20,
-        0.0,
-        0.20,
-        0.15,
-        0.0,
-        0.08,
-    );
-    for line in reader.lines() {
-        if out.len() >= max_docs {
-            break;
-        }
-        let Ok(raw) = line else {
-            continue;
-        };
-        if raw.contains("<|endoftext|>") {
-            if let Some(clean) = clean_paragraph(&buf, 540) {
-                if clean.len() >= 140 {
-                    out.push(RawVocoderDoc {
-                        text: clean,
-                        cond,
-                        copy_spans: Vec::new(),
-                        explicit_slots: None,
-                        is_grounded: false,
-                    });
+        if let Some(clean) = clean_paragraph(raw, 540) {
+            if clean.len() < 120 {
+                continue;
+            }
+            if let Some(dedup) = eval_dedup {
+                if dedup.check_overlap(&clean, "").is_some() {
+                    continue;
                 }
             }
-            buf.clear();
-        } else if buf.len() < 700 {
-            if !buf.is_empty() {
-                buf.push(' ');
-            }
-            buf.push_str(raw.trim());
+            out.push(RawVocoderDoc {
+                text: clean,
+                cond,
+                copy_spans: Vec::new(),
+                explicit_slots: None,
+                is_grounded: false,
+            });
         }
     }
     out
@@ -1230,20 +1177,53 @@ pub fn train_text_vocoder(
     };
     let ws_slots = ws_model.num_slots().min(VOCODER_MAX_SLOTS);
 
-    // 2. Collect leak-free multilingual + multi-block + Plane-3 copy documents dynamically.
-    let text_dir = datasets_root.join("text");
-    let stories_path = text_dir.join("tinystories_valid.txt");
+    // 2. Collect strictly permissive leak-free multilingual + dialogue documents (`H4`).
+    let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
+    let eval_dedup = eval_dir
+        .as_deref()
+        .filter(|d| d.is_dir())
+        .and_then(|d| neuroaxis_ingest::EvalLeakIndex::from_eval_dir(d).ok());
 
     let mut docs = Vec::new();
-    for (lang_tag, wiki_path) in neuroaxis_ingest::discover_text_shards_in_dir(&text_dir) {
-        let (lang_id, skip_mod10_zero, limit) = match lang_tag.as_str() {
-            "en" => (VOCODER_LANG_EN, true, cfg.max_wiki_en),
-            "pt" => (VOCODER_LANG_PT, false, cfg.max_wiki_pt),
-            "es" => (neuroaxis_grounding::VOCODER_LANG_ES, false, cfg.max_wiki_pt),
-            "de" => (neuroaxis_grounding::VOCODER_LANG_DE, false, cfg.max_wiki_pt),
-            _ => (VOCODER_LANG_OTHER, false, cfg.max_wiki_pt),
-        };
-        docs.extend(load_wiki_docs(&wiki_path, lang_id, skip_mod10_zero, limit));
+    for (fname, lang_id, limit) in [
+        ("en.jsonl", VOCODER_LANG_EN, cfg.max_wiki_en),
+        ("pt.jsonl", VOCODER_LANG_PT, cfg.max_wiki_pt),
+        ("es.jsonl", neuroaxis_grounding::VOCODER_LANG_ES, cfg.max_wiki_pt),
+        ("de.jsonl", neuroaxis_grounding::VOCODER_LANG_DE, cfg.max_wiki_pt),
+    ] {
+        let p = datasets_root.join("childhood_m110").join(fname);
+        if p.is_file() {
+            docs.extend(load_permissive_prose_docs(
+                &p,
+                lang_id,
+                VOCODER_INTENT_REPORT_FACT,
+                limit,
+                eval_dedup.as_ref(),
+            ));
+        }
+    }
+    for rel in [
+        "cosmopedia_m122/openstax.jsonl",
+        "cosmopedia_m122/khanacademy.jsonl",
+        "cosmopedia_m122/wikihow.jsonl",
+        "cosmopedia_m122/stories.jsonl",
+        "common_pile_m122/libretexts.jsonl",
+        "common_pile_m122/pressbooks.jsonl",
+        "common_pile_m122/oercommons.jsonl",
+        "common_pile_m122/dpi.jsonl",
+    ] {
+        let p = datasets_root.join(rel);
+        if p.is_file() {
+            let loaded = load_permissive_prose_docs(
+                &p,
+                VOCODER_LANG_EN,
+                VOCODER_INTENT_ANSWER,
+                (cfg.max_stories / 4).max(1_500),
+                eval_dedup.as_ref(),
+            );
+            println!("[H4 Data] loaded {} permissive docs from {rel}", loaded.len());
+            docs.extend(loaded);
+        }
     }
     let oasst_docs = load_oasst1_dialogue_docs(datasets_root, cfg.max_oasst_per_lang, None);
     println!(
@@ -1251,7 +1231,6 @@ pub fn train_text_vocoder(
         oasst_docs.len()
     );
     docs.extend(oasst_docs);
-    docs.extend(load_tinystories_docs(&stories_path, cfg.max_stories));
     docs.extend(build_grounded_bilingual_and_copy_docs(
         memory,
         cfg.dim,
@@ -1263,11 +1242,11 @@ pub fn train_text_vocoder(
         let (mr, _) = build_multirel_adapter_docs(memory, cfg.dim, lang, lang_id, cap, cfg.seed, &blocked_subjects);
         docs.extend(mr);
     }
-    for (lang, lang_id, shard_name) in [
-        ("es", neuroaxis_grounding::VOCODER_LANG_ES, "eswiki_es.jsonl"),
-        ("de", neuroaxis_grounding::VOCODER_LANG_DE, "dewiki_de.jsonl"),
+    for (lang, lang_id, fname) in [
+        ("es", neuroaxis_grounding::VOCODER_LANG_ES, "es.jsonl"),
+        ("de", neuroaxis_grounding::VOCODER_LANG_DE, "de.jsonl"),
     ] {
-        let sp = text_dir.join(shard_name);
+        let sp = datasets_root.join("childhood_m110").join(fname);
         let (dd, _) = load_definitional_wiki_sentences(&sp, lang, lang_id, false, 800, &blocked_utts);
         docs.extend(dd);
     }
@@ -2605,8 +2584,11 @@ pub fn train_vocoder_lang_adapters(
     let _ = voc_cfg.vocab_size;
     let word_lookup = build_word_embedding_lookup(memory);
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
-    let text_dir = datasets_root.join("text");
-    let shards = neuroaxis_ingest::discover_text_shards_in_dir(&text_dir);
+    let shards: Vec<(neuroaxis_core::LanguageTag, PathBuf)> = ["en", "pt", "es", "de"]
+        .into_iter()
+        .map(|l| (neuroaxis_core::LanguageTag::new(l), datasets_root.join("childhood_m110").join(format!("{l}.jsonl"))))
+        .filter(|(_, p)| p.is_file())
+        .collect();
 
     let (blocked_utts, blocked_subjects) = crate::dialogue_bench::dialogue_eval_dedup_terms();
     let target_dir = cfg.out_dir.as_deref().unwrap_or(ckpt_dir);
