@@ -387,6 +387,7 @@ impl InnerVoiceInputPipeline {
             source_summary: Some(preview),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 
@@ -408,6 +409,7 @@ impl InnerVoiceInputPipeline {
             source_summary: Some(preview),
             is_imagination: true,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 }

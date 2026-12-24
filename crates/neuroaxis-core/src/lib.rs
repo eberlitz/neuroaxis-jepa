@@ -289,6 +289,11 @@ pub struct SensoryFrame {
     /// instead of squashing an entire frame/clip/turn into 1 global vector (`M119`).
     #[serde(default)]
     pub slots: Vec<Vec<f32>>,
+    /// Optional normalized source-frame bounding boxes `[x, y, w, h]` (`0.0..=1.0`)
+    /// corresponding 1:1 to `slots` so `JEPA-2`, `VisualDetailBank`, and planners
+    /// know where each high-resolution ROI/fovea slot came from in the full frame.
+    #[serde(default)]
+    pub slot_boxes: Vec<[f32; 4]>,
 }
 
 impl SensoryFrame {
@@ -301,6 +306,12 @@ impl SensoryFrame {
     /// Attaches additional grounded Plane-1 slot vectors for multi-slot `JEPA-2` input (`M119`).
     pub fn with_slots(mut self, slots: Vec<Vec<f32>>) -> Self {
         self.slots = slots;
+        self
+    }
+
+    /// Attaches normalized source-frame bounding boxes `[x, y, w, h]` aligned 1:1 with `slots`.
+    pub fn with_slot_boxes(mut self, slot_boxes: Vec<[f32; 4]>) -> Self {
+        self.slot_boxes = slot_boxes;
         self
     }
 }

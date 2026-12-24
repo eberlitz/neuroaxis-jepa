@@ -2,10 +2,10 @@
 //! trained with symmetric/prototype InfoNCE, cross-modal predictive alignment (`U-JEPA`/`LeAVJEPA`),
 //! and correlated hypersphere `SIGReg` (`MM-LeJEPA`), targeting frozen `512d` linguistic concepts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -27,11 +27,13 @@ use crate::speech_stream::{StreamingSpeechConfig, StreamingSpeechEncoder};
 use crate::vision_bind::{
     CANVAS_CELLS, SPATIAL_FEAT_DIM, VISION_BIND_CKPT_BASENAME, VisionBindModule,
 };
-use crate::vision_dual_tower::{VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder};
+use crate::vision_dual_tower::{
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
+};
 use crate::perceptual::{
-    PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM, RgbImageFrame,
-    extract_audio_descriptor_from_waveform, extract_vision_descriptor_96, fft_radix2_power_slice,
-    hz_to_mel, mel_to_hz, project_perceptual_base, read_wav_mono, resize_center_crop_rgb,
+    PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM, PixelRect, RgbImageFrame,
+    crop_roi_rgb, extract_audio_descriptor_from_waveform, extract_vision_descriptor_96,
+    fft_radix2_power_slice, hz_to_mel, mel_to_hz, project_perceptual_base, read_wav_mono,
 };
 use crate::audio_dual_stream::{
     AUDIO_ENV_CKPT_BASENAME, AudioEnvEncoderMeta, AudioStreamGate, AudioStreamGateConfig,
@@ -68,11 +70,11 @@ fn groups_for(ch: usize) -> usize {
     1
 }
 
-/// Converts an [`RgbImageFrame`] to normalized `[3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]`
-/// CHW floats (`128×128`) ready for [`NeuralVisionEncoder`].
-pub fn rgb_frame_to_chw(frame: &RgbImageFrame) -> Vec<f32> {
-    let hwc = resize_center_crop_rgb(frame, 1.0, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
-    let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+/// Converts an [`RgbImageFrame`] to normalized `[3, dst_h, dst_w]` CHW floats using
+/// aspect-preserving area-filtered letterboxing (`resize_letterbox_area_rgb`).
+pub fn rgb_frame_to_chw_sized(frame: &RgbImageFrame, dst_w: usize, dst_h: usize) -> Vec<f32> {
+    let (hwc, _) = crate::perceptual::resize_letterbox_area_rgb(frame, dst_w, dst_h);
+    let area = dst_w.max(1) * dst_h.max(1);
     let mut chw = vec![0.0f32; 3 * area];
     for idx in 0..area {
         let base = idx * 3;
@@ -83,18 +85,48 @@ pub fn rgb_frame_to_chw(frame: &RgbImageFrame) -> Vec<f32> {
     chw
 }
 
+/// Converts an [`RgbImageFrame`] to normalized `[3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]`
+/// CHW floats (`128×128`) using aspect-preserving area-filtered letterboxing.
+pub fn rgb_frame_to_chw(frame: &RgbImageFrame) -> Vec<f32> {
+    rgb_frame_to_chw_sized(frame, VISION_INPUT_SIZE, VISION_INPUT_SIZE)
+}
+
+/// Converts a normalized HWC float slice (`[0.0, 1.0]`, length `dst_w * dst_h * 3`) into
+/// ImageNet-normalized CHW floats appended to `out`.
+pub fn hwc_f32_to_chw_into(hwc: &[f32], dst_w: usize, dst_h: usize, out: &mut Vec<f32>) {
+    let area = dst_w.max(1) * dst_h.max(1);
+    let start = out.len();
+    out.resize(start + 3 * area, 0.0);
+    if hwc.len() < 3 * area {
+        return;
+    }
+    let dst = &mut out[start..start + 3 * area];
+    for idx in 0..area {
+        let base = idx * 3;
+        dst[idx] = (hwc[base] - VISION_MEAN[0]) / VISION_STD[0];
+        dst[area + idx] = (hwc[base + 1] - VISION_MEAN[1]) / VISION_STD[1];
+        dst[2 * area + idx] = (hwc[base + 2] - VISION_MEAN[2]) / VISION_STD[2];
+    }
+}
+
 /// Backward-compatible alias for [`rgb_frame_to_chw`].
 pub fn rgb_frame_to_chw_64(frame: &RgbImageFrame) -> Vec<f32> {
     rgb_frame_to_chw(frame)
 }
 
-/// Resizes and center-crops an RGB frame into compact `u8` HWC (`128x128x3 = 48 KiB`), reducing
-/// CPU RAM by 4x when holding tens of thousands of Flickr30k training images in memory (`M28`).
-pub fn rgb_frame_to_u8_hwc(frame: &RgbImageFrame) -> Vec<u8> {
-    let hwc = resize_center_crop_rgb(frame, 1.0, VISION_INPUT_SIZE, VISION_INPUT_SIZE);
+/// Resizes and letterboxes an RGB frame into compact `u8` HWC (`dst_w x dst_h x 3`)
+/// using anti-aliased area-weighted downsampling.
+pub fn rgb_frame_to_u8_hwc_sized(frame: &RgbImageFrame, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let (hwc, _) = crate::perceptual::resize_letterbox_area_rgb(frame, dst_w, dst_h);
     hwc.into_iter()
         .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
         .collect()
+}
+
+/// Resizes and letterboxes an RGB frame into compact `u8` HWC (`128x128x3 = 48 KiB`), reducing
+/// CPU RAM by 4x when holding tens of thousands of training images in memory.
+pub fn rgb_frame_to_u8_hwc(frame: &RgbImageFrame) -> Vec<u8> {
+    rgb_frame_to_u8_hwc_sized(frame, VISION_INPUT_SIZE, VISION_INPUT_SIZE)
 }
 
 /// Appends ImageNet-normalized `f32` CHW floats for a compact `u8` HWC (`128x128x3`) buffer
@@ -114,6 +146,22 @@ pub fn rgb_u8_hwc_to_chw_into(hwc_u8: &[u8], out: &mut Vec<f32>) {
         dst[area + idx] = (hwc_u8[base + 1] as f32 * inv255 - VISION_MEAN[1]) / VISION_STD[1];
         dst[2 * area + idx] = (hwc_u8[base + 2] as f32 * inv255 - VISION_MEAN[2]) / VISION_STD[2];
     }
+}
+
+/// Appends ImageNet-normalized `f32` CHW floats for a compact `u8` HWC (`128x128x3`) buffer,
+/// resizing with aspect-preserving area-filtered letterboxing if `(dst_h, dst_w) != (128, 128)`.
+pub fn rgb_u8_hwc_to_chw_hw_into(hwc_u8: &[u8], dst_h: usize, dst_w: usize, out: &mut Vec<f32>) {
+    if dst_h == VISION_INPUT_SIZE && dst_w == VISION_INPUT_SIZE {
+        rgb_u8_hwc_to_chw_into(hwc_u8, out);
+        return;
+    }
+    let frame = RgbImageFrame {
+        width: VISION_INPUT_SIZE as u32,
+        height: VISION_INPUT_SIZE as u32,
+        rgb: hwc_u8.to_vec(),
+    };
+    let (hwc, _) = crate::perceptual::resize_letterbox_area_rgb(&frame, dst_w, dst_h);
+    hwc_f32_to_chw_into(&hwc, dst_w, dst_h, out);
 }
 
 /// Converts a compact `u8` HWC (`128x128x3`) buffer into ImageNet-normalized `f32` CHW matching
@@ -964,12 +1012,67 @@ impl SpatialTemporalPredictor {
         self.num_params()
     }
 
-    /// Full forward pass over `[B, T=4, P=64, C=320]` spatial patch grids and optional `[B, 8]` action.
-    ///
-    /// Returns `(clip_z_unit [B,D], clip_raw [B,D], pred_next_spatial [B,64,320], pred_next_z_unit [B,D])`.
-    pub fn forward_spatial_clip_full(
+    /// Bilinearly resamples `spatial_pos` (`[1, 1, 64, C]`, canonical `8×8` grid) onto an arbitrary
+    /// `grid_h × grid_w` grid via a constant `[gh*gw, 64]` weight matrix (pure Burn, differentiable).
+    fn interpolate_spatial_pos(
+        spatial_pos: Tensor<4>,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> Tensor<4> {
+        let [_, _, p_src, c] = spatial_pos.dims();
+        if grid_h * grid_w == p_src && grid_h == 8 && grid_w == 8 {
+            return spatial_pos;
+        }
+        let dev = spatial_pos.device();
+        let src_side = 8usize;
+        let gh = grid_h.max(1);
+        let gw = grid_w.max(1);
+        let n_dst = gh * gw;
+        let mut w_mat = vec![0.0f32; n_dst * p_src];
+        for dy in 0..gh {
+            let sy = if gh > 1 {
+                (dy as f32) * ((src_side - 1) as f32) / ((gh - 1) as f32)
+            } else {
+                0.5 * (src_side - 1) as f32
+            };
+            let y0 = (sy.floor() as usize).min(src_side - 1);
+            let y1 = (y0 + 1).min(src_side - 1);
+            let wy = sy - y0 as f32;
+            for dx in 0..gw {
+                let sx = if gw > 1 {
+                    (dx as f32) * ((src_side - 1) as f32) / ((gw - 1) as f32)
+                } else {
+                    0.5 * (src_side - 1) as f32
+                };
+                let x0 = (sx.floor() as usize).min(src_side - 1);
+                let x1 = (x0 + 1).min(src_side - 1);
+                let wx = sx - x0 as f32;
+                let row = (dy * gw + dx) * p_src;
+                if y0 * src_side + x0 < p_src {
+                    w_mat[row + y0 * src_side + x0] += (1.0 - wx) * (1.0 - wy);
+                }
+                if y0 * src_side + x1 < p_src {
+                    w_mat[row + y0 * src_side + x1] += wx * (1.0 - wy);
+                }
+                if y1 * src_side + x0 < p_src {
+                    w_mat[row + y1 * src_side + x0] += (1.0 - wx) * wy;
+                }
+                if y1 * src_side + x1 < p_src {
+                    w_mat[row + y1 * src_side + x1] += wx * wy;
+                }
+            }
+        }
+        let w_t = Tensor::<2>::from_data(TensorData::new(w_mat, [n_dst, p_src]), &dev);
+        let pos_2d = spatial_pos.reshape([p_src, c]);
+        w_t.matmul(pos_2d).reshape([1, 1, n_dst, c])
+    }
+
+    /// Forward pass over arbitrary `grid_h × grid_w` spatial patch grids `[B, T, gh*gw, C]`.
+    pub fn forward_spatial_clip_grid(
         &self,
         frames_spatial: Tensor<4>,
+        grid_h: usize,
+        grid_w: usize,
         action_opt: Option<Tensor<2>>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<2>) {
         let [b, t, p, c] = frames_spatial.dims();
@@ -986,9 +1089,14 @@ impl SpatialTemporalPredictor {
         } else {
             v_zero
         };
+        let pos_sp = if grid_h == 8 && grid_w == 8 && p == SPATIAL_TEMPORAL_PATCHES {
+            self.spatial_pos.val()
+        } else {
+            Self::interpolate_spatial_pos(self.spatial_pos.val(), grid_h, grid_w)
+        };
         let mut h = frames_spatial.clone()
             + self.vel_proj.forward(v_seq)
-            + self.spatial_pos.val()
+            + pos_sp
             + self.temporal_pos.val().slice([0..1, 0..t, 0..1, 0..c]);
         if let Some(act) = action_opt {
             let act_b = self.action_proj.forward(act).reshape([b, 1, 1, c]);
@@ -1024,6 +1132,28 @@ impl SpatialTemporalPredictor {
         let pred_next_z = l2_normalize_rows(self.hub_head.forward(pred_mean), self.dim);
 
         (clip_z, clip_raw, pred_next_spatial, pred_next_z)
+    }
+
+    /// Full forward pass over `[B, T=4, P, C=320]` spatial patch grids (infers `(gh, gw)` from `P`).
+    ///
+    /// Returns `(clip_z_unit [B,D], clip_raw [B,D], pred_next_spatial [B,P,320], pred_next_z_unit [B,D])`.
+    pub fn forward_spatial_clip_full(
+        &self,
+        frames_spatial: Tensor<4>,
+        action_opt: Option<Tensor<2>>,
+    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<2>) {
+        let [_, _, p, _] = frames_spatial.dims();
+        let (gh, gw) = if p == SPATIAL_TEMPORAL_PATCHES {
+            (8, 8)
+        } else {
+            let s = (p as f64).sqrt().round() as usize;
+            if s > 0 && s * s == p {
+                (s, s)
+            } else {
+                (1, p.max(1))
+            }
+        };
+        self.forward_spatial_clip_grid(frames_spatial, gh, gw, action_opt)
     }
 
     /// Predicts `(pred_next_spatial [B, 64, 320], pred_next_z_unit [B, D])` from `[B, 4, 64, 320]`.
@@ -1063,6 +1193,63 @@ impl SpatialTemporalPredictor {
     }
 }
 
+const ROI_LRU_CACHE_CAP: usize = 64;
+
+#[derive(Debug, Default)]
+struct RoiCropLruCache {
+    order: VecDeque<(u64, usize, usize)>,
+    entries: HashMap<(u64, usize, usize), Vec<f32>>,
+}
+
+impl RoiCropLruCache {
+    fn get(&mut self, key: (u64, usize, usize)) -> Option<Vec<f32>> {
+        let val = self.entries.get(&key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| *k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: (u64, usize, usize), emb: Vec<f32>) {
+        use std::collections::hash_map::Entry;
+        if let Entry::Occupied(mut slot) = self.entries.entry(key) {
+            slot.insert(emb);
+            if let Some(pos) = self.order.iter().position(|k| *k == key) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(key);
+            return;
+        }
+        if self.entries.len() >= ROI_LRU_CACHE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.entries.remove(&old);
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, emb);
+    }
+}
+
+fn fnv1a_chw_hash(chw: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in chw {
+        h ^= v.to_bits() as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Output of batched coarse + native-pixel ROI multi-crop encoding.
+#[derive(Debug, Clone)]
+pub struct MultiCropVisionOutcome {
+    pub embedding: Vec<f32>,
+    pub slots: Vec<Vec<f32>>,
+    pub slot_boxes: Vec<[f32; 4]>,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
 /// Shared, pre-validated neural vision, audio, and optional temporal-video encoder holder for live pipelines.
 ///
 /// Validates and moves loaded encoders onto `device.without_autodiff()` once at construction
@@ -1077,6 +1264,8 @@ pub struct NeuralPerceptualEncoders {
     audio_gate: AudioStreamGate,
     speech_stream: Option<Arc<StreamingSpeechEncoder>>,
     temporal_vision: Option<Arc<SpatialTemporalPredictor>>,
+    vision_input_hw: (usize, usize),
+    roi_cache: Arc<Mutex<RoiCropLruCache>>,
     device: Device,
     dim: usize,
 }
@@ -1109,6 +1298,8 @@ impl NeuralPerceptualEncoders {
             audio_gate: AudioStreamGate::default(),
             speech_stream: None,
             temporal_vision: None,
+            vision_input_hw: (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+            roi_cache: Arc::new(Mutex::new(RoiCropLruCache::default())),
             device: device.without_autodiff(),
             dim,
         }
@@ -1137,6 +1328,8 @@ impl NeuralPerceptualEncoders {
             audio_gate: AudioStreamGate::default(),
             speech_stream: None,
             temporal_vision: None,
+            vision_input_hw: (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+            roi_cache: Arc::new(Mutex::new(RoiCropLruCache::default())),
             device: infer_device,
             dim,
         }
@@ -1151,9 +1344,20 @@ impl NeuralPerceptualEncoders {
             return Self::empty(dim, infer_device);
         }
         let dual_path = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        let mut vision_input_hw = (VISION_INPUT_SIZE, VISION_INPUT_SIZE);
         let vision_dual = if dual_path.is_file() {
             match VisionDualTowerEncoder::new(dim, &infer_device).load_checkpoint(&dual_path) {
-                Ok(enc) => Some(Arc::new(enc.valid().to_device(&infer_device))),
+                Ok(enc) => {
+                    if let Some(meta) =
+                        VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_path))
+                    {
+                        let [h, w] = meta.default_input_size;
+                        if h >= 32 && w >= 32 && h.is_multiple_of(16) && w.is_multiple_of(16) {
+                            vision_input_hw = (h, w);
+                        }
+                    }
+                    Some(Arc::new(enc.valid().to_device(&infer_device)))
+                }
                 Err(err) => {
                     eprintln!(
                         "[neural_encoders] warning: failed loading '{}': {err}; falling back to legacy vision encoder",
@@ -1276,9 +1480,16 @@ impl NeuralPerceptualEncoders {
             audio_gate,
             speech_stream,
             temporal_vision,
+            vision_input_hw,
+            roi_cache: Arc::new(Mutex::new(RoiCropLruCache::default())),
             device: infer_device,
             dim,
         }
+    }
+
+    /// Returns the preferred `(height, width)` input resolution for the active vision encoder.
+    pub fn vision_input_hw(&self) -> (usize, usize) {
+        self.vision_input_hw
     }
 
     pub fn has_vision(&self) -> bool {
@@ -1380,6 +1591,41 @@ impl NeuralPerceptualEncoders {
         if !self.has_vision() {
             return Ok(None);
         }
+        if let Some(ref dual) = self.vision_dual {
+            let (in_h, in_w) = self.vision_input_hw;
+            let chw = rgb_frame_to_chw_sized(frame, in_w, in_h);
+            if let Some(ref vb) = self.vision_bind {
+                if let Ok((z_vec, tok_vec, gh, gw)) =
+                    dual.encode_chw_hw_batch_with_spatial(&chw, 1, in_h, in_w, &self.device)
+                {
+                    if tok_vec.len() == gh * gw * SPATIAL_FEAT_DIM {
+                        let sp_t = Tensor::<3>::from_data(
+                            TensorData::new(tok_vec, [1, gh * gw, SPATIAL_FEAT_DIM]),
+                            &self.device,
+                        );
+                        let bound = vb.binder.bind_slots_grid(sp_t, gh, gw);
+                        if let Ok(anchor_vec) = bound
+                            .pooled_anchor
+                            .into_data()
+                            .convert::<f32>()
+                            .try_to_vec::<f32>()
+                        {
+                            if anchor_vec.len() == z_vec.len() {
+                                let blended: Vec<f32> = z_vec
+                                    .iter()
+                                    .zip(anchor_vec.iter())
+                                    .map(|(&z, &a)| 0.85 * z + 0.15 * a)
+                                    .collect();
+                                return Ok(Some(l2_normalize(&blended)));
+                            }
+                        }
+                    }
+                    return Ok(Some(l2_normalize(&z_vec)));
+                }
+            }
+            let out = dual.forward_chw_hw_valid(&chw, 1, in_h, in_w, &self.device)?;
+            return Ok(Some(out));
+        }
         let chw = rgb_frame_to_chw(frame);
         if let Some(ref vb) = self.vision_bind {
             if let Ok(Some((z_vec, tok_vec))) = self.encode_chw_batch_with_spatial(&chw, 1) {
@@ -1408,10 +1654,6 @@ impl NeuralPerceptualEncoders {
                 return Ok(Some(l2_normalize(&z_vec)));
             }
         }
-        if let Some(ref dual) = self.vision_dual {
-            let out = dual.forward_chw_valid(&chw, 1, &self.device)?;
-            return Ok(Some(out));
-        }
         if let Some(ref vision) = self.vision {
             let out = vision.forward_chw_valid(&chw, 1, &self.device)?;
             return Ok(Some(out));
@@ -1429,16 +1671,19 @@ impl NeuralPerceptualEncoders {
             return Ok(None);
         }
         if let Some(ref dual) = self.vision_dual {
-            let chw = rgb_frame_to_chw(frame);
+            let (in_h, in_w) = self.vision_input_hw;
+            let gh = (in_h / 16).max(1);
+            let gw = (in_w / 16).max(1);
+            let chw = rgb_frame_to_chw_sized(frame, in_w, in_h);
             let (z_vec, z_sem, z_spat, tok_vec) =
-                dual.forward_chw_valid_with_streams(&chw, 1, &self.device)?;
+                dual.forward_chw_hw_valid_with_streams(&chw, 1, in_h, in_w, &self.device)?;
             let emb = if let Some(ref vb) = self.vision_bind {
-                if tok_vec.len() == CANVAS_CELLS * SPATIAL_FEAT_DIM {
+                if tok_vec.len() == gh * gw * SPATIAL_FEAT_DIM {
                     let sp_t = Tensor::<3>::from_data(
-                        TensorData::new(tok_vec, [1, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                        TensorData::new(tok_vec, [1, gh * gw, SPATIAL_FEAT_DIM]),
                         &self.device,
                     );
-                    let bound = vb.binder.bind_slots(sp_t);
+                    let bound = vb.binder.bind_slots_grid(sp_t, gh, gw);
                     if let Ok(anchor_vec) = bound
                         .pooled_anchor
                         .into_data()
@@ -1468,6 +1713,172 @@ impl NeuralPerceptualEncoders {
             return Ok(Some((emb, slots)));
         }
         Ok(self.encode_rgb_frame(frame)?.map(|e| (e, Vec::new())))
+    }
+
+    /// Batched coarse + native-pixel ROI multi-crop encoding.
+    ///
+    /// Batches `[global_letterbox, missed_roi_0, ...]` into a **single**
+    /// `VisionDualTowerEncoder::forward_chw_hw_valid_with_streams` call, caches unchanged ROI
+    /// crops by content hash in a 64-entry LRU, and emits `slots = [z_sem, z_spat, roi_0, ...]`
+    /// with 1:1 normalized source bounding boxes `slot_boxes` (`[x, y, w, h]`).
+    /// When `vision_bind` is loaded and the frame exceeds `vision_input_hw`, also appends one
+    /// native-`16×16` foveated hub slot steered toward the primary ROI (or bottom-up APT peak).
+    pub fn encode_rgb_frame_multicrop(
+        &self,
+        frame: &RgbImageFrame,
+        rois: &[PixelRect],
+    ) -> Result<Option<MultiCropVisionOutcome>, WorkspaceError> {
+        if !self.has_vision() {
+            return Ok(None);
+        }
+        let Some(ref dual) = self.vision_dual else {
+            return Ok(self.encode_rgb_frame(frame)?.map(|emb| MultiCropVisionOutcome {
+                embedding: emb,
+                slots: Vec::new(),
+                slot_boxes: Vec::new(),
+                cache_hits: 0,
+                cache_misses: 0,
+            }));
+        };
+        let (in_h, in_w) = self.vision_input_hw;
+        let gh = (in_h / 16).max(1);
+        let gw = (in_w / 16).max(1);
+        let global_chw = rgb_frame_to_chw_sized(frame, in_w, in_h);
+        let img_stride = global_chw.len();
+
+        let max_rois = rois.len().min(6);
+        let mut roi_slots: Vec<Option<Vec<f32>>> = vec![None; max_rois];
+        let mut roi_boxes: Vec<[f32; 4]> = Vec::with_capacity(max_rois);
+        let mut miss_keys: Vec<(usize, (u64, usize, usize))> = Vec::new();
+        let mut batch_flat = Vec::with_capacity((1 + max_rois) * img_stride);
+        batch_flat.extend_from_slice(&global_chw);
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
+
+        for (i, &rect) in rois.iter().take(max_rois).enumerate() {
+            let (hwc, clamped) = crop_roi_rgb(frame, rect, in_w, in_h);
+            roi_boxes.push(clamped.to_normalized(frame.width, frame.height));
+            let mut roi_chw = Vec::with_capacity(img_stride);
+            hwc_f32_to_chw_into(&hwc, in_w, in_h, &mut roi_chw);
+            let key = (fnv1a_chw_hash(&roi_chw), in_h, in_w);
+            let cached = self.roi_cache.lock().ok().and_then(|mut c| c.get(key));
+            if let Some(emb) = cached {
+                roi_slots[i] = Some(emb);
+                cache_hits += 1;
+            } else {
+                batch_flat.extend_from_slice(&roi_chw);
+                miss_keys.push((i, key));
+                cache_misses += 1;
+            }
+        }
+
+        let batch_n = 1 + miss_keys.len();
+        let (z_shared_all, z_sem_all, z_spat_all, tok_all) =
+            dual.forward_chw_hw_valid_with_streams(&batch_flat, batch_n, in_h, in_w, &self.device)?;
+        let d = self.dim;
+        let global_z = &z_shared_all[0..d];
+        let global_sem = &z_sem_all[0..d];
+        let global_spat = &z_spat_all[0..d];
+        let global_tok_len = gh * gw * SPATIAL_FEAT_DIM;
+
+        let emb = if let Some(ref vb) = self.vision_bind {
+            if tok_all.len() >= global_tok_len {
+                let sp_t = Tensor::<3>::from_data(
+                    TensorData::new(tok_all[0..global_tok_len].to_vec(), [1, gh * gw, SPATIAL_FEAT_DIM]),
+                    &self.device,
+                );
+                let bound = vb.binder.bind_slots_grid(sp_t, gh, gw);
+                if let Ok(anchor_vec) = bound
+                    .pooled_anchor
+                    .into_data()
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                {
+                    if anchor_vec.len() == d {
+                        let blended: Vec<f32> = global_z
+                            .iter()
+                            .zip(anchor_vec.iter())
+                            .map(|(&z, &a)| 0.85 * z + 0.15 * a)
+                            .collect();
+                        l2_normalize(&blended)
+                    } else {
+                        l2_normalize(global_z)
+                    }
+                } else {
+                    l2_normalize(global_z)
+                }
+            } else {
+                l2_normalize(global_z)
+            }
+        } else {
+            l2_normalize(global_z)
+        };
+
+        for (miss_pos, &(slot_idx, key)) in miss_keys.iter().enumerate() {
+            let b_idx = 1 + miss_pos;
+            let roi_emb = l2_normalize(&z_shared_all[b_idx * d..(b_idx + 1) * d]);
+            if let Ok(mut c) = self.roi_cache.lock() {
+                c.insert(key, roi_emb.clone());
+            }
+            roi_slots[slot_idx] = Some(roi_emb);
+        }
+
+        let mut slots = Vec::with_capacity(2 + max_rois + 1);
+        let mut slot_boxes = Vec::with_capacity(2 + max_rois + 1);
+        slots.push(l2_normalize(global_sem));
+        slot_boxes.push([0.0, 0.0, 1.0, 1.0]);
+        slots.push(l2_normalize(global_spat));
+        slot_boxes.push([0.0, 0.0, 1.0, 1.0]);
+        for (idx, maybe_emb) in roi_slots.into_iter().enumerate() {
+            if let Some(re) = maybe_emb {
+                slots.push(re);
+                slot_boxes.push(roi_boxes[idx]);
+            }
+        }
+
+        // Append 1 native-16x16 foveated hub slot when frame exceeds the coarse encoder size.
+        if let Some(ref vb) = self.vision_bind {
+            if frame.width.max(frame.height) > (in_h.max(in_w) as u32) {
+                let priors: Vec<crate::vision_bind::FixationPrior> = roi_boxes
+                    .iter()
+                    .take(1)
+                    .map(|b| crate::vision_bind::FixationPrior {
+                        x: (b[0] + 0.5 * b[2]) * 2.0 - 1.0,
+                        y: (b[1] + 0.5 * b[3]) * 2.0 - 1.0,
+                        weight: 1.5,
+                        radius: 0.25,
+                    })
+                    .collect();
+                let fix = crate::vision_bind::FoveatedTokenizer::select_surprise_fixation_multi_with_priors(
+                    frame,
+                    &[],
+                    &priors,
+                );
+                if let Ok(mut fov_vecs) = vb.encode_foveated_hub(frame, &[fix], &self.device) {
+                    if let Some(fv) = fov_vecs.pop() {
+                        let fw = frame.width.max(1) as f32;
+                        let fh = frame.height.max(1) as f32;
+                        let cx = (fix.0 * 0.5 + 0.5) * fw;
+                        let cy = (fix.1 * 0.5 + 0.5) * fh;
+                        let half = 24.0f32;
+                        let x0 = ((cx - half) / fw).clamp(0.0, 1.0);
+                        let y0 = ((cy - half) / fh).clamp(0.0, 1.0);
+                        let x1 = ((cx + half) / fw).clamp(x0, 1.0);
+                        let y1 = ((cy + half) / fh).clamp(y0, 1.0);
+                        slots.push(fv);
+                        slot_boxes.push([x0, y0, (x1 - x0).max(1e-4), (y1 - y0).max(1e-4)]);
+                    }
+                }
+            }
+        }
+
+        Ok(Some(MultiCropVisionOutcome {
+            embedding: emb,
+            slots,
+            slot_boxes,
+            cache_hits,
+            cache_misses,
+        }))
     }
 
     /// Encodes a batch of CHW tensors and returns `(fused_embedding, plane1_slots)` per item
@@ -2084,12 +2495,14 @@ impl LinearProbe {
     }
 }
 
-pub(crate) fn augment_vision_batch(
+pub(crate) fn augment_vision_batch_hw(
     flat_chw: &mut [f32],
     batch_n: usize,
+    h: usize,
+    w: usize,
     rng: &mut u64,
 ) {
-    let plane = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let plane = h * w;
     let img_stride = 3 * plane;
     for b in 0..batch_n {
         let base = b * img_stride;
@@ -2101,9 +2514,9 @@ pub(crate) fn augment_vision_batch(
         if (next_u64(rng) & 1) == 1 {
             for c in 0..3usize {
                 let c_off = c * plane;
-                for y in 0..VISION_INPUT_SIZE {
-                    let row = c_off + y * VISION_INPUT_SIZE;
-                    img[row..row + VISION_INPUT_SIZE].reverse();
+                for y in 0..h {
+                    let row = c_off + y * w;
+                    img[row..row + w].reverse();
                 }
             }
         }
@@ -2112,17 +2525,18 @@ pub(crate) fn augment_vision_batch(
         for v in img.iter_mut() {
             *v *= gain;
         }
-        // Spatial cutout box (patch dropout regularizer scaled with VISION_INPUT_SIZE)
+        // Spatial cutout box (patch dropout regularizer scaled with image dims)
         if rand_f32(rng) < 0.5 {
-            let cut_min = (VISION_INPUT_SIZE / 8).max(4);
-            let cut_h = cut_min + ((next_u64(rng) as usize) % (cut_min + 1));
-            let cut_w = cut_min + ((next_u64(rng) as usize) % (cut_min + 1));
-            let y0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_h + 1);
-            let x0 = (next_u64(rng) as usize) % (VISION_INPUT_SIZE - cut_w + 1);
+            let cut_min_h = (h / 8).max(4).min(h);
+            let cut_min_w = (w / 8).max(4).min(w);
+            let cut_h = (cut_min_h + ((next_u64(rng) as usize) % (cut_min_h + 1))).min(h);
+            let cut_w = (cut_min_w + ((next_u64(rng) as usize) % (cut_min_w + 1))).min(w);
+            let y0 = (next_u64(rng) as usize) % (h - cut_h + 1);
+            let x0 = (next_u64(rng) as usize) % (w - cut_w + 1);
             for c in 0..3usize {
                 let c_off = c * plane;
                 for y in y0..(y0 + cut_h) {
-                    let row = c_off + y * VISION_INPUT_SIZE;
+                    let row = c_off + y * w;
                     for x in x0..(x0 + cut_w) {
                         img[row + x] = 0.0;
                     }
@@ -2130,6 +2544,14 @@ pub(crate) fn augment_vision_batch(
             }
         }
     }
+}
+
+pub(crate) fn augment_vision_batch(
+    flat_chw: &mut [f32],
+    batch_n: usize,
+    rng: &mut u64,
+) {
+    augment_vision_batch_hw(flat_chw, batch_n, VISION_INPUT_SIZE, VISION_INPUT_SIZE, rng);
 }
 
 fn augment_audio_batch(
@@ -6263,5 +6685,68 @@ mod tests {
             .step(neuroaxis_core::SensoryInput::PerceptualFrame(vis_frame))
             .expect("engine step with multi-slot vision");
         assert!(tel.epistemic_dispersion.is_finite());
+    }
+
+    #[test]
+    fn spatial_temporal_predictor_interpolates_non_8x8_grids_and_multicrop_caches_rois() {
+        let dev = Device::flex();
+        let dim = 32usize;
+
+        // 1. SpatialTemporalPredictor handles 8x8, 16x16, and 14x24 grids.
+        let stp = SpatialTemporalPredictor::new(dim, &dev);
+        for (gh, gw) in [(8usize, 8usize), (16, 16), (14, 24)] {
+            let p = gh * gw;
+            let x = Tensor::<4>::zeros([1, VIDEO_CLIP_FRAMES, p, SPATIAL_TEMPORAL_CHANNELS], &dev);
+            let (_, _, pred_sp, pred_z) = stp.forward_spatial_clip_grid(x, gh, gw, None);
+            assert_eq!(pred_sp.dims(), [1, p, SPATIAL_TEMPORAL_CHANNELS]);
+            assert_eq!(pred_z.dims(), [1, dim]);
+        }
+
+        // 2. NeuralPerceptualEncoders::encode_rgb_frame_multicrop emits aligned slot_boxes and caches ROIs.
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_test_multicrop_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let dual = VisionDualTowerEncoder::new(dim, &dev);
+        dual.save_checkpoint(&tmp.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .expect("save dual tower");
+        let vb = VisionBindModule::new(dim, &dev);
+        vb.save_checkpoint(&tmp.join(format!("{VISION_BIND_CKPT_BASENAME}_{dim}d.bpk")))
+            .expect("save vision_bind");
+        let encs = NeuralPerceptualEncoders::load_from_checkpoint_dir(&tmp, dim, &dev);
+        let _ = fs::remove_dir_all(&tmp);
+
+        let frame = RgbImageFrame {
+            width: 320,
+            height: 240,
+            rgb: vec![110u8; 320 * 240 * 3],
+        };
+        let rois = vec![
+            PixelRect { x: 10, y: 20, w: 64, h: 64 },
+            PixelRect { x: 180, y: 100, w: 80, h: 60 },
+        ];
+        let mc1 = encs
+            .encode_rgb_frame_multicrop(&frame, &rois)
+            .expect("mc1 ok")
+            .expect("mc1 Some");
+        assert_eq!(mc1.slots.len(), mc1.slot_boxes.len());
+        assert_eq!(mc1.slots.len(), 2 + 2 + 1, "expected [z_sem, z_spat, roi0, roi1, fovea]");
+        assert_eq!(mc1.cache_hits, 0);
+        assert_eq!(mc1.cache_misses, 2);
+
+        let mc2 = encs
+            .encode_rgb_frame_multicrop(&frame, &rois)
+            .expect("mc2 ok")
+            .expect("mc2 Some");
+        assert_eq!(mc2.cache_hits, 2);
+        assert_eq!(mc2.cache_misses, 0);
+
+        // 3. SensoryFrame::slot_boxes serde default backwards compatibility.
+        let legacy_json = r#"{"modality":"vision","embedding":[1.0,0.0]}"#;
+        let decoded: neuroaxis_core::SensoryFrame =
+            serde_json::from_str(legacy_json).expect("legacy SensoryFrame deserialize");
+        assert!(decoded.slot_boxes.is_empty());
     }
 }

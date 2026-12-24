@@ -237,16 +237,19 @@ pub use vision_dual_tower::{
     DUAL_TOWER_SPATIAL_GRID, DualTowerEpochReport, DualTowerForward, DualTowerFusionHead,
     DualTowerSigLipConfig, DualTowerSigLipSample, IJepaEpochReport, IJepaPredictor,
     IJepaSpatialTower, IJepaTrainConfig, VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
-    VisionDualTowerMeta, build_2d_sincos_pos_emb, collect_unlabeled_rgb_u8,
-    compute_cross_decorrelation_loss, compute_ijepa_loss, compute_siglip_loss,
-    evaluate_dual_tower_val, generate_simworld_rgb_frames_u8, merge_vision_dual_tower,
-    sample_ijepa_block_masks, stable_softplus, train_dual_tower_siglip, train_ijepa_spatial_ssl,
+    VisionDualTowerMeta, build_2d_grid_coords_xy, build_2d_rope_cos_sin, build_2d_sincos_pos_emb,
+    collect_unlabeled_rgb_u8, compute_cross_decorrelation_loss, compute_ijepa_loss,
+    compute_siglip_loss, evaluate_dual_tower_val, evaluate_dual_tower_val_hw,
+    generate_simworld_rgb_frames_u8, merge_vision_dual_tower, sample_ijepa_block_masks,
+    sample_ijepa_block_masks_hw, stable_softplus, train_dual_tower_siglip,
+    train_ijepa_spatial_ssl, train_ijepa_spatial_ssl_with_paths,
 };
 pub use neural_encoders::{
     AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioClassSample, AudioEvalReport, PermissiveVisionCorpus, PermissiveVisionDataset,
     CoAlignBatching, CoAlignConfig, CoAlignEpochReport, CoAlignReport, CocoImageRecord, CocoValDataset,
     EncoderEpochReport, EncoderTrainConfig, Esc50ClipRecord, Esc50Dataset,
-    FlickrImageRecord, NeuralAudioEncoder, NeuralPerceptualEncoders, NeuralVisionEncoder,
+    FlickrImageRecord, MultiCropVisionOutcome, NeuralAudioEncoder, NeuralPerceptualEncoders,
+    NeuralVisionEncoder,
     SpeechCommandRecord, SpeechCommandsDataset, SPATIAL_TEMPORAL_BLOCKS, SPATIAL_TEMPORAL_CHANNELS,
     SPATIAL_TEMPORAL_FF_DIM, SPATIAL_TEMPORAL_HEADS, SPATIAL_TEMPORAL_PATCHES,
     SpatialTemporalPredictor, TEMPORAL_VISION_ACTION_DIM, spatial_map_to_patches,
@@ -276,13 +279,15 @@ pub use output_router::{
     evaluate_router_counterfactual, train_output_router,
 };
 pub use perceptual::{
-    AudioBuffer, AudioChannelLayout, AudioRawInput, AudioSpectrogramPipeline,
-    PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM, PERCEPTUAL_VISION_FEAT_DIM,
-    RgbImageFrame, SensorRawInput, SensorTelemetryPipeline, TACTILE_RAW_DIM, TactilePipeline,
-    VisionFileOrFramePipeline, VisionRawInput, base_projection_matrix, encode_motion_delta,
+    AudioBuffer, AudioChannelLayout, AudioRawInput, AudioSpectrogramPipeline, FrameDiffGrid,
+    LetterboxMapping, PERCEPTUAL_AUDIO_FEAT_DIM, PERCEPTUAL_SENSOR_FEAT_DIM,
+    PERCEPTUAL_VISION_FEAT_DIM, PixelRect, RgbImageFrame, SensorRawInput, SensorTelemetryPipeline,
+    TACTILE_RAW_DIM, TactilePipeline, VisionFileOrFramePipeline, VisionRawInput,
+    base_projection_matrix, crop_roi_rgb, encode_motion_delta,
     extract_audio_descriptor_from_waveform, extract_sensor_descriptor_48,
     extract_vision_descriptor_96, fuse_pose_and_motion, project_perceptual_base, read_telemetry_csv,
-    read_wav_audio, read_wav_mono, write_wav_pcm16, write_wav_stereo_pcm16,
+    read_wav_audio, read_wav_mono, resize_letterbox_area_rgb, write_wav_pcm16,
+    write_wav_stereo_pcm16,
 };
 pub use perceptual_adapter::{
     ADAPTER_HIDDEN_DIM, EmaAdapterShadow, HostAdapterCache, ModalAdapterModule,
@@ -464,7 +469,8 @@ pub use tom_bench::{
 };
 pub use vision_bind::{
     AdaptiveGlimpseConfig, AdaptiveGlimpseOutcome, CANVAS_CELLS, CANVAS_DIM, CANVAS_GRID,
-    FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM, FOVEA_PATCH_PX, FoveatedGlimpse, FoveatedPatchEncoder,
+    FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM, FOVEA_PATCH_PX, FixationPrior, FoveatedGlimpse,
+    FoveatedPatchEncoder,
     FoveatedTokenizer, M60TrainConfig, M60TrainReport, MotionGatedCanvas, SMALL_OBJ_CLASSES,
     SPATIAL_FEAT_DIM, SR_ROPE_HALF_DIM, VISION_BIND_CKPT_BASENAME, VISION_NUM_SLOTS,
     VisionBindBenchReport, VisionBindMeta, VisionBindModule, VisualSlotBinder, VisualSlotOutput,

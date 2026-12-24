@@ -19,7 +19,7 @@
 //! 100% frozen (`0.00 pp` audio/text regression).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -42,9 +42,10 @@ use crate::fusion_hygiene::{
 };
 use crate::model::{WorkspaceError, l2_normalize_rows};
 use crate::neural_encoders::{
-    FlickrImageRecord, VISION_INPUT_SIZE, augment_vision_batch, rgb_u8_hwc_to_chw_into,
+    FlickrImageRecord, VISION_INPUT_SIZE, augment_vision_batch_hw, hwc_f32_to_chw_into,
+    rgb_u8_hwc_to_chw_hw_into,
 };
-use crate::perceptual::RgbImageFrame;
+use crate::perceptual::{RgbImageFrame, resize_letterbox_area_rgb};
 use crate::world_model::compute_correlated_sigreg_loss;
 
 pub const VISION_DUAL_TOWER_CKPT_BASENAME: &str = "vision_dual_tower";
@@ -88,6 +89,92 @@ fn groups_for(ch: usize) -> usize {
         }
     }
     1
+}
+
+/// Builds isotropic normalized `(x, y)` coordinates in `[-1, 1]` for a `grid_h x grid_w`
+/// patch grid (longest side spans `[-1, 1]` so aspect ratio is preserved for 2D RoPE).
+pub fn build_2d_grid_coords_xy(grid_h: usize, grid_w: usize) -> Vec<(f32, f32)> {
+    let gh = grid_h.max(1);
+    let gw = grid_w.max(1);
+    let half_max = 0.5 * (gh.max(gw) as f32);
+    let half_h = 0.5 * (gh as f32);
+    let half_w = 0.5 * (gw as f32);
+    let mut out = Vec::with_capacity(gh * gw);
+    for gy in 0..gh {
+        let cy = ((gy as f32 + 0.5) - half_h) / half_max;
+        for gx in 0..gw {
+            let cx = ((gx as f32 + 0.5) - half_w) / half_max;
+            out.push((cx, cy));
+        }
+    }
+    out
+}
+
+/// Builds parameter-free 2D RoPE `(cos, sin)` tensors of shape `[1, 1, seq, head_dim / 2]`
+/// splitting rotary pairs evenly between isotropic `x` and `y` coordinates.
+pub fn build_2d_rope_cos_sin(
+    coords_xy: &[(f32, f32)],
+    head_dim: usize,
+    device: &Device,
+) -> (Tensor<4>, Tensor<4>) {
+    let seq = coords_xy.len();
+    let half_dim = head_dim / 2;
+    let x_pairs = half_dim / 2;
+    let y_pairs = half_dim - x_pairs;
+    let mut cos_flat = Vec::with_capacity(seq * half_dim);
+    let mut sin_flat = Vec::with_capacity(seq * half_dim);
+    let x_denom = x_pairs.saturating_sub(1).max(1) as f32;
+    let y_denom = y_pairs.saturating_sub(1).max(1) as f32;
+    for &(cx, cy) in coords_xy {
+        for k in 0..x_pairs {
+            let freq = std::f32::consts::PI * 8.0_f32.powf((k as f32) / x_denom);
+            let theta = cx * freq;
+            cos_flat.push(theta.cos());
+            sin_flat.push(theta.sin());
+        }
+        for k in 0..y_pairs {
+            let freq = std::f32::consts::PI * 8.0_f32.powf((k as f32) / y_denom);
+            let theta = cy * freq;
+            cos_flat.push(theta.cos());
+            sin_flat.push(theta.sin());
+        }
+    }
+    let cos_t = Tensor::<4>::from_data(TensorData::new(cos_flat, [1, 1, seq, half_dim]), device);
+    let sin_t = Tensor::<4>::from_data(TensorData::new(sin_flat, [1, 1, seq, half_dim]), device);
+    (cos_t, sin_t)
+}
+
+/// Applies norm-preserving split-half 2D RoPE to `q`/`k` of shape `[B, n_heads, seq, head_dim]`.
+fn apply_2d_rope_4d(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
+    let [b, h, s, d] = x.dims();
+    let half = d / 2;
+    let x0 = x.clone().slice([0..b, 0..h, 0..s, 0..half]);
+    let x1 = x.slice([0..b, 0..h, 0..s, half..d]);
+    let y0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
+    let y1 = x0 * sin.clone() + x1 * cos.clone();
+    Tensor::cat(vec![y0, y1], 3)
+}
+
+/// Builds parameter-free 2D sinusoidal embeddings `[1, seq, dim]` for arbitrary `(cx, cy)`
+/// coordinates (used by `IJepaPredictor` to break symmetry among masked target tokens).
+fn build_2d_sincos_for_coords(coords_xy: &[(f32, f32)], dim: usize, device: &Device) -> Tensor<3> {
+    let seq = coords_xy.len();
+    let half = dim / 2;
+    let quarter = half / 2;
+    let mut out = vec![0.0f32; seq * dim];
+    for (idx, &(cx, cy)) in coords_xy.iter().enumerate() {
+        let row = idx * dim;
+        for i in 0..quarter {
+            let freq = std::f32::consts::PI * 8.0_f32.powf((i as f32) / (quarter.max(1) as f32));
+            let ax = cx * freq;
+            let ay = cy * freq;
+            out[row + i] = ax.sin();
+            out[row + quarter + i] = ax.cos();
+            out[row + half + i] = ay.sin();
+            out[row + half + quarter + i] = ay.cos();
+        }
+    }
+    Tensor::<3>::from_data(TensorData::new(out, [1, seq, dim]), device)
 }
 
 /// Deterministic 2D sinusoidal positional embedding for an `H×W` grid of width `d_model`.
@@ -313,20 +400,26 @@ impl DualVitBlock {
         }
     }
 
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<3> {
         let [b, seq, d] = x.dims();
         let h = self.ln1.forward(x.clone());
         let qkv = self.qkv.forward(h);
-        let q = qkv
-            .clone()
-            .slice([0..b, 0..seq, 0..d])
-            .reshape([b, seq, self.n_heads, self.head_dim])
-            .swap_dims(1, 2);
-        let k = qkv
-            .clone()
-            .slice([0..b, 0..seq, d..(2 * d)])
-            .reshape([b, seq, self.n_heads, self.head_dim])
-            .swap_dims(1, 2);
+        let q = apply_2d_rope_4d(
+            qkv.clone()
+                .slice([0..b, 0..seq, 0..d])
+                .reshape([b, seq, self.n_heads, self.head_dim])
+                .swap_dims(1, 2),
+            cos,
+            sin,
+        );
+        let k = apply_2d_rope_4d(
+            qkv.clone()
+                .slice([0..b, 0..seq, d..(2 * d)])
+                .reshape([b, seq, self.n_heads, self.head_dim])
+                .swap_dims(1, 2),
+            cos,
+            sin,
+        );
         let v = qkv
             .slice([0..b, 0..seq, (2 * d)..(3 * d)])
             .reshape([b, seq, self.n_heads, self.head_dim])
@@ -340,10 +433,10 @@ impl DualVitBlock {
 }
 
 /// Tower 2: Compact `I-JEPA` spatial SSL ViT tower (`~5.3M` params, `R-278`).
+/// Uses parameter-free 2D RoPE so any `(H, W)` multiple of `16` works at arbitrary aspect ratios.
 #[derive(Module, Debug)]
 pub struct IJepaSpatialTower {
     patch_embed: Conv2d,
-    pos_emb: Param<Tensor<3>>,
     blocks: Vec<DualVitBlock>,
     ln_final: LayerNorm,
     spatial_proj: Linear,
@@ -355,16 +448,10 @@ pub struct IJepaSpatialTower {
 
 impl IJepaSpatialTower {
     pub fn new(dim: usize, device: &Device) -> Self {
-        let pe = build_2d_sincos_pos_emb(DUAL_TOWER_SPATIAL_GRID, IJEPA_D_MODEL);
-        let pos_tensor = Tensor::<3>::from_data(
-            TensorData::new(pe, [1, DUAL_TOWER_PATCH_TOKENS, IJEPA_D_MODEL]),
-            device,
-        );
         Self {
             patch_embed: Conv2dConfig::new([3, IJEPA_D_MODEL], [16, 16])
                 .with_stride([16, 16])
                 .init(device),
-            pos_emb: Param::from_tensor(pos_tensor),
             blocks: (0..IJEPA_N_LAYERS)
                 .map(|_| DualVitBlock::new(IJEPA_D_MODEL, IJEPA_N_HEADS, IJEPA_D_FF, device))
                 .collect(),
@@ -378,45 +465,57 @@ impl IJepaSpatialTower {
         }
     }
 
-    /// Encodes all 64 patches -> `tokens [B, 64, 256]`.
-    pub fn forward_tokens(&self, images: Tensor<4>) -> Tensor<3> {
-        let [b, _, _, _] = images.dims();
-        let patches = self
-            .patch_embed
-            .forward(images) // [B, 256, 8, 8]
-            .reshape([b, self.d_model, DUAL_TOWER_PATCH_TOKENS])
-            .swap_dims(1, 2); // [B, 64, 256]
-        let mut x = patches + self.pos_emb.val();
+    /// Encodes all patches -> `(tokens [B, gh*gw, 256], gh, gw)`.
+    pub fn forward_tokens_with_grid(&self, images: Tensor<4>) -> (Tensor<3>, usize, usize) {
+        let device = images.device();
+        let feat = self.patch_embed.forward(images);
+        let [b, _, gh, gw] = feat.dims();
+        let mut x = feat
+            .reshape([b, self.d_model, gh * gw])
+            .swap_dims(1, 2);
+        let coords = build_2d_grid_coords_xy(gh, gw);
+        let head_dim = self.d_model / IJEPA_N_HEADS;
+        let (cos, sin) = build_2d_rope_cos_sin(&coords, head_dim, &device);
         for blk in &self.blocks {
-            x = blk.forward(x);
+            x = blk.forward(x, &cos, &sin);
         }
-        self.ln_final.forward(x)
+        (self.ln_final.forward(x), gh, gw)
+    }
+
+    /// Encodes all patches -> `tokens [B, gh*gw, 256]`.
+    pub fn forward_tokens(&self, images: Tensor<4>) -> Tensor<3> {
+        self.forward_tokens_with_grid(images).0
     }
 
     /// Encodes only the given visible context token indices `[N_ctx]` -> `[B, N_ctx, 256]`.
     pub fn forward_context_tokens(&self, images: Tensor<4>, ctx_indices: &[usize]) -> Tensor<3> {
-        let [b, _, _, _] = images.dims();
         let device = images.device();
-        let patches = self
-            .patch_embed
-            .forward(images)
-            .reshape([b, self.d_model, DUAL_TOWER_PATCH_TOKENS])
+        let feat = self.patch_embed.forward(images);
+        let [b, _, gh, gw] = feat.dims();
+        let patches = feat
+            .reshape([b, self.d_model, gh * gw])
             .swap_dims(1, 2);
         let idx_i64: Vec<i64> = ctx_indices.iter().map(|&i| i as i64).collect();
-        let idx_t = Tensor::<1, Int>::from_data(TensorData::new(idx_i64, [ctx_indices.len()]), &device);
-        let ctx_patches = patches.select(1, idx_t.clone());
-        let ctx_pos = self.pos_emb.val().select(1, idx_t);
-        let mut x = ctx_patches + ctx_pos;
+        let idx_t =
+            Tensor::<1, Int>::from_data(TensorData::new(idx_i64, [ctx_indices.len()]), &device);
+        let mut x = patches.select(1, idx_t);
+        let all_coords = build_2d_grid_coords_xy(gh, gw);
+        let ctx_coords: Vec<(f32, f32)> = ctx_indices
+            .iter()
+            .map(|&i| all_coords.get(i).copied().unwrap_or((0.0, 0.0)))
+            .collect();
+        let head_dim = self.d_model / IJEPA_N_HEADS;
+        let (cos, sin) = build_2d_rope_cos_sin(&ctx_coords, head_dim, &device);
         for blk in &self.blocks {
-            x = blk.forward(x);
+            x = blk.forward(x, &cos, &sin);
         }
         self.ln_final.forward(x)
     }
 
-    /// Returns `(z_spat [B, dim], spatial_map [B, 320, 8, 8], raw_tokens [B, 64, 256])`.
+    /// Returns `(z_spat [B, dim], spatial_map [B, 320, gh, gw], raw_tokens [B, gh*gw, 256])`.
     pub fn forward_all(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>, Tensor<3>) {
-        let tokens = self.forward_tokens(images);
-        let [b, n, d] = tokens.dims();
+        let (tokens, gh, gw) = self.forward_tokens_with_grid(images);
+        let [b, _, d] = tokens.dims();
         let avg = tokens.clone().mean_dim(1).reshape([b, d]);
         let max = tokens.clone().max_dim(1).reshape([b, d]);
         let pooled = Tensor::cat(vec![avg, max], 1);
@@ -426,13 +525,7 @@ impl IJepaSpatialTower {
             .spatial_proj
             .forward(tokens.clone())
             .swap_dims(1, 2)
-            .reshape([
-                b,
-                DUAL_TOWER_SPATIAL_CHANNELS,
-                DUAL_TOWER_SPATIAL_GRID,
-                DUAL_TOWER_SPATIAL_GRID,
-            ]);
-        let _ = n;
+            .reshape([b, DUAL_TOWER_SPATIAL_CHANNELS, gh, gw]);
         (z_spat, sp, tokens)
     }
 }
@@ -442,7 +535,6 @@ impl IJepaSpatialTower {
 pub struct IJepaPredictor {
     in_proj: Linear,
     mask_token: Param<Tensor<3>>,
-    pos_emb: Param<Tensor<3>>,
     blocks: Vec<DualVitBlock>,
     ln_out: LayerNorm,
     out_proj: Linear,
@@ -450,11 +542,6 @@ pub struct IJepaPredictor {
 
 impl IJepaPredictor {
     pub fn new(device: &Device) -> Self {
-        let pe = build_2d_sincos_pos_emb(DUAL_TOWER_SPATIAL_GRID, IJEPA_PRED_D_MODEL);
-        let pos_tensor = Tensor::<3>::from_data(
-            TensorData::new(pe, [1, DUAL_TOWER_PATCH_TOKENS, IJEPA_PRED_D_MODEL]),
-            device,
-        );
         Self {
             in_proj: LinearConfig::new(IJEPA_D_MODEL, IJEPA_PRED_D_MODEL).init(device),
             mask_token: Initializer::Normal {
@@ -462,7 +549,6 @@ impl IJepaPredictor {
                 std: 0.02,
             }
             .init([1, 1, IJEPA_PRED_D_MODEL], device),
-            pos_emb: Param::from_tensor(pos_tensor),
             blocks: (0..IJEPA_PRED_N_LAYERS)
                 .map(|_| {
                     DualVitBlock::new(
@@ -478,32 +564,37 @@ impl IJepaPredictor {
         }
     }
 
-    /// Given context tokens `[B, N_ctx, 256]`, predicts masked target patch tokens `[B, N_tgt, 256]`.
+    /// Given context tokens `[B, N_ctx, 256]`, predicts masked target patch tokens `[B, N_tgt, 256]`
+    /// on an arbitrary `grid_h x grid_w` patch grid using 2D RoPE + parameter-free 2D sin-cos coords.
     pub fn predict_targets(
         &self,
         ctx_tokens: Tensor<3>,
         ctx_indices: &[usize],
         tgt_indices: &[usize],
+        grid_h: usize,
+        grid_w: usize,
     ) -> Tensor<3> {
         let [b, _, _] = ctx_tokens.dims();
         let n_ctx = ctx_indices.len();
         let n_tgt = tgt_indices.len();
         let device = ctx_tokens.device();
-        let ctx_idx_t = Tensor::<1, Int>::from_data(
-            TensorData::new(ctx_indices.iter().map(|&i| i as i64).collect(), [n_ctx]),
-            &device,
-        );
-        let tgt_idx_t = Tensor::<1, Int>::from_data(
-            TensorData::new(tgt_indices.iter().map(|&i| i as i64).collect(), [n_tgt]),
-            &device,
-        );
-        let ctx_pos = self.pos_emb.val().select(1, ctx_idx_t);
-        let tgt_pos = self.pos_emb.val().select(1, tgt_idx_t);
+        let all_coords = build_2d_grid_coords_xy(grid_h, grid_w);
+        let mut seq_coords = Vec::with_capacity(n_ctx + n_tgt);
+        for &i in ctx_indices {
+            seq_coords.push(all_coords.get(i).copied().unwrap_or((0.0, 0.0)));
+        }
+        for &i in tgt_indices {
+            seq_coords.push(all_coords.get(i).copied().unwrap_or((0.0, 0.0)));
+        }
+        let ctx_pos = build_2d_sincos_for_coords(&seq_coords[..n_ctx], IJEPA_PRED_D_MODEL, &device);
+        let tgt_pos = build_2d_sincos_for_coords(&seq_coords[n_ctx..], IJEPA_PRED_D_MODEL, &device);
         let ctx_in = self.in_proj.forward(ctx_tokens) + ctx_pos;
         let tgt_in = self.mask_token.val().repeat_dim(0, b).repeat_dim(1, n_tgt) + tgt_pos;
         let mut x = Tensor::cat(vec![ctx_in, tgt_in], 1);
+        let head_dim = IJEPA_PRED_D_MODEL / IJEPA_PRED_N_HEADS;
+        let (cos, sin) = build_2d_rope_cos_sin(&seq_coords, head_dim, &device);
         for blk in &self.blocks {
-            x = blk.forward(x);
+            x = blk.forward(x, &cos, &sin);
         }
         let tgt_h = x.slice([0..b, n_ctx..(n_ctx + n_tgt), 0..IJEPA_PRED_D_MODEL]);
         self.out_proj.forward(self.ln_out.forward(tgt_h))
@@ -682,27 +773,28 @@ impl VisionDualTowerEncoder {
         (out.z_shared, out.spatial_map)
     }
 
-    pub fn encode_chw_batch_with_spatial(
+    /// Returns `(z_shared_flat, spatial_tok_flat, grid_h, grid_w)` for arbitrary `(height, width)`
+    /// divisible by 16.
+    pub fn encode_chw_hw_batch_with_spatial(
         &self,
         flat_chw: &[f32],
         batch_n: usize,
+        height: usize,
+        width: usize,
         infer_device: &Device,
-    ) -> Result<(Vec<f32>, Vec<f32>), WorkspaceError> {
+    ) -> Result<(Vec<f32>, Vec<f32>, usize, usize), WorkspaceError> {
         if batch_n == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), 0, 0));
         }
-        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let expected_len = batch_n * 3 * height * width;
         if flat_chw.len() != expected_len {
             return Err(WorkspaceError::InvalidConfig(format!(
-                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                "expected {expected_len} CHW floats for batch_n={batch_n} ({height}x{width}), got {}",
                 flat_chw.len()
             )));
         }
         let t = Tensor::<4>::from_data(
-            TensorData::new(
-                flat_chw.to_vec(),
-                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
-            ),
+            TensorData::new(flat_chw.to_vec(), [batch_n, 3, height, width]),
             infer_device,
         );
         let (z, feat) = self.forward_with_spatial_map(t);
@@ -720,32 +812,48 @@ impl VisionDualTowerEncoder {
             .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        Ok((z_vec, tok_vec))
+        Ok((z_vec, tok_vec, hh, ww))
     }
 
-    /// Single-pass forward returning `(z_shared_flat, z_sem_flat, z_spat_flat, spatial_tok_flat)`
-    /// for live multi-slot Plane-1 ingestion (`M119`) without adding an extra GPU forward pass.
-    pub fn forward_chw_valid_with_streams(
+    pub fn encode_chw_batch_with_spatial(
         &self,
         flat_chw: &[f32],
         batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<(Vec<f32>, Vec<f32>), WorkspaceError> {
+        let (z, tok, _, _) = self.encode_chw_hw_batch_with_spatial(
+            flat_chw,
+            batch_n,
+            VISION_INPUT_SIZE,
+            VISION_INPUT_SIZE,
+            infer_device,
+        )?;
+        Ok((z, tok))
+    }
+
+    /// Single-pass forward at arbitrary `(height, width)` divisible by 16 returning
+    /// `(z_shared_flat, z_sem_flat, z_spat_flat, spatial_tok_flat)` for live multi-slot
+    /// Plane-1 ingestion (`M119`) and batched multi-crop ROI encoding.
+    pub fn forward_chw_hw_valid_with_streams(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        height: usize,
+        width: usize,
         infer_device: &Device,
     ) -> Result<DualTowerStreamBatch, WorkspaceError> {
         if batch_n == 0 {
             return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
-        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let expected_len = batch_n * 3 * height * width;
         if flat_chw.len() != expected_len {
             return Err(WorkspaceError::InvalidConfig(format!(
-                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                "expected {expected_len} CHW floats for batch_n={batch_n} ({height}x{width}), got {}",
                 flat_chw.len()
             )));
         }
         let images = Tensor::<4>::from_data(
-            TensorData::new(
-                flat_chw.to_vec(),
-                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
-            ),
+            TensorData::new(flat_chw.to_vec(), [batch_n, 3, height, width]),
             infer_device,
         );
         let (z_sem, map_sem) = self.semantic.forward(images.clone());
@@ -778,27 +886,43 @@ impl VisionDualTowerEncoder {
         Ok((z_shared_vec, z_sem_vec, z_spat_vec, tok_vec))
     }
 
-    pub fn forward_chw_valid(
+    /// Single-pass forward returning `(z_shared_flat, z_sem_flat, z_spat_flat, spatial_tok_flat)`
+    /// for live multi-slot Plane-1 ingestion (`M119`) without adding an extra GPU forward pass.
+    pub fn forward_chw_valid_with_streams(
         &self,
         flat_chw: &[f32],
         batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<DualTowerStreamBatch, WorkspaceError> {
+        self.forward_chw_hw_valid_with_streams(
+            flat_chw,
+            batch_n,
+            VISION_INPUT_SIZE,
+            VISION_INPUT_SIZE,
+            infer_device,
+        )
+    }
+
+    pub fn forward_chw_hw_valid(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        height: usize,
+        width: usize,
         infer_device: &Device,
     ) -> Result<Vec<f32>, WorkspaceError> {
         if batch_n == 0 {
             return Ok(Vec::new());
         }
-        let expected_len = batch_n * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let expected_len = batch_n * 3 * height * width;
         if flat_chw.len() != expected_len {
             return Err(WorkspaceError::InvalidConfig(format!(
-                "expected {expected_len} CHW floats for batch_n={batch_n}, got {}",
+                "expected {expected_len} CHW floats for batch_n={batch_n} ({height}x{width}), got {}",
                 flat_chw.len()
             )));
         }
         let t = Tensor::<4>::from_data(
-            TensorData::new(
-                flat_chw.to_vec(),
-                [batch_n, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE],
-            ),
+            TensorData::new(flat_chw.to_vec(), [batch_n, 3, height, width]),
             infer_device,
         );
         self.forward(t)
@@ -807,6 +931,21 @@ impl VisionDualTowerEncoder {
             .convert::<f32>()
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))
+    }
+
+    pub fn forward_chw_valid(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        self.forward_chw_hw_valid(
+            flat_chw,
+            batch_n,
+            VISION_INPUT_SIZE,
+            VISION_INPUT_SIZE,
+            infer_device,
+        )
     }
 
     pub fn encode_chw_batch(
@@ -893,6 +1032,10 @@ impl SigLipHead {
     }
 }
 
+fn default_dual_input_size() -> [usize; 2] {
+    [VISION_INPUT_SIZE, VISION_INPUT_SIZE]
+}
+
 /// Sidecar metadata written alongside `vision_dual_tower_512d.bpk`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisionDualTowerMeta {
@@ -910,6 +1053,8 @@ pub struct VisionDualTowerMeta {
     pub best_val_r1: f32,
     pub best_val_r10: f32,
     pub best_val_negclip_acc: f32,
+    #[serde(default = "default_dual_input_size")]
+    pub default_input_size: [usize; 2],
 }
 
 impl VisionDualTowerMeta {
@@ -981,21 +1126,27 @@ pub fn compute_cross_decorrelation_loss(z_shared: Tensor<2>, z_private: Tensor<2
 }
 
 /// Samples disjoint `(context_indices, target_indices)` on the `8×8` patch grid for `I-JEPA` (`R-278`).
-pub fn sample_ijepa_block_masks(
-    grid: usize,
+/// Samples non-overlapping context and target block indices on a `grid_h x grid_w` patch grid.
+pub fn sample_ijepa_block_masks_hw(
+    grid_h: usize,
+    grid_w: usize,
     num_targets: usize,
     rng: &mut u64,
 ) -> (Vec<usize>, Vec<usize>) {
-    let n = grid * grid;
+    let gh = grid_h.max(2);
+    let gw = grid_w.max(2);
+    let n = gh * gw;
     let mut is_target = vec![false; n];
+    let max_bh = (gh / 3).clamp(2, 4).min(gh);
+    let max_bw = (gw / 3).clamp(2, 4).min(gw);
     for _ in 0..num_targets.max(1) {
-        let bh = 2 + ((next_u64(rng) as usize) % 2); // 2 or 3
-        let bw = 2 + ((next_u64(rng) as usize) % 2); // 2 or 3
-        let y0 = (next_u64(rng) as usize) % (grid - bh + 1);
-        let x0 = (next_u64(rng) as usize) % (grid - bw + 1);
+        let bh = 2 + ((next_u64(rng) as usize) % (max_bh - 1).max(1));
+        let bw = 2 + ((next_u64(rng) as usize) % (max_bw - 1).max(1));
+        let y0 = (next_u64(rng) as usize) % (gh - bh + 1);
+        let x0 = (next_u64(rng) as usize) % (gw - bw + 1);
         for dy in 0..bh {
             for dx in 0..bw {
-                is_target[(y0 + dy) * grid + (x0 + dx)] = true;
+                is_target[(y0 + dy) * gw + (x0 + dx)] = true;
             }
         }
     }
@@ -1009,8 +1160,9 @@ pub fn sample_ijepa_block_masks(
         }
     }
     // Guarantee non-empty context and target sets.
-    if ctx.len() < 8 {
-        let move_n = (8 - ctx.len()).min(tgt.len().saturating_sub(1));
+    let min_ctx = 8usize.min(n.saturating_sub(1));
+    if ctx.len() < min_ctx {
+        let move_n = (min_ctx - ctx.len()).min(tgt.len().saturating_sub(1));
         for _ in 0..move_n {
             if let Some(i) = tgt.pop() {
                 ctx.push(i);
@@ -1023,6 +1175,14 @@ pub fn sample_ijepa_block_masks(
         }
     }
     (ctx, tgt)
+}
+
+pub fn sample_ijepa_block_masks(
+    grid: usize,
+    num_targets: usize,
+    rng: &mut u64,
+) -> (Vec<usize>, Vec<usize>) {
+    sample_ijepa_block_masks_hw(grid, grid, num_targets, rng)
 }
 
 /// Samples branch-dropout masks `(mask_sem, mask_spat)` of shape `[B, 1]` guaranteeing at least
@@ -1130,6 +1290,10 @@ pub struct IJepaTrainConfig {
     pub weight_decay: f64,
     pub seed: u64,
     pub num_targets: usize,
+    /// Primary training resolution `(height, width)` (multiples of `16`).
+    pub input_hw: (usize, usize),
+    /// Optional multi-scale schedule cycling batches across resolutions.
+    pub multi_scale_hw: Vec<(usize, usize)>,
 }
 
 impl Default for IJepaTrainConfig {
@@ -1141,6 +1305,8 @@ impl Default for IJepaTrainConfig {
             weight_decay: 0.04,
             seed: 42,
             num_targets: 4,
+            input_hw: (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+            multi_scale_hw: Vec::new(),
         }
     }
 }
@@ -1302,7 +1468,6 @@ pub fn ema_update_ijepa_tower(
     if let (Some(tb), Some(ob)) = (target.patch_embed.bias.as_mut(), online.patch_embed.bias.as_ref()) {
         ema_blend_param(tb, ob, m);
     }
-    ema_blend_param(&mut target.pos_emb, &online.pos_emb, m);
     for (tb, ob) in target.blocks.iter_mut().zip(online.blocks.iter()) {
         ema_blend_layernorm(&mut tb.ln1, &ob.ln1, m);
         ema_blend_linear(&mut tb.qkv, &ob.qkv, m);
@@ -1315,9 +1480,12 @@ pub fn ema_update_ijepa_tower(
 }
 
 /// Stage 1 trainer: trains [`IJepaSpatialTower`] via multi-block masked latent prediction vs EMA target (`R-278`).
-pub fn train_ijepa_spatial_ssl(
+/// Stage 1 trainer: `I-JEPA` spatial SSL with optional native-resolution `image_paths`
+/// for multi-scale training (falls back to `images_u8[idx]` when path is absent/unreadable).
+pub fn train_ijepa_spatial_ssl_with_paths(
     online_tower: IJepaSpatialTower,
     images_u8: &[Vec<u8>],
+    image_paths: Option<&[Option<PathBuf>]>,
     cfg: &IJepaTrainConfig,
     device: &Device,
     mut on_epoch: impl FnMut(&IJepaEpochReport),
@@ -1341,7 +1509,12 @@ pub fn train_ijepa_spatial_ssl(
 
     let mut order: Vec<usize> = (0..images_u8.len()).collect();
     let mut rng = cfg.seed ^ 0x1e9a_2026_1201u64;
-    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let scales: Vec<(usize, usize)> = if cfg.multi_scale_hw.is_empty() {
+        vec![cfg.input_hw]
+    } else {
+        cfg.multi_scale_hw.clone()
+    };
+    let mut scale_cursor = 0usize;
     let mut reports = Vec::with_capacity(cfg.epochs);
 
     for epoch in 0..cfg.epochs {
@@ -1364,19 +1537,39 @@ pub fn train_ijepa_spatial_ssl(
             if batch.len() < 2 {
                 continue;
             }
+            let (cur_h, cur_w) = scales[scale_cursor % scales.len()];
+            scale_cursor = scale_cursor.wrapping_add(1);
+            let grid_h = (cur_h / 16).max(1);
+            let grid_w = (cur_w / 16).max(1);
+            let img_stride = 3 * cur_h * cur_w;
             let b = batch.len();
             let mut img_flat = Vec::with_capacity(b * img_stride);
             for &idx in batch {
-                rgb_u8_hwc_to_chw_into(&images_u8[idx], &mut img_flat);
+                let loaded_native = if cur_h != VISION_INPUT_SIZE || cur_w != VISION_INPUT_SIZE {
+                    image_paths
+                        .and_then(|ps| ps.get(idx))
+                        .and_then(|op| op.as_ref())
+                        .and_then(|p| RgbImageFrame::from_file(p).ok())
+                        .map(|frame| {
+                            let (hwc, _) = resize_letterbox_area_rgb(&frame, cur_w, cur_h);
+                            hwc_f32_to_chw_into(&hwc, cur_w, cur_h, &mut img_flat);
+                        })
+                        .is_some()
+                } else {
+                    false
+                };
+                if !loaded_native {
+                    rgb_u8_hwc_to_chw_hw_into(&images_u8[idx], cur_h, cur_w, &mut img_flat);
+                }
             }
-            augment_vision_batch(&mut img_flat, b, &mut rng);
+            augment_vision_batch_hw(&mut img_flat, b, cur_h, cur_w, &mut rng);
             let imgs_t = Tensor::<4>::from_data(
-                TensorData::new(img_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                TensorData::new(img_flat, [b, 3, cur_h, cur_w]),
                 &train_device,
             );
             let imgs_infer = imgs_t.clone().inner().to_device(&infer_device);
             let (ctx_idx, tgt_idx) =
-                sample_ijepa_block_masks(DUAL_TOWER_SPATIAL_GRID, cfg.num_targets, &mut rng);
+                sample_ijepa_block_masks_hw(grid_h, grid_w, cfg.num_targets, &mut rng);
 
             let tgt_all = target.forward_tokens(imgs_infer);
             let tgt_idx_t = Tensor::<1, Int>::from_data(
@@ -1385,7 +1578,10 @@ pub fn train_ijepa_spatial_ssl(
             );
             let tgt_sel = tgt_all.select(1, tgt_idx_t).to_device(&train_device);
             let ctx_toks = bundle.online.forward_context_tokens(imgs_t, &ctx_idx);
-            let pred_toks = bundle.predictor.predict_targets(ctx_toks, &ctx_idx, &tgt_idx);
+            let pred_toks =
+                bundle
+                    .predictor
+                    .predict_targets(ctx_toks, &ctx_idx, &tgt_idx, grid_h, grid_w);
             let (loss, l1, cos) = compute_ijepa_loss(pred_toks, tgt_sel);
 
             let packed = Tensor::cat(vec![loss.clone().detach(), l1.detach(), cos.detach()], 0)
@@ -1424,12 +1620,24 @@ pub fn train_ijepa_spatial_ssl(
     Ok((bundle.online.valid().to_device(&infer_device), reports))
 }
 
+pub fn train_ijepa_spatial_ssl(
+    online_tower: IJepaSpatialTower,
+    images_u8: &[Vec<u8>],
+    cfg: &IJepaTrainConfig,
+    device: &Device,
+    on_epoch: impl FnMut(&IJepaEpochReport),
+) -> Result<(IJepaSpatialTower, Vec<IJepaEpochReport>), WorkspaceError> {
+    train_ijepa_spatial_ssl_with_paths(online_tower, images_u8, None, cfg, device, on_epoch)
+}
+
 /// Precomputed Stage-2 training sample with frozen `0.75 * ContextualText + 0.25 * Grounding` embeddings.
 #[derive(Debug, Clone)]
 pub struct DualTowerSigLipSample {
     pub rgb_u8: Vec<u8>,
     pub pos_embs: Vec<Vec<f32>>,
     pub neg_embs: Vec<Vec<f32>>,
+    /// Optional path to native full-resolution image for multi-scale letterboxed loading.
+    pub image_path: Option<PathBuf>,
 }
 
 /// Configuration for Stage 2 (`SigLIP` + NegCLIP + `M119` fusion hygiene).
@@ -1450,6 +1658,10 @@ pub struct DualTowerSigLipConfig {
     pub init_temp: f32,
     pub init_bias: f32,
     pub seed: u64,
+    /// Primary training/eval resolution `(height, width)` (multiples of `16`).
+    pub input_hw: (usize, usize),
+    /// Optional multi-scale schedule cycling batches across resolutions.
+    pub multi_scale_hw: Vec<(usize, usize)>,
 }
 
 impl Default for DualTowerSigLipConfig {
@@ -1470,6 +1682,8 @@ impl Default for DualTowerSigLipConfig {
             init_temp: 10.0,
             init_bias: -10.0,
             seed: 42,
+            input_hw: (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+            multi_scale_hw: Vec::new(),
         }
     }
 }
@@ -1492,10 +1706,24 @@ pub struct DualTowerEpochReport {
     pub elapsed_secs: f64,
 }
 
-/// Evaluates `R@1`, `R@10`, `NegCLIP 2-way accuracy`, and mean positive cosine on a held-out val slice.
-pub fn evaluate_dual_tower_val(
+fn append_sample_chw_hw(sample: &DualTowerSigLipSample, cur_h: usize, cur_w: usize, out: &mut Vec<f32>) {
+    if cur_h != VISION_INPUT_SIZE || cur_w != VISION_INPUT_SIZE {
+        if let Some(ref path) = sample.image_path {
+            if let Ok(frame) = RgbImageFrame::from_file(path) {
+                let (hwc, _) = resize_letterbox_area_rgb(&frame, cur_w, cur_h);
+                hwc_f32_to_chw_into(&hwc, cur_w, cur_h, out);
+                return;
+            }
+        }
+    }
+    rgb_u8_hwc_to_chw_hw_into(&sample.rgb_u8, cur_h, cur_w, out);
+}
+
+/// Evaluates `R@1`, `R@10`, `NegCLIP 2-way accuracy`, and mean positive cosine at `input_hw`.
+pub fn evaluate_dual_tower_val_hw(
     model: &VisionDualTowerEncoder,
     val_samples: &[DualTowerSigLipSample],
+    input_hw: (usize, usize),
     device: &Device,
 ) -> Result<(f32, f32, f32, f32), WorkspaceError> {
     if val_samples.is_empty() {
@@ -1504,18 +1732,19 @@ pub fn evaluate_dual_tower_val(
     let infer_device = device.clone().without_autodiff();
     let valid = model.clone().valid().to_device(&infer_device);
     let dim = valid.dim();
-    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let (h, w) = input_hw;
+    let img_stride = 3 * h * w;
     let mut vis_embs = Vec::with_capacity(val_samples.len());
     let mut pos_embs = Vec::with_capacity(val_samples.len());
     let mut neg_embs = Vec::with_capacity(val_samples.len());
     for chunk in val_samples.chunks(64) {
         let mut flat = Vec::with_capacity(chunk.len() * img_stride);
         for s in chunk {
-            rgb_u8_hwc_to_chw_into(&s.rgb_u8, &mut flat);
+            append_sample_chw_hw(s, h, w, &mut flat);
             pos_embs.push(s.pos_embs.first().cloned().unwrap_or_else(|| vec![0.0; dim]));
             neg_embs.push(s.neg_embs.first().cloned());
         }
-        let z = valid.forward_chw_valid(&flat, chunk.len(), &infer_device)?;
+        let z = valid.forward_chw_hw_valid(&flat, chunk.len(), h, w, &infer_device)?;
         for row in z.chunks_exact(dim) {
             vis_embs.push(row.to_vec());
         }
@@ -1555,6 +1784,15 @@ pub fn evaluate_dual_tower_val(
     Ok((h1 as f32 / nf, h10 as f32 / nf, neg_acc, cos_sum / nf))
 }
 
+/// Evaluates `R@1`, `R@10`, `NegCLIP 2-way accuracy`, and mean positive cosine on a held-out val slice.
+pub fn evaluate_dual_tower_val(
+    model: &VisionDualTowerEncoder,
+    val_samples: &[DualTowerSigLipSample],
+    device: &Device,
+) -> Result<(f32, f32, f32, f32), WorkspaceError> {
+    evaluate_dual_tower_val_hw(model, val_samples, (VISION_INPUT_SIZE, VISION_INPUT_SIZE), device)
+}
+
 /// Output tuple of [`train_dual_tower_siglip`].
 pub type DualTowerTrainOutput = (VisionDualTowerEncoder, Vec<DualTowerEpochReport>, (f32, f32));
 
@@ -1591,7 +1829,12 @@ pub fn train_dual_tower_siglip(
     let mut order: Vec<usize> = (0..train_samples.len()).collect();
     let mut rng = cfg.seed ^ 0x5191_1900_2026u64;
     let mut step_counter = 0u64;
-    let img_stride = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+    let scales: Vec<(usize, usize)> = if cfg.multi_scale_hw.is_empty() {
+        vec![cfg.input_hw]
+    } else {
+        cfg.multi_scale_hw.clone()
+    };
+    let mut scale_cursor = 0usize;
     let scale_target = (dim as f32).sqrt();
     let mut best_score = -1.0f32;
     let mut best_model: Option<VisionDualTowerEncoder> = None;
@@ -1623,13 +1866,16 @@ pub fn train_dual_tower_siglip(
             if batch.len() < 2 {
                 continue;
             }
+            let (cur_h, cur_w) = scales[scale_cursor % scales.len()];
+            scale_cursor = scale_cursor.wrapping_add(1);
+            let img_stride = 3 * cur_h * cur_w;
             let b = batch.len();
             let mut img_flat = Vec::with_capacity(b * img_stride);
             let mut pos_flat = Vec::with_capacity(b * dim);
             let mut neg_flat = Vec::with_capacity(b * dim);
             for &idx in batch {
                 let s = &train_samples[idx];
-                rgb_u8_hwc_to_chw_into(&s.rgb_u8, &mut img_flat);
+                append_sample_chw_hw(s, cur_h, cur_w, &mut img_flat);
                 let pi = (next_u64(&mut rng) as usize) % s.pos_embs.len().max(1);
                 pos_flat.extend_from_slice(s.pos_embs.get(pi).map(Vec::as_slice).unwrap_or(&vec![0.0; dim]));
                 if !s.neg_embs.is_empty() {
@@ -1645,9 +1891,9 @@ pub fn train_dual_tower_siglip(
                     neg_flat.extend_from_slice(other.pos_embs.first().map(Vec::as_slice).unwrap_or(&vec![0.0; dim]));
                 }
             }
-            augment_vision_batch(&mut img_flat, b, &mut rng);
+            augment_vision_batch_hw(&mut img_flat, b, cur_h, cur_w, &mut rng);
             let imgs_t = Tensor::<4>::from_data(
-                TensorData::new(img_flat, [b, 3, VISION_INPUT_SIZE, VISION_INPUT_SIZE]),
+                TensorData::new(img_flat, [b, 3, cur_h, cur_w]),
                 &train_device,
             );
             let pos_t = Tensor::<2>::from_data(TensorData::new(pos_flat, [b, dim]), &train_device);
@@ -1717,7 +1963,8 @@ pub fn train_dual_tower_siglip(
             bundle = opt.step(lr, bundle, gp);
         }
 
-        let (vr1, vr10, vneg, vcos) = evaluate_dual_tower_val(&bundle.encoder, val_samples, device)?;
+        let (vr1, vr10, vneg, vcos) =
+            evaluate_dual_tower_val_hw(&bundle.encoder, val_samples, cfg.input_hw, device)?;
         let (cur_t, cur_b) = bundle.siglip.temp_bias_f32()?;
         let score = vr10 + 0.5 * vr1 + 0.5 * vneg;
         if score >= best_score {
@@ -1950,5 +2197,38 @@ mod tests {
             mean_cos >= 0.90,
             "expected Arm B zero-retrain alignment fit_cos >= 0.90, got {mean_cos:.4}"
         );
+    }
+
+    #[test]
+    fn m120_rope_dual_tower_handles_multiscale_and_non_square_inputs() {
+        let dev = cpu_device();
+        let dim = 64usize;
+        let enc = VisionDualTowerEncoder::new(dim, &dev);
+        for (h, w) in [(128usize, 128usize), (256, 256), (224, 384)] {
+            let gh = h / 16;
+            let gw = w / 16;
+            let imgs = Tensor::<4>::zeros([1, 3, h, w], &dev);
+            let fwd = enc.forward_all(imgs);
+            assert_eq!(fwd.z_shared.dims(), [1, dim]);
+            assert_eq!(fwd.spatial_map.dims(), [1, DUAL_TOWER_SPATIAL_CHANNELS, gh, gw]);
+            let z = fwd
+                .z_shared
+                .try_into_data()
+                .unwrap()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert!(z.iter().all(|v| v.is_finite()), "non-finite output at {h}x{w}");
+        }
+        // Verify I-JEPA predictor runs at non-square 14x24 grid (224x384).
+        let (gh, gw) = (14usize, 24usize);
+        let mut rng = 123u64;
+        let (ctx_idx, tgt_idx) = sample_ijepa_block_masks_hw(gh, gw, 4, &mut rng);
+        assert_eq!(ctx_idx.len() + tgt_idx.len(), gh * gw);
+        let imgs = Tensor::<4>::zeros([1, 3, 224, 384], &dev);
+        let ctx_toks = enc.spatial.forward_context_tokens(imgs, &ctx_idx);
+        let pred = IJepaPredictor::new(&dev);
+        let pred_tgt = pred.predict_targets(ctx_toks, &ctx_idx, &tgt_idx, gh, gw);
+        assert_eq!(pred_tgt.dims(), [1, tgt_idx.len(), IJEPA_D_MODEL]);
     }
 }

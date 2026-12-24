@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use image::{ImageFormat, ImageReader, RgbImage};
+use serde::{Deserialize, Serialize};
 use neuroaxis_core::{
     LanguageTag, ModalityId, SensoryFrame, deterministic_unit_vec, l2_norm, l2_normalize,
     stable_hash,
@@ -379,6 +380,7 @@ impl VisionFileOrFramePipeline {
                         source_summary: Some(format!("VideoNeuralClip(frames={})", frames.len())),
                         is_imagination: false,
                         slots: Vec::new(),
+                        slot_boxes: Vec::new(),
                     });
                 }
             }
@@ -464,6 +466,7 @@ impl VisionFileOrFramePipeline {
             source_summary: Some(format!("VideoClip(frames={})", frames.len())),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 
@@ -505,6 +508,7 @@ impl VisionFileOrFramePipeline {
             .filter(|e| e.has_vision() && e.dim() == dim)
         {
             if let Some((raw_emb, slots)) = enc.encode_rgb_frame_with_slots(frame)? {
+                let slot_boxes = vec![[0.0, 0.0, 1.0, 1.0]; slots.len()];
                 return Ok(SensoryFrame {
                     modality,
                     embedding: l2_normalize(&raw_emb),
@@ -514,6 +518,7 @@ impl VisionFileOrFramePipeline {
                     source_summary: Some(format_summary(true)),
                     is_imagination: false,
                     slots,
+                    slot_boxes,
                 });
             }
         }
@@ -529,6 +534,7 @@ impl VisionFileOrFramePipeline {
             source_summary: Some(format_summary(false)),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 }
@@ -546,6 +552,483 @@ impl InputPipeline for VisionFileOrFramePipeline {
             VisionRawInput::RgbFrame(frame) => self.encode_rgb_frame(&frame, dim),
             VisionRawInput::VideoClip(frames) => self.encode_video_clip(&frames, dim),
         }
+    }
+}
+
+/// Geometry mapping produced by [`resize_letterbox_area_rgb`], allowing exact
+/// roundtrip conversion between letterboxed destination coordinates and native source pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LetterboxMapping {
+    pub src_w: u32,
+    pub src_h: u32,
+    pub dst_w: usize,
+    pub dst_h: usize,
+    pub scale: f32,
+    pub pad_x: usize,
+    pub pad_y: usize,
+    pub content_w: usize,
+    pub content_h: usize,
+}
+
+impl LetterboxMapping {
+    /// Maps a destination pixel coordinate `(dx, dy)` back into native source pixel coordinates.
+    pub fn dst_to_src(&self, dx: f32, dy: f32) -> (f32, f32) {
+        let inv_s = if self.scale > 1e-6 {
+            1.0 / self.scale
+        } else {
+            1.0
+        };
+        let sx = ((dx - self.pad_x as f32) * inv_s).clamp(0.0, self.src_w.max(1) as f32);
+        let sy = ((dy - self.pad_y as f32) * inv_s).clamp(0.0, self.src_h.max(1) as f32);
+        (sx, sy)
+    }
+
+    /// Maps a native source pixel coordinate `(sx, sy)` into letterboxed destination coordinates.
+    pub fn src_to_dst(&self, sx: f32, sy: f32) -> (f32, f32) {
+        let dx = (self.pad_x as f32 + sx * self.scale).clamp(0.0, self.dst_w.max(1) as f32);
+        let dy = (self.pad_y as f32 + sy * self.scale).clamp(0.0, self.dst_h.max(1) as f32);
+        (dx, dy)
+    }
+}
+
+/// Axis-aligned pixel rectangle in native source-frame coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl PixelRect {
+    /// Clamps this rectangle to fit cleanly within `[0..frame_w, 0..frame_h]`.
+    pub fn clamp_to(&self, frame_w: u32, frame_h: u32) -> PixelRect {
+        if frame_w == 0 || frame_h == 0 {
+            return PixelRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            };
+        }
+        let x = self.x.min(frame_w.saturating_sub(1));
+        let y = self.y.min(frame_h.saturating_sub(1));
+        let max_w = frame_w.saturating_sub(x).max(1);
+        let max_h = frame_h.saturating_sub(y).max(1);
+        let w = self.w.clamp(1, max_w);
+        let h = self.h.clamp(1, max_h);
+        PixelRect { x, y, w, h }
+    }
+
+    /// Converts this pixel rect into normalized `[x, y, w, h]` coordinates in `0.0..=1.0`.
+    pub fn to_normalized(&self, frame_w: u32, frame_h: u32) -> [f32; 4] {
+        let fw = frame_w.max(1) as f32;
+        let fh = frame_h.max(1) as f32;
+        [
+            (self.x as f32 / fw).clamp(0.0, 1.0),
+            (self.y as f32 / fh).clamp(0.0, 1.0),
+            (self.w as f32 / fw).clamp(0.0, 1.0),
+            (self.h as f32 / fh).clamp(0.0, 1.0),
+        ]
+    }
+
+    /// Converts normalized `[x, y, w, h]` coordinates into a clamped pixel rectangle.
+    pub fn from_normalized(norm: [f32; 4], frame_w: u32, frame_h: u32) -> PixelRect {
+        let fw = frame_w.max(1) as f32;
+        let fh = frame_h.max(1) as f32;
+        let x = (norm[0].clamp(0.0, 1.0) * fw).floor() as u32;
+        let y = (norm[1].clamp(0.0, 1.0) * fh).floor() as u32;
+        let w = (norm[2].clamp(0.0, 1.0) * fw).round().max(1.0) as u32;
+        let h = (norm[3].clamp(0.0, 1.0) * fh).round().max(1.0) as u32;
+        PixelRect { x, y, w, h }.clamp_to(frame_w, frame_h)
+    }
+
+    /// Maps a resized crop pixel coordinate `(dx, dy)` back into native source pixel coordinates.
+    pub fn dst_to_src(&self, dx: f32, dy: f32, dst_w: usize, dst_h: usize) -> (f32, f32) {
+        let sx = self.x as f32 + dx * (self.w as f32) / (dst_w.max(1) as f32);
+        let sy = self.y as f32 + dy * (self.h as f32) / (dst_h.max(1) as f32);
+        (sx, sy)
+    }
+}
+
+/// Samples a rectangular region `[sx0, sx1) x [sy0, sy1)` from `frame` in `[0.0, 1.0]` RGB.
+/// Uses exact area-weighted integration when downscaling so thin `1 px` edges/lines are never
+/// dropped or aliased, exact lookup on aligned `1:1` pixels, and bilinear interpolation when upscaling.
+pub(crate) fn sample_area_or_bilinear_rgb(
+    frame: &RgbImageFrame,
+    sx0: f32,
+    sy0: f32,
+    sx1: f32,
+    sy1: f32,
+) -> [f32; 3] {
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    if sw == 0 || sh == 0 || frame.rgb.len() < 3 {
+        return [0.0; 3];
+    }
+    let bw = (sx1 - sx0).max(1e-6);
+    let bh = (sy1 - sy0).max(1e-6);
+    let inv255 = 1.0f32 / 255.0;
+
+    // Aligned 1:1 exact pixel lookup.
+    if (bw - 1.0).abs() < 1e-4 && (bh - 1.0).abs() < 1e-4 {
+        let ix = sx0.round() as isize;
+        let iy = sy0.round() as isize;
+        if (sx0 - ix as f32).abs() < 1e-4
+            && (sy0 - iy as f32).abs() < 1e-4
+            && ix >= 0
+            && iy >= 0
+            && (ix as usize) < sw
+            && (iy as usize) < sh
+        {
+            let base = ((iy as usize) * sw + (ix as usize)) * 3;
+            if base + 2 < frame.rgb.len() {
+                return [
+                    frame.rgb[base] as f32 * inv255,
+                    frame.rgb[base + 1] as f32 * inv255,
+                    frame.rgb[base + 2] as f32 * inv255,
+                ];
+            }
+        }
+    }
+
+    // Area-weighted box integration when downscaling along either axis.
+    if bw > 1.0 || bh > 1.0 {
+        let cx0 = sx0.clamp(0.0, sw as f32);
+        let cy0 = sy0.clamp(0.0, sh as f32);
+        let cx1 = sx1.clamp(cx0, sw as f32);
+        let cy1 = sy1.clamp(cy0, sh as f32);
+        if cx1 > cx0 && cy1 > cy0 {
+            let x_start = (cx0.floor() as usize).min(sw - 1);
+            let x_end = ((cx1.ceil() as usize).min(sw)).max(x_start + 1);
+            let y_start = (cy0.floor() as usize).min(sh - 1);
+            let y_end = ((cy1.ceil() as usize).min(sh)).max(y_start + 1);
+            let mut acc = [0.0f32; 3];
+            let mut w_sum = 0.0f32;
+            for py in y_start..y_end {
+                let wy = (cy1.min((py + 1) as f32) - cx_max(cy0, py as f32)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = py * sw;
+                for px in x_start..x_end {
+                    let wx = (cx1.min((px + 1) as f32) - cx_max(cx0, px as f32)).max(0.0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let base = (row_off + px) * 3;
+                    if base + 2 < frame.rgb.len() {
+                        acc[0] += frame.rgb[base] as f32 * w;
+                        acc[1] += frame.rgb[base + 1] as f32 * w;
+                        acc[2] += frame.rgb[base + 2] as f32 * w;
+                        w_sum += w;
+                    }
+                }
+            }
+            if w_sum > 0.0 {
+                let norm = inv255 / w_sum;
+                return [acc[0] * norm, acc[1] * norm, acc[2] * norm];
+            }
+        }
+    }
+
+    // Bilinear interpolation at box center for upscaling / sub-pixel crops.
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    let fx = (((sx0 + sx1) * 0.5) - 0.5).clamp(0.0, max_x);
+    let fy = (((sy0 + sy1) * 0.5) - 0.5).clamp(0.0, max_y);
+    let x0 = (fx.floor() as usize).min(sw - 1);
+    let x1 = (x0 + 1).min(sw - 1);
+    let y0 = (fy.floor() as usize).min(sh - 1);
+    let y1 = (y0 + 1).min(sh - 1);
+    let wx = fx - x0 as f32;
+    let wy = fy - y0 as f32;
+    let i00 = (y0 * sw + x0) * 3;
+    let i10 = (y0 * sw + x1) * 3;
+    let i01 = (y1 * sw + x0) * 3;
+    let i11 = (y1 * sw + x1) * 3;
+    let mut out = [0.0f32; 3];
+    for (c, slot) in out.iter_mut().enumerate() {
+        let v00 = frame.rgb.get(i00 + c).copied().unwrap_or(0) as f32;
+        let v10 = frame.rgb.get(i10 + c).copied().unwrap_or(0) as f32;
+        let v01 = frame.rgb.get(i01 + c).copied().unwrap_or(0) as f32;
+        let v11 = frame.rgb.get(i11 + c).copied().unwrap_or(0) as f32;
+        let top = v00 * (1.0 - wx) + v10 * wx;
+        let bot = v01 * (1.0 - wx) + v11 * wx;
+        *slot = (top * (1.0 - wy) + bot * wy) * inv255;
+    }
+    out
+}
+
+#[inline]
+fn cx_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Resizes `frame` into `dst_w x dst_h` HWC floats (`[0.0, 1.0]`) preserving aspect ratio via
+/// centered letterboxing (padded with ImageNet RGB mean `[0.485, 0.456, 0.406]`) and anti-aliased
+/// area-weighted downsampling so thin `1 px` edges/text remain visible.
+pub fn resize_letterbox_area_rgb(
+    frame: &RgbImageFrame,
+    dst_w: usize,
+    dst_h: usize,
+) -> (Vec<f32>, LetterboxMapping) {
+    let sw = frame.width.max(1) as f32;
+    let sh = frame.height.max(1) as f32;
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let scale = (dw as f32 / sw).min(dh as f32 / sh);
+    let content_w = ((sw * scale).round() as usize).clamp(1, dw);
+    let content_h = ((sh * scale).round() as usize).clamp(1, dh);
+    let pad_x = (dw - content_w) / 2;
+    let pad_y = (dh - content_h) / 2;
+
+    let pad_rgb = [0.485f32, 0.456f32, 0.406f32];
+    let mut out = vec![0.0f32; dw * dh * 3];
+    for idx in 0..(dw * dh) {
+        let base = idx * 3;
+        out[base] = pad_rgb[0];
+        out[base + 1] = pad_rgb[1];
+        out[base + 2] = pad_rgb[2];
+    }
+
+    let step_x = sw / (content_w as f32);
+    let step_y = sh / (content_h as f32);
+    for dy in 0..content_h {
+        let sy0 = dy as f32 * step_y;
+        let sy1 = (dy + 1) as f32 * step_y;
+        let dst_row = (pad_y + dy) * dw;
+        for dx in 0..content_w {
+            let sx0 = dx as f32 * step_x;
+            let sx1 = (dx + 1) as f32 * step_x;
+            let px = sample_area_or_bilinear_rgb(frame, sx0, sy0, sx1, sy1);
+            let base = (dst_row + pad_x + dx) * 3;
+            out[base] = px[0];
+            out[base + 1] = px[1];
+            out[base + 2] = px[2];
+        }
+    }
+
+    let mapping = LetterboxMapping {
+        src_w: frame.width,
+        src_h: frame.height,
+        dst_w: dw,
+        dst_h: dh,
+        scale,
+        pad_x,
+        pad_y,
+        content_w,
+        content_h,
+    };
+    (out, mapping)
+}
+
+/// Crops `rect` from the native full-resolution `frame` *before* resizing into `dst_w x dst_h`
+/// HWC floats (`[0.0, 1.0]`), returning both the resized pixels and the clamped source rect.
+pub fn crop_roi_rgb(
+    frame: &RgbImageFrame,
+    rect: PixelRect,
+    dst_w: usize,
+    dst_h: usize,
+) -> (Vec<f32>, PixelRect) {
+    let clamped = rect.clamp_to(frame.width, frame.height);
+    let dw = dst_w.max(1);
+    let dh = dst_h.max(1);
+    let mut out = vec![0.0f32; dw * dh * 3];
+    if clamped.w == 0 || clamped.h == 0 {
+        return (out, clamped);
+    }
+    let rx0 = clamped.x as f32;
+    let ry0 = clamped.y as f32;
+    let step_x = clamped.w as f32 / dw as f32;
+    let step_y = clamped.h as f32 / dh as f32;
+    for dy in 0..dh {
+        let sy0 = ry0 + dy as f32 * step_y;
+        let sy1 = ry0 + (dy + 1) as f32 * step_y;
+        let row = dy * dw;
+        for dx in 0..dw {
+            let sx0 = rx0 + dx as f32 * step_x;
+            let sx1 = rx0 + (dx + 1) as f32 * step_x;
+            let px = sample_area_or_bilinear_rgb(frame, sx0, sy0, sx1, sy1);
+            let base = (row + dx) * 3;
+            out[base] = px[0];
+            out[base + 1] = px[1];
+            out[base + 2] = px[2];
+        }
+    }
+    (out, clamped)
+}
+
+/// Lightweight grid-based dirty-rectangle detector for skipping unchanged image regions.
+#[derive(Debug, Clone)]
+pub struct FrameDiffGrid {
+    grid_w: usize,
+    grid_h: usize,
+    diff_thresh: f32,
+    prev_cells: Vec<[f32; 3]>,
+    prev_dims: (u32, u32),
+}
+
+impl FrameDiffGrid {
+    pub fn new(grid_w: usize, grid_h: usize, diff_thresh: f32) -> Self {
+        Self {
+            grid_w: grid_w.max(1),
+            grid_h: grid_h.max(1),
+            diff_thresh: diff_thresh.clamp(0.001, 1.0),
+            prev_cells: Vec::new(),
+            prev_dims: (0, 0),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prev_cells.clear();
+        self.prev_dims = (0, 0);
+    }
+
+    fn compute_cells(&self, frame: &RgbImageFrame) -> Vec<[f32; 3]> {
+        let n = self.grid_w * self.grid_h;
+        let mut cells = vec![[0.0f32; 3]; n];
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 {
+            return cells;
+        }
+        let inv255 = 1.0f32 / 255.0;
+        for gy in 0..self.grid_h {
+            let y0 = (gy * h) / self.grid_h;
+            let y1 = (((gy + 1) * h) / self.grid_h).max(y0 + 1).min(h);
+            let step_y = ((y1 - y0) / 6).max(1);
+            for gx in 0..self.grid_w {
+                let x0 = (gx * w) / self.grid_w;
+                let x1 = (((gx + 1) * w) / self.grid_w).max(x0 + 1).min(w);
+                let step_x = ((x1 - x0) / 6).max(1);
+                let mut acc = [0.0f32; 3];
+                let mut cnt = 0.0f32;
+                let mut py = y0;
+                while py < y1 {
+                    let row_off = py * w;
+                    let mut px = x0;
+                    while px < x1 {
+                        let base = (row_off + px) * 3;
+                        if base + 2 < frame.rgb.len() {
+                            acc[0] += frame.rgb[base] as f32 * inv255;
+                            acc[1] += frame.rgb[base + 1] as f32 * inv255;
+                            acc[2] += frame.rgb[base + 2] as f32 * inv255;
+                            cnt += 1.0;
+                        }
+                        px += step_x;
+                    }
+                    py += step_y;
+                }
+                if cnt > 0.0 {
+                    cells[gy * self.grid_w + gx] = [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt];
+                }
+            }
+        }
+        cells
+    }
+
+    /// Updates internal baseline and returns up to `max_rects` bounding rectangles covering
+    /// changed grid cells, sorted by total change magnitude (descending). On the first frame
+    /// or after a resolution change, establishes baseline and returns an empty list.
+    pub fn update_and_dirty_rects(
+        &mut self,
+        frame: &RgbImageFrame,
+        max_rects: usize,
+    ) -> Vec<PixelRect> {
+        let cells = self.compute_cells(frame);
+        let dims = (frame.width, frame.height);
+        if self.prev_cells.len() != cells.len() || self.prev_dims != dims {
+            self.prev_cells = cells;
+            self.prev_dims = dims;
+            return Vec::new();
+        }
+        let n = self.grid_w * self.grid_h;
+        let mut diffs = vec![0.0f32; n];
+        let mut dirty = vec![false; n];
+        for i in 0..n {
+            let l1 = ((cells[i][0] - self.prev_cells[i][0]).abs()
+                + (cells[i][1] - self.prev_cells[i][1]).abs()
+                + (cells[i][2] - self.prev_cells[i][2]).abs())
+                / 3.0;
+            diffs[i] = l1;
+            dirty[i] = l1 >= self.diff_thresh;
+        }
+        self.prev_cells = cells;
+        if max_rects == 0 || !dirty.iter().any(|&d| d) {
+            return Vec::new();
+        }
+
+        // 4-connected components of dirty grid cells -> bounding PixelRects.
+        let mut visited = vec![false; n];
+        let mut rects: Vec<(f32, PixelRect)> = Vec::new();
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        for start in 0..n {
+            if !dirty[start] || visited[start] {
+                continue;
+            }
+            let mut stack = vec![start];
+            visited[start] = true;
+            let mut min_gx = self.grid_w;
+            let mut max_gx = 0usize;
+            let mut min_gy = self.grid_h;
+            let mut max_gy = 0usize;
+            let mut mag = 0.0f32;
+            while let Some(idx) = stack.pop() {
+                let gx = idx % self.grid_w;
+                let gy = idx / self.grid_w;
+                min_gx = min_gx.min(gx);
+                max_gx = max_gx.max(gx);
+                min_gy = min_gy.min(gy);
+                max_gy = max_gy.max(gy);
+                mag += diffs[idx];
+                if gx > 0 {
+                    let nb = idx - 1;
+                    if dirty[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        stack.push(nb);
+                    }
+                }
+                if gx + 1 < self.grid_w {
+                    let nb = idx + 1;
+                    if dirty[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        stack.push(nb);
+                    }
+                }
+                if gy > 0 {
+                    let nb = idx - self.grid_w;
+                    if dirty[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        stack.push(nb);
+                    }
+                }
+                if gy + 1 < self.grid_h {
+                    let nb = idx + self.grid_w;
+                    if dirty[nb] && !visited[nb] {
+                        visited[nb] = true;
+                        stack.push(nb);
+                    }
+                }
+            }
+            let x0 = (min_gx * w) / self.grid_w;
+            let y0 = (min_gy * h) / self.grid_h;
+            let x1 = (((max_gx + 1) * w) / self.grid_w).max(x0 + 1).min(w);
+            let y1 = (((max_gy + 1) * h) / self.grid_h).max(y0 + 1).min(h);
+            rects.push((
+                mag,
+                PixelRect {
+                    x: x0 as u32,
+                    y: y0 as u32,
+                    w: (x1 - x0) as u32,
+                    h: (y1 - y0) as u32,
+                },
+            ));
+        }
+        rects.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rects.into_iter().take(max_rects).map(|(_, r)| r).collect()
     }
 }
 
@@ -1299,6 +1782,7 @@ impl AudioSpectrogramPipeline {
                     source_summary: Some(format!("AudioNeural{kind}({meta})")),
                     is_imagination: false,
                     slots,
+                    slot_boxes: Vec::new(),
                 });
             }
         }
@@ -1313,6 +1797,7 @@ impl AudioSpectrogramPipeline {
             source_summary: Some(format!("Audio{kind}({meta})")),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 
@@ -1387,6 +1872,7 @@ impl AudioSpectrogramPipeline {
                             )),
                             is_imagination: false,
                             slots,
+                            slot_boxes: Vec::new(),
                         });
                     }
                     return Ok(frames);
@@ -1408,6 +1894,7 @@ impl AudioSpectrogramPipeline {
                         )),
                         is_imagination: false,
                         slots: Vec::new(),
+                        slot_boxes: Vec::new(),
                     });
                 }
                 return Ok(frames);
@@ -1432,6 +1919,7 @@ impl AudioSpectrogramPipeline {
                 )),
                 is_imagination: false,
                 slots: Vec::new(),
+                slot_boxes: Vec::new(),
             });
         }
         Ok(frames)
@@ -1502,6 +1990,7 @@ impl InputPipeline for AudioSpectrogramPipeline {
                     source_summary: Some(format!("AudioSpec(frames={})", frames.len())),
                     is_imagination: false,
                     slots: Vec::new(),
+                    slot_boxes: Vec::new(),
                 })
             }
             AudioRawInput::Bands(bands) => {
@@ -1517,6 +2006,7 @@ impl InputPipeline for AudioSpectrogramPipeline {
                     source_summary: Some("AudioBandsFrame".to_string()),
                     is_imagination: false,
                     slots: Vec::new(),
+                    slot_boxes: Vec::new(),
                 })
             }
         }
@@ -2004,6 +2494,7 @@ impl SensorTelemetryPipeline {
             )),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         })
     }
 }
@@ -2506,6 +2997,7 @@ impl TactilePipeline {
             }),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         }
     }
 }
@@ -3028,5 +3520,84 @@ mod tests {
             cos_rigid_soft < 0.80,
             "expected rigid vs soft-slip contact separation, got {cos_rigid_soft:.4}"
         );
+    }
+
+    #[test]
+    fn letterbox_area_downscale_preserves_aspect_ratio_and_thin_lines() {
+        // 1. Exact 1:1 on matching square frame.
+        let mut sq = vec![0u8; 8 * 8 * 3];
+        for i in 0..(8 * 8) {
+            sq[i * 3] = (i * 3) as u8;
+            sq[i * 3 + 1] = (i * 2) as u8;
+            sq[i * 3 + 2] = (255 - i) as u8;
+        }
+        let f_sq = RgbImageFrame { width: 8, height: 8, rgb: sq.clone() };
+        let (out_sq, map_sq) = resize_letterbox_area_rgb(&f_sq, 8, 8);
+        assert_eq!(map_sq.pad_x, 0);
+        assert_eq!(map_sq.pad_y, 0);
+        assert!((map_sq.scale - 1.0).abs() < 1e-6);
+        for (i, &b) in sq.iter().enumerate() {
+            assert!((out_sq[i] - b as f32 / 255.0).abs() < 1e-5);
+        }
+
+        // 2. 16:9 letterbox preserves aspect ratio & retains a thin 1px white line under 4x downscale.
+        let w = 640u32;
+        let h = 360u32;
+        let mut wide = vec![0u8; (w * h * 3) as usize];
+        // Draw a 1px vertical white line at x = 321 (odd pixel likely skipped by naive point sampling).
+        for y in 0..h {
+            let base = ((y * w + 321) * 3) as usize;
+            wide[base] = 255;
+            wide[base + 1] = 255;
+            wide[base + 2] = 255;
+        }
+        let f_wide = RgbImageFrame { width: w, height: h, rgb: wide };
+        let (out_w, map_w) = resize_letterbox_area_rgb(&f_wide, 128, 128);
+        assert_eq!(map_w.content_w, 128);
+        assert!(map_w.content_h < 128 && map_w.pad_y > 0);
+        // Roundtrip mapping accuracy.
+        let (dx, dy) = map_w.src_to_dst(320.0, 180.0);
+        let (sx, sy) = map_w.dst_to_src(dx, dy);
+        assert!((sx - 320.0).abs() < 1.5 && (sy - 180.0).abs() < 1.5);
+        // Area filter must keep positive energy from the 1px white line inside the content band.
+        let mid_row = map_w.pad_y + map_w.content_h / 2;
+        let max_line = (0..128)
+            .map(|x| out_w[(mid_row * 128 + x) * 3])
+            .fold(0.0f32, f32::max);
+        assert!(max_line > 0.1, "area downscale dropped thin 1px line: max_line={max_line}");
+    }
+
+    #[test]
+    fn crop_roi_and_frame_diff_grid_localize_native_changes() {
+        let w = 160u32;
+        let h = 120u32;
+        let mut a = vec![20u8; (w * h * 3) as usize];
+        let mut b = a.clone();
+        // Paint a high-contrast square in the bottom-right quadrant of frame B.
+        for y in 70..100 {
+            for x in 100..140 {
+                let base = ((y * w + x) * 3) as usize;
+                b[base] = 240;
+                b[base + 1] = 220;
+                b[base + 2] = 30;
+            }
+        }
+        a[0] = 200; // unique corner pixel to verify crop coordinate mapping
+        let fa = RgbImageFrame { width: w, height: h, rgb: a };
+        let fb = RgbImageFrame { width: w, height: h, rgb: b };
+
+        let (crop, clamped) = crop_roi_rgb(&fa, PixelRect { x: 0, y: 0, w: 16, h: 16 }, 16, 16);
+        assert_eq!(clamped, PixelRect { x: 0, y: 0, w: 16, h: 16 });
+        assert!((crop[0] - 200.0 / 255.0).abs() < 1e-4);
+        let (sx, sy) = clamped.dst_to_src(8.0, 8.0, 16, 16);
+        assert!((sx - 8.0).abs() < 1e-4 && (sy - 8.0).abs() < 1e-4);
+
+        let mut grid = FrameDiffGrid::new(8, 6, 0.05);
+        assert!(grid.update_and_dirty_rects(&fa, 3).is_empty(), "first frame sets baseline");
+        let rects = grid.update_and_dirty_rects(&fb, 3);
+        assert_eq!(rects.len(), 1);
+        let r = rects[0];
+        assert!(r.x >= 80 && r.y >= 60, "dirty rect should localize bottom-right: {r:?}");
+        assert!(grid.update_and_dirty_rects(&fb, 3).is_empty(), "unchanged frame has no dirty rects");
     }
 }

@@ -533,6 +533,7 @@ impl MujocoEnv {
                         source_summary: None,
                         is_imagination: false,
                         slots: Vec::new(),
+                        slot_boxes: Vec::new(),
                     });
                 }
             }

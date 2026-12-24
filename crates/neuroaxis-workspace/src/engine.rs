@@ -9446,6 +9446,7 @@ mod tests {
                 source_summary: Some("vis_frame".to_string()),
                 is_imagination: false,
                 slots: Vec::new(),
+                slot_boxes: Vec::new(),
             }))
             .expect("vision frame succeeds");
         let cid_vis = tel_v.active_concepts[0].0;
@@ -9460,6 +9461,7 @@ mod tests {
                 source_summary: Some("aud_frame".to_string()),
                 is_imagination: false,
                 slots: Vec::new(),
+                slot_boxes: Vec::new(),
             }))
             .expect("audio frame succeeds");
         let cid_aud = tel_a.active_concepts[0].0;
@@ -9608,6 +9610,7 @@ mod tests {
             source_summary: Some("vis_test".to_string()),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         };
         let r2 = eng_ref
             .step_with_dt(SensoryInput::PerceptualFrame(vis_frame.clone()), 1.0)
@@ -10131,6 +10134,7 @@ mod tests {
             source_summary: Some("kl_pivot_frame".to_string()),
             is_imagination: false,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         };
         for _ in 0..3 {
             let _ = engine.step(SensoryInput::PerceptualFrame(frame.clone())).expect("step");
@@ -10378,6 +10382,7 @@ mod tests {
                 source_summary: Some("unquarantined_render".to_string()),
                 is_imagination: false,
                 slots: Vec::new(),
+                slot_boxes: Vec::new(),
             }))
             .expect("unquarantined frame step succeeds");
         assert!(!leak_tel.is_imagination);
@@ -10417,6 +10422,7 @@ mod tests {
                         source_summary: Some(format!("imagined_frame_{step}")),
                         is_imagination: false,
                         slots: Vec::new(),
+                        slot_boxes: Vec::new(),
                     }
                     .with_imagination(true),
                 )
@@ -10498,6 +10504,7 @@ mod tests {
                         source_summary: Some(format!("sound_imagination_e{step}")),
                         is_imagination: true,
                         slots: Vec::new(),
+                        slot_boxes: Vec::new(),
                     }
                     .with_imagination(true),
                 )

@@ -26,9 +26,11 @@ use neuroaxis_core::{cosine_similarity, l2_norm, l2_normalize};
 use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
-use crate::perceptual::{RgbImageFrame, resize_center_crop_rgb};
+use crate::perceptual::{RgbImageFrame, resize_letterbox_area_rgb};
 
 pub const CAMERA_DEFAULT_SIZE: usize = 128;
+pub const CAMERA_CAPTURE_WIDTH: usize = 640;
+pub const CAMERA_CAPTURE_HEIGHT: usize = 360;
 pub const CAMERA_THUMB_SIZE: usize = 64;
 
 /// 6-DoF metric camera pose `(tx, ty, tz)` in meters and `(yaw, pitch, roll)` in radians.
@@ -246,7 +248,7 @@ pub fn encode_rgb_frame_png_base64(
     thumb_size: usize,
 ) -> Result<String, WorkspaceError> {
     let sz = thumb_size.clamp(16, 256);
-    let hwc = resize_center_crop_rgb(frame, 1.0, sz, sz);
+    let (hwc, _) = resize_letterbox_area_rgb(frame, sz, sz);
     let mut raw = Vec::with_capacity(sz * sz * 3);
     for v in hwc {
         raw.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
@@ -275,10 +277,20 @@ impl LiveCameraSource {
     /// Spawns a non-blocking `ffmpeg` capture process reading raw `size×size` RGB24 frames from
     /// Linux V4L2 `device` (e.g. `"/dev/video0"`). Returns an error gracefully if `ffmpeg` or
     /// the camera device is unavailable (never panics).
-    pub fn spawn_v4l2(device: &str, fps: f32, size: usize) -> Result<Self, WorkspaceError> {
-        let sz = size.clamp(32, 256);
+    /// Spawns a non-blocking `ffmpeg` V4L2/AVFoundation capture loop preserving aspect ratio
+    /// inside `width × height` (letterboxed RGB24).
+    pub fn spawn_v4l2_wh(
+        device: &str,
+        fps: f32,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, WorkspaceError> {
+        let w = width.clamp(32, 1920);
+        let h = height.clamp(32, 1080);
         let fps_str = format!("{:.1}", fps.clamp(1.0, 30.0));
-        let scale_arg = format!("scale={sz}:{sz}");
+        let scale_arg = format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        );
         let mut args: Vec<String> = vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
@@ -332,7 +344,7 @@ impl LiveCameraSource {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let (tx, rx) = mpsc::sync_channel::<RgbImageFrame>(2);
-        let frame_bytes = sz * sz * 3;
+        let frame_bytes = w * h * 3;
         let dev_label = device.to_string();
 
         let reader_thread = thread::Builder::new()
@@ -344,8 +356,8 @@ impl LiveCameraSource {
                         break;
                     }
                     let frame = RgbImageFrame {
-                        width: sz as u32,
-                        height: sz as u32,
+                        width: w as u32,
+                        height: h as u32,
                         rgb: buf.clone(),
                     };
                     // Non-blocking try_send keeps only freshest frame without backpressure stall.
@@ -361,6 +373,11 @@ impl LiveCameraSource {
             reader_thread: Some(reader_thread),
             device_name: dev_label,
         })
+    }
+
+    pub fn spawn_v4l2(device: &str, fps: f32, size: usize) -> Result<Self, WorkspaceError> {
+        let sz = size.clamp(32, 1080);
+        Self::spawn_v4l2_wh(device, fps, sz, sz)
     }
 
     pub fn device_name(&self) -> &str {

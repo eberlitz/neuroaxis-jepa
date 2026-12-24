@@ -449,6 +449,7 @@ pub struct MentalSketchStats {
 
 /// Outcome of a selective mental sketch attempt.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum MentalSketchOutcome {
     BlockedInLatentRollout,
     SkippedLowUncertainty,
@@ -587,6 +588,7 @@ impl MentalSketchpad {
             source_summary: Some(format!("mental_sketch_{modality:?}_t{turn_id}_e{epoch}")),
             is_imagination: true,
             slots: Vec::new(),
+            slot_boxes: Vec::new(),
         }
         .with_imagination(true);
 

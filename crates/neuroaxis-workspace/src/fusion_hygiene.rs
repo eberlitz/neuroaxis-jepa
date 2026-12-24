@@ -1214,6 +1214,7 @@ mod tests {
                     source_summary: None,
                     is_imagination: false,
                     slots: vec![s_a.clone(), s_b.clone()],
+                    slot_boxes: Vec::new(),
                 },
             ))
             .expect("step 1");
@@ -1231,6 +1232,7 @@ mod tests {
                     source_summary: None,
                     is_imagination: false,
                     slots: vec![s_b, s_a],
+                    slot_boxes: Vec::new(),
                 },
             ))
             .expect("step 2");

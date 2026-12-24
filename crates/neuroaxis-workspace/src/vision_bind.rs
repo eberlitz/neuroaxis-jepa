@@ -56,10 +56,19 @@ pub const CANVAS_CELLS: usize = CANVAS_GRID * CANVAS_GRID;
 pub const CANVAS_DIM: usize = 128;
 pub const SPATIAL_FEAT_DIM: usize = 320;
 pub const SLOT_HIDDEN_DIM: usize = 192;
-pub const FOVEA_PATCH_PX: usize = 8;
+pub const FOVEA_PATCH_PX: usize = 16;
 pub const FOVEA_PATCH_DIM: usize = FOVEA_PATCH_PX * FOVEA_PATCH_PX * 3;
 pub const FOVEA_NUM_TOKENS: usize = 37; // 9 fine (16px) + 12 mid (32px) + 16 coarse (4x4 grid)
 pub const SMALL_OBJ_CLASSES: usize = 16; // 4 colors x 4 shapes
+
+/// Optional top-down or motion fixation prior (`x, y` in `[-1, 1]`, positive boost weight, Gaussian radius).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FixationPrior {
+    pub x: f32,
+    pub y: f32,
+    pub weight: f32,
+    pub radius: f32,
+}
 
 const VISION_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
 const VISION_STD: [f32; 3] = [0.268, 0.261, 0.276];
@@ -118,55 +127,38 @@ impl FoveatedGlimpse {
 pub struct FoveatedTokenizer;
 
 impl FoveatedTokenizer {
-    /// Area-averages a box `[x0..x0+box_w, y0..y0+box_h]` from `frame` into `8×8×3 = 192`
-    /// ImageNet-normalized floats. Clamps smoothly at image borders (never panics).
-    fn sample_box_8x8(
+    /// Samples a box `[cx_px - box_px/2 .. cx_px + box_px/2]` into native `16×16×3 = 768`
+    /// ImageNet-normalized floats using exact 1:1 lookup on the inner `16 px` fovea and
+    /// anti-aliased area integration on the larger mid/coarse rings.
+    fn sample_box_16x16(
         frame: &RgbImageFrame,
         cx_px: f32,
         cy_px: f32,
         box_px: f32,
         out: &mut Vec<f32>,
     ) {
-        let w = frame.width.max(1) as usize;
-        let h = frame.height.max(1) as usize;
         let half = box_px * 0.5;
         let x0 = cx_px - half;
         let y0 = cy_px - half;
         let step = (box_px / (FOVEA_PATCH_PX as f32)).max(1.0);
-        let sub = (step.round() as usize).clamp(1, 4);
 
         for py in 0..FOVEA_PATCH_PX {
+            let sy0 = y0 + (py as f32) * step;
+            let sy1 = sy0 + step;
             for px in 0..FOVEA_PATCH_PX {
-                let mut acc = [0.0f32; 3];
-                let mut cnt = 0.0f32;
-                let cell_x0 = x0 + (px as f32) * step;
-                let cell_y0 = y0 + (py as f32) * step;
-                for sy in 0..sub {
-                    let fy = cell_y0 + ((sy as f32 + 0.5) / (sub as f32)) * step;
-                    let iy = fy.round().clamp(0.0, (h - 1) as f32) as usize;
-                    for sx in 0..sub {
-                        let fx = cell_x0 + ((sx as f32 + 0.5) / (sub as f32)) * step;
-                        let ix = fx.round().clamp(0.0, (w - 1) as f32) as usize;
-                        let idx = (iy * w + ix) * 3;
-                        if idx + 2 < frame.rgb.len() {
-                            acc[0] += frame.rgb[idx] as f32 / 255.0;
-                            acc[1] += frame.rgb[idx + 1] as f32 / 255.0;
-                            acc[2] += frame.rgb[idx + 2] as f32 / 255.0;
-                            cnt += 1.0;
-                        }
-                    }
-                }
-                let inv = 1.0 / cnt.max(1.0);
-                out.push((acc[0] * inv - VISION_MEAN[0]) / VISION_STD[0]);
-                out.push((acc[1] * inv - VISION_MEAN[1]) / VISION_STD[1]);
-                out.push((acc[2] * inv - VISION_MEAN[2]) / VISION_STD[2]);
+                let sx0 = x0 + (px as f32) * step;
+                let sx1 = sx0 + step;
+                let rgb = crate::perceptual::sample_area_or_bilinear_rgb(frame, sx0, sy0, sx1, sy1);
+                out.push((rgb[0] - VISION_MEAN[0]) / VISION_STD[0]);
+                out.push((rgb[1] - VISION_MEAN[1]) / VISION_STD[1]);
+                out.push((rgb[2] - VISION_MEAN[2]) / VISION_STD[2]);
             }
         }
     }
 
     /// Extracts a fixed `FOVEA_NUM_TOKENS = 37` concentric foveated glimpse centered at
     /// `fixation = (fx, fy) in [-1, 1]^2`:
-    /// - `9` fine native-resolution `16×16` boxes (`3×3` grid around fixation),
+    /// - `9` fine native-resolution `16×16` boxes (`3×3` grid around fixation, zero blur),
     /// - `12` mid-ring `32×32` boxes around the fovea,
     /// - `16` coarse peripheral boxes (`4×4` full-frame grid).
     pub fn extract_glimpse(frame: &RgbImageFrame, fixation: (f32, f32)) -> FoveatedGlimpse {
@@ -180,13 +172,13 @@ impl FoveatedTokenizer {
         let mut patches = Vec::with_capacity(FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
         let mut coords = Vec::with_capacity(FOVEA_NUM_TOKENS * 3);
 
-        // 1. Fine fovea: 3x3 native 16px boxes (stride 16px)
+        // 1. Fine fovea: 3x3 native 16px boxes (stride 16px, exact 1:1 pixels)
         let fine_px = 16.0f32;
         for dy in -1i32..=1 {
             for dx in -1i32..=1 {
                 let cx = (f_px + (dx as f32) * fine_px).clamp(0.0, w - 1.0);
                 let cy = (f_py + (dy as f32) * fine_px).clamp(0.0, h - 1.0);
-                Self::sample_box_8x8(frame, cx, cy, fine_px, &mut patches);
+                Self::sample_box_16x16(frame, cx, cy, fine_px, &mut patches);
                 coords.push((cx / w) * 2.0 - 1.0);
                 coords.push((cy / h) * 2.0 - 1.0);
                 coords.push(-1.0); // fine log-scale
@@ -212,7 +204,7 @@ impl FoveatedTokenizer {
         for &(ox, oy) in &mid_offsets {
             let cx = (f_px + ox * mid_px).clamp(0.0, w - 1.0);
             let cy = (f_py + oy * mid_px).clamp(0.0, h - 1.0);
-            Self::sample_box_8x8(frame, cx, cy, mid_px, &mut patches);
+            Self::sample_box_16x16(frame, cx, cy, mid_px, &mut patches);
             coords.push((cx / w) * 2.0 - 1.0);
             coords.push((cy / h) * 2.0 - 1.0);
             coords.push(0.0); // mid log-scale
@@ -226,7 +218,7 @@ impl FoveatedTokenizer {
             for gx in 0..4usize {
                 let cx = (gx as f32 + 0.5) * coarse_w;
                 let cy = (gy as f32 + 0.5) * coarse_h;
-                Self::sample_box_8x8(frame, cx, cy, coarse_px, &mut patches);
+                Self::sample_box_16x16(frame, cx, cy, coarse_px, &mut patches);
                 coords.push((cx / w) * 2.0 - 1.0);
                 coords.push((cy / h) * 2.0 - 1.0);
                 coords.push(1.0); // coarse log-scale
@@ -318,9 +310,12 @@ impl FoveatedTokenizer {
 
     /// `APT`-inspired (`R-102`, `arXiv:2510.18091`) multi-scale spatial entropy + gradient +
     /// color-contrast saliency selector supporting multi-glimpse inhibition-of-return (`visited`).
-    pub fn select_surprise_fixation_multi(
+    /// Selects the next fixation combining bottom-up `APT` saliency with optional top-down
+    /// or motion [`FixationPrior`] boosts, respecting `visited` inhibition of return.
+    pub fn select_surprise_fixation_multi_with_priors(
         frame: &RgbImageFrame,
         visited: &[(f32, f32)],
+        priors: &[FixationPrior],
     ) -> (f32, f32) {
         let w = frame.width.max(1) as usize;
         let h = frame.height.max(1) as usize;
@@ -443,7 +438,14 @@ impl FoveatedTokenizer {
                 let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
                 let grad_excess = (cell_grad[ci] - med_grad).max(0.0);
                 let ent_excess = (cell_ent[ci] - med_ent).max(0.0);
-                let score = bg_dev + 0.85 * sat + 1.10 * grad_excess + 0.55 * ent_excess;
+                let mut prior_boost = 0.0f32;
+                for pr in priors {
+                    let r = pr.radius.max(0.05);
+                    let d2 = (nx - pr.x).powi(2) + (ny - pr.y).powi(2);
+                    prior_boost += pr.weight.max(0.0) * (-d2 / (2.0 * r * r)).exp();
+                }
+                let score =
+                    bg_dev + 0.85 * sat + 1.10 * grad_excess + 0.55 * ent_excess + prior_boost;
                 if score > best_score {
                     best_score = score;
                     best_xy = (nx, ny);
@@ -451,6 +453,13 @@ impl FoveatedTokenizer {
             }
         }
         best_xy
+    }
+
+    pub fn select_surprise_fixation_multi(
+        frame: &RgbImageFrame,
+        visited: &[(f32, f32)],
+    ) -> (f32, f32) {
+        Self::select_surprise_fixation_multi_with_priors(frame, visited, &[])
     }
 
     /// Intrinsic peripheral-salience / `APT` entropy saccade selector with optional single-point
@@ -520,19 +529,26 @@ pub fn apply_sr_rope_3d(x: Tensor<3>, cos_half: Tensor<3>, sin_half: Tensor<3>) 
     .reshape([b, t, d])
 }
 
-/// Builds fixed `8×8` canvas grid coordinates `[64 * 3]` as `(nx, ny, 0.0)` in `[-1, 1]^2`.
-fn build_grid_8x8_coords_3() -> Vec<f32> {
-    let mut raw = Vec::with_capacity(CANVAS_CELLS * 3);
-    for gy in 0..CANVAS_GRID {
-        let ny = ((gy as f32 + 0.5) / (CANVAS_GRID as f32)) * 2.0 - 1.0;
-        for gx in 0..CANVAS_GRID {
-            let nx = ((gx as f32 + 0.5) / (CANVAS_GRID as f32)) * 2.0 - 1.0;
+/// Builds arbitrary `grid_h × grid_w` grid coordinates `[gh*gw * 3]` as `(nx, ny, 0.0)` in `[-1, 1]^2`.
+fn build_grid_coords_3(grid_h: usize, grid_w: usize) -> Vec<f32> {
+    let gh = grid_h.max(1);
+    let gw = grid_w.max(1);
+    let mut raw = Vec::with_capacity(gh * gw * 3);
+    for gy in 0..gh {
+        let ny = ((gy as f32 + 0.5) / (gh as f32)) * 2.0 - 1.0;
+        for gx in 0..gw {
+            let nx = ((gx as f32 + 0.5) / (gw as f32)) * 2.0 - 1.0;
             raw.push(nx);
             raw.push(ny);
             raw.push(0.0);
         }
     }
     raw
+}
+
+/// Builds fixed `8×8` canvas grid coordinates `[64 * 3]` as `(nx, ny, 0.0)` in `[-1, 1]^2`.
+fn build_grid_8x8_coords_3() -> Vec<f32> {
+    build_grid_coords_3(CANVAS_GRID, CANVAS_GRID)
 }
 
 fn build_grid_8x8_rope_cos_sin(batch: usize, device: &Device) -> (Tensor<3>, Tensor<3>) {
@@ -568,13 +584,18 @@ fn encode_coords_sr_rope(coords_flat: &[f32], n_tokens: usize) -> Vec<f32> {
 
 /// Builds fixed `8×8` grid `(x, y)` sinusoidal coordinate embeddings (`[64 * 18]`) for canvas/slots.
 fn build_grid_8x8_coords_18() -> Vec<f32> {
-    let raw = build_grid_8x8_coords_3();
-    encode_coords_sr_rope(&raw, CANVAS_CELLS)
+    build_grid_coords_18(CANVAS_GRID, CANVAS_GRID)
+}
+
+/// Builds arbitrary `grid_h × grid_w` sinusoidal coordinate embeddings (`[gh*gw * 18]`).
+fn build_grid_coords_18(grid_h: usize, grid_w: usize) -> Vec<f32> {
+    let raw = build_grid_coords_3(grid_h, grid_w);
+    encode_coords_sr_rope(&raw, grid_h.max(1) * grid_w.max(1))
 }
 
 /// Lightweight Foveated Patch Encoder (`R-100` `aViT` / `R-105` `CanViT`) with true multiplicative
-/// 3-axis `(cx, cy, log_scale)` `SR-RoPE` on `Q`/`K` mapping `37` concentric foveated tokens into
-/// `CANVAS_DIM = 128` + multi-scale small-object classification logits.
+/// 3-axis `(cx, cy, log_scale)` `SR-RoPE` on `Q`/`K` mapping `37` concentric native-`16×16` tokens
+/// into `CANVAS_DIM = 128`, multi-scale small-object logits, and a `512d` hub projection head.
 #[derive(Module, Debug)]
 pub struct FoveatedPatchEncoder {
     patch_proj: Linear,
@@ -589,10 +610,13 @@ pub struct FoveatedPatchEncoder {
     ffn2: Linear,
     small_obj_fc1: Linear,
     small_obj_fc2: Linear,
+    hub_proj: Linear,
+    dim: usize,
 }
 
 impl FoveatedPatchEncoder {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(dim: usize, device: &Device) -> Self {
+        let d = dim.max(8);
         Self {
             patch_proj: LinearConfig::new(FOVEA_PATCH_DIM, CANVAS_DIM).init(device),
             coord_proj: LinearConfig::new(3, CANVAS_DIM).init(device),
@@ -606,18 +630,20 @@ impl FoveatedPatchEncoder {
             ffn2: LinearConfig::new(CANVAS_DIM * 2, CANVAS_DIM).init(device),
             small_obj_fc1: LinearConfig::new(CANVAS_DIM * 3, CANVAS_DIM).init(device),
             small_obj_fc2: LinearConfig::new(CANVAS_DIM, SMALL_OBJ_CLASSES).init(device),
+            hub_proj: LinearConfig::new(CANVAS_DIM * 3, d).init(device),
+            dim: d,
         }
     }
 
-    /// Encodes `[B, T, 192]` patches + `[B, T, 3]` `(cx, cy, log_scale)` + `[B, T, 64]` `SR-RoPE`
-    /// `(cos, sin)` -> `(tokens [B, T, 128], class_logits [B, 16])`.
-    pub fn forward(
+    /// Encodes `[B, T, 768]` native-`16×16` patches + `[B, T, 3]` `(cx, cy, log_scale)` +
+    /// `[B, T, 64]` `SR-RoPE` `(cos, sin)` -> `(tokens [B, T, 128], class_logits [B, 16], hub [B, dim])`.
+    pub fn forward_with_hub(
         &self,
         patches: Tensor<3>,
         coords3: Tensor<3>,
         cos_half: Tensor<3>,
         sin_half: Tensor<3>,
-    ) -> (Tensor<3>, Tensor<2>) {
+    ) -> (Tensor<3>, Tensor<2>, Tensor<2>) {
         let [b, t, _] = patches.dims();
         let x = activation::gelu(self.patch_proj.forward(patches))
             + self.coord_proj.forward(coords3);
@@ -651,7 +677,19 @@ impl FoveatedPatchEncoder {
         let fused = Tensor::cat(vec![fine_pool, mid_pool, all_pool], 1);
         let cls_logits = self
             .small_obj_fc2
-            .forward(activation::gelu(self.small_obj_fc1.forward(fused)));
+            .forward(activation::gelu(self.small_obj_fc1.forward(fused.clone())));
+        let hub_vec = l2_normalize_rows(self.hub_proj.forward(fused), self.dim);
+        (x, cls_logits, hub_vec)
+    }
+
+    pub fn forward(
+        &self,
+        patches: Tensor<3>,
+        coords3: Tensor<3>,
+        cos_half: Tensor<3>,
+        sin_half: Tensor<3>,
+    ) -> (Tensor<3>, Tensor<2>) {
+        let (x, cls_logits, _) = self.forward_with_hub(patches, coords3, cos_half, sin_half);
         (x, cls_logits)
     }
 }
@@ -841,16 +879,22 @@ impl VisualSlotBinder {
     }
 
     /// Runs `T = 3` competitive Slot Attention iterations over `[B, 64, 320]` spatial tokens.
-    pub fn bind_slots(&self, spatial_tokens: Tensor<3>) -> VisualSlotOutput {
+    /// Runs competitive Slot Attention over arbitrary `grid_h × grid_w` spatial tokens `[B, gh*gw, 320]`.
+    pub fn bind_slots_grid(
+        &self,
+        spatial_tokens: Tensor<3>,
+        grid_h: usize,
+        grid_w: usize,
+    ) -> VisualSlotOutput {
         let [b, n_cells, _] = spatial_tokens.dims();
         let dev = spatial_tokens.device();
-        let g18 = build_grid_8x8_coords_18();
-        let g_t = Tensor::<3>::from_data(TensorData::new(g18, [1, CANVAS_CELLS, 18]), &dev)
+        let g18 = build_grid_coords_18(grid_h, grid_w);
+        let g_t = Tensor::<3>::from_data(TensorData::new(g18, [1, n_cells, 18]), &dev)
             .repeat_dim(0, b);
-        let x_in = Tensor::cat(vec![spatial_tokens, g_t], 2); // [B, 64, 338]
+        let x_in = Tensor::cat(vec![spatial_tokens, g_t], 2); // [B, gh*gw, 338]
         let feats = self.in_norm.forward(activation::gelu(self.in_proj.forward(x_in)));
-        let k = self.k_proj.forward(feats.clone()); // [B, 64, H]
-        let v = self.v_proj.forward(feats.clone()); // [B, 64, H]
+        let k = self.k_proj.forward(feats.clone()); // [B, gh*gw, H]
+        let v = self.v_proj.forward(feats.clone()); // [B, gh*gw, H]
 
         // Deterministic one-hot seed for M = 8 slots -> learned slot initializations [B, 8, H].
         let mut eye = vec![0.0f32; VISION_NUM_SLOTS * VISION_NUM_SLOTS];
@@ -869,12 +913,12 @@ impl VisualSlotBinder {
         for _ in 0..3usize {
             let s_norm = self.slot_norm.forward(slots.clone());
             let q = self.q_proj.forward(s_norm); // [B, 8, H]
-            let logits = k.clone().matmul(q.swap_dims(1, 2)).mul_scalar(scale); // [B, 64, 8]
+            let logits = k.clone().matmul(q.swap_dims(1, 2)).mul_scalar(scale); // [B, gh*gw, 8]
             let attn = activation::softmax(logits, 2); // competitive across M=8 slots!
-            // Normalize per-slot attention weights over the 64 spatial cells.
-            let attn_t = attn.swap_dims(1, 2); // [B, 8, 64]
+            // Normalize per-slot attention weights over spatial cells.
+            let attn_t = attn.swap_dims(1, 2); // [B, 8, gh*gw]
             let denom = attn_t.clone().sum_dim(2).clamp_min(1e-6);
-            let weights = attn_t / denom; // [B, 8, 64]
+            let weights = attn_t / denom; // [B, 8, gh*gw]
             let updates = weights.matmul(v.clone()); // [B, 8, H]
             let gate_in = Tensor::cat(vec![slots.clone(), updates], 2);
             let delta = self.upd_fc2.forward(activation::gelu(self.upd_fc1.forward(gate_in)));
@@ -903,13 +947,27 @@ impl VisualSlotBinder {
             self.pool_fc.forward(slot_mean + feat_mean),
             self.dim,
         );
-        let _ = n_cells;
         VisualSlotOutput {
             slots_512d,
             slot_xy,
             count_logits,
             pooled_anchor,
         }
+    }
+
+    pub fn bind_slots(&self, spatial_tokens: Tensor<3>) -> VisualSlotOutput {
+        let [_, n_cells, _] = spatial_tokens.dims();
+        let (gh, gw) = if n_cells == CANVAS_CELLS {
+            (CANVAS_GRID, CANVAS_GRID)
+        } else {
+            let s = (n_cells as f64).sqrt().round() as usize;
+            if s > 0 && s * s == n_cells {
+                (s, s)
+            } else {
+                (1, n_cells.max(1))
+            }
+        };
+        self.bind_slots_grid(spatial_tokens, gh, gw)
     }
 
     /// Compositional slot-caption cross-scorer matching ordered caption halves `(h1_z, h2_z)`
@@ -1067,11 +1125,65 @@ pub struct VisionBindModule {
 impl VisionBindModule {
     pub fn new(dim: usize, device: &Device) -> Self {
         Self {
-            fovea: FoveatedPatchEncoder::new(device),
+            fovea: FoveatedPatchEncoder::new(dim, device),
             canvas: MotionGatedCanvas::new(device),
             binder: VisualSlotBinder::new(dim, device),
             dim,
         }
+    }
+
+    /// Encodes one or more native-resolution foveated glimpses directly into unit-norm `dim`-d
+    /// hub slot vectors via `fovea.hub_proj`.
+    pub fn encode_foveated_hub(
+        &self,
+        frame: &RgbImageFrame,
+        fixations: &[(f32, f32)],
+        infer_dev: &Device,
+    ) -> Result<Vec<Vec<f32>>, WorkspaceError> {
+        if fixations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let glimpses: Vec<FoveatedGlimpse> = fixations
+            .iter()
+            .map(|&fix| FoveatedTokenizer::extract_glimpse(frame, fix))
+            .collect();
+        let b = glimpses.len();
+        let mut p_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
+        let mut c3_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * 3);
+        let mut cos_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+        let mut sin_flat = Vec::with_capacity(b * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+        for g in &glimpses {
+            p_flat.extend_from_slice(&g.patches);
+            c3_flat.extend_from_slice(&g.coords);
+            let (co, si) = build_sr_rope_cos_sin(&g.coords, g.num_tokens);
+            cos_flat.extend_from_slice(&co);
+            sin_flat.extend_from_slice(&si);
+        }
+        let pt = Tensor::<3>::from_data(
+            TensorData::new(p_flat, [b, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM]),
+            infer_dev,
+        );
+        let c3t =
+            Tensor::<3>::from_data(TensorData::new(c3_flat, [b, FOVEA_NUM_TOKENS, 3]), infer_dev);
+        let cost = Tensor::<3>::from_data(
+            TensorData::new(cos_flat, [b, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+            infer_dev,
+        );
+        let sint = Tensor::<3>::from_data(
+            TensorData::new(sin_flat, [b, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+            infer_dev,
+        );
+        let (_, _, hub_t) = self.fovea.forward_with_hub(pt, c3t, cost, sint);
+        let hub_vec = hub_t
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(format!("{e:?}")))?;
+        let d = self.dim;
+        Ok(hub_vec
+            .chunks_exact(d)
+            .map(l2_normalize)
+            .collect())
     }
 
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -1085,10 +1197,12 @@ impl VisionBindModule {
     /// Runs `FoveaTer`-style (`R-104`) adaptive multi-glimpse saccades (`1..=max_glimpses`)
     /// with `APT` (`R-102`) entropy+salience fixation, inhibition-of-return, confidence-weighted
     /// logit fusion, and epistemic-dispersion early-stopping.
-    pub fn encode_adaptive_glimpses(
+    /// FoveaTer adaptive glimpse loop steered by optional top-down or motion [`FixationPrior`]s.
+    pub fn encode_adaptive_glimpses_with_priors(
         &self,
         frame: &RgbImageFrame,
         cfg: &AdaptiveGlimpseConfig,
+        priors: &[FixationPrior],
         infer_dev: &Device,
     ) -> Result<AdaptiveGlimpseOutcome, WorkspaceError> {
         let max_g = cfg.max_glimpses.max(1);
@@ -1102,7 +1216,9 @@ impl VisionBindModule {
         let ln_c = (SMALL_OBJ_CLASSES as f32).ln().max(1e-6);
 
         for step in 0..max_g {
-            let fix = FoveatedTokenizer::select_surprise_fixation_multi(frame, &visited);
+            let fix = FoveatedTokenizer::select_surprise_fixation_multi_with_priors(
+                frame, &visited, priors,
+            );
             visited.push(fix);
             let gl = FoveatedTokenizer::extract_glimpse(frame, fix);
             full_res_patches = gl.full_res_patches.max(1);
@@ -1163,6 +1279,15 @@ impl VisionBindModule {
             final_dispersion: last_disp,
             effective_token_reduction,
         })
+    }
+
+    pub fn encode_adaptive_glimpses(
+        &self,
+        frame: &RgbImageFrame,
+        cfg: &AdaptiveGlimpseConfig,
+        infer_dev: &Device,
+    ) -> Result<AdaptiveGlimpseOutcome, WorkspaceError> {
+        self.encode_adaptive_glimpses_with_priors(frame, cfg, &[], infer_dev)
     }
 }
 
@@ -1810,13 +1935,13 @@ fn encode_frames_spatial(
 ) -> Result<VecPairBatch, WorkspaceError> {
     let mut zs = Vec::with_capacity(frames.len());
     let mut sps = Vec::with_capacity(frames.len());
-    let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
     for chunk in frames.chunks(32) {
         let mut flat = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
         for f in chunk {
             flat.extend_from_slice(&rgb_frame_to_chw(f));
         }
         let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&flat, chunk.len(), infer_dev)?;
+        let sp_stride = sf.len() / chunk.len().max(1);
         for i in 0..chunk.len() {
             zs.push(l2_normalize(&zf[i * dim..(i + 1) * dim]));
             sps.push(sf[i * sp_stride..(i + 1) * sp_stride].to_vec());
@@ -3025,6 +3150,7 @@ pub fn train_m60_vision_bind(
         base_neg: f32,
     }
     let mut calib_pairs: Vec<CalibPair> = Vec::new();
+    let mut fovea_hub_pairs: Vec<(FoveatedGlimpse, Vec<f32>)> = Vec::new();
     let ds_root = neuroaxis_ingest::resolve_train_dir(data_root);
     let word_pos = cfg.word_pos.as_ref().filter(|m| !m.is_empty());
     let use_5way = word_pos.is_some();
@@ -3069,6 +3195,25 @@ pub fn train_m60_vision_bind(
                     f_zs.push(l2_normalize(&zf[k * dim..(k + 1) * dim]));
                     f_sps.push(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
                 }
+            }
+            // Collect up to 512 real permissive foveated glimpses paired with frozen hub vectors
+            // to train `FoveatedPatchEncoder::hub_proj` on native-resolution crops.
+            let hub_take = nf.min(512);
+            let hub_step = (nf / hub_take.max(1)).max(1);
+            for i in (0..nf).step_by(hub_step).take(hub_take) {
+                let rec = &all_records[i];
+                let frame = RgbImageFrame::from_file(&rec.image_path).unwrap_or_else(|_| {
+                    RgbImageFrame {
+                        width: VISION_INPUT_SIZE as u32,
+                        height: VISION_INPUT_SIZE as u32,
+                        rgb: rec.rgb_u8.clone(),
+                    }
+                });
+                let fix = FoveatedTokenizer::select_surprise_fixation_multi(&frame, &[]);
+                fovea_hub_pairs.push((
+                    FoveatedTokenizer::extract_glimpse(&frame, fix),
+                    f_zs[i].clone(),
+                ));
             }
             let caps_per_img = if nf <= 12_000 { 2usize } else { 1usize };
             let mut neg_rng = cfg.seed ^ 0xF11C_6060;
@@ -3497,6 +3642,51 @@ pub fn train_m60_vision_bind(
             model = opt_fc.step(cur_lr, model, grads);
             f_steps += 1;
         }
+        // Stage B2: Align `FoveatedPatchEncoder::hub_proj` to real frozen hub targets.
+        if !fovea_hub_pairs.is_empty() {
+            for start in (0..fovea_hub_pairs.len()).step_by(bs) {
+                let end = (start + bs).min(fovea_hub_pairs.len());
+                let cn = end - start;
+                if cn < 2 {
+                    continue;
+                }
+                let mut pf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
+                let mut c3f = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * 3);
+                let mut cosf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+                let mut sinf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * SR_ROPE_HALF_DIM);
+                let mut tgt_f = Vec::with_capacity(cn * dim);
+                for (g, tz) in &fovea_hub_pairs[start..end] {
+                    pf.extend_from_slice(&g.patches);
+                    c3f.extend_from_slice(&g.coords);
+                    let (co, si) = build_sr_rope_cos_sin(&g.coords, g.num_tokens);
+                    cosf.extend_from_slice(&co);
+                    sinf.extend_from_slice(&si);
+                    tgt_f.extend_from_slice(tz);
+                }
+                let pt = Tensor::<3>::from_data(
+                    TensorData::new(pf, [cn, FOVEA_NUM_TOKENS, FOVEA_PATCH_DIM]),
+                    &train_dev,
+                );
+                let c3t = Tensor::<3>::from_data(
+                    TensorData::new(c3f, [cn, FOVEA_NUM_TOKENS, 3]),
+                    &train_dev,
+                );
+                let cost = Tensor::<3>::from_data(
+                    TensorData::new(cosf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+                    &train_dev,
+                );
+                let sint = Tensor::<3>::from_data(
+                    TensorData::new(sinf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]),
+                    &train_dev,
+                );
+                let tgt_t =
+                    Tensor::<2>::from_data(TensorData::new(tgt_f, [cn, dim]), &train_dev);
+                let (_, _, hub_pred) = model.fovea.forward_with_hub(pt, c3t, cost, sint);
+                let l_hub = ((hub_pred * tgt_t).sum_dim(1).mean() * -1.0) + 1.0;
+                let grads = GradientsParams::from_grads(l_hub.backward(), &model);
+                model = opt_fc.step(cur_lr, model, grads);
+            }
+        }
         let f_loss_sum = f_loss_acc
             .into_data()
             .convert::<f32>()
@@ -3728,7 +3918,7 @@ mod tests {
     #[test]
     fn motion_gated_canvas_rms_rescale_stays_bounded_500_frames() {
         let dev = Device::flex();
-        let fovea = FoveatedPatchEncoder::new(&dev);
+        let fovea = FoveatedPatchEncoder::new(64, &dev);
         let canvas_mod = MotionGatedCanvas::new(&dev);
         let sc = generate_small_obj_scene(7);
         let g = FoveatedTokenizer::extract_glimpse(&sc.frame, (0.2, -0.3));
@@ -4000,5 +4190,47 @@ mod tests {
         assert_eq!(s_ab.len(), 2);
         assert!(s_ab.iter().all(|v| v.is_finite()));
         assert!(s_ba.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn dynamic_grid_slot_binder_and_native_fovea_hub_and_priors() {
+        let dev = Device::flex();
+        let dim = 64usize;
+        let vb = VisionBindModule::new(dim, &dev);
+
+        // 1. VisualSlotBinder accepts 8x8, 16x16, and 14x24 grids seamlessly.
+        for (gh, gw) in [(8usize, 8usize), (16, 16), (14, 24)] {
+            let n = gh * gw;
+            let sp_t = Tensor::<3>::zeros([1, n, SPATIAL_FEAT_DIM], &dev);
+            let out = vb.binder.bind_slots_grid(sp_t, gh, gw);
+            assert_eq!(out.slots_512d.dims(), [1, VISION_NUM_SLOTS, dim]);
+            assert_eq!(out.pooled_anchor.dims(), [1, dim]);
+        }
+
+        // 2. Native 16x16 fovea patch dimension & unit-norm hub projection.
+        assert_eq!(FOVEA_PATCH_PX, 16);
+        assert_eq!(FOVEA_PATCH_DIM, 768);
+        let sc = generate_small_obj_scene(17);
+        let hub_vecs = vb
+            .encode_foveated_hub(&sc.frame, &[(0.0, 0.0)], &dev)
+            .expect("encode_foveated_hub");
+        assert_eq!(hub_vecs.len(), 1);
+        assert_eq!(hub_vecs[0].len(), dim);
+        assert!((neuroaxis_core::l2_norm(&hub_vecs[0]) - 1.0).abs() < 1e-3);
+
+        // 3. Top-down FixationPrior steers fixation toward the requested corner on a uniform image.
+        let blank = RgbImageFrame {
+            width: 128,
+            height: 128,
+            rgb: vec![128u8; 128 * 128 * 3],
+        };
+        let prior = FixationPrior {
+            x: 0.75,
+            y: -0.75,
+            weight: 3.0,
+            radius: 0.25,
+        };
+        let fix = FoveatedTokenizer::select_surprise_fixation_multi_with_priors(&blank, &[], &[prior]);
+        assert!((fix.0 - 0.75).hypot(fix.1 - (-0.75)) < 0.25, "prior steering failed: {fix:?}");
     }
 }

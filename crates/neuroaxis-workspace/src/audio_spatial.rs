@@ -346,6 +346,7 @@ pub fn extract_spatial_audio_cue(
         )),
         is_imagination: false,
         slots: Vec::new(),
+        slot_boxes: Vec::new(),
     };
 
     Ok(AudioSpatialCue {
@@ -594,6 +595,7 @@ pub fn extract_audio_focus_frame(
         )),
         is_imagination: false,
         slots: Vec::new(),
+        slot_boxes: Vec::new(),
     };
     Ok((frame, isolated))
 }

@@ -298,6 +298,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: Vec::new(),
+        slot_boxes: Vec::new(),
     };
     let sq_2 = SensoryFrame {
         modality: ModalityId::audio(),
@@ -308,6 +309,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: Vec::new(),
+        slot_boxes: Vec::new(),
     };
     eng_sq_1
         .step(SensoryInput::MultiFrame(vec![sq_1, sq_2.clone()]))
@@ -324,6 +326,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: Vec::new(),
+        slot_boxes: Vec::new(),
     };
     eng_sq_2
         .step(SensoryInput::MultiFrame(vec![sq_1b, sq_2]))
@@ -342,6 +345,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: vec![slot_1.clone(), slot_2.clone()],
+        slot_boxes: Vec::new(),
     };
     let ms_a = SensoryFrame {
         modality: ModalityId::audio(),
@@ -352,6 +356,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: vec![slot_1.clone()],
+        slot_boxes: Vec::new(),
     };
     eng_ms_1
         .step(SensoryInput::MultiFrame(vec![ms_1, ms_a.clone()]))
@@ -368,6 +373,7 @@ fn run_multislot_probe(cache: Option<&HostFusionHygieneCache>) -> Result<MultiSl
         source_summary: None,
         is_imagination: false,
         slots: vec![slot_2, slot_1],
+        slot_boxes: Vec::new(),
     };
     eng_ms_2
         .step(SensoryInput::MultiFrame(vec![ms_1b, ms_a]))

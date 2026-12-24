@@ -32,7 +32,7 @@ use crate::audio_spatial::{
     PipewireMicSource, extract_fine_log_mel_24x16, extract_spatial_audio_cue,
 };
 use crate::camera::{
-    CAMERA_DEFAULT_SIZE, CAMERA_THUMB_SIZE, CameraPose, CameraTelemetrySnapshot, LiveCameraSource,
+    CAMERA_THUMB_SIZE, CameraPose, CameraTelemetrySnapshot, LiveCameraSource,
     PoseQueriedCanvas, encode_rgb_frame_png_base64,
 };
 use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
@@ -1088,7 +1088,12 @@ fn run_daemon_camera_loop(
     shared: Arc<Mutex<DaemonSharedState>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let Ok(mut cam) = LiveCameraSource::spawn_v4l2(&device_path, fps, CAMERA_DEFAULT_SIZE) else {
+    let Ok(mut cam) = LiveCameraSource::spawn_v4l2_wh(
+        &device_path,
+        fps,
+        crate::camera::CAMERA_CAPTURE_WIDTH,
+        crate::camera::CAMERA_CAPTURE_HEIGHT,
+    ) else {
         if let Ok(mut g) = shared.lock() {
             g.camera_telemetry.active = false;
             g.camera_telemetry.device = device_path;
@@ -1096,6 +1101,7 @@ fn run_daemon_camera_loop(
         return;
     };
     let mut pose_canvas = PoseQueriedCanvas::new(dim, 64);
+    let mut diff_grid = crate::perceptual::FrameDiffGrid::new(8, 6, 0.04);
     let mut frame_window: VecDeque<Vec<f32>> = VecDeque::with_capacity(VIDEO_CLIP_FRAMES);
     let t_start = Instant::now();
     let mut frames_captured = 0u64;
@@ -1113,15 +1119,16 @@ fn run_daemon_camera_loop(
             continue;
         };
         frames_captured = frames_captured.saturating_add(1);
-        let (raw_emb, raw_feat_opt, vision_slots) =
-            match neural_encoders.encode_rgb_frame_with_slots(&frame) {
-                Ok(Some((emb, slots))) => (l2_normalize(&emb), None, slots),
+        let dirty_rois = diff_grid.update_and_dirty_rects(&frame, 3);
+        let (raw_emb, raw_feat_opt, vision_slots, vision_slot_boxes) =
+            match neural_encoders.encode_rgb_frame_multicrop(&frame, &dirty_rois) {
+                Ok(Some(mc)) => (l2_normalize(&mc.embedding), None, mc.slots, mc.slot_boxes),
                 _ => {
                     let desc = extract_vision_descriptor_96(&frame);
                     let Ok(emb) = project_perceptual_base(&ModalityId::vision(), &desc, dim) else {
                         continue;
                     };
-                    (emb, Some(desc), Vec::new())
+                    (emb, Some(desc), Vec::new(), Vec::new())
                 }
             };
         let pose = CameraPose::default();
@@ -1153,6 +1160,7 @@ fn run_daemon_camera_loop(
                     source_summary: Some(format!("LiveCamVideo({device_path})")),
                     is_imagination: false,
                     slots: Vec::new(),
+                    slot_boxes: Vec::new(),
                 }));
             }
         }
@@ -1179,6 +1187,7 @@ fn run_daemon_camera_loop(
             source_summary: Some(format!("LiveCam({device_path})")),
             is_imagination: false,
             slots: vision_slots,
+            slot_boxes: vision_slot_boxes,
         };
         let _ = handle.send_input(SensoryInput::PerceptualFrame(frame_in));
         if let Some(ref snap) = snap_cam {
@@ -3020,6 +3029,7 @@ fn encode_image_block_parallel(
                                 )),
                                 is_imagination: false,
                                 slots: Vec::new(),
+                                slot_boxes: Vec::new(),
                             }))
                         }
                     });
@@ -3104,6 +3114,7 @@ fn encode_image_block_parallel(
                             )),
                             is_imagination: false,
                             slots,
+                            slot_boxes: Vec::new(),
                         }));
                     }
                 }
@@ -3240,6 +3251,7 @@ fn encode_audio_block_parallel(
                                     source_summary: Some(summary),
                                     is_imagination: false,
                                     slots: Vec::new(),
+                                    slot_boxes: Vec::new(),
                                 });
                             }
                             Ok(PreppedAudio::Handcrafted(frames))
@@ -3343,6 +3355,7 @@ fn encode_audio_block_parallel(
                             source_summary: Some(summary),
                             is_imagination: false,
                             slots,
+                            slot_boxes: Vec::new(),
                         });
                     }
                 }
