@@ -1,0 +1,2 @@
+[alias]
+xtask = "run --release --offline -p neuroaxis-xtask --"
