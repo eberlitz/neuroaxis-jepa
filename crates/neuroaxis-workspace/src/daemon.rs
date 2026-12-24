@@ -282,6 +282,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub discourse_ruminations_total: u64,
     #[serde(default)]
+    pub mental_rehearsals_total: u64,
+    #[serde(default)]
     pub mental_sketches_accepted_total: u64,
 }
 
@@ -457,6 +459,8 @@ pub struct DaemonSharedState {
     pub style_reload_generation: Arc<AtomicU64>,
     pub discourse_ruminations_total: u64,
     pub last_rumination_at: Option<Instant>,
+    pub mental_rehearsals_total: u64,
+    pub last_rehearsal_at: Option<Instant>,
     pub mental_sketches_accepted_total: u64,
 }
 
@@ -576,6 +580,7 @@ pub fn build_daemon_status(
             .and_then(|v| v.clone()),
         voice_backend: guard.voice_backend.clone(),
         discourse_ruminations_total: guard.discourse_ruminations_total,
+        mental_rehearsals_total: guard.mental_rehearsals_total,
         mental_sketches_accepted_total: guard.mental_sketches_accepted_total,
     })
 }
@@ -677,6 +682,24 @@ fn think_while_idle(handle: &RuntimeHandle, shared: &Arc<Mutex<DaemonSharedState
             }
         } else if let Ok(mut g) = shared.lock() {
             g.last_rumination_at = Some(Instant::now());
+        }
+    }
+    let should_rehearse = shared
+        .lock()
+        .map(|g| {
+            g.last_rehearsal_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+        })
+        .unwrap_or(false);
+    if should_rehearse {
+        if let Ok(rep) = handle.rehearse_in_imagination(2) {
+            if let Ok(mut g) = shared.lock() {
+                g.last_rehearsal_at = Some(Instant::now());
+                g.mental_rehearsals_total =
+                    g.mental_rehearsals_total.saturating_add(rep.rollouts_run as u64);
+            }
+        } else if let Ok(mut g) = shared.lock() {
+            g.last_rehearsal_at = Some(Instant::now());
         }
     }
 }
@@ -1617,6 +1640,8 @@ impl NeuroaxisDaemon {
             style_reload_generation,
             discourse_ruminations_total: 0,
             last_rumination_at: None,
+            mental_rehearsals_total: 0,
+            last_rehearsal_at: None,
             mental_sketches_accepted_total: 0,
         }));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -4406,6 +4431,43 @@ mod wiring_tests {
         assert_eq!(after.synapses, before.synapses, "0 leaked synapses");
 
         let _ = fs::remove_dir_all(&tmp);
+        let _ = runtime.shutdown();
+    }
+
+    #[test]
+    fn p1b_daemon_rehearsal_hook_runs_quarantined_with_zero_memory_mutations() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &device);
+        let mem = AssociativeMemory::new(dim);
+        let engine = CognitiveEngine::new(model, mem, ws_cfg, device);
+        let runtime = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 0.0,
+                ..Default::default()
+            },
+            Vec::new(),
+        )
+        .expect("spawn runtime");
+        let handle = runtime.handle();
+
+        let before = handle.engine_snapshot().expect("snapshot before");
+        let rep = handle
+            .rehearse_in_imagination(2)
+            .expect("rehearse_in_imagination");
+        assert!(rep.rollouts_run > 0, "expected at least one rehearsal rollout");
+        assert_eq!(rep.memory_mutations, 0, "rehearsal must not mutate memory");
+
+        let after = handle.engine_snapshot().expect("snapshot after");
+        assert_eq!(after.concepts, before.concepts, "0 spurious concept mints");
+        assert_eq!(after.episodes, before.episodes, "0 leaked episodes");
+        assert_eq!(after.synapses, before.synapses, "0 leaked synapses");
+
         let _ = runtime.shutdown();
     }
 }

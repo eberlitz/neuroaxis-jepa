@@ -199,6 +199,10 @@ pub enum RuntimeCommand {
         open_gaps: Vec<ConceptId>,
         reply: mpsc::Sender<ThoughtLearningReport>,
     },
+    RehearseInImagination {
+        max_rollouts: usize,
+        reply: mpsc::Sender<crate::engine::RehearsalReport>,
+    },
     ConsolidateStyleAdaptersInSleep {
         ckpt_dir: PathBuf,
         data_root: PathBuf,
@@ -481,6 +485,19 @@ impl RuntimeHandle {
     ) -> Result<ThoughtLearningReport, WorkspaceError> {
         let (reply, rx) = mpsc::channel();
         self.send_cmd(RuntimeCommand::ThinkSilently { open_gaps, reply })?;
+        rx.recv().map_err(|_| stopped_err())
+    }
+
+    /// Runs a bounded, quarantined `M114` mental rehearsal pass on the live mind (`P1-B`).
+    pub fn rehearse_in_imagination(
+        &self,
+        max_rollouts: usize,
+    ) -> Result<crate::engine::RehearsalReport, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::RehearseInImagination {
+            max_rollouts,
+            reply,
+        })?;
         rx.recv().map_err(|_| stopped_err())
     }
 
@@ -1558,6 +1575,12 @@ impl RuntimeWorkerState {
             }
             RuntimeCommand::ThinkSilently { open_gaps, reply } => {
                 let _ = reply.send(engine.think_silently(&open_gaps));
+            }
+            RuntimeCommand::RehearseInImagination {
+                max_rollouts,
+                reply,
+            } => {
+                let _ = reply.send(engine.rehearse_in_imagination(max_rollouts));
             }
             RuntimeCommand::ConsolidateStyleAdaptersInSleep {
                 ckpt_dir,

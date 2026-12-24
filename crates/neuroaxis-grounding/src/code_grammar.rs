@@ -551,42 +551,43 @@ fn find_default_body_line_with_spec(
 ) -> Option<(usize, usize, usize)> {
     let mut offset = 0usize;
     let mut candidate: Option<(usize, usize, usize)> = None;
+    let mut fallback_indented: Option<(usize, usize, usize)> = None;
     let open_delim = spec.block_delims.0.as_str();
     let close_delim = spec.block_delims.1.as_str();
     let comment = spec.line_comment.as_str();
     for (idx, line) in code.split_inclusive('\n').enumerate() {
         let trim = line.trim();
+        let is_non_header = !trim.is_empty()
+            && !spec
+                .fn_header_prefixes
+                .iter()
+                .any(|p| trim.starts_with(p.as_str()))
+            && (open_delim.is_empty() || trim != open_delim)
+            && (close_delim.is_empty() || trim != close_delim)
+            && (comment.is_empty() || !trim.starts_with(comment));
+        if close_delim.is_empty()
+            && is_non_header
+            && (line.starts_with(' ') || line.starts_with('\t'))
+        {
+            fallback_indented = Some((idx + 1, offset, offset + line.len()));
+        }
         let is_body = if let Some(ref ret_pref) = spec.return_prefix {
             if trim.starts_with(ret_pref.as_str()) {
                 true
             } else if !close_delim.is_empty() {
-                !trim.is_empty()
-                    && !spec
-                        .fn_header_prefixes
-                        .iter()
-                        .any(|p| trim.starts_with(p.as_str()))
-                    && trim != open_delim
-                    && trim != close_delim
-                    && (comment.is_empty() || !trim.starts_with(comment))
+                is_non_header
             } else {
                 false
             }
         } else {
-            !trim.is_empty()
-                && !spec
-                    .fn_header_prefixes
-                    .iter()
-                    .any(|p| trim.starts_with(p.as_str()))
-                && (open_delim.is_empty() || trim != open_delim)
-                && (close_delim.is_empty() || trim != close_delim)
-                && (comment.is_empty() || !trim.starts_with(comment))
+            is_non_header
         };
         if is_body {
             candidate = Some((idx + 1, offset, offset + line.len()));
         }
         offset += line.len();
     }
-    candidate
+    candidate.or(fallback_indented)
 }
 
 /// Automatically locates the failing line in `broken_code` using [`locate_failing_line_span_with_spec`]
@@ -1162,5 +1163,25 @@ mod tests {
         }
         let reassembled = materialize_full_code(&bpe, &tmpl, &filled);
         assert_eq!(reassembled, format!("{head}{body}\n}}\n"));
+    }
+
+    #[test]
+    fn p1a_python_out_of_range_harness_traceback_falls_back_to_body_line() {
+        let spec = CodeLang::Python.bootstrap_spec();
+        let broken = "def total_pos(nums):\n    acc = 0\n    for x in nums:\n        acc += x\n";
+        let stderr = "  File \"test.py\", line 19, in <module>\n    assert total_pos([1, -1]) == 1\nAssertionError\n";
+        let bpe = ByteBpeTokenizer::train_from_texts(&[broken.to_string()], 256);
+        let localized = auto_mask_failing_line_with_spec(
+            broken,
+            &spec,
+            stderr,
+            &["total_pos".to_string(), "nums".to_string()],
+            &bpe,
+            32,
+            8,
+        )
+        .expect("should fall back to last indented body line");
+        assert_eq!(localized.failing_line, 4);
+        assert!(localized.replaced_text.contains("acc += x"));
     }
 }

@@ -155,6 +155,15 @@ pub struct ThoughtLearningReport {
     pub closed_gaps: Vec<ConceptId>,
 }
 
+/// Summary of a bounded, quarantined `M114` mental rehearsal pass (`P1-B`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RehearsalReport {
+    pub rollouts_run: usize,
+    pub skills_rehearsed: usize,
+    /// Always `0`: mental rehearsal must never mutate episodic memory, concepts, or semantic edges.
+    pub memory_mutations: usize,
+}
+
 /// Continuous epoch-driven cognitive engine pairing a `burn` Global Workspace
 /// with competitive RIM specialists (base + sleep-spawned dynamic pool) and a live Hebbian
 /// + Modern Hopfield memory in VRAM.
@@ -1927,6 +1936,93 @@ impl CognitiveEngine {
         self.memory
             .procedural_skills_mut()
             .prune_low_utility_in_sleep(epoch, 200)
+    }
+
+    /// Runs up to `max_rollouts` bounded, quarantined `M114` mental rehearsal rollouts (`P1-B`).
+    ///
+    /// Guarantees zero mutations to episodic memory, concept count, or semantic edges; only
+    /// verified rehearsed skills (with `rehearsed = true` and zero imaginary successes) may be
+    /// added to the [`neuroaxis_core::ProceduralSkillLibrary`] while honoring the `R-075` real-skill
+    /// floor.
+    pub fn rehearse_in_imagination(&mut self, max_rollouts: usize) -> RehearsalReport {
+        let budget = max_rollouts.clamp(0, 4);
+        if budget == 0 {
+            return RehearsalReport::default();
+        }
+        let ep_before = self.memory.episodes().len();
+        let concepts_before = self.memory.concept_count();
+        let synapses_before = self.memory.total_synapse_count();
+        let epoch = self.epoch;
+
+        // Collect up to `budget` distinct recent episode seeds (read-only).
+        let mut seeds: Vec<ConceptId> = Vec::with_capacity(budget);
+        for ep in self.memory.episodes().iter().rev().take(budget * 4) {
+            for &(cid, _) in &ep.active_concepts {
+                let canon = self.memory.canonical_id(cid);
+                if !seeds.contains(&canon) {
+                    seeds.push(canon);
+                    break;
+                }
+            }
+            if seeds.len() >= budget {
+                break;
+            }
+        }
+        if seeds.is_empty() {
+            seeds.push(ConceptId(1));
+        }
+
+        let mut rollouts_run = 0usize;
+        let mut skills_rehearsed = 0usize;
+
+        for (i, seed) in seeds.into_iter().take(budget).enumerate() {
+            let init_atom = neuroaxis_core::GroundedAtom {
+                predicate: seed,
+                args: vec![ConceptId(0)],
+            };
+            let goal_atom = neuroaxis_core::GroundedAtom {
+                predicate: seed,
+                args: vec![ConceptId(1)],
+            };
+            let op = crate::scientist::PrimitiveOp {
+                step: neuroaxis_core::GroundedActionStep {
+                    action_kind: seed,
+                    args: vec![ConceptId(1)],
+                    pre: vec![init_atom.clone()],
+                    add: vec![goal_atom.clone()],
+                    del: Vec::new(),
+                },
+            };
+            let mut imagined_state = std::collections::BTreeSet::new();
+            imagined_state.insert(init_atom);
+            let before_skills = self.memory.procedural_skills().len();
+            let _ = crate::scientist::rehearse_skill_in_imagination(
+                self.memory.procedural_skills_mut(),
+                &imagined_state,
+                &[goal_atom],
+                &[op],
+                32,
+                epoch.saturating_add(i as u64),
+            );
+            let after_skills = self.memory.procedural_skills().len();
+            if after_skills > before_skills {
+                skills_rehearsed = skills_rehearsed.saturating_add(after_skills - before_skills);
+            }
+            rollouts_run = rollouts_run.saturating_add(1);
+        }
+
+        let memory_mutations = self.memory.episodes().len().abs_diff(ep_before)
+            + self.memory.concept_count().abs_diff(concepts_before)
+            + self.memory.total_synapse_count().abs_diff(synapses_before);
+        debug_assert_eq!(
+            memory_mutations, 0,
+            "mental rehearsal must remain quarantined from episodic/semantic memory"
+        );
+        RehearsalReport {
+            rollouts_run,
+            skills_rehearsed,
+            memory_mutations,
+        }
     }
 
     /// Restores [`CognitiveEngine`] to a prior [`EngineEvalSnapshot`], resetting transient slots,

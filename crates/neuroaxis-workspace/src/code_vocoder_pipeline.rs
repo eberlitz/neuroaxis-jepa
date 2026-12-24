@@ -968,6 +968,36 @@ impl CodeVocoderPipeline {
         ctx_enc: &ContextualTextEncoder,
         ws_model: &WorkspaceModel,
     ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
+        self.synthesize_free_blocks_with_spec_and_slots(
+            task_name,
+            lang_id,
+            goal,
+            symbol_table,
+            test_harness,
+            max_tokens,
+            None,
+            memory,
+            ctx_enc,
+            ws_model,
+        )
+    }
+
+    /// Variant of [`Self::synthesize_free_blocks_with_spec`] that residual-blends deliberated
+    /// `JEPA-2` workspace slots (`P1-D` / `M116`) into `CodeVocoder` conditioning.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_free_blocks_with_spec_and_slots(
+        &mut self,
+        task_name: &str,
+        lang_id: &str,
+        goal: &str,
+        symbol_table: &[String],
+        test_harness: &str,
+        max_tokens: usize,
+        deliberated_slots: Option<&[Vec<f32>]>,
+        memory: &AssociativeMemory,
+        ctx_enc: &ContextualTextEncoder,
+        ws_model: &WorkspaceModel,
+    ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
         let spec = self
             .verifier
             .registry()
@@ -981,7 +1011,7 @@ impl CodeVocoderPipeline {
         let word_lookup = build_word_embedding_lookup(memory);
         let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
         let canon_goal = canonicalize_code_goal_for_lang(&spec.id, goal, symbol_table);
-        let cur_slots = build_vocoder_slots_for_text(
+        let mut cur_slots = build_vocoder_slots_for_text(
             &canon_goal,
             None,
             ctx_enc,
@@ -990,6 +1020,17 @@ impl CodeVocoderPipeline {
             dim,
             &self.device,
         )?;
+        if let Some(d_slots) = deliberated_slots {
+            const DELIB_ALPHA: f32 = 0.15;
+            for (dst, d_vec) in cur_slots.iter_mut().zip(d_slots.iter()) {
+                if dst.len() == d_vec.len() && d_vec.iter().all(|v| v.is_finite()) {
+                    for (a, &b) in dst.iter_mut().zip(d_vec.iter()) {
+                        *a = (1.0 - DELIB_ALPHA) * *a + DELIB_ALPHA * b;
+                    }
+                    *dst = l2_normalize(dst);
+                }
+            }
+        }
         let copy_keys = if symbol_table.is_empty() {
             Vec::new()
         } else {
@@ -1543,6 +1584,31 @@ impl CodeVocoderPipeline {
 /// Conservatively trims trailing unbalanced garbage appended after the last balanced top-level
 /// closing `}` on brace languages (`M115`). Never truncates valid multi-function helper+caller code.
 fn trim_trailing_after_balanced_close(lang_id: &str, code: &str) -> String {
+    if lang_id == "python" {
+        let mut kept: Vec<&str> = Vec::new();
+        let mut saw_def = false;
+        let mut saw_body = false;
+        for line in code.lines() {
+            let trimmed = line.trim();
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+            if trimmed.starts_with("def ") && !is_indented {
+                saw_def = true;
+                saw_body = false;
+                kept.push(line);
+            } else if saw_def && (is_indented || trimmed.is_empty()) {
+                if !trimmed.is_empty() {
+                    saw_body = true;
+                }
+                kept.push(line);
+            } else if saw_def && saw_body && !is_indented {
+                // Drop unindented trailing junk emitted after a completed Python function body.
+                break;
+            } else {
+                kept.push(line);
+            }
+        }
+        return kept.join("\n").trim_end().to_string();
+    }
     if !matches!(lang_id, "rust" | "go" | "typescript" | "javascript" | "css") {
         return code.to_string();
     }
@@ -2165,5 +2231,23 @@ mod tests {
         assert!(res.syntax_valid);
         assert!(!res.tests_passed);
         assert!(res.toolchain_unavailable);
+    }
+
+    #[test]
+    fn p1a_python_trim_drops_trailing_top_level_junk_and_keeps_helpers() {
+        let dirty = "\
+def helper(n):
+    return n * 2
+
+def main_fn(x, y):
+    return helper(x) + y
+print(junk)
+more_garbage";
+        let trimmed = trim_trailing_after_balanced_close("python", dirty);
+        assert!(trimmed.contains("def helper(n):"));
+        assert!(trimmed.contains("def main_fn(x, y):"));
+        assert!(trimmed.contains("return helper(x) + y"));
+        assert!(!trimmed.contains("print(junk)"));
+        assert!(!trimmed.contains("more_garbage"));
     }
 }

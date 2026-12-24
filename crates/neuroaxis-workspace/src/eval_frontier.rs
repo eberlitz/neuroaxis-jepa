@@ -2223,8 +2223,10 @@ pub fn evaluate_longmemeval(
         let lex_len = lex_scores.len().min(24);
         let (lex_top, lex_rest) = lex_scores.split_at(lex_len);
         let mut shortlist = lex_top.to_vec();
-        // `M118` opt-in: also shortlist the top 24 by byte trigrams.
-        let trigram_scores = text_multiview.then(|| {
+        // `M118` / `P0-D`: shortlist the top 24 by byte trigrams only when the query has no
+        // explicit temporal-ordering preference (trigrams are timestamp-blind and hurt `TR` recall).
+        let use_trigram = text_multiview && temporal_pref == TemporalPreference::None;
+        let trigram_scores = use_trigram.then(|| {
             ByteTrigramIndex::build(turns.iter().map(|t| t.text)).scores(&item.question)
         });
         if let Some(scores) = &trigram_scores {
@@ -2316,16 +2318,22 @@ pub fn evaluate_longmemeval(
         ) {
             views.push(d_toks.iter().map(|t| maxsim(&q_toks[0], t)).collect());
         }
-        let rrf_weights: &[f32] = if views.len() >= 3 {
-            &RRF_WEIGHTS_3VIEW
+        let rrf_w = crate::text_multiview::longmemeval_rrf_weights(
+            temporal_pref != TemporalPreference::None,
+            views.len() >= if trigram_scores.is_some() { 3 } else { 2 },
+        );
+        let top5: Vec<usize> = if trigram_scores.is_some() {
+            rrf_rank_weighted(&views, &rrf_w[..views.len().min(3)])
+        } else if views.len() >= 2 {
+            // Only dense + MaxSim views are present (temporal query with SenseHead opt-in).
+            rrf_rank_weighted(&views, &[rrf_w[0], rrf_w[2]])
         } else {
-            &RRF_WEIGHTS_2VIEW
-        };
-        let top5: Vec<usize> = rrf_rank_weighted(&views, rrf_weights)
-            .into_iter()
-            .take(5)
-            .map(|pos| shortlist[pos].0)
-            .collect();
+            rrf_rank_weighted(&views, &[rrf_w[0]])
+        }
+        .into_iter()
+        .take(5)
+        .map(|pos| shortlist[pos].0)
+        .collect();
 
         // Abstention keeps its calibrated evidence scale: the hybrid score over the word shortlist.
         ranked.truncate(lex_len);

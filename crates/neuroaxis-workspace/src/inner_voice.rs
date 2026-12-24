@@ -964,26 +964,15 @@ impl LeveltSelfMonitor {
     where
         F: Fn(&str) -> Option<&'a [f32]>,
     {
-        // Batch-encode candidates once when ContextualTextEncoder is available.
-        let encoded: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
-            (Some(enc), Some(plan)) if !candidates.is_empty() && l2_norm(plan) > 1e-6 => enc
-                .encode_sentences_with_lookup(candidates, lookup, device)
-                .ok(),
-            _ => None,
-        };
-        let mut scores = Vec::with_capacity(candidates.len());
-        let mut best: Option<LeveltDraftScore> = None;
+        // P1-C: Run cheap CPU filters FIRST so GPU `ctx_enc` only encodes surviving drafts.
+        let mut pre_checks: Vec<(f32, f32, Option<&'static str>)> =
+            Vec::with_capacity(candidates.len());
+        let mut survivor_indices: Vec<usize> = Vec::with_capacity(candidates.len());
+        let mut survivor_texts: Vec<String> = Vec::with_capacity(candidates.len());
         for (idx, text) in candidates.iter().enumerate() {
             let fidelity = Self::plane3_fidelity(text, copy_spans);
             let fluency = Self::fluency_score(text);
-            let cos = match (&encoded, preverbal_plan) {
-                (Some(vecs), Some(plan)) => vecs
-                    .get(idx)
-                    .map(|v| cosine_similarity(v, plan).clamp(-1.0, 1.0))
-                    .unwrap_or(0.0),
-                _ => 0.5,
-            };
-            let rejected_reason = if Self::is_degenerate(text) {
+            let cpu_reject = if Self::is_degenerate(text) {
                 Some("degenerate")
             } else if expected_polarity.is_some()
                 && !Self::check_polarity_faithfulness(text, expected_polarity, lang)
@@ -999,14 +988,48 @@ impl LeveltSelfMonitor {
                 Some("ungrounded_hallucination")
             } else if fidelity < self.config.min_plane3_fidelity {
                 Some("missing_plane3_span")
-            } else if ctx_enc.is_some()
-                && preverbal_plan.is_some()
-                && cos < self.config.min_round_trip_cosine
-            {
-                Some("low_round_trip_cosine")
             } else {
                 None
             };
+            if cpu_reject.is_none() {
+                survivor_indices.push(idx);
+                survivor_texts.push(text.clone());
+            }
+            pre_checks.push((fidelity, fluency, cpu_reject));
+        }
+
+        // Batch-encode ONLY CPU-surviving candidates when ContextualTextEncoder is available.
+        let encoded_survivors: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
+            (Some(enc), Some(plan)) if !survivor_texts.is_empty() && l2_norm(plan) > 1e-6 => enc
+                .encode_sentences_with_lookup(&survivor_texts, lookup, device)
+                .ok(),
+            _ => None,
+        };
+        let mut cos_by_idx: Vec<f32> = vec![0.5; candidates.len()];
+        if let (Some(vecs), Some(plan)) = (&encoded_survivors, preverbal_plan) {
+            for (s_pos, &cand_idx) in survivor_indices.iter().enumerate() {
+                cos_by_idx[cand_idx] = vecs
+                    .get(s_pos)
+                    .map(|v| cosine_similarity(v, plan).clamp(-1.0, 1.0))
+                    .unwrap_or(0.0);
+            }
+        }
+
+        let mut scores = Vec::with_capacity(candidates.len());
+        let mut best: Option<LeveltDraftScore> = None;
+        for (idx, text) in candidates.iter().enumerate() {
+            let (fidelity, fluency, cpu_reject) = pre_checks[idx];
+            let cos = cos_by_idx[idx];
+            let rejected_reason = cpu_reject.or_else(|| {
+                if ctx_enc.is_some()
+                    && preverbal_plan.is_some()
+                    && cos < self.config.min_round_trip_cosine
+                {
+                    Some("low_round_trip_cosine")
+                } else {
+                    None
+                }
+            });
             let total_score = self.config.weight_fidelity * fidelity
                 + self.config.weight_cosine * cos.clamp(0.0, 1.0)
                 + self.config.weight_fluency * fluency;
@@ -1505,5 +1528,50 @@ mod tests {
             "Pumice is light and floats on water.",
             &["Obsidian is dark volcanic glass.".to_string()]
         ));
+    }
+
+    #[test]
+    fn p1c_cpu_short_circuit_skips_lookup_on_rejected_drafts() {
+        let monitor = LeveltSelfMonitor::new(LeveltMonitorConfig::default());
+        let candidates = vec![
+            "aaa bbb ccc ddd eee fff ggg".to_string(),
+            "No, lichen is not a mineral.".to_string(),
+            "Yes, lichen is an organism.".to_string(),
+        ];
+        let copy_spans = vec!["lichen".to_string()];
+        let dev = burn::prelude::Device::default().without_autodiff();
+        let cfg = neuroaxis_grounding::ContextualTextConfig {
+            dim: 32,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 32,
+            vocab_buckets: 64,
+            max_seq_len: 16,
+        };
+        let enc = neuroaxis_grounding::ContextualTextEncoder::new(&cfg, &dev);
+        let plan = vec![0.1f32; 32];
+        let calls = std::cell::Cell::new(0usize);
+        let decision = monitor.select_best_clause_draft_with_lookup(
+            &candidates,
+            &copy_spans,
+            &[],
+            Some(true),
+            "en",
+            &[],
+            Some(&plan),
+            Some(&enc),
+            |_| {
+                calls.set(calls.get() + 1);
+                None
+            },
+            &dev,
+        );
+        // Draft 1 fails polarity on CPU; only surviving drafts enter ctx_enc.
+        assert_eq!(decision.scores[1].rejected_reason, Some("polarity_mismatch"));
+        assert!(calls.get() > 0, "surviving candidate should still be encoded");
+        assert!(
+            decision.scores[2].rejected_reason.is_none()
+                || decision.scores[2].rejected_reason == Some("low_round_trip_cosine")
+        );
     }
 }

@@ -553,17 +553,20 @@ pub fn build_semantic_op_hole_canvases(broken_code: &str) -> Vec<String> {
     out
 }
 
-/// Output of the bounded `JEPA-2` + `AssociativeMemory` + `InnerVoice` design trajectory.
+/// Output of the bounded `JEPA-2` + `AssociativeMemory` design trajectory (`M116`, `P1-D`).
 #[derive(Debug, Clone)]
 pub struct CodeDesignTrajectory {
     pub family_signature: String,
     pub edge_cases: Vec<String>,
     pub design_steps: Vec<String>,
-    pub inner_voice_chain: Vec<String>,
+    /// Deterministic conceptual design trace (renamed from `inner_voice_chain` for honesty, `P1-D`).
+    pub design_trace: Vec<String>,
     pub matched_skill_id: Option<u64>,
     pub matched_skill_code: Option<String>,
     pub jepa_surprise_delta: f32,
     pub enriched_goal: String,
+    /// L2-normalized final `JEPA-2` workspace slots (`[num_slots, dim]`) fed into `CodeVocoder`.
+    pub deliberated_slots: Option<Vec<Vec<f32>>>,
 }
 
 /// Runs Pillar 1 (`Think & Plan`): bounded `K <= 4` step `JEPA-2` + `AssociativeMemory` +
@@ -582,17 +585,17 @@ pub fn run_code_design_trajectory(
     let param_count = symbol_table.len().saturating_sub(1);
 
     let mut design_steps = Vec::with_capacity(MAX_CODE_DESIGN_STEPS);
-    let mut inner_voice_chain = Vec::with_capacity(MAX_CODE_INNER_VOICE_STEPS);
+    let mut design_trace = Vec::with_capacity(MAX_CODE_INNER_VOICE_STEPS);
 
     // Step 1: Requirement & signature framing.
     design_steps.push(format!("requirement: {lang_id} arity={param_count} sig=[{family_signature}]"));
-    inner_voice_chain.push(format!(
+    design_trace.push(format!(
         "Need {lang_id} implementation for '{family_signature}' with {param_count} arg(s)."
     ));
 
     // Step 2: Edge-case check.
     design_steps.push(format!("edge_cases: {}", edge_cases.join(", ")));
-    inner_voice_chain.push(format!(
+    design_trace.push(format!(
         "Check edge cases: {}.",
         edge_cases.join(", ")
     ));
@@ -608,7 +611,7 @@ pub fn run_code_design_trajectory(
                 "skill_lookup: hit verified skill #{} ({})",
                 sk.id, sk.family_signature
             ));
-            inner_voice_chain.push(format!(
+            design_trace.push(format!(
                 "Found oracle-verified skill #{} for this family; test transfer first.",
                 sk.id
             ));
@@ -616,7 +619,7 @@ pub fn run_code_design_trajectory(
         }
         None => {
             design_steps.push("skill_lookup: none (draft via CodeVocoder)".to_string());
-            inner_voice_chain.push("No verified skill hit; draft with CodeVocoder and verify.".to_string());
+            design_trace.push("No verified skill hit; draft with CodeVocoder and verify.".to_string());
             (None, None)
         }
     };
@@ -673,6 +676,16 @@ pub fn run_code_design_trajectory(
     }
     let first_disp = disp_samples.first().copied().unwrap_or(last_disp);
     let jepa_surprise_delta = (first_disp - last_disp).abs();
+    let deliberated_slots = cur_slots
+        .try_into_data()
+        .ok()
+        .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
+        .filter(|flat| flat.len() == ws_slots * dim && flat.iter().all(|v| v.is_finite()))
+        .map(|flat| {
+            flat.chunks_exact(dim)
+                .map(l2_normalize)
+                .collect::<Vec<Vec<f32>>>()
+        });
 
     let enriched_goal = if edge_cases.is_empty() {
         goal.to_string()
@@ -684,11 +697,12 @@ pub fn run_code_design_trajectory(
         family_signature,
         edge_cases,
         design_steps,
-        inner_voice_chain,
+        design_trace,
         matched_skill_id,
         matched_skill_code,
         jepa_surprise_delta,
         enriched_goal,
+        deliberated_slots,
     })
 }
 
@@ -697,7 +711,7 @@ pub fn run_code_design_trajectory(
 pub struct DeliberativeCodeOutcome {
     pub synthesis: CodeSynthesisOutcome,
     pub design_steps: Vec<String>,
-    pub inner_voice_steps: Vec<String>,
+    pub design_trace: Vec<String>,
     pub hypotheses_staged: usize,
     pub hypotheses_confirmed: usize,
     pub hypotheses_refuted: usize,
@@ -904,7 +918,7 @@ pub fn deliberative_synthesize_code(
             return Ok(DeliberativeCodeOutcome {
                 synthesis: outcome,
                 design_steps: traj.design_steps,
-                inner_voice_steps: traj.inner_voice_chain,
+                design_trace: traj.design_trace,
                 hypotheses_staged: 0,
                 hypotheses_confirmed: 0,
                 hypotheses_refuted: 0,
@@ -947,13 +961,14 @@ pub fn deliberative_synthesize_code(
         )?
     } else {
         debug_strategy_used = "free_multi_block".to_string();
-        pipe.synthesize_free_blocks_with_spec(
+        pipe.synthesize_free_blocks_with_spec_and_slots(
             task_name,
             &spec.id,
             &block_plan_goal,
             symbol_table,
             test_harness,
             max_tokens,
+            traj.deliberated_slots.as_deref(),
             engine.memory(),
             &ctx_enc,
             &ws_model,
@@ -1041,7 +1056,7 @@ pub fn deliberative_synthesize_code(
     Ok(DeliberativeCodeOutcome {
         synthesis: syn,
         design_steps: traj.design_steps,
-        inner_voice_steps: traj.inner_voice_chain,
+        design_trace: traj.design_trace,
         hypotheses_staged,
         hypotheses_confirmed,
         hypotheses_refuted,
@@ -1112,7 +1127,7 @@ pub fn deliberative_repair_code(
         return Ok(DeliberativeCodeOutcome {
             synthesis: outcome,
             design_steps: vec!["initial_code_already_passes".to_string()],
-            inner_voice_steps: vec!["Existing code passes oracle tests; no edit needed.".to_string()],
+            design_trace: vec!["Existing code passes oracle tests; no edit needed.".to_string()],
             hypotheses_staged: 0,
             hypotheses_confirmed: 0,
             hypotheses_refuted: 0,
@@ -1153,7 +1168,7 @@ pub fn deliberative_repair_code(
         &ws_model,
         &device,
     )?;
-    traj.inner_voice_chain.push(format!(
+    traj.design_trace.push(format!(
         "Diagnosis: {}. Strategy: {}.",
         diag.summary,
         if matches!(diag.kind, CodeFailureKind::SyntaxOrCompile { .. }) {
@@ -1214,7 +1229,7 @@ pub fn deliberative_repair_code(
             return Ok(DeliberativeCodeOutcome {
                 synthesis: outcome,
                 design_steps: traj.design_steps,
-                inner_voice_steps: traj.inner_voice_chain,
+                design_trace: traj.design_trace,
                 hypotheses_staged,
                 hypotheses_confirmed: c,
                 hypotheses_refuted: r,
@@ -1404,7 +1419,7 @@ pub fn deliberative_repair_code(
     Ok(DeliberativeCodeOutcome {
         synthesis,
         design_steps: traj.design_steps,
-        inner_voice_steps: traj.inner_voice_chain,
+        design_trace: traj.design_trace,
         hypotheses_staged,
         hypotheses_confirmed,
         hypotheses_refuted,

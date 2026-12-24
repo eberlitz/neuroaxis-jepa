@@ -620,6 +620,62 @@ impl ContextualTextEncoder {
         (sent_unit, sent_raw, tok_unit, tok_raw)
     }
 
+    /// Forward pass returning unit-normalized token states `[B, L, dim]` with autodiff detached
+    /// after `block1`, so gradients flow ONLY into the top 2 transformer blocks (`block2`, `block3`),
+    /// `final_norm`, and `tok_proj` (`P0-D` / `M122` joint `SenseHead` training hook).
+    pub fn encode_tokens_joint_top2(&self, batch: &ContextualTextBatch) -> Tensor<3> {
+        let [b, l] = batch.word_ids.dims();
+        let device = batch.word_ids.device();
+
+        let w_emb = self.token_embed.forward(batch.word_ids.clone());
+        let s_mask = batch
+            .stem_ids
+            .clone()
+            .greater_elem(0)
+            .float()
+            .reshape([b, l, 1]);
+        let s_emb = self.token_embed.forward(batch.stem_ids.clone()) * s_mask.mul_scalar(0.40);
+        let f_mask = batch
+            .suf_ids
+            .clone()
+            .greater_elem(0)
+            .float()
+            .reshape([b, l, 1]);
+        let f_emb = self.token_embed.forward(batch.suf_ids.clone()) * f_mask.mul_scalar(0.30);
+
+        let pos_idx: Vec<i32> = (0..l as i32).collect();
+        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, l]), &device);
+        let p_emb = self.pos_embed.forward(pos_t);
+
+        let mask_3d = batch.mask.clone().reshape([b, l, 1]);
+        let base_emb = w_emb + s_emb + f_emb + p_emb;
+        let x0 = if let Some(ref lv) = batch.lex_vecs {
+            let l_emb = self.lex_norm.forward(self.lex_proj.forward(lv.clone()));
+            (base_emb + l_emb) * mask_3d.clone()
+        } else {
+            base_emb * mask_3d.clone()
+        };
+
+        let inv_mask = Tensor::<2>::ones([b, l], &device) - batch.mask.clone();
+        let attn_bias_4d = inv_mask.mul_scalar(-1.0e4).reshape([b, 1, 1, l]);
+
+        // Detach after block1 so embeddings and block1 stay frozen during joint SenseHead tuning.
+        let h1 = (self.block1.forward(x0, &attn_bias_4d) * mask_3d.clone()).detach();
+        let h2 = self.block2.forward(h1, &attn_bias_4d) * mask_3d.clone();
+        let h3 = self.block3.forward(h2, &attn_bias_4d) * mask_3d.clone();
+        let h_out = self.final_norm.forward(h3) * mask_3d;
+
+        let tok_raw = self.tok_proj.forward(h_out);
+        let tok_norm = tok_raw
+            .clone()
+            .square()
+            .sum_dim(2)
+            .clamp_min(1e-8)
+            .sqrt()
+            .repeat_dim(2, self.dim);
+        tok_raw / tok_norm
+    }
+
     /// Forward pass through the decoupled vision-aligned caption head (`vis_proj`), returning
     /// `(vis_unit [B, dim], vis_raw [B, dim])`.
     pub fn forward_vis_sentence(&self, batch: &ContextualTextBatch) -> (Tensor<2>, Tensor<2>) {

@@ -61,6 +61,11 @@ pub struct SenseHeadTrainConfig {
     /// Optional `data` root used for `WiC dev` overlap exclusion, `childhood_m110/en.jsonl`, and
     /// `oasst1/en.jsonl` non-eval RRF calibration.
     pub data_root: Option<std::path::PathBuf>,
+    /// Jointly fine-tune the top 2 transformer blocks (`block2`, `block3`) of
+    /// `ContextualTextEncoder` alongside `SenseHead` (`P0-D` / `M122`, `--joint-backbone`).
+    pub joint_backbone: bool,
+    /// Backbone learning-rate multiplier relative to `lr` when `joint_backbone` is enabled.
+    pub backbone_lr_scale: f64,
 }
 
 impl Default for SenseHeadTrainConfig {
@@ -74,6 +79,8 @@ impl Default for SenseHeadTrainConfig {
             include_pt: false,
             max_dialogue_pairs: MAX_DIALOGUE_PAIRS,
             data_root: None,
+            joint_backbone: false,
+            backbone_lr_scale: 0.1,
         }
     }
 }
@@ -1104,8 +1111,140 @@ fn calibrate_rrf_on_oasst1(
     Ok(Some(best))
 }
 
-/// Trains [`SENSE_HEAD_CKPT`] over the frozen `ckpt_dir/contextual_text_{dim}d.bpk` and saves it in
-/// `out_dir`.
+/// Builds a content-token mask `[N, seq]` matching `SenseHead::encode_content_tokens`.
+fn build_content_mask(
+    views: &[(&Vec<String>, Option<usize>)],
+    seq: usize,
+    words: &HashMap<String, Vec<f32>>,
+    device: &Device,
+) -> Tensor<2> {
+    let n = views.len();
+    let lookup = |w: &str| words.get(w).map(Vec::as_slice);
+    let mut flat_mask = vec![0.0f32; n * seq];
+    for (row, (toks, mpos)) in views.iter().enumerate() {
+        let limit = toks.len().min(seq);
+        let mut any = false;
+        for (i, tok) in toks.iter().take(limit).enumerate() {
+            if *mpos == Some(i) {
+                flat_mask[row * seq + i] = 1.0;
+                any = true;
+                continue;
+            }
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !clean.is_empty() && lookup_with_morph(&clean, &lookup).is_some() {
+                flat_mask[row * seq + i] = 1.0;
+                any = true;
+            }
+        }
+        if !any {
+            for (i, tok) in toks.iter().take(limit).enumerate() {
+                if *mpos == Some(i)
+                    || tok
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .chars()
+                        .count()
+                        >= 3
+                {
+                    flat_mask[row * seq + i] = 1.0;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            for (i, tok) in toks.iter().take(limit).enumerate() {
+                if *mpos == Some(i) || !tok.trim().is_empty() {
+                    flat_mask[row * seq + i] = 1.0;
+                }
+            }
+        }
+    }
+    Tensor::<2>::from_data(TensorData::new(flat_mask, [n, seq]), device)
+}
+
+/// Encodes tokens `[N, L, dim]` (without `[CLS]`) through the top-2-layer joint path on `train_dev`.
+fn joint_tokens(
+    encoder: &ContextualTextEncoder,
+    views: &[&Vec<String>],
+    words: &HashMap<String, Vec<f32>>,
+    train_dev: &Device,
+) -> (Tensor<3>, Tensor<2>) {
+    let items: Vec<_> = views.iter().map(|v| ((*v).clone(), None)).collect();
+    let dim = encoder.dim();
+    let lookup = |w: &str| words.get(w).map(Vec::as_slice);
+    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let [n, len] = batch.mask.dims();
+    let tokens = encoder.encode_tokens_joint_top2(&batch);
+    (
+        tokens.slice([0..n, 1..len, 0..dim]),
+        batch.mask.slice([0..n, 1..len]),
+    )
+}
+
+/// Encodes content tokens `[N, L, dim]` (without `[CLS]`) through the top-2-layer joint path.
+fn joint_content_tokens(
+    encoder: &ContextualTextEncoder,
+    views: &[(&Vec<String>, Option<usize>)],
+    words: &HashMap<String, Vec<f32>>,
+    train_dev: &Device,
+) -> (Tensor<3>, Tensor<2>) {
+    let items: Vec<_> = views.iter().map(|(v, m)| ((*v).clone(), *m)).collect();
+    let dim = encoder.dim();
+    let lookup = |w: &str| words.get(w).map(Vec::as_slice);
+    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let [n, len] = batch.mask.dims();
+    let seq = len.saturating_sub(1);
+    let tokens = encoder.encode_tokens_joint_top2(&batch);
+    let content_mask = build_content_mask(views, seq, words, train_dev);
+    (tokens.slice([0..n, 1..len, 0..dim]), content_mask)
+}
+
+/// Encodes content + `[MASK]` tokens through the top-2-layer joint path on `train_dev`.
+fn joint_masked_and_content_tokens(
+    encoder: &ContextualTextEncoder,
+    views: &[(&Vec<String>, usize)],
+    words: &HashMap<String, Vec<f32>>,
+    train_dev: &Device,
+) -> (Tensor<3>, Tensor<2>, Tensor<3>) {
+    let items: Vec<_> = views.iter().map(|(v, m)| ((*v).clone(), Some(*m))).collect();
+    let dim = encoder.dim();
+    let lookup = |w: &str| words.get(w).map(Vec::as_slice);
+    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let [n, len] = batch.mask.dims();
+    let seq = len.saturating_sub(1);
+    let tokens = encoder.encode_tokens_joint_top2(&batch);
+    let tok_body = tokens.slice([0..n, 1..len, 0..dim]);
+
+    let mut flat_mask = vec![0.0f32; n * seq];
+    let mut flat_sel = vec![0.0f32; n * seq];
+    for (row, (toks, mpos)) in views.iter().enumerate() {
+        let limit = toks.len().min(seq);
+        let m_clamped = (*mpos).min(limit.saturating_sub(1));
+        if limit > 0 {
+            flat_sel[row * seq + m_clamped] = 1.0;
+        }
+        for (i, tok) in toks.iter().take(limit).enumerate() {
+            if i == m_clamped {
+                flat_mask[row * seq + i] = 1.0;
+                continue;
+            }
+            let clean = tok
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if !clean.is_empty() && lookup_with_morph(&clean, &lookup).is_some() {
+                flat_mask[row * seq + i] = 1.0;
+            }
+        }
+    }
+    let content_mask = Tensor::<2>::from_data(TensorData::new(flat_mask, [n, seq]), train_dev);
+    let sel = Tensor::<3>::from_data(TensorData::new(flat_sel, [n, seq, 1]), train_dev);
+    let mask_vec = (tok_body.clone() * sel).sum_dim(1).reshape([n, 1, dim]);
+    (tok_body, content_mask, mask_vec)
+}
+
+/// Trains [`SENSE_HEAD_CKPT`] over `ckpt_dir/contextual_text_{dim}d.bpk` (frozen by default, or
+/// top-2-layer joint fine-tuning when `cfg.joint_backbone` is set) and saves outputs in `out_dir`.
 pub fn train_sense_head(
     memory: &AssociativeMemory,
     wn: &WordNetCorpus,
@@ -1179,10 +1318,21 @@ pub fn train_sense_head(
 
     let mut head = SenseHead::new(cfg.dim, &train_dev);
     let mut optim = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let mut joint_enc = if cfg.joint_backbone {
+        Some(
+            ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &train_dev)
+                .load_checkpoint(&ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim)))
+                .map_err(store)?,
+        )
+    } else {
+        None
+    };
+    let mut optim_enc = AdamWConfig::new().with_weight_decay(1e-4).init();
     let ce = CrossEntropyLossConfig::new().init(&train_dev);
     let mut mean_loss = 0.0;
     let mut best_score = f32::NEG_INFINITY;
     let mut best_head = head.clone().valid();
+    let mut best_enc = joint_enc.as_ref().map(|e| e.clone().valid());
     let mut best_val_sense_head = SenseVal::default();
     let mut best_ctx_align = CtxAlignmentStats::default();
 
@@ -1215,6 +1365,7 @@ pub fn train_sense_head(
         let denom = total_batches.max(1) as f32;
         let frac = epoch as f64 / cfg.epochs.max(1) as f64;
         let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()));
+        let lr_backbone = lr * cfg.backbone_lr_scale;
         mean_loss = 0.0;
 
         let mut gloss_it = collected.train_gloss.chunks_exact(cfg.batch_size);
@@ -1236,13 +1387,25 @@ pub fn train_sense_head(
                     .map(|p| &p.relational)
                     .chain(batch.iter().filter_map(|p| p.sibling.as_ref()))
                     .collect();
-                let (q, q_mask) = frozen.content_tokens(&glosses);
-                let (d, d_mask) = frozen.tokens(&docs);
+                let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                    let (q, qm) = joint_content_tokens(enc, &glosses, &frozen.words, &train_dev);
+                    let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
+                    (q, qm, d, dm)
+                } else {
+                    let (q, qm) = frozen.content_tokens(&glosses);
+                    let (d, dm) = frozen.tokens(&docs);
+                    (
+                        Tensor::from_inner(q),
+                        Tensor::from_inner(qm),
+                        Tensor::from_inner(d),
+                        Tensor::from_inner(dm),
+                    )
+                };
                 let logits = maxsim_matrix(
-                    head.forward(Tensor::from_inner(q)),
-                    Tensor::from_inner(q_mask),
-                    head.forward(Tensor::from_inner(d)),
-                    Tensor::from_inner(d_mask),
+                    head.forward(q),
+                    q_mask,
+                    head.forward(d),
+                    d_mask,
                 )
                 .mul_scalar(SENSE_LOGIT_SCALE);
                 let labels: Vec<i32> = (0..batch.len() as i32).collect();
@@ -1250,8 +1413,13 @@ pub fn train_sense_head(
                     Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
                 let loss = ce.forward(logits, labels);
                 mean_loss += loss.clone().into_scalar::<f32>() / denom;
-                let grads = GradientsParams::from_grads(loss.backward(), &head);
+                let mut raw_grads = loss.backward();
+                let grads = GradientsParams::from_module(&mut raw_grads, &head);
                 head = optim.step(lr, head, grads);
+                if let Some(enc) = joint_enc.take() {
+                    let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
+                    joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
+                }
             }
 
             if let Some(idx_batch) = pt_it.next() {
@@ -1265,13 +1433,25 @@ pub fn train_sense_head(
                     .filter_map(|&i| collected.train_gloss[i].pt_relational.as_ref())
                     .collect();
                 if docs.len() == idx_batch.len() {
-                    let (q, q_mask) = frozen.content_tokens(&glosses);
-                    let (d, d_mask) = frozen.tokens(&docs);
+                    let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                        let (q, qm) = joint_content_tokens(enc, &glosses, &frozen.words, &train_dev);
+                        let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
+                        (q, qm, d, dm)
+                    } else {
+                        let (q, qm) = frozen.content_tokens(&glosses);
+                        let (d, dm) = frozen.tokens(&docs);
+                        (
+                            Tensor::from_inner(q),
+                            Tensor::from_inner(qm),
+                            Tensor::from_inner(d),
+                            Tensor::from_inner(dm),
+                        )
+                    };
                     let logits = maxsim_matrix(
-                        head.forward(Tensor::from_inner(q)),
-                        Tensor::from_inner(q_mask),
-                        head.forward(Tensor::from_inner(d)),
-                        Tensor::from_inner(d_mask),
+                        head.forward(q),
+                        q_mask,
+                        head.forward(d),
+                        d_mask,
                     )
                     .mul_scalar(SENSE_LOGIT_SCALE);
                     let labels: Vec<i32> = (0..idx_batch.len() as i32).collect();
@@ -1281,8 +1461,13 @@ pub fn train_sense_head(
                     );
                     let loss = ce.forward(logits, labels);
                     mean_loss += loss.clone().into_scalar::<f32>() / denom;
-                    let grads = GradientsParams::from_grads(loss.backward(), &head);
+                    let mut raw_grads = loss.backward();
+                    let grads = GradientsParams::from_module(&mut raw_grads, &head);
                     head = optim.step(lr, head, grads);
+                    if let Some(enc) = joint_enc.take() {
+                        let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
+                        joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
+                    }
                 }
             }
 
@@ -1297,13 +1482,25 @@ pub fn train_sense_head(
                     .map(|p| &p.profile)
                     .chain(batch.iter().filter_map(|p| p.sibling.as_ref()))
                     .collect();
-                let (q, q_mask) = frozen.content_tokens(&qs);
-                let (d, d_mask) = frozen.tokens(&docs);
+                let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                    let (q, qm) = joint_content_tokens(enc, &qs, &frozen.words, &train_dev);
+                    let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
+                    (q, qm, d, dm)
+                } else {
+                    let (q, qm) = frozen.content_tokens(&qs);
+                    let (d, dm) = frozen.tokens(&docs);
+                    (
+                        Tensor::from_inner(q),
+                        Tensor::from_inner(qm),
+                        Tensor::from_inner(d),
+                        Tensor::from_inner(dm),
+                    )
+                };
                 let logits = maxsim_matrix(
-                    head.forward(Tensor::from_inner(q)),
-                    Tensor::from_inner(q_mask),
-                    head.forward(Tensor::from_inner(d)),
-                    Tensor::from_inner(d_mask),
+                    head.forward(q),
+                    q_mask,
+                    head.forward(d),
+                    d_mask,
                 )
                 .mul_scalar(SENSE_LOGIT_SCALE);
                 let labels: Vec<i32> = (0..batch.len() as i32).collect();
@@ -1311,8 +1508,13 @@ pub fn train_sense_head(
                     Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
                 let loss = ce.forward(logits, labels);
                 mean_loss += loss.clone().into_scalar::<f32>() / denom;
-                let grads = GradientsParams::from_grads(loss.backward(), &head);
+                let mut raw_grads = loss.backward();
+                let grads = GradientsParams::from_module(&mut raw_grads, &head);
                 head = optim.step(lr, head, grads);
+                if let Some(enc) = joint_enc.take() {
+                    let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
+                    joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
+                }
             }
 
             if let Some(idx_batch) = cs_it.next() {
@@ -1329,23 +1531,32 @@ pub fn train_sense_head(
                         Some((p.sib_tokens.as_ref()?, p.sib_mpos?))
                     }))
                     .collect();
-                let (qa, qa_mask, ma) = frozen.masked_and_content_tokens(&a_views);
-                let (db, db_mask, mb) = frozen.masked_and_content_tokens(&b_views);
-                let q_proj = head.forward(Tensor::from_inner(qa));
-                let d_proj = head.forward(Tensor::from_inner(db));
-                let logits_ms = maxsim_matrix(
-                    q_proj,
-                    Tensor::from_inner(qa_mask),
-                    d_proj,
-                    Tensor::from_inner(db_mask),
-                )
-                .mul_scalar(SENSE_LOGIT_SCALE);
+                let (qa, qa_mask, ma, db, db_mask, mb) = if let Some(ref enc) = joint_enc {
+                    let (qa, qam, ma) =
+                        joint_masked_and_content_tokens(enc, &a_views, &frozen.words, &train_dev);
+                    let (db, dbm, mb) =
+                        joint_masked_and_content_tokens(enc, &b_views, &frozen.words, &train_dev);
+                    (qa, qam, ma, db, dbm, mb)
+                } else {
+                    let (qa, qam, ma) = frozen.masked_and_content_tokens(&a_views);
+                    let (db, dbm, mb) = frozen.masked_and_content_tokens(&b_views);
+                    (
+                        Tensor::from_inner(qa),
+                        Tensor::from_inner(qam),
+                        Tensor::from_inner(ma),
+                        Tensor::from_inner(db),
+                        Tensor::from_inner(dbm),
+                        Tensor::from_inner(mb),
+                    )
+                };
+                let q_proj = head.forward(qa);
+                let d_proj = head.forward(db);
+                let logits_ms = maxsim_matrix(q_proj, qa_mask, d_proj, db_mask)
+                    .mul_scalar(SENSE_LOGIT_SCALE);
 
-                let ha = head
-                    .forward(Tensor::from_inner(ma))
-                    .reshape([idx_batch.len(), SENSE_DIM]);
+                let ha = head.forward(ma).reshape([idx_batch.len(), SENSE_DIM]);
                 let n_b = b_views.len();
-                let hb = head.forward(Tensor::from_inner(mb)).reshape([n_b, SENSE_DIM]);
+                let hb = head.forward(mb).reshape([n_b, SENSE_DIM]);
                 let logits_mask = ha.matmul(hb.transpose()).mul_scalar(SENSE_LOGIT_SCALE);
 
                 let labels: Vec<i32> = (0..idx_batch.len() as i32).collect();
@@ -1357,8 +1568,13 @@ pub fn train_sense_head(
                     + ce.forward(logits_mask, labels))
                 .mul_scalar(0.5);
                 mean_loss += loss.clone().into_scalar::<f32>() / denom;
-                let grads = GradientsParams::from_grads(loss.backward(), &head);
+                let mut raw_grads = loss.backward();
+                let grads = GradientsParams::from_module(&mut raw_grads, &head);
                 head = optim.step(lr, head, grads);
+                if let Some(enc) = joint_enc.take() {
+                    let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
+                    joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
+                }
             }
 
             if let Some(batch) = dlg_it.next() {
@@ -1366,13 +1582,25 @@ pub fn train_sense_head(
                 let qs: Vec<(&Vec<String>, Option<usize>)> =
                     batch.iter().map(|p| (&p.query, None)).collect();
                 let docs: Vec<&Vec<String>> = batch.iter().map(|p| &p.target).collect();
-                let (q, q_mask) = frozen.content_tokens(&qs);
-                let (d, d_mask) = frozen.tokens(&docs);
+                let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                    let (q, qm) = joint_content_tokens(enc, &qs, &frozen.words, &train_dev);
+                    let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
+                    (q, qm, d, dm)
+                } else {
+                    let (q, qm) = frozen.content_tokens(&qs);
+                    let (d, dm) = frozen.tokens(&docs);
+                    (
+                        Tensor::from_inner(q),
+                        Tensor::from_inner(qm),
+                        Tensor::from_inner(d),
+                        Tensor::from_inner(dm),
+                    )
+                };
                 let logits = maxsim_matrix(
-                    head.forward(Tensor::from_inner(q)),
-                    Tensor::from_inner(q_mask),
-                    head.forward(Tensor::from_inner(d)),
-                    Tensor::from_inner(d_mask),
+                    head.forward(q),
+                    q_mask,
+                    head.forward(d),
+                    d_mask,
                 )
                 .mul_scalar(SENSE_LOGIT_SCALE);
                 let labels: Vec<i32> = (0..batch.len() as i32).collect();
@@ -1380,8 +1608,13 @@ pub fn train_sense_head(
                     Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
                 let loss = ce.forward(logits, labels);
                 mean_loss += loss.clone().into_scalar::<f32>() / denom;
-                let grads = GradientsParams::from_grads(loss.backward(), &head);
+                let mut raw_grads = loss.backward();
+                let grads = GradientsParams::from_module(&mut raw_grads, &head);
                 head = optim.step(lr, head, grads);
+                if let Some(enc) = joint_enc.take() {
+                    let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
+                    joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
+                }
             }
 
             if !stepped {
@@ -1390,13 +1623,26 @@ pub fn train_sense_head(
         }
 
         let head_val = head.clone().valid();
-        let val_sense_head = validate(Some(&head_val), &collected.val_gloss, &frozen)?;
+        let val_enc = joint_enc.as_ref().map(|e| e.clone().valid());
+        let val_frozen_owned;
+        let val_frozen = if let Some(enc) = val_enc.clone() {
+            val_frozen_owned = FrozenText {
+                encoder: enc,
+                words: frozen.words.clone(),
+                device: frozen.device.clone(),
+            };
+            &val_frozen_owned
+        } else {
+            &frozen
+        };
+        let val_sense_head = validate(Some(&head_val), &collected.val_gloss, val_frozen)?;
         let ctx_align =
-            validate_contextual_alignment(&head_val, &collected.val_ctx_sent, &frozen)?;
+            validate_contextual_alignment(&head_val, &collected.val_ctx_sent, val_frozen)?;
         let epoch_score = 0.5 * val_sense_head.sibling_acc + 0.5 * ctx_align.wsd_acc_blend;
         let mark = if epoch_score > best_score {
             best_score = epoch_score;
             best_head = head_val;
+            best_enc = val_enc;
             best_val_sense_head = val_sense_head;
             best_ctx_align = ctx_align;
             " *best*"
@@ -1422,6 +1668,10 @@ pub fn train_sense_head(
     let ctx_align = best_ctx_align;
     head.save_checkpoint(&out_dir.join(SENSE_HEAD_CKPT))
         .map_err(store)?;
+    if let Some(enc) = best_enc {
+        enc.save_checkpoint(&out_dir.join(format!("contextual_text_{}d.bpk", cfg.dim)))
+            .map_err(store)?;
+    }
 
     let rrf_calib = calibrate_rrf_on_oasst1(
         &data_root.join("train/oasst1/en.jsonl"),
@@ -1501,5 +1751,51 @@ mod tests {
         let unique_glosses: HashSet<&Vec<String>> =
             data.train_gloss.iter().map(|p| &p.gloss).collect();
         assert_eq!(unique_glosses.len(), data.train_gloss.len());
+    }
+
+    #[test]
+    fn joint_backbone_top2_backward_produces_finite_grads() {
+        let dev = Device::default().autodiff();
+        dev.seed(7);
+        let dim = 64;
+        let cfg = ContextualTextConfig {
+            dim,
+            d_model: 32,
+            n_heads: 2,
+            d_ff: 64,
+            vocab_buckets: 128,
+            max_seq_len: 16,
+        };
+        let enc = ContextualTextEncoder::new(&cfg, &dev);
+        let head = SenseHead::new(dim, &dev);
+        let ce = CrossEntropyLossConfig::new().init(&dev);
+        let words: HashMap<String, Vec<f32>> = HashMap::new();
+
+        let q0 = vec!["river".to_string(), "bank".to_string()];
+        let q1 = vec!["money".to_string(), "bank".to_string()];
+        let d0 = vec!["water".to_string(), "slope".to_string()];
+        let d1 = vec!["credit".to_string(), "loan".to_string()];
+        let (q, qm) = joint_content_tokens(&enc, &[(&q0, None), (&q1, None)], &words, &dev);
+        let (d, dm) = joint_tokens(&enc, &[&d0, &d1], &words, &dev);
+        let logits = maxsim_matrix(head.forward(q), qm, head.forward(d), dm)
+            .mul_scalar(SENSE_LOGIT_SCALE);
+        let labels = Tensor::<1, Int>::from_data(TensorData::new(vec![0i32, 1i32], [2]), &dev);
+        let loss = ce.forward(logits, labels);
+        let val = loss.clone().into_scalar::<f32>();
+        assert!(val.is_finite(), "joint loss must be finite, got {val}");
+
+        let mut raw_grads = loss.backward();
+        let g_head = GradientsParams::from_module(&mut raw_grads, &head);
+        let g_enc = GradientsParams::from_module(&mut raw_grads, &enc);
+        let mut opt_h = AdamWConfig::new().init();
+        let mut opt_e = AdamWConfig::new().init();
+        let head2 = opt_h.step(1e-3, head, g_head);
+        let enc2 = opt_e.step(1e-4, enc, g_enc);
+        // Verify a second forward pass stays finite after stepping both modules.
+        let (q2, qm2) = joint_content_tokens(&enc2, &[(&q0, None), (&q1, None)], &words, &dev);
+        let qm_len = qm2.dims()[1];
+        let out = head2.forward(q2) * qm2.reshape([2, qm_len, 1]);
+        let s = out.sum().into_scalar::<f32>();
+        assert!(s.is_finite(), "post-step joint output must be finite");
     }
 }

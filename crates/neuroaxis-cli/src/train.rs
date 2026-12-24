@@ -2417,6 +2417,7 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
     cfg.max_dialogue_pairs =
         parse_usize_flag(args, "--max-dialogue-pairs", cfg.max_dialogue_pairs)?;
     cfg.include_pt = args.iter().any(|a| a == "--include-pt");
+    cfg.joint_backbone = args.iter().any(|a| a == "--joint-backbone");
     let data_root = parse_string_flag(args, "--data-root")?
         .map_or_else(default_data_root, PathBuf::from);
     cfg.data_root = Some(data_root.clone());
@@ -2447,7 +2448,12 @@ pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
     let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
-    println!("=== M118: training {SENSE_HEAD_CKPT} ({} synsets, include_pt={}) ===", wn.synsets.len(), cfg.include_pt);
+    println!(
+        "=== M118: training {SENSE_HEAD_CKPT} ({} synsets, include_pt={}, joint_backbone={}) ===",
+        wn.synsets.len(),
+        cfg.include_pt,
+        cfg.joint_backbone
+    );
     let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &data_root.join("checkpoints"), &out_dir, &cfg, &device)
         .map_err(|e| format!("train sense-head failed: {e}"))?;
     println!(

@@ -48,8 +48,10 @@ pub struct EvalConfig {
     pub include_external: bool,
     pub include_extended: bool,
     pub include_frontier: bool,
-    /// Opt-in `M118` arm: fuse byte-trigram and, if its checkpoint is present, `64d` MaxSim rankings.
+    /// Opt-in `M118` arm: fuse sparse byte-trigram rankings (temporal-gated on `LongMemEval`).
     pub text_multiview: bool,
+    /// Opt-in `M118` `64d` ColBERT `SenseHead` (kept off by default until `M122` joint training).
+    pub use_sense_head: bool,
     pub full_splits: bool,
     pub plan_steps: usize,
     pub data_root: PathBuf,
@@ -73,7 +75,8 @@ impl Default for EvalConfig {
             include_external: true,
             include_extended: true,
             include_frontier: true,
-            text_multiview: false,
+            text_multiview: true,
+            use_sense_head: false,
             full_splits: false,
             plan_steps: 45,
             data_root: PathBuf::from("data"),
@@ -1420,7 +1423,7 @@ pub fn run_cognitive_eval(
             None
         };
     let sense_path = ckpt_dir.join(SENSE_HEAD_CKPT);
-    let sense_head = if cfg.text_multiview && sense_path.is_file() {
+    let sense_head = if cfg.use_sense_head && sense_path.is_file() {
         let head = SenseHead::new(dim, &infer_device)
             .load_checkpoint(&sense_path)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;

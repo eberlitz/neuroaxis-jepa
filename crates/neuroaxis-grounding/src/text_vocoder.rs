@@ -912,9 +912,11 @@ impl TextVocoder {
         adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Vec<CachedPrefixKv> {
+        let b = mem_bias_4d.dims()[0];
         let p = block_ids.len();
         let blk_i32: Vec<i32> = block_ids.iter().map(|&id| id as i32).collect();
         let blk_t = Tensor::<2, Int>::from_data(TensorData::new(blk_i32, [1, p]), device);
+        let blk_t = if b > 1 { blk_t.repeat_dim(0, b) } else { blk_t };
         let pos_idx: Vec<i32> = (pos_start as i32..(pos_start + p) as i32).collect();
         let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, p]), device);
         let mut h = self.token_embed.forward(blk_t) + self.pos_embed.forward(pos_t);
@@ -993,9 +995,15 @@ impl TextVocoder {
         adapter: Option<&TextVocoderLangAdapter>,
         device: &Device,
     ) -> Vec<CachedPrefixKv> {
+        let b = mem_bias_4d.dims()[0];
         let p = prefix_ids.len();
         let pref_i32: Vec<i32> = prefix_ids.iter().map(|&id| id as i32).collect();
         let pref_t = Tensor::<2, Int>::from_data(TensorData::new(pref_i32, [1, p]), device);
+        let pref_t = if b > 1 {
+            pref_t.repeat_dim(0, b)
+        } else {
+            pref_t
+        };
         let pos_idx: Vec<i32> = (0..p as i32).collect();
         let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, p]), device);
         let mut h = self.token_embed.forward(pref_t) + self.pos_embed.forward(pos_t);
@@ -1058,8 +1066,16 @@ impl TextVocoder {
 
         let vocab_logits = self.forward_lm_head_with_adapter(h_blk.clone(), adapter);
         let copy_out = if let (Some(cp_t), Some(cb)) = (cp_mem_t, copy_bias) {
-            let copy_gate_logits = self.copy_gate.forward(h_blk.clone());
-            let q_copy = self.copy_q.forward(h_blk);
+            // When CFG runs batched `[2, blk]` while `cp_mem_t` is `[1, ...]`, only compute copy
+            // logits for the conditional branch (batch index 0).
+            let h_copy = if b > 1 && cp_t.dims()[0] == 1 {
+                let l = h_blk.dims()[1];
+                h_blk.slice([0..1, 0..l, 0..self.d_model])
+            } else {
+                h_blk
+            };
+            let copy_gate_logits = self.copy_gate.forward(h_copy.clone());
+            let q_copy = self.copy_q.forward(h_copy);
             let scale = 1.0f32 / (self.d_model as f32).sqrt();
             let copy_slot_logits = q_copy.matmul(cp_t.clone()).mul_scalar(scale) + cb.clone();
             Some((copy_gate_logits, copy_slot_logits))
@@ -1349,12 +1365,11 @@ impl TextVocoder {
         let max_steps = cfg.denoise_steps.max(1);
         let max_prefix = self.max_seq_len.saturating_sub(blk);
 
-        // M111 (`R-267`/`R-268`): Precompute unconditional CFG memory once when `cfg_scale > 0.0`.
-        // Set `uncond_slot_mask[0] = 1.0` with zeroed slots so cross-attention softmax stays finite.
+        // M111 (`R-267`/`R-268`) + `P1-C`: Precompute batched `[2, ...]` (cond + uncond) CFG
+        // conditioning tensors once so each CFG denoise/prefix step runs a SINGLE `[2, blk]` call.
         let use_cfg = cfg.cfg_scale > 1e-4;
-        let uncond_ctx = if use_cfg {
-            let u_slots =
-                Tensor::<3>::zeros([1, k_slots, self.slot_dim], &infer_dev);
+        let cfg_ctx = if use_cfg {
+            let u_slots = Tensor::<3>::zeros([1, k_slots, self.slot_dim], &infer_dev);
             let mut u_sm = vec![0.0f32; k_slots];
             u_sm[0] = 1.0;
             let u_slot_mask =
@@ -1369,7 +1384,17 @@ impl TextVocoder {
                 .iter()
                 .map(|l| l.prepare_cross_kv(&u_mem))
                 .collect();
-            Some((u_c_mem, u_layer_kvs, u_mem_bias))
+            let c_mem_2 = Tensor::cat(vec![c_mem.clone(), u_c_mem], 0);
+            let mem_bias_2 = Tensor::cat(vec![mem_bias_4d.clone(), u_mem_bias], 0);
+            let layer_kvs_2: Vec<PreparedLayerCrossKv> = layer_kvs
+                .iter()
+                .zip(u_layer_kvs.iter())
+                .map(|(ck, uk)| PreparedLayerCrossKv {
+                    k_t: Tensor::cat(vec![ck.k_t.clone(), uk.k_t.clone()], 0),
+                    v: Tensor::cat(vec![ck.v.clone(), uk.v.clone()], 0),
+                })
+                .collect();
+            Some((c_mem_2, layer_kvs_2, mem_bias_2))
         } else {
             None
         };
@@ -1388,7 +1413,7 @@ impl TextVocoder {
         let mut conf_cnt = 0usize;
         let mut all_finite = true;
         let mut cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
-        let mut uncond_cached_prefix_kvs: Option<Vec<CachedPrefixKv>> = None;
+        let mut cached_prefix_kvs_2: Option<Vec<CachedPrefixKv>> = None;
         let mut cached_prefix_len = 0usize;
         let mut used_copy_slots = [false; VOCODER_MAX_COPY_SLOTS];
         let mut remask_revisions = 0usize;
@@ -1420,46 +1445,67 @@ impl TextVocoder {
             let total_len = prefix_len + blk;
 
             // Incrementally append ONLY the newly finalized block to `cached_prefix_kvs` (`BD3-LM` `R-091`).
+            // When CFG is active, batch both cond+uncond into a single `[2, delta]` pass (`P1-C`).
             if prefix_len == 0 {
                 cached_prefix_kvs = None;
-                uncond_cached_prefix_kvs = None;
+                cached_prefix_kvs_2 = None;
                 cached_prefix_len = 0;
             } else if pref_start == 0 && prefix_len > cached_prefix_len {
                 let delta = &prefix_slice[cached_prefix_len..prefix_len];
-                cached_prefix_kvs = Some(self.append_block_to_prefix_kvs(
-                    delta,
-                    cached_prefix_len,
-                    cached_prefix_kvs.as_deref(),
-                    &layer_kvs,
-                    &mem_bias_4d,
-                    adapter,
-                    &infer_dev,
-                ));
-                if let Some((ref _uc, ref u_lkvs, ref u_mb)) = uncond_ctx {
-                    uncond_cached_prefix_kvs = Some(self.append_block_to_prefix_kvs(
+                if let Some((ref _cm2, ref lkvs2, ref mb2)) = cfg_ctx {
+                    let kvs2 = self.append_block_to_prefix_kvs(
                         delta,
                         cached_prefix_len,
-                        uncond_cached_prefix_kvs.as_deref(),
-                        u_lkvs,
-                        u_mb,
+                        cached_prefix_kvs_2.as_deref(),
+                        lkvs2,
+                        mb2,
+                        adapter,
+                        &infer_dev,
+                    );
+                    cached_prefix_kvs = Some(
+                        kvs2.iter()
+                            .map(|kv| {
+                                let [_, nh, l, hd] = kv.k.dims();
+                                CachedPrefixKv {
+                                    k: kv.k.clone().slice([0..1, 0..nh, 0..l, 0..hd]),
+                                    v: kv.v.clone().slice([0..1, 0..nh, 0..l, 0..hd]),
+                                }
+                            })
+                            .collect(),
+                    );
+                    cached_prefix_kvs_2 = Some(kvs2);
+                } else {
+                    cached_prefix_kvs = Some(self.append_block_to_prefix_kvs(
+                        delta,
+                        cached_prefix_len,
+                        cached_prefix_kvs.as_deref(),
+                        &layer_kvs,
+                        &mem_bias_4d,
                         adapter,
                         &infer_dev,
                     ));
                 }
                 cached_prefix_len = prefix_len;
             } else if prefix_len != cached_prefix_len || pref_start > 0 {
-                cached_prefix_kvs = Some(self.cache_prefix_kvs(
-                    prefix_slice,
-                    &layer_kvs,
-                    &mem_bias_4d,
-                    adapter,
-                    &infer_dev,
-                ));
-                if let Some((ref _uc, ref u_lkvs, ref u_mb)) = uncond_ctx {
-                    uncond_cached_prefix_kvs = Some(self.cache_prefix_kvs(
+                if let Some((ref _cm2, ref lkvs2, ref mb2)) = cfg_ctx {
+                    let kvs2 = self.cache_prefix_kvs(prefix_slice, lkvs2, mb2, adapter, &infer_dev);
+                    cached_prefix_kvs = Some(
+                        kvs2.iter()
+                            .map(|kv| {
+                                let [_, nh, l, hd] = kv.k.dims();
+                                CachedPrefixKv {
+                                    k: kv.k.clone().slice([0..1, 0..nh, 0..l, 0..hd]),
+                                    v: kv.v.clone().slice([0..1, 0..nh, 0..l, 0..hd]),
+                                }
+                            })
+                            .collect(),
+                    );
+                    cached_prefix_kvs_2 = Some(kvs2);
+                } else {
+                    cached_prefix_kvs = Some(self.cache_prefix_kvs(
                         prefix_slice,
-                        u_lkvs,
-                        u_mb,
+                        &layer_kvs,
+                        &mem_bias_4d,
                         adapter,
                         &infer_dev,
                     ));
@@ -1539,51 +1585,54 @@ impl TextVocoder {
                 let act_i32: Vec<i32> = active.iter().map(|&id| id as i32).collect();
                 let act_t =
                     Tensor::<2, Int>::from_data(TensorData::new(act_i32, [1, blk]), &infer_dev);
-                let (v_logits_cond, copy_out) = self.forward_active_block_cached(
-                    act_t.clone(),
-                    &pos_blk,
-                    &c_mem,
-                    cached_prefix_kvs.as_deref(),
-                    &layer_kvs,
-                    cp_mem_t.as_ref(),
-                    &mem_bias_4d,
-                    has_copy.then_some(&copy_bias),
-                    &[noise_t],
-                    adapter,
-                );
-                // M111 (`R-267`/`R-268`): Normalized early-horizon + dynamic low-confidence adaptive CFG.
-                let v_logits_t = if let Some((ref u_c_mem, ref u_lkvs, ref u_mb)) = uncond_ctx {
-                    if noise_t >= cfg.cfg_early_horizon_t {
-                        let (v_logits_uncond, _) = self.forward_active_block_cached(
-                            act_t,
-                            &pos_blk,
-                            u_c_mem,
-                            uncond_cached_prefix_kvs.as_deref(),
-                            u_lkvs,
-                            None,
-                            u_mb,
-                            None,
-                            &[noise_t],
-                            adapter,
-                        );
-                        let log_p_c = activation::log_softmax(v_logits_cond.clone(), 2);
-                        let log_p_u = activation::log_softmax(v_logits_uncond, 2);
-                        let p_c_max = activation::softmax(v_logits_cond, 2).max_dim(2);
-                        let horizon_w = ((noise_t - cfg.cfg_early_horizon_t)
-                            / (1.0 - cfg.cfg_early_horizon_t).max(0.05))
-                        .clamp(0.0, 1.0);
-                        let lc_denom = cfg.cfg_low_conf_threshold.max(0.05);
-                        let low_conf_w = ((p_c_max.mul_scalar(-1.0)
-                            + cfg.cfg_low_conf_threshold)
-                            .div_scalar(lc_denom))
-                        .clamp(0.0, 1.0);
-                        let delta = (log_p_c.clone() - log_p_u).clamp(-2.5, 2.5);
-                        log_p_c + delta * low_conf_w.mul_scalar(cfg.cfg_scale * horizon_w)
-                    } else {
-                        v_logits_cond
-                    }
+                // M111 (`R-267`/`R-268`) + `P1-C`: Batched `[2, blk]` CFG forward pass cuts
+                // sequential GPU kernel launches in half.
+                let (v_logits_t, copy_out) = if let (true, Some((ref c_mem_2, ref lkvs_2, ref mb_2))) =
+                    (noise_t >= cfg.cfg_early_horizon_t, cfg_ctx.as_ref())
+                {
+                    let act_2 = act_t.repeat_dim(0, 2);
+                    let (v_logits_2, copy_out) = self.forward_active_block_cached(
+                        act_2,
+                        &pos_blk,
+                        c_mem_2,
+                        cached_prefix_kvs_2.as_deref(),
+                        lkvs_2,
+                        cp_mem_t.as_ref(),
+                        mb_2,
+                        has_copy.then_some(&copy_bias),
+                        &[noise_t, noise_t],
+                        adapter,
+                    );
+                    let v_logits_cond = v_logits_2.clone().slice([0..1, 0..blk, 0..v_size]);
+                    let v_logits_uncond = v_logits_2.slice([1..2, 0..blk, 0..v_size]);
+                    let log_p_c = activation::log_softmax(v_logits_cond.clone(), 2);
+                    let log_p_u = activation::log_softmax(v_logits_uncond, 2);
+                    let p_c_max = activation::softmax(v_logits_cond, 2).max_dim(2);
+                    let horizon_w = ((noise_t - cfg.cfg_early_horizon_t)
+                        / (1.0 - cfg.cfg_early_horizon_t).max(0.05))
+                    .clamp(0.0, 1.0);
+                    let lc_denom = cfg.cfg_low_conf_threshold.max(0.05);
+                    let low_conf_w = ((p_c_max.mul_scalar(-1.0) + cfg.cfg_low_conf_threshold)
+                        .div_scalar(lc_denom))
+                    .clamp(0.0, 1.0);
+                    let delta = (log_p_c.clone() - log_p_u).clamp(-2.5, 2.5);
+                    (
+                        log_p_c + delta * low_conf_w.mul_scalar(cfg.cfg_scale * horizon_w),
+                        copy_out,
+                    )
                 } else {
-                    v_logits_cond
+                    self.forward_active_block_cached(
+                        act_t,
+                        &pos_blk,
+                        &c_mem,
+                        cached_prefix_kvs.as_deref(),
+                        &layer_kvs,
+                        cp_mem_t.as_ref(),
+                        &mem_bias_4d,
+                        has_copy.then_some(&copy_bias),
+                        &[noise_t],
+                        adapter,
+                    )
                 };
 
                 // Reuse base_bias_t on step 0; apply dynamic copy-once & repetition damping on subsequent steps.
@@ -1984,45 +2033,57 @@ impl TextVocoder {
                         &infer_dev,
                     );
                     total_denoise_steps += 1;
-                    let (v_logits_r_cond, r_copy_out) = self.forward_active_block_cached(
-                        act_t.clone(),
-                        &pos_blk,
-                        &c_mem,
-                        cached_prefix_kvs.as_deref(),
-                        &layer_kvs,
-                        if cfg.remask_allow_unemitted_copy && has_copy {
-                            cp_mem_t.as_ref()
-                        } else {
-                            None
-                        },
-                        &mem_bias_4d,
-                        if cfg.remask_allow_unemitted_copy && has_copy {
-                            Some(&copy_bias)
-                        } else {
-                            None
-                        },
-                        &[remask_t],
-                        adapter,
-                    );
-                    let v_logits_t = if let Some((ref u_c_mem, ref u_lkvs, ref u_mb)) = uncond_ctx {
-                        let (v_logits_r_uncond, _) = self.forward_active_block_cached(
-                            act_t,
+                    let (v_logits_t, r_copy_out) = if let Some((ref c_mem_2, ref lkvs_2, ref mb_2)) =
+                        cfg_ctx.as_ref()
+                    {
+                        let act_2 = act_t.repeat_dim(0, 2);
+                        let (v_logits_2, r_copy_out) = self.forward_active_block_cached(
+                            act_2,
                             &pos_blk,
-                            u_c_mem,
-                            uncond_cached_prefix_kvs.as_deref(),
-                            u_lkvs,
-                            None,
-                            u_mb,
-                            None,
-                            &[remask_t],
+                            c_mem_2,
+                            cached_prefix_kvs_2.as_deref(),
+                            lkvs_2,
+                            if cfg.remask_allow_unemitted_copy && has_copy {
+                                cp_mem_t.as_ref()
+                            } else {
+                                None
+                            },
+                            mb_2,
+                            if cfg.remask_allow_unemitted_copy && has_copy {
+                                Some(&copy_bias)
+                            } else {
+                                None
+                            },
+                            &[remask_t, remask_t],
                             adapter,
                         );
+                        let v_logits_r_cond = v_logits_2.clone().slice([0..1, 0..blk, 0..v_size]);
+                        let v_logits_r_uncond = v_logits_2.slice([1..2, 0..blk, 0..v_size]);
                         let log_p_c = activation::log_softmax(v_logits_r_cond, 2);
                         let log_p_u = activation::log_softmax(v_logits_r_uncond, 2);
                         let delta = (log_p_c.clone() - log_p_u).clamp(-2.5, 2.5);
-                        log_p_c + delta.mul_scalar(cfg.cfg_scale * 0.75)
+                        (log_p_c + delta.mul_scalar(cfg.cfg_scale * 0.75), r_copy_out)
                     } else {
-                        v_logits_r_cond
+                        self.forward_active_block_cached(
+                            act_t,
+                            &pos_blk,
+                            &c_mem,
+                            cached_prefix_kvs.as_deref(),
+                            &layer_kvs,
+                            if cfg.remask_allow_unemitted_copy && has_copy {
+                                cp_mem_t.as_ref()
+                            } else {
+                                None
+                            },
+                            &mem_bias_4d,
+                            if cfg.remask_allow_unemitted_copy && has_copy {
+                                Some(&copy_bias)
+                            } else {
+                                None
+                            },
+                            &[remask_t],
+                            adapter,
+                        )
                     };
                     let mut r_bias = base_bias.clone();
                     // Keep EOS/PAD out of interior remask revisions to preserve length.
@@ -4609,5 +4670,117 @@ mod tests {
         assert!(res.all_finite);
         assert_eq!(res.token_ids[0], BPE_COPY_BASE_ID);
         assert!(res.text.contains("dog"));
+    }
+
+    #[test]
+    fn p1c_batched_cfg_matches_sequential_forward() {
+        let device = Device::default().without_autodiff();
+        device.seed(111);
+        let tiny = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&tiny, &device);
+        let blk = tiny.block_size;
+        let k_slots = 4usize;
+        let c_slots = VOCODER_MAX_COPY_SLOTS;
+
+        let cond_slots = Tensor::<3>::ones([1, k_slots, tiny.slot_dim], &device).mul_scalar(0.2);
+        let cond_sm = Tensor::<2>::ones([1, k_slots], &device);
+        let cond_vec = Tensor::<2>::ones([1, VOCODER_COND_DIM], &device).mul_scalar(0.1);
+        let cond_ck = Tensor::<3>::ones([1, c_slots, tiny.slot_dim], &device).mul_scalar(0.15);
+        let cond_cm = Tensor::<2>::ones([1, c_slots], &device);
+        let (c_mem_all, c_mem, cp_mem, mem_bias, copy_bias) =
+            voc.prepare_memory(cond_slots, cond_sm, cond_vec, cond_ck, cond_cm);
+        let cp_mem_t = cp_mem.swap_dims(1, 2);
+        let layer_kvs: Vec<PreparedLayerCrossKv> = voc
+            .layers
+            .iter()
+            .map(|l| l.prepare_cross_kv(&c_mem_all))
+            .collect();
+
+        let u_slots = Tensor::<3>::zeros([1, k_slots, tiny.slot_dim], &device);
+        let mut u_sm_vec = vec![0.0f32; k_slots];
+        u_sm_vec[0] = 1.0;
+        let u_sm = Tensor::<2>::from_data(TensorData::new(u_sm_vec, [1, k_slots]), &device);
+        let u_vec = Tensor::<2>::zeros([1, VOCODER_COND_DIM], &device);
+        let u_ck = Tensor::<3>::zeros([1, c_slots, tiny.slot_dim], &device);
+        let u_cm = Tensor::<2>::zeros([1, c_slots], &device);
+        let (u_mem_all, u_c_mem, _u_cp, u_mem_bias, _u_cb) =
+            voc.prepare_memory(u_slots, u_sm, u_vec, u_ck, u_cm);
+        let u_layer_kvs: Vec<PreparedLayerCrossKv> = voc
+            .layers
+            .iter()
+            .map(|l| l.prepare_cross_kv(&u_mem_all))
+            .collect();
+
+        let pos_idx: Vec<i32> = (0..blk as i32).collect();
+        let pos_blk = voc
+            .pos_embed
+            .forward(Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, blk]), &device));
+        let act_t = Tensor::<2, Int>::from_data(
+            TensorData::new(vec![BPE_MASK_ID as i32; blk], [1, blk]),
+            &device,
+        );
+
+        let (seq_c, _) = voc.forward_active_block_cached(
+            act_t.clone(),
+            &pos_blk,
+            &c_mem,
+            None,
+            &layer_kvs,
+            Some(&cp_mem_t),
+            &mem_bias,
+            Some(&copy_bias),
+            &[0.75],
+            None,
+        );
+        let (seq_u, _) = voc.forward_active_block_cached(
+            act_t.clone(),
+            &pos_blk,
+            &u_c_mem,
+            None,
+            &u_layer_kvs,
+            None,
+            &u_mem_bias,
+            None,
+            &[0.75],
+            None,
+        );
+
+        let c_mem_2 = Tensor::cat(vec![c_mem, u_c_mem], 0);
+        let mb_2 = Tensor::cat(vec![mem_bias, u_mem_bias], 0);
+        let lkvs_2: Vec<PreparedLayerCrossKv> = layer_kvs
+            .iter()
+            .zip(u_layer_kvs.iter())
+            .map(|(ck, uk)| PreparedLayerCrossKv {
+                k_t: Tensor::cat(vec![ck.k_t.clone(), uk.k_t.clone()], 0),
+                v: Tensor::cat(vec![ck.v.clone(), uk.v.clone()], 0),
+            })
+            .collect();
+        let (bat_2, bat_copy) = voc.forward_active_block_cached(
+            act_t.repeat_dim(0, 2),
+            &pos_blk,
+            &c_mem_2,
+            None,
+            &lkvs_2,
+            Some(&cp_mem_t),
+            &mb_2,
+            Some(&copy_bias),
+            &[0.75, 0.75],
+            None,
+        );
+        assert!(bat_copy.is_some());
+        let bat_c = bat_2.clone().slice([0..1, 0..blk, 0..tiny.vocab_size]);
+        let bat_u = bat_2.slice([1..2, 0..blk, 0..tiny.vocab_size]);
+
+        let max_diff = |a: Tensor<3>, b: Tensor<3>| -> f32 {
+            (a - b)
+                .abs()
+                .max()
+                .try_into_scalar::<f32>()
+                .unwrap_or(f32::INFINITY)
+        };
+        let dc = max_diff(seq_c, bat_c);
+        let du = max_diff(seq_u, bat_u);
+        assert!(dc < 1e-4, "batched cond diff too large: {dc}");
+        assert!(du < 1e-4, "batched uncond diff too large: {du}");
     }
 }

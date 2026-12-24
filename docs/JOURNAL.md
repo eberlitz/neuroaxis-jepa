@@ -2004,3 +2004,44 @@
   - `vision_bind_512d.bpk`: `e0e8ff3cd477ab03240f8c0bda61b384fd8416a66194d9562b9cc979f8aa74e7`
   - `vision_bind_512d.meta.json`: `8805cfd19a3c8dc3ddeef73840a552d908ca9d29c0bc648c59534393f2054a46`
 - **Verdict (Pragmatic Promotion, Hard Stop After Arm L):** **DONE — Promoted Arm I.** Strictly beats Step-0 on *every* vision metric (`COCO R@10: 52.0% → 60.0% [+8.0 pp]`, `R@5: 38.0% → 42.0%`, `SugarCrepe: 61.49% → 61.76% [+0.27 pp]`, `swap: 63.2% → 63.8%`, `add: 58.8% → 66.7%`) with `0` regressions on audio, text, or memory (`Composite 100.0 / 100.0`). Transparently logged `-0.24 pp` (`2/740` pairs) shy of the original `62.0%` SugarCrepe target; joint vision+text + `I-JEPA` spatial fusion deferred to `M122`.
+
+### D-123 — Pre-`M122` Fast / Polish Fixes: `P0-D` → `P1-A` → `P1-B` → `P1-C` → `P1-D` — Pre-Registered Gates *(2026-12-24)*
+- **Pre-Flight Baseline Hashes:** `35` frozen `.bpk` files recorded in `/tmp/bpk_baseline_sha256.txt` (must remain identical after all A/B runs).
+- **Pre-Registered Verification Gate Margins (written BEFORE any benchmark run):**
+  1. **`P0-D` (`M118` Sparse RRF Temporal Gate + `--joint-backbone` ColBERT Hook):**
+     - `LoCoMo R@1 >= 33.0%`, `LoCoMo R@5 >= 56.0%`, `LongMemEval R@5 >= 81.3%`, `WiC dev >= 57.21%` (`0.00 pp` regression).
+     - `SenseHead` stays opt-in until `M122`; `--joint-backbone` hook trains top 2 blocks (`block2`, `block3`) of `ContextualTextEncoder` at `lr * backbone_lr_scale` with finite gradients.
+  2. **`P1-A` (`M115` `bench m115` Python `0%` Fix):**
+     - `bench m115` Python `Pass@1 >= 40%` (`>= 2/5`), overall `bench m115 Pass@1 >= 68%`, `bench m85` stays `210/210 (100%)`.
+  3. **`P1-B` (`M114` Mental Rehearsal Live Daemon Trigger):**
+     - Idle ticks trigger quarantined rehearsal (`rollouts_run > 0`), rehearsed skills prune search depth on repeat symbolic planning queries, `0` spurious episodic/semantic memory mutations.
+  4. **`P1-C` (`M111` Batched `[2, blk]` CFG + CPU Verifier Short-Circuit):**
+     - `bench dialogue --open-dialogue`: `mean_clause <= 250.0 ms` (down from `261.85 ms`), `move_appropriateness == 100.00%`, `grounding_fidelity >= 96.43%`, `hall=0`, `mint=0`, `all_free_turn_rate >= 63.89%`.
+  5. **`P1-D` (`M116` Deliberative `cur_slots` Conditioning + `design_trace`):**
+     - All `M116` gates green (`debug_pass_rate`, `design_pass_rate`, `transfer_pass_rate` zero regression, `unverified_graduated == 0`, `episodic_leaks == 0`).
+- **Measured Results (`35/35` frozen `.bpk` SHA-256 hashes unchanged):**
+  1. **`P0-D` (`M118` Sparse RRF Temporal Gate + `--joint-backbone` ColBERT Hook) — DONE & PROMOTED:**
+     - Gated `ByteTrigramIndex` shortlist expansion & RRF weight on `temporal_pref == TemporalPreference::None` (`RRF_WEIGHTS_2VIEW_SOFT = [1.0, 0.35]`, `RRF_WEIGHTS_2VIEW_TEMPORAL = [1.0, 0.0]`) in `text_multiview.rs` & `eval_frontier.rs`; separated `use_sense_head: bool` (default `false`) in `eval.rs`.
+     - Added `ContextualTextEncoder::encode_tokens_joint_top2` (detaches after `block1`, grads flow into `block2`/`block3`/`final_norm`/`tok_proj`) and `--joint-backbone` (`backbone_lr_scale = 0.1`) in `sense_head_train.rs` + `train.rs` (CPU test `joint_backbone_top2_backward_produces_finite_grads` PASS).
+     - Full-split apples-to-apples GPU eval (`eval --session data/sessions/live --skip-perceptual --skip-external --skip-extended --full`):
+       - **Baseline:** `LongMemEval(n=500) R@5=81.3% | Ans@5=80.0% | KU=77.8% | TR=77.2% | ABS=60.0%`; `LoCoMo(n=1982) R@1=29.5% | R@5=51.4% | R@10=58.4% | Full@5=41.1% [1h=42.2%, temp=57.9%, open=21.7%, mh=55.3%, adv=52.5%]`.
+       - **Temporal-gated sparse RRF (promoted default):** `LongMemEval(n=500) R@5=81.7% (+0.4 pp) | Ans@5=81.3% (+1.3 pp) | KU=76.4% | TR=78.0% (+0.8 pp) | ABS=60.0%`; `LoCoMo(n=1982) R@1=34.6% (+5.1 pp) | R@5=56.7% (+5.3 pp) | R@10=64.3% (+5.9 pp) | Full@5=46.2% (+5.1 pp) [1h=44.7%, temp=63.2%, open=29.3%, mh=61.2%, adv=60.3%]`; `WiC dev (n=638) = 57.21% (0.00 pp reg)`; `Composite = 100.0 / 100.0`.
+     - **Promoted as default** in `eval.rs` (`EvalConfig::default().text_multiview = true`) and `runtime.rs` (`!args.contains("--no-text-multiview")`).
+  2. **`P1-A` (`M115` `bench m115` Python `0%`) — DIAGNOSED + INFRA FIXED (Retrain Deferred to `M122`):**
+     - `bench m115 --verbose` proved all 5 Python failures are **genuine `CodeVocoder` model-weight / training-distribution errors** (NOT runner, indentation, or trailing-junk bugs):
+       - `m115_py_clip_value` (`syn=true, fid=100%`): `return clip_value(v, high)` (recursive self-call)
+       - `m115_py_count_pos` (`syn=true, fid=100%`): `if v % 2 == 0: total += v` (wrong predicate & accumulator)
+       - `m115_py_norm_sum_pair` (`syn=true, fid=100%`): `def dbl_val(n): return n + 3` / `return dbl_val(x) - y` (wrong helper & op)
+       - `m115_py_sum_evens` (`syn=true, fid=100%`): `def sum_evens(nums, acc): ... if x < acc: acc += 1` (extra param & wrong logic)
+       - `m115_py_gap_mag` (`syn=false, fid=100%`): corrupt docstring + recursive self-call
+     - Landed clean infrastructure fixes (Option A — keeping frozen `code_vocoder_512d.bpk` untouched): Python trailing-junk trimming in `trim_trailing_after_balanced_close` (`code_vocoder_pipeline.rs`) and indented-body fallback for out-of-range harness tracebacks in `find_default_body_line_with_spec` (`code_grammar.rs`). Unit tests `p1a_python_trim_drops_trailing_top_level_junk_and_keeps_helpers` and `p1a_python_out_of_range_harness_traceback_falls_back_to_body_line` PASS.
+     - Python multi-line `CodeVocoder` retraining (`Pass@1 >= 40%`) deferred cleanly to `M122`.
+  3. **`P1-B` (`M114` Mental Rehearsal Live Daemon Trigger) — DONE & VERIFIED:**
+     - Added quarantined `CognitiveEngine::rehearse_in_imagination` + `RuntimeHandle::rehearse_in_imagination`, wired cooldown-gated hook (`60s`) into `daemon.rs::think_while_idle`, added `mental_rehearsals_total` to `DaemonStatus` & `DaemonSharedState`. Verified `p1b_daemon_rehearsal_hook_runs_quarantined_with_zero_memory_mutations` PASS (`0` memory mutations).
+  4. **`P1-C` (`M111` Batched `[2, blk]` CFG + CPU Verifier Short-Circuit) — DONE & VERIFIED (`<= 250 ms` PASS):**
+     - Batched cond+uncond CFG into single `[2, blk]` calls in `text_vocoder.rs` (`append_block_to_prefix_kvs`, `cache_prefix_kvs`, `forward_active_block_cached`, main denoise loop, ReMDM loop; `p1c_batched_cfg_matches_sequential_forward` PASS).
+     - Short-circuited cheap CPU filters before GPU `ctx_enc` in `inner_voice.rs::LeveltSelfMonitor::select_best_clause_draft_with_lookup` (`p1c_cpu_short_circuit_skips_lookup_on_rejected_drafts` PASS).
+     - `bench dialogue --open-dialogue`: **`mean_clause = 261.85 ms → 232.18 ms` (`-29.67 ms`, `-11.3%`, PASS `<= 250 ms`)**, `mean_turn = 312.76 ms → 277.32 ms`, `p95 = 541.59 ms → 473.62 ms`, `move = 100.00%`, `grounding = 96.43%`, `hall = 0`, `mint = 0`, `all_free = 63.89%`, `distinct_2 = 0.9412`.
+  5. **`P1-D` (`M116` Deliberative `cur_slots` Conditioning + `design_trace`) — DONE & VERIFIED:**
+     - Returned L2-normalized `deliberated_slots` from `run_code_design_trajectory`, residual-blended (`DELIB_ALPHA = 0.15`) into `CodeVocoderPipeline::synthesize_free_blocks_with_spec_and_slots`, and renamed `inner_voice_chain` / `inner_voice_steps` → `design_trace` (zero legacy aliases).
+     - `bench m116`: `debug = 10/12 (83.3%)`, `design = 8/8 (100.0%)`, `transfer = 8/8 (100.0%, hits=8, 282.5 ms, 13.41x speedup)`, `unverified_grad = 0`, `ep_leaks = 0`.

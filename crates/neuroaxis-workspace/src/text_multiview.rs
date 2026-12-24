@@ -22,8 +22,39 @@ const RRF_K: f32 = 60.0;
 /// Calibrated weights `(w_dense, w_trigram, w_maxsim)` for 3-view RRF fusion (from the
 /// non-eval `oasst1` multi-turn hybrid validation grid search; never tuned on test splits).
 pub const RRF_WEIGHTS_3VIEW: [f32; 3] = [1.0, 1.0, 0.30];
-/// Calibrated weights `(w_dense, w_trigram)` for 2-view RRF fusion.
+/// Calibrated weights `(w_dense, w_trigram)` for 2-view RRF fusion (non-temporal queries).
 pub const RRF_WEIGHTS_2VIEW: [f32; 2] = [1.0, 1.0];
+/// Softened trigram weight `(w_dense, w_trigram)` for `LongMemEval` non-temporal queries so
+/// sparse lexical overlap aids recall without drowning out dense/concept evidence (`P0-D`).
+pub const RRF_WEIGHTS_2VIEW_SOFT: [f32; 2] = [1.0, 0.35];
+/// Temporal-gated weights `(w_dense, w_trigram)` when a query specifies earliest/latest ordering.
+/// Byte trigrams carry no timestamp signal and hurt `LongMemEval` temporal recall (`D-111`, `P0-D`).
+pub const RRF_WEIGHTS_2VIEW_TEMPORAL: [f32; 2] = [1.0, 0.0];
+
+/// Returns the sparse byte-trigram RRF weight for a `LongMemEval` query given whether it carries
+/// an explicit temporal-ordering preference (`Earliest` / `Latest`).
+#[inline]
+pub fn longmemeval_rrf_weights(has_temporal_pref: bool, has_maxsim_view: bool) -> [f32; 3] {
+    if has_temporal_pref {
+        [
+            RRF_WEIGHTS_2VIEW_TEMPORAL[0],
+            RRF_WEIGHTS_2VIEW_TEMPORAL[1],
+            if has_maxsim_view {
+                RRF_WEIGHTS_3VIEW[2]
+            } else {
+                0.0
+            },
+        ]
+    } else if has_maxsim_view {
+        [
+            RRF_WEIGHTS_3VIEW[0],
+            RRF_WEIGHTS_2VIEW_SOFT[1],
+            RRF_WEIGHTS_3VIEW[2],
+        ]
+    } else {
+        [RRF_WEIGHTS_2VIEW_SOFT[0], RRF_WEIGHTS_2VIEW_SOFT[1], 0.0]
+    }
+}
 
 /// Byte trigrams of every lowercased alphanumeric word, space-padded so word edges are visible.
 /// Ordered, so float scores add up identically on every run.
@@ -246,5 +277,23 @@ mod tests {
         // A view that cannot separate the candidates leaves the other view's order intact.
         assert_eq!(rrf_rank(&[a, vec![0.0; 4]]), vec![0, 1, 3, 2]);
         assert!(rrf_rank(&[]).is_empty());
+    }
+
+    #[test]
+    fn temporal_gate_disables_trigrams_on_ordering_queries() {
+        let temporal = longmemeval_rrf_weights(true, false);
+        assert_eq!(temporal, [1.0, 0.0, 0.0]);
+        let non_temporal = longmemeval_rrf_weights(false, false);
+        assert!(non_temporal[1] > 0.0 && non_temporal[1] < 1.0);
+        let non_temporal_3v = longmemeval_rrf_weights(false, true);
+        assert!(non_temporal_3v[1] > 0.0 && non_temporal_3v[2] > 0.0);
+
+        // With w_tri = 0.0, dense temporal order is preserved strictly even when trigrams disagree.
+        let dense_temporal = vec![0.9, 0.7, 0.4, 0.1];
+        let trigram_noise = vec![0.0, 0.2, 0.5, 1.0];
+        assert_eq!(
+            rrf_rank_weighted(&[dense_temporal, trigram_noise], &temporal[..2]),
+            vec![0, 1, 2, 3]
+        );
     }
 }
