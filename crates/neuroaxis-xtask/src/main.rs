@@ -1,13 +1,14 @@
 //! Pure-Rust task runner for `neuroaxis` dataset fetching & hygiene (`cargo xtask`).
 //!
-//! Uses only workspace dependencies (`serde`, `serde_json`, `thiserror`, `flate2`, `tar`, `ureq`)
+//! Uses only workspace dependencies (`serde`, `serde_json`, `thiserror`, `ureq`)
 //! — zero `burn`, zero `image`, zero new `.sh`/`.py` scripts.
 //!
 //! Subcommands:
 //! - `cargo xtask fetch-openwordnet-pt [--data-root data]`
 //! - `cargo xtask fetch-cosmopedia [--data-root data] [--rows-per-config 6000]`
 //! - `cargo xtask fetch-clevrer [--data-root data] [--qa-rows 5000] [--skip-videos]`
-//! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--skip-videos]`
+//! - `cargo xtask fetch-code-m122 [--data-root data] [--sc2-rows 20000]`
+//! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--sc2-rows 20000] [--skip-videos]`
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -30,6 +31,19 @@ const COSMOPEDIA_CONFIGS: &[&str] = &["stories", "wikihow", "khanacademy", "open
 const CLEVRER_QA_CONFIGS: &[&str] = &["descriptive", "counterfactual"];
 const CLEVRER_VIDEO_ZIP_URL: &str =
     "https://huggingface.co/datasets/pengxiang/clevrer/resolve/main/video_train.zip";
+const COMMITPACKFT_LANGS: &[&str] = &[
+    "rust",
+    "python",
+    "go",
+    "typescript",
+    "javascript",
+    "html",
+    "css",
+];
+const COMMITPACKFT_BASE_URL: &str =
+    "https://huggingface.co/datasets/bigcode/commitpackft/resolve/main/data";
+const BACKOFF_429_SECS: &[u64] = &[15, 30, 60, 90, 120];
+const HF_DATASETS_SERVER_SLEEP_MS: u64 = 1100;
 
 #[derive(Debug, Error)]
 enum XtaskError {
@@ -110,15 +124,35 @@ fn write_attribution(path: &Path, meta: &AttributionMeta<'_>) -> Result<(), Xtas
     Ok(())
 }
 
+fn is_permissive_spdx(lic: &str) -> bool {
+    matches!(
+        lic.trim().to_ascii_lowercase().as_str(),
+        "mit"
+            | "apache-2.0"
+            | "bsd-2-clause"
+            | "bsd-3-clause"
+            | "isc"
+            | "unlicense"
+            | "cc0-1.0"
+            | "0bsd"
+            | "zlib"
+    )
+}
+
 fn fetch_json_with_retry(url: &str, max_retries: usize) -> Result<Value, XtaskError> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         .user_agent(USER_AGENT)
         .build()
         .new_agent();
+    let hf_token = env::var("HF_TOKEN").ok().filter(|s| !s.trim().is_empty());
     let mut last_err = String::new();
     for attempt in 0..=max_retries {
-        match agent.get(url).call() {
+        let mut req = agent.get(url);
+        if let Some(ref tok) = hf_token {
+            req = req.header("Authorization", &format!("Bearer {}", tok.trim()));
+        }
+        match req.call() {
             Ok(mut resp) => match resp.body_mut().read_to_string() {
                 Ok(body) => {
                     return serde_json::from_str::<Value>(&body).map_err(XtaskError::Json);
@@ -128,8 +162,20 @@ fn fetch_json_with_retry(url: &str, max_retries: usize) -> Result<Value, XtaskEr
             Err(e) => last_err = e.to_string(),
         }
         if attempt < max_retries {
-            let sleep_ms = 1200u64.saturating_mul((attempt + 1) as u64);
-            thread::sleep(Duration::from_millis(sleep_ms));
+            if last_err.contains("429") {
+                let secs = BACKOFF_429_SECS
+                    .get(attempt)
+                    .copied()
+                    .unwrap_or(*BACKOFF_429_SECS.last().unwrap_or(&120));
+                eprintln!(
+                    "[xtask] HTTP 429 on {url}; backing off {secs}s (retry {}/{max_retries})",
+                    attempt + 1
+                );
+                thread::sleep(Duration::from_secs(secs));
+            } else {
+                let sleep_ms = 1200u64.saturating_mul((attempt + 1) as u64);
+                thread::sleep(Duration::from_millis(sleep_ms));
+            }
         }
     }
     Err(XtaskError::Http {
@@ -407,7 +453,7 @@ fn fetch_hf_rows_to_jsonl(
             url_encode_query(config),
             url_encode_query(split),
         );
-        let data = match fetch_json_with_retry(&url, 5) {
+        let data = match fetch_json_with_retry(&url, 8) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[xtask] stopping {dataset}/{config} early at {fetched}: {e}");
@@ -435,7 +481,7 @@ fn fetch_hf_rows_to_jsonl(
         if fetched.is_multiple_of(1000) || wrote_in_page == 0 {
             println!("[xtask]   {dataset}/{config}: {fetched}/{target_rows} rows");
         }
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(HF_DATASETS_SERVER_SLEEP_MS));
     }
     writer.flush()?;
     println!("[xtask] {dataset}/{config}: done ({fetched} rows)");
@@ -569,6 +615,202 @@ fn fetch_clevrer(data_root: &Path, qa_rows: usize, skip_videos: bool) -> Result<
     Ok(())
 }
 
+fn fetch_commitpackft(code_dir: &Path) -> Result<usize, XtaskError> {
+    let cp_dir = code_dir.join("commitpackft");
+    fs::create_dir_all(&cp_dir)?;
+    let mut total_kept = 0usize;
+
+    for &lang in COMMITPACKFT_LANGS {
+        let out_path = cp_dir.join(format!("{lang}.jsonl"));
+        let existing = count_existing_lines(&out_path);
+        if existing > 0 {
+            println!("[xtask] commitpackft/{lang}: already has {existing} rows, skipping");
+            total_kept += existing;
+            continue;
+        }
+        let url = format!("{COMMITPACKFT_BASE_URL}/{lang}/data.jsonl");
+        let part_path = cp_dir.join(format!(".{lang}.jsonl.part"));
+        println!("[xtask] downloading commitpackft/{lang} from {url}...");
+        let st = Command::new("curl")
+            .args([
+                "-fL",
+                "-C",
+                "-",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "3",
+                "--connect-timeout",
+                "20",
+                "-A",
+                USER_AGENT,
+                "-o",
+                &part_path.to_string_lossy(),
+                &url,
+            ])
+            .status()
+            .map_err(|e| XtaskError::Cmd {
+                cmd: "curl".to_string(),
+                msg: e.to_string(),
+            })?;
+        if !st.success() {
+            return Err(XtaskError::Cmd {
+                cmd: "curl".to_string(),
+                msg: format!("failed to download {url}"),
+            });
+        }
+
+        let tmp_path = cp_dir.join(format!("{lang}.jsonl.tmp"));
+        let mut kept = 0usize;
+        let mut dropped = 0usize;
+        {
+            let reader = BufReader::new(File::open(&part_path)?);
+            let mut writer = BufWriter::new(File::create(&tmp_path)?);
+            for line_res in reader.lines() {
+                let line = line_res?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(row) = serde_json::from_str::<Value>(&line) else {
+                    dropped += 1;
+                    continue;
+                };
+                let lic = row.get("license").and_then(Value::as_str).unwrap_or("");
+                if !is_permissive_spdx(lic) {
+                    dropped += 1;
+                    continue;
+                }
+                let new_contents = row
+                    .get("new_contents")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let old_contents = row
+                    .get("old_contents")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if new_contents.is_empty() {
+                    dropped += 1;
+                    continue;
+                }
+                let subject = row.get("subject").and_then(Value::as_str).unwrap_or("");
+                let message = row.get("message").and_then(Value::as_str).unwrap_or("");
+                let clean = serde_json::json!({
+                    "lang": lang,
+                    "license": lic,
+                    "subject": subject,
+                    "message": message,
+                    "old_contents": old_contents,
+                    "new_contents": new_contents,
+                });
+                writeln!(writer, "{}", serde_json::to_string(&clean)?)?;
+                kept += 1;
+            }
+            writer.flush()?;
+        }
+        fs::rename(&tmp_path, &out_path)?;
+        let _ = fs::remove_file(&part_path);
+        println!("[xtask] commitpackft/{lang}: kept={kept} dropped={dropped}");
+        total_kept += kept;
+    }
+
+    let meta = AttributionMeta {
+        dataset: "bigcode/commitpackft (rust, python, go, typescript, javascript, html, css)",
+        source_url: "https://huggingface.co/datasets/bigcode/commitpackft",
+        license: "MIT + per-repo SPDX allowlist (MIT, Apache-2.0, BSD-2/3-Clause, ISC, Unlicense, CC0-1.0, 0BSD, Zlib)",
+        tier: "Permissive",
+        synthetic_model: None,
+        disclosure: "Stream-filtered per row by SPDX allowlist; excludes copyleft, NC, and SA licenses.",
+        item_count: total_kept,
+    };
+    write_attribution(&cp_dir.join("ATTRIBUTION.json"), &meta)?;
+    Ok(total_kept)
+}
+
+fn fetch_code_m122(data_root: &Path, sc2_rows: usize) -> Result<(), XtaskError> {
+    let free = free_disk_gib(data_root)?;
+    if free < MIN_FREE_DISK_GIB {
+        return Err(XtaskError::LowDisk {
+            free_gib: free,
+            min_gib: MIN_FREE_DISK_GIB,
+        });
+    }
+    let code_dir = data_root.join("train").join("code_m122");
+    fs::create_dir_all(&code_dir)?;
+
+    let cp_kept = fetch_commitpackft(&code_dir)?;
+    println!("[xtask] commitpackft total kept rows={cp_kept}");
+
+    let mbpp_path = code_dir.join("mbpp_train.jsonl");
+    let mbpp_rows = fetch_hf_rows_to_jsonl(
+        "google-research-datasets/mbpp",
+        "full",
+        "train",
+        &mbpp_path,
+        500,
+        |row| {
+            let text = row.get("text")?.as_str()?.trim();
+            let code = row.get("code")?.as_str()?;
+            if text.is_empty() || code.trim().is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "task_id": row.get("task_id").cloned().unwrap_or(Value::Null),
+                "text": text,
+                "code": code,
+                "test_setup_code": row.get("test_setup_code").cloned().unwrap_or(Value::Null),
+                "test_list": row.get("test_list").cloned().unwrap_or(Value::Null),
+                "challenge_test_list": row.get("challenge_test_list").cloned().unwrap_or(Value::Null),
+                "license": "CC-BY-4.0",
+                "split": "train",
+            }))
+        },
+    )?;
+    let mbpp_meta = AttributionMeta {
+        dataset: "google-research-datasets/mbpp (config=full, split=train ONLY)",
+        source_url: "https://huggingface.co/datasets/google-research-datasets/mbpp",
+        license: "CC-BY-4.0",
+        tier: "Permissive",
+        synthetic_model: None,
+        disclosure: "Training split only (374 rows). Test and validation splits are strictly excluded for eval hygiene.",
+        item_count: mbpp_rows,
+    };
+    write_attribution(&code_dir.join("mbpp_ATTRIBUTION.json"), &mbpp_meta)?;
+
+    let sc2_path = code_dir.join("self_oss_instruct_sc2.jsonl");
+    let sc2_kept = fetch_hf_rows_to_jsonl(
+        "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        "default",
+        "train",
+        &sc2_path,
+        sc2_rows,
+        |row| {
+            let instruction = row.get("instruction").and_then(Value::as_str).unwrap_or("").trim();
+            let response = row.get("response").and_then(Value::as_str).unwrap_or("");
+            if instruction.is_empty() || response.trim().is_empty() {
+                return None;
+            }
+            Some(serde_json::json!({
+                "instruction": instruction,
+                "response": response,
+                "concepts": row.get("concepts").cloned().unwrap_or(Value::Null),
+                "license": "ODC-By-1.0",
+                "synthetic_model": "StarCoder2-15B",
+            }))
+        },
+    )?;
+    let sc2_meta = AttributionMeta {
+        dataset: "bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        source_url: "https://huggingface.co/datasets/bigcode/self-oss-instruct-sc2-exec-filter-50k",
+        license: "ODC-By-1.0",
+        tier: "Synthetic-distillable",
+        synthetic_model: Some("StarCoder2-15B"),
+        disclosure: "Synthetic Python instruction/solution pairs generated by StarCoder2-15B (BigCode OpenRAIL-M / ODC-By 1.0); disclose provenance and eval-dedup before training (D-066).",
+        item_count: sc2_kept,
+    };
+    write_attribution(&code_dir.join("sc2_ATTRIBUTION.json"), &sc2_meta)?;
+    Ok(())
+}
+
 fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, XtaskError> {
     let mut i = 0usize;
     while i < args.len() {
@@ -587,7 +829,7 @@ fn main() -> Result<(), XtaskError> {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Err(XtaskError::Cli(
-            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-m122-all> [flags]".to_string(),
+            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-code-m122|fetch-m122-all> [flags]".to_string(),
         ));
     };
     let rest = &args[2..];
@@ -602,14 +844,20 @@ fn main() -> Result<(), XtaskError> {
         .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
         .transpose()?
         .unwrap_or(5000);
+    let sc2_rows = parse_flag_value(rest, "--sc2-rows")?
+        .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+        .transpose()?
+        .unwrap_or(20000);
     let skip_videos = rest.iter().any(|a| a == "--skip-videos");
 
     match cmd {
         "fetch-openwordnet-pt" => fetch_openwordnet_pt(&data_root),
         "fetch-cosmopedia" => fetch_cosmopedia(&data_root, rows_per_config),
         "fetch-clevrer" => fetch_clevrer(&data_root, qa_rows, skip_videos),
+        "fetch-code-m122" => fetch_code_m122(&data_root, sc2_rows),
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
+            fetch_code_m122(&data_root, sc2_rows)?;
             fetch_cosmopedia(&data_root, rows_per_config)?;
             fetch_clevrer(&data_root, qa_rows, skip_videos)?;
             Ok(())
@@ -674,5 +922,15 @@ mod tests {
         assert!(json.contains("Mixtral-8x7B-Instruct-v0.1"));
         assert!(json.contains("Synthetic-distillable"));
         assert!(json.contains("\"item_count\":42"));
+    }
+
+    #[test]
+    fn permissive_spdx_allowlist_filters_copyleft_and_noncommercial() {
+        for lic in ["MIT", "Apache-2.0", "bsd-3-clause", "  CC0-1.0 ", "ISC", "Unlicense", "0BSD", "Zlib"] {
+            assert!(is_permissive_spdx(lic), "expected permissive: {lic}");
+        }
+        for lic in ["GPL-3.0", "AGPL-3.0", "GFDL-1.2", "CC-BY-NC-4.0", "CC-BY-SA-4.0", "LGPL-2.1", ""] {
+            assert!(!is_permissive_spdx(lic), "expected rejected: {lic}");
+        }
     }
 }
