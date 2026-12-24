@@ -108,7 +108,7 @@ pub struct TriModalShardDataset {
     pub audit: TriModalAuditStats,
 }
 
-fn compute_rgb_dhash_64(rgb: &[u8], size: usize) -> u64 {
+pub fn compute_rgb_dhash_64(rgb: &[u8], size: usize) -> u64 {
     if size < 9 || rgb.len() < size * size * 3 {
         return 0;
     }

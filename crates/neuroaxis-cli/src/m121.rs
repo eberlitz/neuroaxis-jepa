@@ -17,12 +17,12 @@ use neuroaxis_workspace::fusion_hygiene::{
     FusionHygieneAdapter, FusionHygieneConfig, FusionHygieneMeta,
 };
 use neuroaxis_workspace::{
-    AUDIO_ENV_CKPT_BASENAME, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, EnvironmentalAudioEncoder,
-    NeuralAudioEncoder, NeuralVisionEncoder, PermissiveVisionDataset, StaticAudioAnchor,
+    AUDIO_ENV_CKPT_BASENAME, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, AudioEnvEncoderMeta,
+    EnvironmentalAudioEncoder, NeuralAudioEncoder, PermissiveVisionDataset, StaticAudioAnchor,
     StaticVisionAnchor, TemporalVisionEncoder, TriModalPreparedClip, TriModalTrainConfig,
-    build_m121_audio_env_meta, build_word_embedding_lookup, compute_coco_val_dhashes,
-    evaluate_trimodal_val, load_live_session, prepare_trimodal_clip, rgb_u8_to_chw_norm,
-    train_trimodal_sync,
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, build_m121_audio_env_meta,
+    build_word_embedding_lookup, compute_coco_val_dhashes, evaluate_trimodal_val, load_live_session,
+    prepare_trimodal_clip, rgb_u8_to_chw_norm, train_trimodal_sync,
 };
 use serde::{Deserialize, Serialize};
 
@@ -206,11 +206,16 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
     });
     let epochs = parse_usize_flag(args, "--epochs", 6)?.max(1);
     let batch_size = parse_usize_flag(args, "--batch-size", 8)?.max(2);
-    let lr = parse_f64_flag(args, "--lr", 1.2e-4)?;
+    let lr = parse_f64_flag(args, "--lr", 3.0e-4)?;
+    let vision_lr_scale = parse_f64_flag(args, "--vision-lr-scale", 0.0)?;
+    let audio_lr_scale = parse_f64_flag(args, "--audio-lr-scale", 0.05)?;
+    let w_temporal = parse_f64_flag(args, "--w-temporal", 8.0)? as f32;
     let text_dropout_p =
         parse_f64_flag(args, "--text-dropout", if static_only { 0.0 } else { 0.4 })? as f32;
     let seed = parse_u64_flag(args, "--seed", 42)?;
-    let max_clips = parse_usize_flag(args, "--max-clips", 1000)?;
+    let max_clips: Option<usize> = parse_string_flag(args, "--max-clips")?
+        .map(|raw| raw.parse::<usize>().map_err(|e| format!("invalid --max-clips '{raw}': {e}")))
+        .transpose()?;
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
@@ -218,13 +223,13 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
     let dim = DEFAULT_CONCEPT_DIM;
 
     println!(
-        "=== M121 Synchronized Tri-Modal Training | arm={arm} | epochs={epochs} | bs={batch_size} | lr={lr:.2e} | text_drop={text_dropout_p:.2} ==="
+        "=== M121 Synchronized Tri-Modal Training | arm={arm} | epochs={epochs} | bs={batch_size} | lr={lr:.2e} | v_scale={vision_lr_scale:.2} | a_scale={audio_lr_scale:.2} | text_drop={text_dropout_p:.2} ==="
     );
     copy_frozen_dir(&ckpt_dir, &out_dir)?;
 
     let coco_dhashes = load_coco_val_hashes_safe(&data_root);
     let esc50_excl = TriModalShardDataset::load_esc50_excluded_ids(&train_dir);
-    let ds = TriModalShardDataset::load(&shards_dir, &coco_dhashes, &esc50_excl, Some(max_clips))
+    let ds = TriModalShardDataset::load(&shards_dir, &coco_dhashes, &esc50_excl, max_clips)
         .map_err(|e| format!("TriModalShardDataset::load failed: {e}"))?;
     println!(
         "Loaded shards: train={} val={} real_audio={} | rejected(non_perm={}, coco_val={}, esc50={}) | coco_val_dhashes={}",
@@ -343,24 +348,24 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         })
         .collect();
 
-    // Warm-start compact trainable modules (strictly saving into out_dir, never data/checkpoints/).
-    let vision = NeuralVisionEncoder::new(dim, &device)
-        .load_checkpoint(&ckpt_dir.join(ckpt_name("vision_encoder", dim)))
-        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    // Warm-start VisionDualTowerEncoder (promoted P0-B) & EnvironmentalAudioEncoder (promoted P0-A).
+    let dual_ckpt = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let vision = VisionDualTowerEncoder::new(dim, &device)
+        .load_checkpoint(&dual_ckpt)
+        .map_err(|e| format!("load vision_dual_tower ({}): {e}", dual_ckpt.display()))?;
     let temporal = TemporalVisionEncoder::new(dim, &device)
         .load_checkpoint(&ckpt_dir.join(ckpt_name("temporal_vision", dim)))
         .map_err(|e| format!("load temporal_vision: {e}"))?;
-    let m117_env_path = data_root
-        .join("checkpoints_m117_candidate")
-        .join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
-    let audio_env = if m117_env_path.is_file() {
+    let env_src_path = ckpt_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
+    let preserved_gate_meta = AudioEnvEncoderMeta::load_for_ckpt(&env_src_path);
+    let audio_env = if env_src_path.is_file() {
         println!(
             "Warm-starting EnvironmentalAudioEncoder from {}",
-            m117_env_path.display()
+            env_src_path.display()
         );
         EnvironmentalAudioEncoder::new(dim, &device)
-            .load_checkpoint(&m117_env_path)
-            .map_err(|e| format!("load m117 audio_env: {e}"))?
+            .load_checkpoint(&env_src_path)
+            .map_err(|e| format!("load audio_env: {e}"))?
     } else {
         EnvironmentalAudioEncoder::new(dim, &device)
     };
@@ -394,6 +399,9 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         batch_size,
         lr,
         text_dropout_p,
+        w_temporal,
+        vision_lr_scale,
+        audio_lr_scale,
         static_only_control: static_only,
         seed,
         dim,
@@ -423,10 +431,12 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| format!("train_trimodal_sync failed: {e}"))?;
 
-    result
-        .vision
-        .save_checkpoint(&out_dir.join(ckpt_name("vision_encoder", dim)))
-        .map_err(|e| format!("save vision_encoder: {e}"))?;
+    if vision_lr_scale > 0.0 {
+        result
+            .vision
+            .save_checkpoint(&out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk")))
+            .map_err(|e| format!("save vision_dual_tower: {e}"))?;
+    }
     result
         .temporal
         .save_checkpoint(&out_dir.join(ckpt_name("temporal_vision", dim)))
@@ -436,10 +446,14 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         .audio_env
         .save_checkpoint(&env_out)
         .map_err(|e| format!("save audio_env: {e}"))?;
+    let gate_to_save = preserved_gate_meta
+        .as_ref()
+        .map(|m| m.gate.clone())
+        .unwrap_or_else(|| result.gate_config.clone());
     let env_meta = build_m121_audio_env_meta(
         &result.audio_env,
         dim,
-        result.gate_config.clone(),
+        gate_to_save,
         ds.train.len(),
         ds.val.len(),
     );
@@ -518,9 +532,10 @@ pub(crate) fn run_bench_m121(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let infer_dev = device.clone().without_autodiff();
 
-    let vision = NeuralVisionEncoder::new(dim, &infer_dev)
-        .load_checkpoint(&ckpt_dir.join(ckpt_name("vision_encoder", dim)))
-        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    let dual_ckpt = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let vision = VisionDualTowerEncoder::new(dim, &infer_dev)
+        .load_checkpoint(&dual_ckpt)
+        .map_err(|e| format!("load vision_dual_tower ({}): {e}", dual_ckpt.display()))?;
     let temporal = TemporalVisionEncoder::new(dim, &infer_dev)
         .load_checkpoint(&ckpt_dir.join(ckpt_name("temporal_vision", dim)))
         .map_err(|e| format!("load temporal_vision: {e}"))?;

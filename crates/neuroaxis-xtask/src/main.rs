@@ -11,6 +11,8 @@
 //! - `cargo xtask fetch-common-pile-m122 [--data-root data]`
 //! - `cargo xtask fetch-m122-all [--data-root data] [--rows-per-config 6000] [--qa-rows 5000] [--sc2-rows 20000] [--skip-videos]`
 
+mod trimodal;
+
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -1315,7 +1317,7 @@ fn main() -> Result<(), XtaskError> {
     let args: Vec<String> = env::args().collect();
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Err(XtaskError::Cli(
-            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-code-m122|fetch-common-pile-m122|fetch-m122-all> [flags]".to_string(),
+            "usage: cargo xtask <fetch-openwordnet-pt|fetch-cosmopedia|fetch-clevrer|fetch-code-m122|fetch-common-pile-m122|fetch-m122-all|build-trimodal-shards> [flags]".to_string(),
         ));
     };
     let rest = &args[2..];
@@ -1335,6 +1337,21 @@ fn main() -> Result<(), XtaskError> {
         .transpose()?
         .unwrap_or(20000);
     let skip_videos = rest.iter().any(|a| a == "--skip-videos");
+    let out_dir = parse_flag_value(rest, "--out-dir")?
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_root.join("train").join("trimodal_shards_m121_v2"));
+    let max_videos = parse_flag_value(rest, "--max-videos")?
+        .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+        .transpose()?
+        .unwrap_or(2000);
+    let clips_per_video = parse_flag_value(rest, "--clips-per-video")?
+        .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+        .transpose()?
+        .unwrap_or(2);
+    let fps = parse_flag_value(rest, "--fps")?
+        .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+        .transpose()?
+        .unwrap_or(5);
 
     match cmd {
         "fetch-openwordnet-pt" => fetch_openwordnet_pt(&data_root),
@@ -1342,6 +1359,9 @@ fn main() -> Result<(), XtaskError> {
         "fetch-clevrer" => fetch_clevrer(&data_root, qa_rows, skip_videos),
         "fetch-code-m122" => fetch_code_m122(&data_root, sc2_rows),
         "fetch-common-pile-m122" => fetch_common_pile_m122(&data_root),
+        "build-trimodal-shards" => {
+            trimodal::build_trimodal_shards(&data_root, &out_dir, max_videos, clips_per_video, fps)
+        }
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
             fetch_code_m122(&data_root, sc2_rows)?;

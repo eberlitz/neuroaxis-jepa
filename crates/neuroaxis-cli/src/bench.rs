@@ -6451,7 +6451,12 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     let dim = DEFAULT_CONCEPT_DIM;
     let ckpt_dir = parse_optional_path_flag(args, "--checkpoints-dir")?
         .unwrap_or_else(|| data_root.join("checkpoints"));
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", dim));
+    let dual_vis_ckpt = ckpt_dir.join(format!("{}_{dim}d.bpk", neuroaxis_workspace::VISION_DUAL_TOWER_CKPT_BASENAME));
+    let vis_ckpt = if dual_vis_ckpt.is_file() {
+        dual_vis_ckpt
+    } else {
+        ckpt_dir.join(ckpt_name("vision_encoder", dim))
+    };
     let temp_ckpt = ckpt_dir.join(ckpt_name("temporal_vision", dim));
     let read_ckpts = || -> Result<(Vec<u8>, Vec<u8>), String> {
         Ok((

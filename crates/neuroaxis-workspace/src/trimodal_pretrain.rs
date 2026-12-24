@@ -9,7 +9,7 @@
 //!    contrastive surprise margin separating physically plausible continuations from
 //!    shuffled/teleported jumps (targeting `IntPhys 2` beyond the `copy_last` control).
 //! 2. **`Vision(t) <-> Audio(t)` `SigLIP` Pairwise Sync (NO text):**
-//!    Aligns `NeuralVisionEncoder` and `EnvironmentalAudioEncoder` directly on
+//!    Aligns `VisionDualTowerEncoder` and `EnvironmentalAudioEncoder` directly on
 //!    synchronized clip pairs without relying on text captions.
 //! 3. **`Vision/Audio <-> Text` `SigLIP` with Text Modality Dropout (`p = 0.4`):**
 //!    Targets frozen eval-space embeddings (`0.75 * ContextualText + 0.25 * Grounding`)
@@ -43,10 +43,10 @@ use crate::fusion_hygiene::{
 };
 use crate::model::{WorkspaceError, l2_normalize_rows};
 use crate::neural_encoders::{
-    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, NeuralAudioEncoder, NeuralVisionEncoder,
-    TemporalVisionEncoder, VIDEO_CLIP_FRAMES,
+    AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES, NeuralAudioEncoder, TemporalVisionEncoder,
+    VIDEO_CLIP_FRAMES,
 };
-use crate::vision_dual_tower::compute_siglip_loss;
+use crate::vision_dual_tower::{VisionDualTowerEncoder, compute_siglip_loss};
 use crate::world_model::compute_sigreg_loss;
 
 fn next_u64(state: &mut u64) -> u64 {
@@ -76,8 +76,8 @@ pub fn rgb_u8_to_chw_norm(rgb: &[u8], frame_size: usize) -> Vec<f32> {
     let hw = frame_size * frame_size;
     let mut out = vec![0.0f32; 3 * hw];
     let inv = 1.0 / 255.0;
-    let mean = [0.485f32, 0.456, 0.406];
-    let std = [0.229f32, 0.224, 0.225];
+    let mean = [0.481f32, 0.458, 0.408];
+    let std = [0.268f32, 0.261, 0.276];
     for p in 0..hw {
         let b = p * 3;
         if b + 2 >= rgb.len() {
@@ -131,8 +131,15 @@ pub struct TriModalTrainConfig {
     pub w_text_siglip: f32,
     pub w_fusion_hygiene: f32,
     pub w_anchor_replay: f32,
+    /// Learning-rate multiplier for `VisionDualTowerEncoder`. `0.0` keeps vision frozen
+    /// outside autodiff (guaranteed `0.00 pp` drift on `COCO`/`SugarCrepe`).
+    pub vision_lr_scale: f64,
+    /// Learning-rate multiplier for `EnvironmentalAudioEncoder` (`0.10` preserves `ESC-50`).
+    pub audio_lr_scale: f64,
     /// Margin for temporal-violation contrastive surprise loss (`possible < impossible`).
     pub temporal_margin: f32,
+    /// Weight for explicit beat-copy-last surprise margin (`pred_surprise < copy_last_surprise`).
+    pub w_beat_copy_last: f32,
     /// When `true` (Arm A static control), disables Loss 1 (temporal), Loss 2 (V<->A sync),
     /// and sets `text_dropout_p = 0.0`.
     pub static_only_control: bool,
@@ -148,12 +155,15 @@ impl Default for TriModalTrainConfig {
             lr: 1.5e-4,
             text_dropout_p: 0.4,
             mask_frame_p: 0.25,
-            w_temporal: 1.0,
+            w_temporal: 8.0,
             w_av_sync: 1.0,
             w_text_siglip: 1.0,
             w_fusion_hygiene: 0.5,
             w_anchor_replay: 0.6,
+            vision_lr_scale: 0.0,
+            audio_lr_scale: 0.10,
             temporal_margin: 0.25,
+            w_beat_copy_last: 0.50,
             static_only_control: false,
             seed: 42,
             dim: DEFAULT_CONCEPT_DIM,
@@ -261,7 +271,7 @@ pub fn prepare_trimodal_clip(clip: &TriModalClip, text_target: Vec<f32>) -> TriM
 
 /// Outputs returned after `M121` synchronized tri-modal training.
 pub struct TriModalTrainResult {
-    pub vision: NeuralVisionEncoder,
+    pub vision: VisionDualTowerEncoder,
     pub temporal: TemporalVisionEncoder,
     pub audio_env: EnvironmentalAudioEncoder,
     pub fusion: FusionHygieneAdapter,
@@ -281,7 +291,7 @@ fn read_scalar(t: Tensor<1>) -> Result<f32, WorkspaceError> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_trimodal_val(
-    vision: &NeuralVisionEncoder,
+    vision: &VisionDualTowerEncoder,
     temporal: &TemporalVisionEncoder,
     audio_env: &EnvironmentalAudioEncoder,
     val_clips: &[TriModalPreparedClip],
@@ -312,7 +322,7 @@ pub fn evaluate_trimodal_val(
             flat_img.extend_from_slice(f);
         }
         let img_t = Tensor::<4>::from_data(TensorData::new(flat_img, [5, 3, fs, fs]), infer_dev);
-        let (z_frames, _, _) = vis_v.forward_all(img_t); // [5, D]
+        let z_frames = vis_v.forward_all(img_t).z_shared; // [5, D]
         let z_frames_vec = z_frames
             .clone()
             .into_data()
@@ -399,7 +409,7 @@ pub fn evaluate_trimodal_val(
 /// Single differentiable bundle so `burn`'s `Gradients` is consumed exactly once per step.
 #[derive(Module, Debug)]
 struct TriModalTrainBundle {
-    vision: NeuralVisionEncoder,
+    vision: VisionDualTowerEncoder,
     temporal: TemporalVisionEncoder,
     audio_env: EnvironmentalAudioEncoder,
     fusion: FusionHygieneAdapter,
@@ -408,9 +418,12 @@ struct TriModalTrainBundle {
 
 /// Runs `M121` synchronized tri-modal pre-training across `vision`, `temporal`, `audio_env`,
 /// and `fusion` while keeping `audio_speech` (Encoder A) frozen.
+///
+/// When `cfg.vision_lr_scale == 0.0`, `VisionDualTowerEncoder` stays strictly frozen outside
+/// autodiff (guaranteed `0.00 pp` drift on `COCO`/`SugarCrepe`).
 #[allow(clippy::too_many_arguments)]
 pub fn train_trimodal_sync<F>(
-    vision: NeuralVisionEncoder,
+    vision: VisionDualTowerEncoder,
     temporal: TemporalVisionEncoder,
     audio_env: EnvironmentalAudioEncoder,
     fusion: FusionHygieneAdapter,
@@ -439,9 +452,16 @@ where
     let dim = cfg.dim;
     let bs = cfg.batch_size.max(2).min(train_clips.len());
     let mut rng = cfg.seed.max(1);
+    let freeze_vision = cfg.vision_lr_scale <= 0.0;
+    let audio_lr_scale = cfg.audio_lr_scale.max(0.0);
 
     let gate_config = calibrate_audio_gate_from_train_splits(speech_gate_mels, env_gate_mels);
     let speech_frozen_valid = audio_speech_frozen.map(|a| a.clone().valid().to_device(&infer_dev));
+    let vision_frozen_valid = if freeze_vision {
+        Some(vision.clone().valid().to_device(&infer_dev))
+    } else {
+        None
+    };
 
     let mut bundle = TriModalTrainBundle {
         vision: vision.valid().to_device(&train_dev).train(),
@@ -458,7 +478,11 @@ where
         ..FusionHygieneConfig::default()
     };
 
-    let mut opt = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt_temporal = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt_audio = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt_vision = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt_fusion = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
+    let mut opt_siglip = init_fp32_master_adamw(1e-2, Some(GradientClippingConfig::Norm(1.0)));
 
     let mut reports = Vec::with_capacity(cfg.epochs);
     let mut best_val_score = f32::NEG_INFINITY;
@@ -520,10 +544,20 @@ where
                 }
             }
 
-            let frames_t = Tensor::<4>::from_data(
-                TensorData::new(flat_frames, [b * 5, 3, fs, fs]),
-                &train_dev,
-            );
+            let z_all = if let Some(ref vis_v) = vision_frozen_valid {
+                let frames_infer = Tensor::<4>::from_data(
+                    TensorData::new(flat_frames, [b * 5, 3, fs, fs]),
+                    &infer_dev,
+                );
+                let z_data = vis_v.forward_all(frames_infer).z_shared.into_data();
+                Tensor::<2>::from_data(z_data, &train_dev)
+            } else {
+                let frames_t = Tensor::<4>::from_data(
+                    TensorData::new(flat_frames, [b * 5, 3, fs, fs]),
+                    &train_dev,
+                );
+                bundle.vision.forward_all(frames_t).z_shared
+            };
             let mel_t = Tensor::<4>::from_data(
                 TensorData::new(flat_mel, [b, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
                 &train_dev,
@@ -533,14 +567,17 @@ where
                 dim,
             );
 
-            let (z_all, _, _) = bundle.vision.forward_all(frames_t);
             let z_5 = z_all.reshape([b, 5, dim]);
             let z_ctx_raw = z_5.clone().slice([0..b, 0..VIDEO_CLIP_FRAMES, 0..dim]);
+            let z_3 = z_5.clone().slice([0..b, 3..4, 0..dim]).reshape([b, dim]).detach();
             let z_target_pos = z_5.slice([0..b, 4..5, 0..dim]).reshape([b, dim]).detach();
             let neg_idx: Vec<i64> = (0..b).map(|i| ((i + 1) % b) as i64).collect();
             let neg_idx_t =
                 Tensor::<1, Int>::from_data(TensorData::new(neg_idx, [b]), &train_dev);
-            let z_target_neg = z_target_pos.clone().select(0, neg_idx_t).detach();
+            let z_target_neg_cross = z_target_pos.clone().select(0, neg_idx_t).detach();
+            // Within-clip temporal-reversal negative (`t=0` frame of the same scene)
+            // forces `TemporalVisionEncoder` to learn physical time/momentum rather than scene ID.
+            let z_target_neg_intra = z_ctx_raw.clone().slice([0..b, 0..1, 0..dim]).reshape([b, dim]).detach();
 
             let z_ctx = if !cfg.static_only_control && rand_f32(&mut rng) < cfg.mask_frame_p {
                 let mask_t = (next_u64(&mut rng) as usize) % VIDEO_CLIP_FRAMES;
@@ -566,17 +603,42 @@ where
             let mut v_fh = 0.0f32;
             let mut v_anc = 0.0f32;
 
-            // Loss 1: Masked V-JEPA Temporal Physics (NO text).
+            // Loss 1: Masked V-JEPA Temporal Physics (NO text) with cross-clip + intra-clip
+            // reversal negatives and explicit beat-copy-last surprise margin.
             if !cfg.static_only_control && cfg.w_temporal > 0.0 {
-                let (l_pred, l_viol, l_sig) = compute_temporal_violation_loss(
-                    pred_next_z,
+                let (l_pred, l_viol_cross, l_sig) = compute_temporal_violation_loss(
+                    pred_next_z.clone(),
                     z_target_pos.clone(),
-                    z_target_neg,
-                    clip_raw,
+                    z_target_neg_cross,
+                    clip_raw.clone(),
                     cfg.temporal_margin,
                     step_seed,
                 );
-                let l_temporal = l_pred + l_viol.mul_scalar(0.75) + l_sig.mul_scalar(0.10);
+                let (_, l_viol_intra, _) = compute_temporal_violation_loss(
+                    pred_next_z.clone(),
+                    z_target_pos.clone(),
+                    z_target_neg_intra,
+                    clip_raw,
+                    cfg.temporal_margin * 0.5,
+                    step_seed.wrapping_add(1),
+                );
+                let surprise_pred = (pred_next_z * z_target_pos.clone())
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0);
+                let surprise_copy = ((z_3 * z_target_pos)
+                    .sum_dim(1)
+                    .mul_scalar(-1.0)
+                    .add_scalar(1.0))
+                .detach();
+                let l_beat_copy = activation::relu(surprise_pred - surprise_copy + 0.01)
+                    .mean()
+                    .reshape([1]);
+                let l_temporal = l_pred
+                    + l_viol_cross.mul_scalar(0.50)
+                    + l_viol_intra.mul_scalar(0.50)
+                    + l_beat_copy.mul_scalar(cfg.w_beat_copy_last)
+                    + l_sig.mul_scalar(0.10);
                 v_temp = read_scalar(l_temporal.clone())?;
                 total_loss = total_loss + l_temporal.mul_scalar(cfg.w_temporal);
             }
@@ -659,61 +721,70 @@ where
             }
 
             // Static anchor replay to prevent catastrophic forgetting.
-            if cfg.w_anchor_replay > 0.0 && !static_vis_anchors.is_empty() {
-                let ab = 4usize.min(static_vis_anchors.len());
-                let afs = static_vis_anchors[0].frame_size;
-                let mut a_img = Vec::with_capacity(ab * 3 * afs * afs);
-                let mut a_txt = Vec::with_capacity(ab * dim);
-                for _ in 0..ab {
-                    let idx = (next_u64(&mut rng) as usize) % static_vis_anchors.len();
-                    let anc = &static_vis_anchors[idx];
-                    if anc.frame_size == afs {
-                        a_img.extend_from_slice(&anc.chw_norm);
-                        a_txt.extend_from_slice(&anc.text_target);
-                    }
-                }
-                if a_txt.len() == ab * dim {
-                    let img_a = Tensor::<4>::from_data(
-                        TensorData::new(a_img, [ab, 3, afs, afs]),
-                        &train_dev,
-                    );
-                    let txt_a = l2_normalize_rows(
-                        Tensor::<2>::from_data(TensorData::new(a_txt, [ab, dim]), &train_dev),
-                        dim,
-                    );
-                    let (z_a, _, _) = bundle.vision.forward_all(img_a);
-                    let mut l_anc = (z_a * txt_a)
-                        .sum_dim(1)
-                        .mul_scalar(-1.0)
-                        .add_scalar(1.0)
-                        .mean()
-                        .reshape([1]);
-                    if !static_aud_anchors.is_empty() {
-                        let aab = 4usize.min(static_aud_anchors.len());
-                        let mut am = Vec::with_capacity(aab * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
-                        let mut at = Vec::with_capacity(aab * dim);
-                        for _ in 0..aab {
-                            let idx = (next_u64(&mut rng) as usize) % static_aud_anchors.len();
-                            am.extend_from_slice(&static_aud_anchors[idx].mel_40x64);
-                            at.extend_from_slice(&static_aud_anchors[idx].text_target);
+            if cfg.w_anchor_replay > 0.0 {
+                let mut l_anc_opt: Option<Tensor<1>> = None;
+                if !freeze_vision && !static_vis_anchors.is_empty() {
+                    let ab = 4usize.min(static_vis_anchors.len());
+                    let afs = static_vis_anchors[0].frame_size;
+                    let mut a_img = Vec::with_capacity(ab * 3 * afs * afs);
+                    let mut a_txt = Vec::with_capacity(ab * dim);
+                    for _ in 0..ab {
+                        let idx = (next_u64(&mut rng) as usize) % static_vis_anchors.len();
+                        let anc = &static_vis_anchors[idx];
+                        if anc.frame_size == afs {
+                            a_img.extend_from_slice(&anc.chw_norm);
+                            a_txt.extend_from_slice(&anc.text_target);
                         }
-                        let m_a = Tensor::<4>::from_data(
-                            TensorData::new(am, [aab, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                    }
+                    if a_txt.len() == ab * dim {
+                        let img_a = Tensor::<4>::from_data(
+                            TensorData::new(a_img, [ab, 3, afs, afs]),
                             &train_dev,
                         );
-                        let t_a = l2_normalize_rows(
-                            Tensor::<2>::from_data(TensorData::new(at, [aab, dim]), &train_dev),
+                        let txt_a = l2_normalize_rows(
+                            Tensor::<2>::from_data(TensorData::new(a_txt, [ab, dim]), &train_dev),
                             dim,
                         );
-                        let (za, _) = bundle.audio_env.forward_all(m_a);
-                        let l_anc_a = (l2_normalize_rows(za, dim) * t_a)
+                        let z_a = bundle.vision.forward_all(img_a).z_shared;
+                        let l_anc_v = (z_a * txt_a)
                             .sum_dim(1)
                             .mul_scalar(-1.0)
                             .add_scalar(1.0)
                             .mean()
                             .reshape([1]);
-                        l_anc = (l_anc + l_anc_a).mul_scalar(0.5);
+                        l_anc_opt = Some(l_anc_v);
                     }
+                }
+                if !static_aud_anchors.is_empty() {
+                    let aab = 4usize.min(static_aud_anchors.len());
+                    let mut am = Vec::with_capacity(aab * AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES);
+                    let mut at = Vec::with_capacity(aab * dim);
+                    for _ in 0..aab {
+                        let idx = (next_u64(&mut rng) as usize) % static_aud_anchors.len();
+                        am.extend_from_slice(&static_aud_anchors[idx].mel_40x64);
+                        at.extend_from_slice(&static_aud_anchors[idx].text_target);
+                    }
+                    let m_a = Tensor::<4>::from_data(
+                        TensorData::new(am, [aab, 1, AUDIO_MEL_BANDS, AUDIO_TIME_FRAMES]),
+                        &train_dev,
+                    );
+                    let t_a = l2_normalize_rows(
+                        Tensor::<2>::from_data(TensorData::new(at, [aab, dim]), &train_dev),
+                        dim,
+                    );
+                    let (za, _) = bundle.audio_env.forward_all(m_a);
+                    let l_anc_a = (l2_normalize_rows(za, dim) * t_a)
+                        .sum_dim(1)
+                        .mul_scalar(-1.0)
+                        .add_scalar(1.0)
+                        .mean()
+                        .reshape([1]);
+                    l_anc_opt = Some(match l_anc_opt {
+                        Some(lv) => (lv + l_anc_a).mul_scalar(0.5),
+                        None => l_anc_a,
+                    });
+                }
+                if let Some(l_anc) = l_anc_opt {
                     v_anc = read_scalar(l_anc.clone())?;
                     total_loss = total_loss + l_anc.mul_scalar(cfg.w_anchor_replay);
                 }
@@ -728,9 +799,21 @@ where
                 )));
             }
 
-            let grads = total_loss.backward();
-            let grads_params = GradientsParams::from_grads(grads, &bundle);
-            bundle = opt.step(lr, bundle, grads_params);
+            let mut raw_grads = total_loss.backward();
+            let g_temporal = GradientsParams::from_module(&mut raw_grads, &bundle.temporal);
+            bundle.temporal = opt_temporal.step(lr, bundle.temporal, g_temporal);
+            if audio_lr_scale > 0.0 {
+                let g_audio = GradientsParams::from_module(&mut raw_grads, &bundle.audio_env);
+                bundle.audio_env = opt_audio.step(lr * audio_lr_scale, bundle.audio_env, g_audio);
+            }
+            if !freeze_vision {
+                let g_vision = GradientsParams::from_module(&mut raw_grads, &bundle.vision);
+                bundle.vision = opt_vision.step(lr * cfg.vision_lr_scale, bundle.vision, g_vision);
+            }
+            let g_fusion = GradientsParams::from_module(&mut raw_grads, &bundle.fusion);
+            bundle.fusion = opt_fusion.step(lr, bundle.fusion, g_fusion);
+            let g_siglip = GradientsParams::from_module(&mut raw_grads, &bundle.siglip);
+            bundle.siglip = opt_siglip.step(lr, bundle.siglip, g_siglip);
 
             acc_total += v_tot;
             acc_temp += v_temp;
@@ -910,7 +993,7 @@ mod tests {
     fn m121_four_losses_finite_and_text_dropout_preserves_av_and_temporal_gradients() {
         let dev = Device::default();
         let dim = 32usize;
-        let vis = NeuralVisionEncoder::new(dim, &dev);
+        let vis = VisionDualTowerEncoder::new(dim, &dev);
         let temp = TemporalVisionEncoder::new(dim, &dev);
         let aud = EnvironmentalAudioEncoder::new(dim, &dev);
         let fh = FusionHygieneAdapter::new(
@@ -922,9 +1005,9 @@ mod tests {
             &dev,
         );
         let train_clips: Vec<TriModalPreparedClip> =
-            (0..4).map(|i| make_synthetic_clip(10 + i, dim, 32)).collect();
+            (0..4).map(|i| make_synthetic_clip(10 + i, dim, 128)).collect();
         let val_clips: Vec<TriModalPreparedClip> =
-            (0..2).map(|i| make_synthetic_clip(100 + i, dim, 32)).collect();
+            (0..2).map(|i| make_synthetic_clip(100 + i, dim, 128)).collect();
         let cfg = TriModalTrainConfig {
             epochs: 1,
             batch_size: 2,

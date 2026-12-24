@@ -2060,3 +2060,43 @@
   - `bench m116 --deliberative-only`: `debug=10/12 (83.3%)`, `design=8/8 (100.0%)`, `transfer=8/8 (100.0%, hits=8, mean=285.3ms, rounds=0.00)`, `hyp(staged=9, confirmed=7, refuted=2)`, `skills_grad=10`, `unverified_grad=0`, `ep_leaks=0`, `eval_overlap_count=0`.
   - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0` (`85.17s`)** | `COCO(n=100) R@10=60.00%` | `ESC-50(n=100) Top-1=68.00%` | `SpeechCmd(n=350) Top-1=91.14%` | `SugarCrepe(n=740)=61.76%` | `WiC(n=638)=57.21%` | `LoCoMo(n=200) R@5=48.5%` | `quar_leaks=0` | `prov_leaks=0` | `iv_containment=true (new_c=0, new_r=0, new_s=0)` | `0` regressions.
   - Frozen checkpoints: `sha256sum -c /tmp/d124_frozen_bpk.sha256` → **`FROZEN_OK=35`**.
+
+### D-125 — `P0-C` / `M121 v2`: Pure-Rust High-Signal 3D Physics Shards (`CLEVRER` + `FSD50K`) & `VisionDualTowerEncoder` Refactor — Pre-Registered Gates *(2026-12-24)*
+- **Pre-Flight Baseline Hashes:** `35` frozen `.bpk` files recorded in `/tmp/p0c_frozen_bpk.sha256` (must remain identical during all A/B runs).
+- **Pre-Registered Verification Gate Margins (written BEFORE any training run):**
+  - `IntPhys 2 temporal_pred_max > copy_last_max` (beating `53.3%` baseline, target `>= 58.0%`).
+  - `V↔A R@5 >= 0.30` on `trimodal_shards_m121_v2` val split.
+  - `COCO R@10 >= 58.0%` (target preserve `60.0%`).
+  - `SugarCrepe >= 61.76%` (no regression vs `P0-B` promoted `61.76%`, target `>= 62.0%`).
+  - `SpeechCmd >= 91.0%` (no regression vs `91.14%`).
+  - `ESC-50 Fold 5 >= 65.0%` (preserve `>= 66.5%`).
+  - Audit hygiene: `0` non-permissive, `0` COCO-val dHash overlap, `0` ESC-50 Freesound-ID overlap.
+- **Architecture & Data Plan:**
+  - Pure-Rust `cargo xtask build-trimodal-shards` (`crates/neuroaxis-xtask/src/trimodal.rs`) building `TRI1` shards from `CLEVRER` (`CC-BY-4.0`, `data/train/clevrer_m122/video_train.zip` + Q&A JSONLs) paired with clean non-ESC-50 `FSD50K dev` foley (`CC0-1.0`/`CC-BY-3.0`/`CC-BY-4.0`), `0` Blender/Prelinger movies.
+  - Refactor `trimodal_pretrain.rs`, `m121.rs`, and `bench.rs` (`run_m91_bench_cli`) onto `VisionDualTowerEncoder` (`10.8M`, `vision_dual_tower_512d.bpk`).
+  - Primary Arm A: frozen `VisionDualTowerEncoder` (`--vision-lr-scale 0.0`, guaranteed `0.00 pp` drift on `COCO`/`SugarCrepe`), trainable `TemporalVisionEncoder` + `FusionHygieneAdapter`, low-LR `EnvironmentalAudioEncoder` (`--audio-lr-scale 0.10`) warm-started from promoted `P0-A`, with cross-clip + within-clip temporal-reversal negatives and explicit beat-copy-last margin loss.
+- **Pure-Rust Infrastructure & Refactor Landed (Kept):**
+  - `crates/neuroaxis-xtask/src/trimodal.rs`: pure-Rust `cargo xtask build-trimodal-shards` (`CLEVRER` `CC-BY-4.0` + permissive non-ESC-50 `FSD50K dev` `CC0-1.0`/`CC-BY-3.0`/`CC-BY-4.0`, exact `40×64` z-norm log-mel, `COCO val2017` dHash dedup with cache, deterministic 90/10 split by `source_id`, `TRI1` shard writer + `ATTRIBUTION.json`, `0` Blender/Prelinger movies, `7/7` `neuroaxis-xtask` tests passing).
+  - Refactored `trimodal_pretrain.rs`, `m121.rs`, and `bench.rs` (`run_m91_bench_cli`) onto `VisionDualTowerEncoder` (`10.8M`, aligned `VISION_MEAN`/`VISION_STD`), added `--vision-lr-scale`, `--audio-lr-scale`, `--w-temporal`, unbounded `--max-clips`, cross-clip + intra-clip temporal-reversal negatives, and explicit `w_beat_copy_last` margin loss.
+- **Measured A/B Results (`bench m91`, `n=394` pairs, `806/1012` videos scored, `FROZEN_OK=35/35`):**
+
+| Metric | Step-0 (`data/checkpoints/`) | Arm A (`15 fps`, no pan, random FSD) | Arm B (`5 fps`, 50% pan, `w_temp=8.0`, 16 FSD proto) | Gate |
+|---|---|---|---|---|
+| `IntPhys 2 temporal_pred_max` | **`54.3% ± 4.9`** | `52.3% ± 4.9` | `53.3% ± 4.9` | `> copy_last_max (53.8%)` |
+| `IntPhys 2 copy_last_max` | `53.8% ± 4.9` | `53.8% ± 4.9` | `53.8% ± 4.9` | control |
+| `IntPhys 2 temporal_pred_mean` | `50.3% ± 4.9` | `50.0% ± 4.9` | **`51.8% ± 4.9`** (`+0.8 pp` vs `copy_last_mean 51.0%`) | — |
+| `camera:Fixed` (`n=134`) | `51.5%` | `53.7%` | `49.3%` | — |
+| `camera:Moving` (`n=260`) | `55.8%` | `51.5%` | **`55.4%`** (`+3.9 pp` vs Arm A) | — |
+| `difficulty:Easy` (`n=52`) | `53.8%` | `63.5%` | `57.7%` | — |
+| `difficulty:Hard` (`n=109`) | `57.8%` | `59.6%` | **`62.4%`** (`+4.6 pp` vs Step-0) | — |
+| `principle:permanence` (`n=85`) | `50.6%` | `42.4%` | **`56.5%`** (`+14.1 pp` vs Arm A, `+5.9 pp` vs Step-0) | — |
+| `principle:immutability` (`n=86`) | `61.6%` | `64.0%` | `59.3%` | — |
+| `V↔A R@5` (val) | — | `0.028` (`n=318`, chance `0.016`) | `0.007` (`n=402`, 16 proto → ~25 ties/proto) | `>= 0.30` |
+| `val_temporal_cos` vs `val_copy_last_cos` | — | `0.992` vs `0.995` | `0.970` vs `0.973` | `tCos > copyCos` |
+| `data/checkpoints/` SHA-256 | `35/35 OK` | `35/35 OK` | `35/35 OK` | unchanged |
+
+- **Diagnostic Findings & Honest Verdict (Hard Stop After Arm B — No Promotion):**
+  - Shard builds: Arm A wrote `3,243` `TRI1` clips (`train=2,925, val=318`, `failed=0`, `skipped_static=757`, `skipped_coco=0`); Arm B (`fps=5`, 50% smooth `160→128` crop pan, 16 material/event-matched non-ESC-50 `FSD50K` prototypes) wrote `3,991` `TRI1` clips (`train=3,589, val=402`, `failed=0`, `skipped_static=9`, `skipped_coco=0`).
+  - Synthetic pan aug + `5 fps` + `w_temporal=8.0` recovered `camera:Moving` (`51.5% → 55.4%`), boosted `permanence` (`42.4% → 56.5%`, `+14.1 pp`), pushed `difficulty:Hard` to `62.4%`, and lifted `temporal_pred_mean` (`51.8%`) above `copy_last_mean` (`51.0%`).
+  - **Hard-stop ceiling:** In global pooled `512d` space, `TemporalVisionEncoder` (2-layer MLP over frame differences) still fails to beat `copy_last` (`tCos 0.970 < copyCos 0.973`) and `temporal_pred_max` (`53.3%`) sits below `copy_last_max` (`53.8%`) and `Step-0` (`54.3%`). Also, silent `CLEVRER` videos lack true synchronized acoustic events for 1-to-1 `V↔A` retrieval (`R@5 >= 0.30`).
+  - **Action:** Left `data/checkpoints/` **untouched (`35/35` SHA-256 OK)** — zero regression on `COCO 60.0%`, `SugarCrepe 61.76%`, `SpeechCmd 91.14%`, `ESC-50 68.0%`. Deferred `IntPhys 2 >= 58%` to a **patch-level spatial `I-JEPA` temporal predictor (`[B, 4, 64, 320] → [B, 64, 320]`)** in `M122`.
