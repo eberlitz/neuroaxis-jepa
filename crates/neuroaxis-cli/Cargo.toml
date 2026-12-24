@@ -8,6 +8,7 @@ license.workspace = true
 default = []
 mujoco = ["neuroaxis-mujoco/mujoco"]
 rocm = ["burn/rocm"]
+cuda = ["burn/cuda"]
 
 [dependencies]
 neuroaxis-core = { path = "../neuroaxis-core" }

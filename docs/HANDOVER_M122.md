@@ -306,3 +306,30 @@
   pgrep -af 'neuroaxis-cli.*(train|eval|bench)' || true
   pkill -TERM -f 'neuroaxis-cli.*(train|eval|bench)' 2>/dev/null || true
   ```
+
+---
+
+## 4. Hybrid Colab `A100` (`--features cuda`) Offload Guide
+
+Offload only the heavy GPU-bound `M122` runs to Colab `A100` (40/80 GB, native `BF16`, ~3×–5× faster than local Strix Halo `8060S` `ROCm BF16`). Skip `T4` (no native `BF16`) and `L4` (similar memory bandwidth to Strix Halo).
+
+### 4.1 Build Once & Cache Binary on Google Drive
+```bash
+# Online Cargo build required once on Colab to fetch cubecl-cuda:
+cargo build --profile gpu-dev --features cuda -p neuroaxis-cli
+cp target/gpu-dev/neuroaxis-cli /content/drive/MyDrive/neuroaxis_bin/neuroaxis-cli-cuda
+```
+
+### 4.2 Compact Data-Only Uploads (Never Upload Raw 42 GB WAVs or 12 GB Videos)
+| Job | Compact Upload | Size |
+|---|---|---:|
+| `TextVocoder` (`60M`) | `data/train/{childhood_m110,common_pile_m122,cosmopedia_m122}` | `~1.3 GB` |
+| `CodeVocoder` (`60M`) | `data/train/{permissive_code_m115,code_m122,common_pile_m122/stackv2_edu}` | `~450 MB` |
+| `VisionDualTower` + `vision-bind` | `data/train/permissive_vision` | `~2.5 GB` |
+| `trimodal` (`SpatialTemporalPredictor`) | `data/train/trimodal_shards_m121_v3` | `~1.5 GB` |
+| `audio-env` / `sound-imagination` | `data/cache/fsd50k_permissive_mels_40x64.bin` | `338 MB` |
+
+### 4.3 Recommended Hybrid Split & Drop-In Sync
+- **Colab `A100`:** `H7` `vision-dual` + `trimodal`, `H9` `text-vocoder` (`60M`) + `code-vocoder` (`60M`) + `imagination`.
+- **Local Strix Halo (`$0`):** `H1`–`H6` code/purge/shard builds, `H7` `grounding` + `text-encoder` + `sense-head`, all of `H8` Stage 2 Core Mind, all `eval`/`bench` suites, `H10` cutover + `50k` soak.
+- Burn `.bpk` checkpoints trained under `--features cuda` are 100% binary-compatible with local ROCm/Vulkan — copy them straight into `data/checkpoints_m122_staging/`.

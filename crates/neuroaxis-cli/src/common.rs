@@ -204,6 +204,7 @@ pub(crate) fn configure_training_dtype(device: &mut Device) -> Result<&'static s
 /// Initializes the best available GPU device in canonical `FP32` (for inference, eval, runtime,
 /// and `FP32`-only trainers):
 /// - `BURN_DEVICE` env var takes explicit precedence when set.
+/// - Linux with `--features cuda`: `CUDA` automatically (e.g. Colab A100/H100).
 /// - Linux with `--features rocm`: `ROCm/HIP` automatically.
 /// - Linux host (default build): `Vulkan/SPIR-V` (`burn/vulkan`) automatically.
 /// - macOS / other OS (generic): `wgpu` (`IntegratedGpu(0)` → `DefaultDevice` fallback).
@@ -214,6 +215,11 @@ pub(crate) fn init_gpu_device() -> Result<(Device, String), String> {
     if let Some(ref forced) = env_dev {
         let device = Device::default();
         let desc = describe_device(&device, forced);
+        return Ok((device, desc));
+    }
+    if cfg!(feature = "cuda") {
+        let device = Device::default();
+        let desc = describe_device(&device, "CUDA");
         return Ok((device, desc));
     }
     if cfg!(feature = "rocm") {
