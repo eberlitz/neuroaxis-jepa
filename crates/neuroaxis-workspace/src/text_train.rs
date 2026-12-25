@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::grad_clipping::GradientClippingConfig;
@@ -33,11 +33,35 @@ use neuroaxis_grounding::{
 use neuroaxis_memory::AssociativeMemory;
 
 use crate::model::WorkspaceError;
+use crate::multimodal_monitor::VisualMonitorEncoder;
 use crate::neural_encoders::{
-    NeuralVisionEncoder, PermissiveVisionDataset, VISION_INPUT_SIZE, rgb_u8_hwc_to_chw_into,
-    synthesize_negclip_caption,
+    NeuralVisionEncoder, PermissiveVisionDataset, VISION_INPUT_SIZE, rgb_frame_to_chw_sized,
+    rgb_u8_hwc_to_chw_hw_into, rgb_u8_hwc_to_chw_into, synthesize_negclip_caption,
 };
+use crate::perceptual::RgbImageFrame;
 use crate::text_multiview::TextZoom;
+use crate::vision_dual_tower::{
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
+};
+
+fn resolve_permissive_prose_paths(datasets_root: &Path) -> (PathBuf, PathBuf) {
+    let libretexts = datasets_root.join("common_pile_m122").join("libretexts.jsonl");
+    let pressbooks = datasets_root.join("common_pile_m122").join("pressbooks.jsonl");
+    let openstax = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
+    let primary = if libretexts.is_file() {
+        libretexts
+    } else if pressbooks.is_file() {
+        pressbooks.clone()
+    } else {
+        openstax.clone()
+    };
+    let secondary = if openstax.is_file() && openstax != primary {
+        openstax
+    } else {
+        pressbooks
+    };
+    (primary, secondary)
+}
 
 /// Training configuration for [`train_contextual_text_encoder`].
 #[derive(Debug, Clone)]
@@ -1198,8 +1222,7 @@ pub fn train_contextual_text_encoder(
     let word_pos = build_word_pos_map(memory);
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
-    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
-    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
+    let (primary_prose_path, secondary_prose_path) = resolve_permissive_prose_paths(datasets_root);
 
     let polysemous = collect_polysemous_words(memory);
     let (mut jepa_samples, mut yarowsky_triplets, calib_pairs) = load_yarowsky_and_jepa(
@@ -1820,10 +1843,12 @@ pub fn train_contextual_text_encoder(
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
     eval_vis.save_checkpoint(&vis_ckpt_path)?;
 
+    let eval_vis_wrap = VisualMonitorEncoder::Legacy(Box::new(eval_vis));
     let meta = calibrate_loaded_models(
         memory,
         &eval_text,
-        &eval_vis,
+        &eval_vis_wrap,
+        (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
         grounding_model.as_ref(),
         &word_lookup,
         &word_pos,
@@ -1861,13 +1886,35 @@ pub fn calibrate_contextual_text_encoder(
 ) -> Result<ContextualTextMeta, WorkspaceError> {
     let infer_dev = device.clone().without_autodiff();
     let ctx_ckpt_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
+    let dual_ckpt_path = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
     let vis_ckpt_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
     let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
 
     let eval_text = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
         .load_checkpoint(&ctx_ckpt_path)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
-    let eval_vis = NeuralVisionEncoder::new(dim, &infer_dev).load_checkpoint(&vis_ckpt_path)?;
+    let (eval_vis, vis_input_hw) = if dual_ckpt_path.is_file() {
+        let dual = VisionDualTowerEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&dual_ckpt_path)
+            .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        let hw = VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_ckpt_path))
+            .map(|m| (m.default_input_size[0], m.default_input_size[1]))
+            .filter(|&(h, w)| h >= 32 && w >= 32 && h.is_multiple_of(16) && w.is_multiple_of(16))
+            .unwrap_or((VISION_INPUT_SIZE, VISION_INPUT_SIZE));
+        println!(
+            "[M41 calibrate] using VisionDualTowerEncoder '{}' at {}x{}",
+            dual_ckpt_path.display(),
+            hw.0,
+            hw.1
+        );
+        (VisualMonitorEncoder::DualTower(Box::new(dual.valid())), hw)
+    } else {
+        let legacy = NeuralVisionEncoder::new(dim, &infer_dev).load_checkpoint(&vis_ckpt_path)?;
+        (
+            VisualMonitorEncoder::Legacy(Box::new(legacy)),
+            (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+        )
+    };
     let grounding_model = if ground_path.is_file() {
         ConceptualGroundingModel::new(dim, &infer_dev)
             .load_checkpoint(&ground_path)
@@ -1878,8 +1925,7 @@ pub fn calibrate_contextual_text_encoder(
 
     let word_lookup = build_word_embedding_lookup(memory);
     let word_pos = build_word_pos_map(memory);
-    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
-    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
+    let (primary_prose_path, secondary_prose_path) = resolve_permissive_prose_paths(datasets_root);
     let polysemous = collect_polysemous_words(memory);
     let (_, _, calib_pairs) = load_yarowsky_and_jepa(
         &primary_prose_path,
@@ -1890,6 +1936,19 @@ pub fn calibrate_contextual_text_encoder(
         1000,
         0,
     );
+    println!(
+        "[M41 calibrate] prose=('{}', '{}') | calib_pairs={}",
+        primary_prose_path.display(),
+        secondary_prose_path.display(),
+        calib_pairs.len()
+    );
+    if calib_pairs.is_empty() {
+        return Err(WorkspaceError::InvalidConfig(format!(
+            "no WiC calibration pairs found in '{}' or '{}'",
+            primary_prose_path.display(),
+            secondary_prose_path.display()
+        )));
+    }
     let gloss_samples = load_synset_gloss_samples(memory, 1000);
     let pv = PermissiveVisionDataset::load(datasets_root, &std::collections::HashSet::new())?;
     let mut pv_val = pv.stage2;
@@ -1899,6 +1958,7 @@ pub fn calibrate_contextual_text_encoder(
         memory,
         &eval_text,
         &eval_vis,
+        vis_input_hw,
         grounding_model.as_ref(),
         &word_lookup,
         &word_pos,
@@ -1915,7 +1975,8 @@ pub fn calibrate_contextual_text_encoder(
 fn calibrate_loaded_models(
     memory: &AssociativeMemory,
     eval_text: &ContextualTextEncoder,
-    eval_vis: &NeuralVisionEncoder,
+    eval_vis: &VisualMonitorEncoder,
+    vis_input_hw: (usize, usize),
     grounding_model: Option<&ConceptualGroundingModel>,
     word_lookup: &HashMap<String, Vec<f32>>,
     word_pos: &HashMap<String, PartOfSpeech>,
@@ -1928,6 +1989,7 @@ fn calibrate_loaded_models(
 ) -> Result<ContextualTextMeta, WorkspaceError> {
     let t0 = Instant::now();
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let (in_h, in_w) = vis_input_hw;
     let img_floats = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
 
     let anchor_n = gloss_samples.len().min(500);
@@ -2050,10 +2112,8 @@ fn calibrate_loaded_models(
     let mut best_flickr_val_r10 = 0.0f32;
     let mut best_joint = f32::NEG_INFINITY;
     if flickr_val.len() >= 16 {
-        let mut val_chw = Vec::with_capacity(flickr_val.len() * img_floats);
         let mut all_caps = Vec::with_capacity(flickr_val.len() * 6);
         for (vi, rec) in flickr_val.iter().enumerate() {
-            rgb_u8_hwc_to_chw_into(&rec.rgb_u8, &mut val_chw);
             let pos = rec.captions.first().map(String::as_str).unwrap_or("a scene");
             let donor = flickr_val[(vi + 1) % flickr_val.len()]
                 .captions
@@ -2067,8 +2127,34 @@ fn calibrate_loaded_models(
             }
         }
 
-        let vis_flat = eval_vis.forward_chw_valid(&val_chw, flickr_val.len(), infer_dev)?;
-        let vis_vecs: Vec<Vec<f32>> = vis_flat.chunks_exact(dim).map(l2_normalize).collect();
+        let vis_vecs: Vec<Vec<f32>> = match eval_vis {
+            VisualMonitorEncoder::DualTower(dual) => {
+                let mut out = Vec::with_capacity(flickr_val.len());
+                let stride = 3 * in_h * in_w;
+                for chunk in flickr_val.chunks(32) {
+                    let mut val_chw = Vec::with_capacity(chunk.len() * stride);
+                    for rec in chunk {
+                        if let Ok(frame) = RgbImageFrame::from_file(&rec.image_path) {
+                            val_chw.extend_from_slice(&rgb_frame_to_chw_sized(&frame, in_w, in_h));
+                        } else {
+                            rgb_u8_hwc_to_chw_hw_into(&rec.rgb_u8, in_h, in_w, &mut val_chw);
+                        }
+                    }
+                    let z_flat =
+                        dual.forward_chw_hw_valid(&val_chw, chunk.len(), in_h, in_w, infer_dev)?;
+                    out.extend(z_flat.chunks_exact(dim).map(l2_normalize));
+                }
+                out
+            }
+            VisualMonitorEncoder::Legacy(legacy) => {
+                let mut val_chw = Vec::with_capacity(flickr_val.len() * img_floats);
+                for rec in flickr_val {
+                    rgb_u8_hwc_to_chw_into(&rec.rgb_u8, &mut val_chw);
+                }
+                let vis_flat = legacy.forward_chw_valid(&val_chw, flickr_val.len(), infer_dev)?;
+                vis_flat.chunks_exact(dim).map(l2_normalize).collect()
+            }
+        };
         let ctx_vecs: Vec<Vec<f32>> = eval_text
             .encode_vis_sentences_with_lookup(&all_caps, lookup_fn, infer_dev)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?
@@ -2657,8 +2743,7 @@ pub fn train_contextual_text_long_context(
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
     let polysemous = collect_polysemous_words(memory);
 
-    let primary_prose_path = datasets_root.join("childhood_m110").join("en.jsonl");
-    let secondary_prose_path = datasets_root.join("cosmopedia_m122").join("openstax.jsonl");
+    let (primary_prose_path, secondary_prose_path) = resolve_permissive_prose_paths(datasets_root);
     let eval_dir = datasets_root.parent().map(|p| p.join("eval"));
 
     let (mut long_jepa, mut long_yar) = load_long_context_wiki_and_stories(
