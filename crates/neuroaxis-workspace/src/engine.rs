@@ -2569,6 +2569,128 @@ impl CognitiveEngine {
         )
     }
 
+    /// Selects a perceptual imagination modality for System-2 deliberative sketching (`M123-7`).
+    ///
+    /// Hard-blocks inside latent rollouts, below the uncertainty threshold, or on zero-norm
+    /// targets. When an [`HostOutputRouterCache`] is attached, respects `Silent` inhibition and
+    /// routes via the router's softmax probabilities (`>= 0.20` on slot 7 for audio or slots
+    /// 4/5 for visual/spatial imagination), falling back to the dominant non-text modality
+    /// provenance of matching recent episodes when the router is absent or neutral.
+    pub fn select_deliberative_sketch_modality(
+        &self,
+        uncertainty: f32,
+        in_latent_rollout: bool,
+        target_z: &[f32],
+    ) -> Option<crate::multimodal_monitor::SketchModality> {
+        use crate::multimodal_monitor::SketchModality;
+        if in_latent_rollout
+            || !uncertainty.is_finite()
+            || uncertainty < self.mental_sketchpad.config.uncertainty_threshold
+            || target_z.len() != self.config.dim
+            || neuroaxis_core::l2_norm(target_z) <= 1e-6
+        {
+            return None;
+        }
+
+        let mut vis_score = 0.0_f32;
+        let mut aud_score = 0.0_f32;
+        let vis_mod = ModalityId::vision();
+        let vid_mod = ModalityId::video();
+        let aud_mod = ModalityId::audio();
+        for ep in self.memory.episodes().iter().rev().take(64) {
+            if ep.context_vec.len() != target_z.len() {
+                continue;
+            }
+            let sim = neuroaxis_core::cosine_similarity(target_z, &ep.context_vec);
+            if !sim.is_finite() || sim <= 0.15 {
+                continue;
+            }
+            if ep.modalities.iter().any(|m| m == &vis_mod || m == &vid_mod) {
+                vis_score += sim;
+            }
+            if ep.modalities.iter().any(|m| m == &aud_mod) {
+                aud_score += sim;
+            }
+        }
+
+        if let Some(router) = self.output_router.as_ref() {
+            let cues = PolicyCueFeatures {
+                is_idle: 0.0,
+                has_text: 1.0,
+                has_visual: if vis_score > 0.0 { 1.0 } else { 0.0 },
+                unknown_ratio: uncertainty.clamp(0.0, 1.0),
+                surprise_norm: uncertainty.clamp(0.0, 1.0),
+                top_active_strength: 0.5,
+                top_recall_strength: vis_score.max(aud_score).clamp(0.0, 1.0),
+                idle_streak_norm: 0.0,
+            };
+            if let Ok(logits) = router.infer_logits(
+                &self.cached_workspace_summary,
+                &self.cached_context_state,
+                cues,
+            ) {
+                let probs = crate::output_router::softmax_channels(&logits);
+                let silent_p = probs[DecoderChannelKind::Silent.index()];
+                if silent_p >= router.config().silent_inhibit_threshold {
+                    return None;
+                }
+                let audio_p = probs[DecoderChannelKind::AudioSpeech.index()];
+                let visual_p = probs[DecoderChannelKind::ElectricalSignal.index()]
+                    .max(probs[DecoderChannelKind::MotorActuator.index()]);
+                const SKETCH_ROUTER_THRESHOLD: f32 = 0.20;
+                if audio_p >= SKETCH_ROUTER_THRESHOLD || visual_p >= SKETCH_ROUTER_THRESHOLD {
+                    return Some(if audio_p > visual_p {
+                        SketchModality::Audio
+                    } else {
+                        SketchModality::Visual
+                    });
+                }
+            }
+        }
+
+        if vis_score > 0.0 || aud_score > 0.0 {
+            Some(if aud_score > vis_score {
+                SketchModality::Audio
+            } else {
+                SketchModality::Visual
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Deliberative System-2 entry point for read-only visual/auditory mental sketching (`M123-7`).
+    /// Returns `None` when the `OutputRouter`/provenance gate selects no perceptual modality.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_deliberative_mental_sketch<F>(
+        &mut self,
+        turn_id: u64,
+        uncertainty: f32,
+        in_latent_rollout: bool,
+        target_z: &[f32],
+        render_and_score: F,
+    ) -> Option<(
+        crate::multimodal_monitor::SketchModality,
+        crate::multimodal_monitor::MentalSketchOutcome,
+    )>
+    where
+        F: FnOnce(
+            crate::multimodal_monitor::SketchModality,
+        ) -> crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>,
+    {
+        let modality =
+            self.select_deliberative_sketch_modality(uncertainty, in_latent_rollout, target_z)?;
+        let out = self.trigger_read_only_mental_sketch(
+            turn_id,
+            modality,
+            uncertainty,
+            in_latent_rollout,
+            target_z,
+            || render_and_score(modality),
+        );
+        Some((modality, out))
+    }
+
     /// `SelfModel` confidence floor for trusting Neural Wernicke parses (`M98`, adapted from PR #6).
     pub fn dialogue_confidence_floor(&self) -> f32 {
         (1.0 - self.self_model.recheck_uncertainty_threshold).clamp(0.45, 0.85)
@@ -10680,6 +10802,138 @@ mod tests {
         assert_eq!(rel_count(engine.memory()), base_relations, "0 sketched relations leaked");
         assert_eq!(engine.memory().episode_count(), base_episodes, "0 sketched episodes leaked");
         assert_eq!(engine.acoustic_detail_bank().len(), base_detail, "0 sketched entries in AcousticDetailBank");
+    }
+
+    #[test]
+    fn m123_7_deliberative_mental_sketch_respects_output_router_rollout_block_and_zero_leaks() {
+        use crate::multimodal_monitor::{
+            MentalSketchOutcome, MultimodalCandidateScore, MultimodalMonitorDecision,
+            SketchModality,
+        };
+        use crate::output_router::{HostOutputRouterCache, OutputRouterConfig, OutputRouterModule};
+
+        let device = Device::flex();
+        device.seed(1237);
+        let cfg = WorkspaceConfig {
+            dim: 32,
+            num_slots: 4,
+            ..Default::default()
+        };
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &device),
+            seed_english_lexicon(cfg.dim),
+            cfg.clone(),
+            device.clone(),
+        );
+        let target_z = engine
+            .memory()
+            .concept_embedding(engine.memory().concept_order()[0])
+            .expect("target concept emb")
+            .to_vec();
+
+        // 1. Without router or matching non-text episodes, no sketch fires.
+        assert!(engine
+            .select_deliberative_sketch_modality(0.80, false, &target_z)
+            .is_none());
+
+        // 2. Matching visual episode triggers Visual fallback when router is absent.
+        let base_concepts = engine.memory().concept_count();
+        let base_synapses = engine.memory().total_synapse_count();
+        let c0 = engine.memory().concept_order()[0];
+        engine.memory_mut().store_episodic_trace_with_affect(
+            target_z.clone(),
+            vec![(c0, 1.0)],
+            0.5,
+            1,
+            vec![ModalityId::vision()],
+            0,
+            0.0,
+            0.0,
+        );
+        let base_episodes = engine.memory().episode_count();
+
+        assert_eq!(
+            engine.select_deliberative_sketch_modality(0.80, false, &target_z),
+            Some(SketchModality::Visual)
+        );
+        // Hard blocks: rollout, low uncertainty, zero vector.
+        assert!(engine
+            .select_deliberative_sketch_modality(0.80, true, &target_z)
+            .is_none());
+        assert!(engine
+            .select_deliberative_sketch_modality(0.10, false, &target_z)
+            .is_none());
+        assert!(engine
+            .select_deliberative_sketch_modality(0.80, false, &vec![0.0; cfg.dim])
+            .is_none());
+
+        // 3. Router with strong Silent bias suppresses visual fallback.
+        let r_cfg = OutputRouterConfig::for_dim(cfg.dim);
+        let silent_mod = OutputRouterModule::new(&r_cfg, &device);
+        let mut silent_cache =
+            HostOutputRouterCache::from_module(&silent_mod, r_cfg.clone()).expect("cache");
+        let mut silent_bias = [0.0_f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        silent_bias[DecoderChannelKind::Silent.index()] = 12.0;
+        let head_b_val = silent_cache.head_b_mut_for_test();
+        head_b_val.copy_from_slice(&silent_bias);
+        engine.set_output_router(Some(silent_cache));
+        assert!(engine
+            .select_deliberative_sketch_modality(0.80, false, &target_z)
+            .is_none());
+
+        // 4. Router with strong AudioSpeech (slot 7) bias overrides visual episode provenance.
+        let mut audio_cache =
+            HostOutputRouterCache::from_module(&silent_mod, r_cfg).expect("audio cache");
+        let mut audio_bias = [0.0_f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        audio_bias[DecoderChannelKind::AudioSpeech.index()] = 12.0;
+        audio_cache.head_b_mut_for_test().copy_from_slice(&audio_bias);
+        engine.set_output_router(Some(audio_cache));
+        assert_eq!(
+            engine.select_deliberative_sketch_modality(0.80, false, &target_z),
+            Some(SketchModality::Audio)
+        );
+
+        let mut called = 0usize;
+        let outcome = engine.maybe_deliberative_mental_sketch(1, 0.80, false, &target_z, |m| {
+            called += 1;
+            assert_eq!(m, SketchModality::Audio);
+            MultimodalMonitorDecision {
+                winner: Some((
+                    (vec![0.1, 0.2, 0.3], target_z.clone()),
+                    MultimodalCandidateScore {
+                        index: 0,
+                        seed: 7,
+                        cycle_cosine: 0.88,
+                        signal_quality_ok: true,
+                        rejected_reason: None,
+                    },
+                )),
+                scores: Vec::new(),
+                candidates_evaluated: 1,
+                rejected: false,
+                elapsed_ms: 0.2,
+            }
+        });
+        assert_eq!(called, 1);
+        let (mod_used, res) = outcome.expect("deliberative sketch should fire");
+        assert_eq!(mod_used, SketchModality::Audio);
+        match res {
+            MentalSketchOutcome::Recalled { frame, .. } => {
+                assert!(frame.is_imagination);
+            }
+            other => panic!("expected Recalled, got {other:?}"),
+        }
+        // Cooldown blocks a second sketch in the same turn.
+        let second = engine.maybe_deliberative_mental_sketch(1, 0.80, false, &target_z, |_| {
+            panic!("cooldown must block second render in same turn")
+        });
+        assert!(matches!(
+            second,
+            Some((SketchModality::Audio, MentalSketchOutcome::SkippedCooldown))
+        ));
+        assert_eq!(engine.memory().concept_count(), base_concepts);
+        assert_eq!(engine.memory().total_synapse_count(), base_synapses);
+        assert_eq!(engine.memory().episode_count(), base_episodes);
     }
 
     #[test]

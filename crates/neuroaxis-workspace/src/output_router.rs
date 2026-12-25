@@ -190,7 +190,7 @@ fn layernorm_gelu_host(vec: &mut [f32], gamma: &[f32], beta: &[f32]) {
     }
 }
 
-fn softmax_channels(logits: &[f32]) -> [f32; NUM_DECODER_CHANNELS] {
+pub(crate) fn softmax_channels(logits: &[f32]) -> [f32; NUM_DECODER_CHANNELS] {
     let mut out = [0.0f32; NUM_DECODER_CHANNELS];
     if logits.len() < NUM_DECODER_CHANNELS {
         out[0] = 1.0;
@@ -306,6 +306,11 @@ impl HostOutputRouterCache {
 
     pub fn dim(&self) -> usize {
         self.config.dim
+    }
+
+    #[cfg(test)]
+    pub(crate) fn head_b_mut_for_test(&mut self) -> &mut Vec<f32> {
+        &mut self.head_b
     }
 
     /// Evaluates raw neural channel logits `[NUM_DECODER_CHANNELS]` on host CPU (`< 0.05 ms`).

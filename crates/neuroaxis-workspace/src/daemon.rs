@@ -701,6 +701,18 @@ fn think_while_idle(handle: &RuntimeHandle, shared: &Arc<Mutex<DaemonSharedState
             g.last_rehearsal_at = Some(Instant::now());
         }
     }
+    if let Ok(snap) = handle.engine_snapshot() {
+        if snap.epistemic_dispersion >= 0.45 {
+            if let Ok(true) =
+                handle.try_deliberative_mental_sketch(snap.epoch, snap.epistemic_dispersion, None)
+            {
+                if let Ok(mut g) = shared.lock() {
+                    g.mental_sketches_accepted_total =
+                        g.mental_sketches_accepted_total.saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 fn maybe_consolidate_style_adapters_in_sleep(

@@ -227,6 +227,12 @@ pub enum RuntimeCommand {
         target_z: Vec<f32>,
         reply: mpsc::Sender<Result<bool, WorkspaceError>>,
     },
+    TryDeliberativeMentalSketch {
+        turn_id: u64,
+        uncertainty: f32,
+        target_z: Option<Vec<f32>>,
+        reply: mpsc::Sender<Result<bool, WorkspaceError>>,
+    },
     SetPreferredLang(LanguageTag),
     BindTranslation {
         source_lang: LanguageTag,
@@ -552,6 +558,24 @@ impl RuntimeHandle {
         self.send_cmd(RuntimeCommand::TryMentalSketch {
             turn_id,
             modality,
+            uncertainty,
+            target_z,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Triggers a System-2 deliberative mental sketch gated by `OutputRouter` / episodic modality
+    /// provenance (`M123-7`). When `target_z` is `None`, reads `engine.workspace_summary()`.
+    pub fn try_deliberative_mental_sketch(
+        &self,
+        turn_id: u64,
+        uncertainty: f32,
+        target_z: Option<Vec<f32>>,
+    ) -> Result<bool, WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::TryDeliberativeMentalSketch {
+            turn_id,
             uncertainty,
             target_z,
             reply,
@@ -1677,6 +1701,55 @@ impl RuntimeWorkerState {
                 if recalled {
                     let _ = engine.learn_from_mental_sketch(&outcome);
                 }
+                let _ = reply.send(Ok(recalled));
+            }
+            RuntimeCommand::TryDeliberativeMentalSketch {
+                turn_id,
+                uncertainty,
+                target_z,
+                reply,
+            } => {
+                let target = target_z.unwrap_or_else(|| engine.workspace_summary().to_vec());
+                let slots_flat = engine.cached_slots_flat().to_vec();
+                let target_clone = target.clone();
+                let subscribers = &mut self.subscribers;
+                let maybe_out = engine.maybe_deliberative_mental_sketch(
+                    turn_id,
+                    uncertainty,
+                    false,
+                    &target,
+                    move |modality| {
+                        subscribers
+                            .iter_mut()
+                            .find_map(|sub| {
+                                sub.render_mental_sketch(
+                                    modality,
+                                    &slots_flat,
+                                    &target_clone,
+                                    turn_id,
+                                )
+                            })
+                            .unwrap_or(crate::multimodal_monitor::MultimodalMonitorDecision {
+                                winner: None,
+                                scores: Vec::new(),
+                                candidates_evaluated: 0,
+                                rejected: true,
+                                elapsed_ms: 0.0,
+                            })
+                    },
+                );
+                let recalled = if let Some((_, ref outcome)) = maybe_out {
+                    let ok = matches!(
+                        outcome,
+                        crate::multimodal_monitor::MentalSketchOutcome::Recalled { .. }
+                    );
+                    if ok {
+                        let _ = engine.learn_from_mental_sketch(outcome);
+                    }
+                    ok
+                } else {
+                    false
+                };
                 let _ = reply.send(Ok(recalled));
             }
             RuntimeCommand::SetHostFastPath(enabled) => {
