@@ -37,6 +37,75 @@ pub enum VisualMonitorEncoder {
     Legacy(Box<NeuralVisionEncoder>),
 }
 
+impl VisualMonitorEncoder {
+    /// Loads the preferred `VisionDualTowerEncoder` checkpoint from `ckpt_dir`, falling back to
+    /// legacy `NeuralVisionEncoder` only when `vision_dual_tower_{dim}d.bpk` is absent.
+    pub fn load_preferred(
+        ckpt_dir: &std::path::Path,
+        dim: usize,
+        infer_dev: &Device,
+    ) -> Result<(Self, std::path::PathBuf), WorkspaceError> {
+        let dual_path = ckpt_dir.join(format!(
+            "{}_{dim}d.bpk",
+            crate::vision_dual_tower::VISION_DUAL_TOWER_CKPT_BASENAME
+        ));
+        if dual_path.is_file() {
+            let dual = VisionDualTowerEncoder::new(dim, infer_dev)
+                .load_checkpoint(&dual_path)
+                .map_err(|e| WorkspaceError::Store(format!("load vision_dual_tower: {e}")))?;
+            return Ok((Self::DualTower(Box::new(dual)), dual_path));
+        }
+        let legacy_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        if legacy_path.is_file() {
+            let legacy = NeuralVisionEncoder::new(dim, infer_dev)
+                .load_checkpoint(&legacy_path)
+                .map_err(|e| WorkspaceError::Store(format!("load vision_encoder: {e}")))?;
+            return Ok((Self::Legacy(Box::new(legacy)), legacy_path));
+        }
+        Err(WorkspaceError::Store(format!(
+            "missing vision encoder checkpoint in '{}' (expected '{}' or '{}')",
+            ckpt_dir.display(),
+            dual_path.display(),
+            legacy_path.display()
+        )))
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::DualTower(_) => "vision_dual_tower_512d.bpk",
+            Self::Legacy(_) => "vision_encoder_512d.bpk",
+        }
+    }
+
+    pub fn forward(&self, images: Tensor<4>) -> Tensor<2> {
+        match self {
+            Self::DualTower(dual) => dual.forward(images),
+            Self::Legacy(legacy) => legacy.forward(images),
+        }
+    }
+
+    /// Returns `(z [B, dim], spatial_map [B, 320, 8, 8])` for either visual encoder.
+    pub fn forward_with_spatial_map(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
+        match self {
+            Self::DualTower(dual) => dual.forward_with_spatial_map(images),
+            Self::Legacy(legacy) => legacy.forward_with_spatial_map(images),
+        }
+    }
+
+    /// Encodes a batch of normalized `128x128` CHW frames `[B, 3, 128, 128]`.
+    pub fn encode_chw_batch(
+        &self,
+        flat_norm: &[f32],
+        batch_n: usize,
+        infer_dev: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        match self {
+            Self::DualTower(dual) => dual.forward_chw_valid(flat_norm, batch_n, infer_dev),
+            Self::Legacy(legacy) => legacy.encode_chw_batch(flat_norm, batch_n, infer_dev),
+        }
+    }
+}
+
 type Device = burn::prelude::Device;
 
 const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];

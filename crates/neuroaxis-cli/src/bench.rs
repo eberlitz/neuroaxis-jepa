@@ -2478,15 +2478,21 @@ fn run_bench_live_inference(
         );
     }
 
-    // 3. VisionEncoder512 (`B=1`, `128x128` RGB frame)
+    // 3. Preferred Vision Encoder (`B=1`, `128x128` RGB frame)
     {
-        let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-        let vis_g = neuroaxis_workspace::NeuralVisionEncoder::new(dim, &gpu)
-            .load_checkpoint(&vis_path)
-            .map_err(|e| format!("vis gpu load: {e}"))?;
-        let vis_c = neuroaxis_workspace::NeuralVisionEncoder::new(dim, &cpu)
-            .load_checkpoint(&vis_path)
-            .map_err(|e| format!("vis cpu load: {e}"))?;
+        let (vis_g, vis_path) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+            &ckpt_dir,
+            dim,
+            &gpu,
+        )
+        .map_err(|e| format!("vis gpu load: {e}"))?;
+        let (vis_c, _) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+            &ckpt_dir,
+            dim,
+            &cpu,
+        )
+        .map_err(|e| format!("vis cpu load: {e}"))?;
+        let _ = vis_path;
         let chw = det_vec(3 * 128 * 128, 202, 0.5);
         let mut times = Vec::with_capacity(n_it);
         let mut last_g = Vec::new();
@@ -2507,7 +2513,8 @@ fn run_bench_live_inference(
         let (cos, err, fin) = vec_parity(&last_g, &c_vec);
         let (mean, p50, p95) = summarize(&times);
         println!(
-            "  VisionEncoder512 B=1:    mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
+            "  {} B=1: mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}",
+            vis_g.label()
         );
     }
 
@@ -3260,8 +3267,8 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
         CocoValDataset, DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS,
         IMAGINATION_SPATIAL_SIZE, ImaginationCondArm, ImaginationRenderer, M66BenchArmReport,
-        M66BenchReport, NeuralVisionEncoder, SimWorld2D, TrivialMeanRenderer, TrivialNearestNeighborRenderer,
-        VISION_INPUT_SIZE, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
+        M66BenchReport, SimWorld2D, TrivialMeanRenderer, TrivialNearestNeighborRenderer,
+        VISION_INPUT_SIZE, VisualMonitorEncoder, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
     };
 
     let json_out = parse_optional_path_flag(args, "--json")?;
@@ -3271,20 +3278,13 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
-    if !vis_ckpt.is_file() {
-        return Err(format!(
-            "missing frozen vision checkpoint '{}'",
-            vis_ckpt.display()
-        ));
-    }
 
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&vis_ckpt)
-        .map_err(|e| format!("failed loading vision_encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) =
+        VisualMonitorEncoder::load_preferred(&ckpt_dir, DEFAULT_CONCEPT_DIM, &infer_device)
+            .map_err(|e| format!("failed loading vision encoder: {e}"))?;
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
 
     // ImageNet/CLIP normalization used by NeuralVisionEncoder (must match neural_encoders.rs).
@@ -3495,9 +3495,7 @@ pub(crate) fn run_m66_bench_cli(args: &[String]) -> Result<(), String> {
     let frozen_hashes_unchanged = vis_bytes_before == vis_bytes_after;
 
     let report = M66BenchReport {
-        vision_encoder_note:
-            "vision_encoder_512d.bpk (D-061 baseline; COCO R@1=1.70%, R@10=11.70% full n=1000)"
-                .to_string(),
+        vision_encoder_note: format!("{} (frozen)", vis_enc.label()),
         frozen_hashes_unchanged,
         coco_val,
         simworld2d,
@@ -3545,8 +3543,8 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
         CocoValDataset, DEFAULT_FLOW_STEPS, IMAGINATION_SPATIAL_CHANNELS,
         IMAGINATION_SPATIAL_SIZE, ImaginationCondArm, ImaginationRenderer, M92BenchArmReport,
-        M92BenchReport, NeuralVisionEncoder, RefGuidedImaginationRenderer, SimWorld2D,
-        VISION_INPUT_SIZE, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
+        M92BenchReport, RefGuidedImaginationRenderer, SimWorld2D,
+        VISION_INPUT_SIZE, VisualMonitorEncoder, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
     };
 
     let json_out = parse_optional_path_flag(args, "--json")?;
@@ -3572,13 +3570,9 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let arm_b_ckpt = ckpt_dir.join(
         ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM),
     );
-    if !vis_ckpt.is_file() {
-        return Err(format!("missing frozen vision checkpoint '{}'", vis_ckpt.display()));
-    }
     if ckpt_specs.is_empty() {
         let research_dir = data_root.join("checkpoints_research");
         for (label, fname) in [
@@ -3596,9 +3590,9 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&vis_ckpt)
-        .map_err(|e| format!("failed loading vision_encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) =
+        VisualMonitorEncoder::load_preferred(&ckpt_dir, DEFAULT_CONCEPT_DIM, &infer_device)
+            .map_err(|e| format!("failed loading vision encoder: {e}"))?;
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
     let arm_b_bytes_before = if arm_b_ckpt.is_file() {
         Some(fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?)
@@ -3882,9 +3876,7 @@ pub(crate) fn run_m92_bench_cli(args: &[String]) -> Result<(), String> {
     let frozen_hashes_unchanged = vis_bytes_before == vis_bytes_after && arm_b_unchanged;
 
     let report = M92BenchReport {
-        vision_encoder_note:
-            "vision_encoder_512d.bpk (D-061 baseline; COCO R@1=1.70%, R@10=11.70% full n=1000)"
-                .to_string(),
+        vision_encoder_note: format!("{} (frozen)", vis_enc.label()),
         frozen_hashes_unchanged,
         coco_val,
         simworld2d,
@@ -3945,7 +3937,7 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
         DEFAULT_FLOW_STEPS, DEFAULT_ROLLOUT_NOISE_RHO, DYNAMIC_MASK_THRESHOLD,
         ImaginationCondArm, ImaginationRenderer, M94BenchArmReport, M94BenchReport,
         MOTION_LORA_CKPT_BASENAME, MOTION_LORA_MAX_BYTES, MotionRegimeLoraBank,
-        NeuralVisionEncoder, PushBlockSim, RefGuidedImaginationRenderer,
+        PushBlockSim, RefGuidedImaginationRenderer,
         STASIS_GATE_CKPT_BASENAME, SimWorld2D, VISION_INPUT_SIZE,
         compute_dynamic_static_metrics, compute_psnr_db, compute_ssim, rgb_frame_to_chw,
     };
@@ -3961,7 +3953,6 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let arm_b_ckpt = ckpt_dir.join(
         ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM),
     );
@@ -3971,10 +3962,9 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
         ckpt_dir.join(format!("{MOTION_LORA_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"))
     });
 
-    if !vis_ckpt.is_file() || !arm_b_ckpt.is_file() || !arm_c_ckpt.is_file() {
-        return Err("missing required frozen checkpoints (vision_encoder / arm_b / arm_c)".to_string());
+    if !arm_b_ckpt.is_file() || !arm_c_ckpt.is_file() {
+        return Err("missing required frozen checkpoints (arm_b / arm_c)".to_string());
     }
-    let vis_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
     let arm_b_before = fs::read(&arm_b_ckpt).map_err(|e| format!("read arm_b ckpt: {e}"))?;
     let arm_c_before = fs::read(&arm_c_ckpt).map_err(|e| format!("read arm_c ckpt: {e}"))?;
     let stasis_before = if stasis_ckpt.is_file() {
@@ -3987,9 +3977,13 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let infer_device = gpu_device.clone().without_autodiff();
 
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&vis_ckpt)
-        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+        &ckpt_dir,
+        DEFAULT_CONCEPT_DIM,
+        &infer_device,
+    )
+    .map_err(|e| format!("load vision encoder: {e}"))?;
+    let vis_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
     let arm_b = ImaginationRenderer::new(
         DEFAULT_CONCEPT_DIM,
         ImaginationCondArm::Plane1PlusSpatialTap,
@@ -4321,7 +4315,7 @@ pub(crate) fn run_m94_bench_cli(args: &[String]) -> Result<(), String> {
     );
 
     let report = M94BenchReport {
-        vision_encoder_note: "frozen vision_encoder_512d.bpk (no spatial tap for k>=1)".to_string(),
+        vision_encoder_note: format!("frozen {} (no spatial tap for k>=1)", vis_enc.label()),
         frozen_hashes_unchanged: frozen_ok,
         noise_rho: rho,
         rollout_horizon: horizon,
@@ -7150,7 +7144,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         CocoValDataset, DEFAULT_FLOW_STEPS, Esc50Dataset, IMAGINATION_SPATIAL_CHANNELS,
         IMAGINATION_SPATIAL_SIZE, MentalSketchConfig, MentalSketchOutcome,
         MentalSketchpad, MultimodalMonitorConfig, MultimodalSelfMonitor, NeuralAudioEncoder,
-        NeuralVisionEncoder, RefGuidedImaginationRenderer, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        RefGuidedImaginationRenderer, SOUND_IMAG_CHUNK_PCM_SAMPLES,
         SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_MEL_FRAMES, SimWorld2D, SketchModality,
         SoundImaginationConfig, SoundImaginationRenderer, VISION_INPUT_SIZE, VoiceVocosConfig,
         VoiceVocosModel, rgb_frame_to_chw, select_active_pcm_window,
@@ -7225,8 +7219,18 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = gpu_device.clone().without_autodiff();
+
+    let (vis_enc, vis_ckpt) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+        &ckpt_dir,
+        DEFAULT_CONCEPT_DIM,
+        &infer_dev,
+    )
+    .map_err(|e| format!("load vision encoder: {e}"))?;
     let frozen_paths = [
-        ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM)),
+        vis_ckpt,
         ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM)),
         ckpt_dir.join("imagination_arm_b_512d.bpk"),
         ckpt_dir.join("imagination_arm_c_ref_512d.bpk"),
@@ -7243,13 +7247,6 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let (gpu_device, adapter_desc) = init_gpu_device()?;
-    print_hardware_report(&adapter_desc);
-    let infer_dev = gpu_device.clone().without_autodiff();
-
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
-        .load_checkpoint(&frozen_paths[0])
-        .map_err(|e| format!("load vision_encoder: {e}"))?;
     let aud_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
         .load_checkpoint(&frozen_paths[1])
         .map_err(|e| format!("load audio_encoder: {e}"))?;
@@ -7434,7 +7431,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         });
         for (i, (z, sp)) in zs.iter().zip(sps.iter()).enumerate() {
             let t0 = Instant::now();
-            let dec = base_mon.monitor_visual(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+            let dec = base_mon.monitor_visual_any(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
                 let eps = deterministic_randn(expected_px, seed);
                 ref_ren
                     .sample_euler_with_ref_and_lora(
@@ -7504,7 +7501,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
             let mut ms_total = 0.0_f64;
             for (i, (z, sp)) in zs.iter().zip(sps.iter()).enumerate() {
                 let t0 = Instant::now();
-                let dec = mon.monitor_visual(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+                let dec = mon.monitor_visual_any(z, 113_000 + i as u64, &vis_enc, &infer_dev, |seed| {
                     let eps = deterministic_randn(expected_px, seed);
                     ref_ren
                         .sample_euler_with_ref_and_lora(
@@ -7816,7 +7813,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
                 &lang,
                 || match modality {
                     SketchModality::Visual => {
-                        mon.monitor_visual(&z_ambig, 313_000 + i as u64, &vis_enc, &infer_dev, |seed| {
+                        mon.monitor_visual_any(&z_ambig, 313_000 + i as u64, &vis_enc, &infer_dev, |seed| {
                             let eps = deterministic_randn(expected_px, seed);
                             ref_ren
                                 .sample_euler_with_ref_and_lora(

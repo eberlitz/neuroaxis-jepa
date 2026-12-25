@@ -3754,13 +3754,6 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
         .unwrap_or_else(|| data_root.join("checkpoints"));
     let _ = std::fs::create_dir_all(&ckpt_dir);
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
-    if !vis_ckpt.is_file() {
-        return Err(format!(
-            "missing frozen vision checkpoint '{}'",
-            vis_ckpt.display()
-        ));
-    }
     let arm_b_ckpt = ckpt_dir.join(ImaginationCondArm::Plane1PlusSpatialTap.checkpoint_filename(DEFAULT_CONCEPT_DIM));
     let arm_b_bytes_before = if use_ref_guided && init_from_arm_b {
         if !arm_b_ckpt.is_file() {
@@ -3785,12 +3778,16 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
 
-    // 1. Load frozen vision encoder on non-autodiff device and snapshot bytes to guarantee 0 writes.
+    // 1. Load frozen vision encoder (preferring VisionDualTowerEncoder) on non-autodiff device and snapshot bytes.
     let infer_device = gpu_device.clone().without_autodiff();
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&vis_ckpt)
-        .map_err(|e| format!("failed loading frozen vision_encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+        &ckpt_dir,
+        DEFAULT_CONCEPT_DIM,
+        &infer_device,
+    )
+    .map_err(|e| format!("failed loading frozen vision encoder: {e}"))?;
     let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+    println!("Using frozen vision encoder: {} ({})", vis_enc.label(), vis_ckpt.display());
 
     // 2. Load real training frames strictly from permissive vision (ZERO Flickr30k / COCO / data/eval/).
     println!(
@@ -4029,7 +4026,10 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
 
     let vis_bytes_after = fs::read(&vis_ckpt).map_err(|e| format!("re-read vis ckpt: {e}"))?;
     if vis_bytes_before != vis_bytes_after {
-        return Err("INVARIANT VIOLATION: frozen vision_encoder_512d.bpk changed!".to_string());
+        return Err(format!(
+            "INVARIANT VIOLATION: frozen {} changed!",
+            vis_enc.label()
+        ));
     }
     if let Some(before) = arm_b_bytes_before {
         let after = fs::read(&arm_b_ckpt).map_err(|e| format!("re-read arm_b ckpt: {e}"))?;
@@ -4038,9 +4038,10 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
         }
     }
     println!(
-        "Saved {} in {:.1}s | frozen vision_encoder_512d.bpk unchanged=true",
+        "Saved {} in {:.1}s | frozen {} unchanged=true",
         out_ckpt.display(),
-        t_total.elapsed().as_secs_f64()
+        t_total.elapsed().as_secs_f64(),
+        vis_enc.label()
     );
     Ok(())
 }
@@ -4469,8 +4470,8 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
     use burn::tensor::{Tensor, TensorData};
     use neuroaxis_workspace::{
         MOTION_LORA_CKPT_BASENAME, MOTION_LORA_MAX_BYTES, MotionRegimeLoraBank,
-        NeuralVisionEncoder, PushBlockSim, RefGuidedImaginationRenderer, SimWorld2D,
-        VISION_INPUT_SIZE, rgb_frame_to_chw,
+        PushBlockSim, RefGuidedImaginationRenderer, SimWorld2D, VISION_INPUT_SIZE,
+        VisualMonitorEncoder, rgb_frame_to_chw,
     };
 
     let epochs = parse_usize_flag(args, "--epochs", 15)?;
@@ -4489,19 +4490,14 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
     let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
         .unwrap_or_else(|| data_root.join("checkpoints"));
     let _ = std::fs::create_dir_all(&ckpt_dir);
-    let vis_ckpt = ckpt_dir.join(ckpt_name("vision_encoder", DEFAULT_CONCEPT_DIM));
     let arm_c_ckpt = ckpt_dir.join(format!("imagination_arm_c_ref_{DEFAULT_CONCEPT_DIM}d.bpk"));
     let out_ckpt = out_override.unwrap_or_else(|| {
         ckpt_dir.join(format!("{MOTION_LORA_CKPT_BASENAME}_{DEFAULT_CONCEPT_DIM}d.bpk"))
     });
-    if !vis_ckpt.is_file() {
-        return Err(format!("missing frozen vision checkpoint '{}'", vis_ckpt.display()));
-    }
     if !arm_c_ckpt.is_file() {
         return Err(format!("missing frozen Arm C checkpoint '{}'", arm_c_ckpt.display()));
     }
 
-    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
     let arm_c_bytes_before = fs::read(&arm_c_ckpt).map_err(|e| format!("read arm_c ckpt: {e}"))?;
 
     let (gpu_device, adapter_desc) = init_gpu_device()?;
@@ -4509,9 +4505,11 @@ pub(crate) fn run_train_imagination_lora(args: &[String]) -> Result<(), String> 
     let infer_device = gpu_device.clone().without_autodiff();
     let train_device = gpu_device.clone().autodiff();
 
-    let vis_enc = NeuralVisionEncoder::new(DEFAULT_CONCEPT_DIM, &infer_device)
-        .load_checkpoint(&vis_ckpt)
-        .map_err(|e| format!("load vision_encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) =
+        VisualMonitorEncoder::load_preferred(&ckpt_dir, DEFAULT_CONCEPT_DIM, &infer_device)
+            .map_err(|e| format!("load vision encoder: {e}"))?;
+    let vis_bytes_before = fs::read(&vis_ckpt).map_err(|e| format!("read vis ckpt: {e}"))?;
+    println!("Using frozen vision encoder: {} ({})", vis_enc.label(), vis_ckpt.display());
 
     const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
     const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];

@@ -499,7 +499,7 @@ pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
 pub use multimodal_monitor::{
     MentalSketchConfig, MentalSketchOutcome, MentalSketchStats, MentalSketchpad,
     MultimodalCandidateScore, MultimodalMonitorConfig, MultimodalMonitorDecision,
-    MultimodalSelfMonitor, SketchModality,
+    MultimodalSelfMonitor, SketchModality, VisualMonitorEncoder,
 };
 pub use neural_voice::{
     ConsentedSynthesisOutcome, ExpressiveVoiceCfmModel, ExpressiveVoiceTrainConfig,
