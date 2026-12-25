@@ -1969,6 +1969,14 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if train_sentences.is_empty() {
+        return Err(format!(
+            "no training sentences loaded for language '{}' (checked {:?}); refusing to write empty language packs",
+            lang.as_str(),
+            corpus_sources
+        ));
+    }
+
     if order != SentenceOrder::Default {
         let pool_cap = train_sentences.len().min(6000);
         train_sentences.truncate(pool_cap);
@@ -3303,6 +3311,38 @@ pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
         report.final_loss,
         report.final_stasis_loss,
     );
+    if report.saved_core_v3 {
+        let core_path = ckpt_dir.join(ckpt_name("workspace_jepa_v3", DEFAULT_CONCEPT_DIM));
+        if let Ok(core_mtime) = std::fs::metadata(&core_path).and_then(|m| m.modified()) {
+            let downstream = [
+                "rim_specialists",
+                "policy",
+                "tactile_adapter",
+                "discourse_director",
+                "output_router",
+                "text_vocoder",
+            ];
+            let stale: Vec<String> = downstream
+                .iter()
+                .filter_map(|base| {
+                    let p = ckpt_dir.join(ckpt_name(base, DEFAULT_CONCEPT_DIM));
+                    let mt = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                    if mt < core_mtime {
+                        p.file_name().map(|n| n.to_string_lossy().to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !stale.is_empty() {
+                eprintln!(
+                    "[WARNING] '{}' was updated — resync older downstream Stage 2/3 checkpoints: {}",
+                    core_path.display(),
+                    stale.join(", ")
+                );
+            }
+        }
+    }
     Ok(())
 }
 

@@ -135,10 +135,53 @@ pub fn resolve_eval_wiki_path(data_root: &Path, lang: &str) -> Option<PathBuf> {
     .find(|cand| cand.is_file())
 }
 
-/// Discovers training-only `*_<lang>.jsonl` text shards under `<train_dir>/text` (strictly
-/// skipping `*_eval.jsonl` and non-jsonl files), inferring the `LanguageTag` from `<stem>_<lang>`.
+/// Discovers training-only permissive text shards under `<train_dir>/` (`childhood_m110/{en,pt,es,de}.jsonl`,
+/// `common_pile_m122/{libretexts,pressbooks,oercommons}.jsonl`, `cosmopedia_m122/openstax.jsonl`, and any
+/// legacy `<train_dir>/text/*_<lang>.jsonl`), strictly skipping `val_*.jsonl` and `*_eval.jsonl`.
 pub fn discover_train_text_shards(data_root: &Path) -> Vec<(neuroaxis_core::LanguageTag, PathBuf)> {
-    discover_text_shards_in_dir(&resolve_train_dir(data_root).join("text"))
+    let train_dir = resolve_train_dir(data_root);
+    let mut found = discover_text_shards_in_dir(&train_dir.join("text"));
+
+    let childhood_dir = train_dir.join("childhood_m110");
+    if let Ok(entries) = std::fs::read_dir(&childhood_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".jsonl") || name.starts_with("val_") || name.ends_with("_eval.jsonl") {
+                continue;
+            }
+            let stem = name.trim_end_matches(".jsonl");
+            if (2..=8).contains(&stem.len()) && stem.chars().all(|c| c.is_ascii_alphabetic()) {
+                found.push((neuroaxis_core::LanguageTag::new(stem.to_lowercase()), path));
+            }
+        }
+    }
+
+    let en_prose_candidates = [
+        train_dir.join("common_pile_m122").join("libretexts.jsonl"),
+        train_dir.join("common_pile_m122").join("pressbooks.jsonl"),
+        train_dir.join("common_pile_m122").join("oercommons.jsonl"),
+        train_dir.join("cosmopedia_m122").join("openstax.jsonl"),
+    ];
+    for p in en_prose_candidates {
+        if p.is_file() {
+            found.push((neuroaxis_core::LanguageTag::new("en"), p));
+        }
+    }
+
+    found.sort_by(|a, b| {
+        let a_en = a.0.as_str() == "en";
+        let b_en = b.0.as_str() == "en";
+        b_en.cmp(&a_en)
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    found
 }
 
 /// Discovers training-only `*_<lang>.jsonl` text shards directly inside `text_dir` (strictly

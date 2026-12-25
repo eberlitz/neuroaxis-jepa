@@ -4441,8 +4441,11 @@ fn seed_open_dialogue_case_engine(
         );
     }
 
-    crate::session::build_configured_engine_from_dir(mem, ckpt_dir, None, false, device.clone())
-        .map_err(|e| format!("open-dialogue engine init failed: {e}"))
+    let mut engine =
+        crate::session::build_configured_engine_from_dir(mem, ckpt_dir, None, false, device.clone())
+            .map_err(|e| format!("open-dialogue engine init failed: {e}"))?;
+    engine.ensure_dialogue_agents();
+    Ok(engine)
 }
 
 fn reply_has_polarity(reply_lc: &str, expected: &str, lang: &str) -> bool {

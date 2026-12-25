@@ -162,7 +162,22 @@ fn load_wiki_jsonl_articles(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
             continue;
         };
-        let Some(text) = val.get("text").and_then(|v| v.as_str()) else {
+        let extracted_owned: Option<String> = match val.get("text").and_then(|v| v.as_str()) {
+            Some(t) if !t.trim().is_empty() => Some(t.to_string()),
+            _ => {
+                let mut parts = Vec::with_capacity(2);
+                for key in ["target_clause", "user_text"] {
+                    if let Some(s) = val.get(key).and_then(|v| v.as_str()) {
+                        let st = s.trim();
+                        if !st.is_empty() {
+                            parts.push(st);
+                        }
+                    }
+                }
+                (!parts.is_empty()).then(|| parts.join(". "))
+            }
+        };
+        let Some(text) = extracted_owned else {
             continue;
         };
         let is_eval = holdout_mod.is_some_and(|m| articles.is_multiple_of(m.max(2)));

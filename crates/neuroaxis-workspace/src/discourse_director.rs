@@ -102,6 +102,113 @@ pub struct DiscourseDirectorMeta {
     pub eval_overlap: usize,
     pub train_transitions: usize,
     pub val_transitions: usize,
+    #[serde(default)]
+    pub core_v3_sha256: Option<String>,
+}
+
+/// Computes the FIPS 180-4 SHA-256 hex digest of a file on disk for checkpoint drift detection.
+pub fn file_sha256_hex(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut file = fs::File::open(path).ok()?;
+    let mut state = H0;
+    let mut bit_len = 0u64;
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let compress = |st: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+            *slot = u32::from_be_bytes(*chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *st;
+        for (&k, &wi) in K.iter().zip(w.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k).wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        st[0] = st[0].wrapping_add(a);
+        st[1] = st[1].wrapping_add(b);
+        st[2] = st[2].wrapping_add(c);
+        st[3] = st[3].wrapping_add(d);
+        st[4] = st[4].wrapping_add(e);
+        st[5] = st[5].wrapping_add(f);
+        st[6] = st[6].wrapping_add(g);
+        st[7] = st[7].wrapping_add(h);
+    };
+    let mut read_buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut read_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let mut data = &read_buf[..n];
+        bit_len = bit_len.wrapping_add((n as u64).wrapping_mul(8));
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(data.len());
+            buf[buf_len..buf_len + take].copy_from_slice(&data[..take]);
+            buf_len += take;
+            data = &data[take..];
+            if buf_len == 64 {
+                compress(&mut state, &buf);
+                buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            compress(&mut state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            buf[..data.len()].copy_from_slice(data);
+            buf_len = data.len();
+        }
+    }
+    buf[buf_len] = 0x80;
+    buf_len += 1;
+    if buf_len > 56 {
+        buf[buf_len..64].fill(0);
+        compress(&mut state, &buf);
+        buf_len = 0;
+    }
+    buf[buf_len..56].fill(0);
+    buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut state, &buf);
+    let mut out = String::with_capacity(64);
+    for w in state {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{w:08x}");
+    }
+    Some(out)
 }
 
 /// Pure-`512d` latent Discourse Director head (~3.5M params) over frozen `Core v3` `16` slots.
@@ -1077,6 +1184,12 @@ pub fn train_discourse_director(
     }
 
     let ckpt_bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let core_v3_path = out_path
+        .parent()
+        .map(|d| d.join(format!("workspace_jepa_v3_{dim}d.bpk")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| data_root.join("checkpoints").join(format!("workspace_jepa_v3_{dim}d.bpk")));
+    let core_v3_sha256 = file_sha256_hex(&core_v3_path);
     let meta = DiscourseDirectorMeta {
         version: "m109-director-v1".to_string(),
         config: model_cfg,
@@ -1087,6 +1200,7 @@ pub fn train_discourse_director(
         eval_overlap,
         train_transitions: train_trans.len(),
         val_transitions: val_trans.len(),
+        core_v3_sha256,
     };
     save_discourse_director_meta(&meta, &out_path.with_extension("meta.json"))?;
 
@@ -1285,6 +1399,30 @@ pub fn evaluate_discourse_director_bench(
     };
 
     if let Some(p) = ckpt_path.filter(|p| p.is_file()) {
+        if let Ok(meta) = load_discourse_director_meta(&p.with_extension("meta.json")) {
+            let core_v3_path = p
+                .parent()
+                .map(|d| d.join(format!("workspace_jepa_v3_{dim}d.bpk")))
+                .filter(|cp| cp.is_file())
+                .unwrap_or_else(|| {
+                    data_root
+                        .join("checkpoints")
+                        .join(format!("workspace_jepa_v3_{dim}d.bpk"))
+                });
+            if let (Some(expected), Some(actual)) =
+                (meta.core_v3_sha256.as_deref(), file_sha256_hex(&core_v3_path))
+            {
+                if expected != actual {
+                    eprintln!(
+                        "[WARNING] DiscourseDirector '{}' was trained against Core v3 SHA-256 {}..., but '{}' is {}... — re-run `train discourse-director` to resync!",
+                        p.display(),
+                        &expected[..expected.len().min(12)],
+                        core_v3_path.display(),
+                        &actual[..actual.len().min(12)],
+                    );
+                }
+            }
+        }
         let director = load_discourse_director_from_path(p, &infer_dev)?;
         report.has_director_ckpt = true;
         report.director_param_count = director.param_count();
