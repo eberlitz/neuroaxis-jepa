@@ -4,7 +4,7 @@
 //! Strictly language-agnostic (`ConceptId`-keyed) and CBOR v4 / WAL backwards-compatible via
 //! [`EpistemicWorldSnapshot`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::speaker::ProsodyObservation;
 use neuroaxis_core::{
@@ -82,6 +82,10 @@ pub struct EpistemicWorldSnapshot {
     pub speaker_prosody: Vec<(ConceptId, Vec<(u64, ProsodyObservation)>)>,
     #[serde(default)]
     pub voice_imitation_consents: Vec<VoiceImitationConsent>,
+    #[serde(default)]
+    pub agent_known_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
+    #[serde(default)]
+    pub agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
 }
 
 /// Multi-agent observability & belief-state tracker (`R-114` SymbolicToM + `R-118` DEL + `R-119`
@@ -98,6 +102,8 @@ pub struct EpistemicWorldState {
     speaker_claims: HashMap<(ConceptId, SemanticRelationKind), Vec<SpeakerClaim>>,
     speaker_prosody: HashMap<ConceptId, Vec<(u64, ProsodyObservation)>>,
     voice_imitation_consents: HashMap<ConceptId, VoiceImitationConsent>,
+    agent_known_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
+    agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
 }
 
 impl EpistemicWorldState {
@@ -110,6 +116,8 @@ impl EpistemicWorldState {
             && self.speaker_claims.is_empty()
             && self.speaker_prosody.is_empty()
             && self.voice_imitation_consents.is_empty()
+            && self.agent_known_concepts.is_empty()
+            && self.agent_unknown_concepts.is_empty()
     }
 
     /// Clears transient scene co-presence, world truth, and scoped beliefs while preserving
@@ -130,6 +138,8 @@ impl EpistemicWorldState {
         self.trust_profiles.clear();
         self.speaker_prosody.clear();
         self.voice_imitation_consents.clear();
+        self.agent_known_concepts.clear();
+        self.agent_unknown_concepts.clear();
     }
 
     /// Serializes this epistemic state into a CBOR/JSON-safe snapshot.
@@ -153,6 +163,8 @@ impl EpistemicWorldState {
                 .collect(),
             speaker_prosody: self.speaker_prosody.clone().into_iter().collect(),
             voice_imitation_consents: self.voice_imitation_consents.values().cloned().collect(),
+            agent_known_concepts: self.agent_known_concepts.clone(),
+            agent_unknown_concepts: self.agent_unknown_concepts.clone(),
         }
     }
 
@@ -188,6 +200,8 @@ impl EpistemicWorldState {
         for c in snap.voice_imitation_consents {
             st.voice_imitation_consents.insert(c.speaker_id, c);
         }
+        st.agent_known_concepts = snap.agent_known_concepts;
+        st.agent_unknown_concepts = snap.agent_unknown_concepts;
         st
     }
 
@@ -923,6 +937,85 @@ impl EpistemicWorldState {
                 })
                 .or_insert(src_c);
         }
+        if let Some(known) = self.agent_known_concepts.remove(&from) {
+            self.agent_known_concepts
+                .entry(to)
+                .or_default()
+                .extend(known);
+        }
+        if let Some(unknown) = self.agent_unknown_concepts.remove(&from) {
+            let dst = self.agent_unknown_concepts.entry(to).or_default();
+            for c in unknown {
+                if !self
+                    .agent_known_concepts
+                    .get(&to)
+                    .is_some_and(|k| k.contains(&c))
+                {
+                    dst.insert(c);
+                }
+            }
+        }
+    }
+
+    /// Records that `agent` explicitly knows the label/meaning of `concept` (`M125-1` ToM).
+    pub fn record_agent_knows_concept(&mut self, agent: ConceptId, concept: ConceptId) {
+        self.known_agents.insert(agent);
+        if let Some(unknown) = self.agent_unknown_concepts.get_mut(&agent) {
+            unknown.remove(&concept);
+            if unknown.is_empty() {
+                self.agent_unknown_concepts.remove(&agent);
+            }
+        }
+        self.agent_known_concepts
+            .entry(agent)
+            .or_default()
+            .insert(concept);
+    }
+
+    /// Records that `agent` explicitly lacks knowledge of `concept` (`M125-1` ToM).
+    pub fn record_agent_lacks_concept(&mut self, agent: ConceptId, concept: ConceptId) {
+        self.known_agents.insert(agent);
+        if let Some(known) = self.agent_known_concepts.get_mut(&agent) {
+            known.remove(&concept);
+            if known.is_empty() {
+                self.agent_known_concepts.remove(&agent);
+            }
+        }
+        self.agent_unknown_concepts
+            .entry(agent)
+            .or_default()
+            .insert(concept);
+    }
+
+    /// Queries whether `agent` knows `concept` (`M125-1` ToM-gated `ThoughtIR` unfolding).
+    ///
+    /// Returns `Some(false)` if explicitly marked unknown, `Some(true)` if explicitly marked
+    /// known or referenced by a confident scoped belief (`belief >= 0.45`) for `agent`, and
+    /// `None` if unobserved.
+    pub fn agent_knows_concept(&self, agent: ConceptId, concept: ConceptId) -> Option<bool> {
+        if self
+            .agent_unknown_concepts
+            .get(&agent)
+            .is_some_and(|s| s.contains(&concept))
+        {
+            return Some(false);
+        }
+        if self
+            .agent_known_concepts
+            .get(&agent)
+            .is_some_and(|s| s.contains(&concept))
+        {
+            return Some(true);
+        }
+        let target_scope = BeliefScope::Agent(agent);
+        if self.scoped_beliefs.values().any(|entry| {
+            entry.scope == target_scope
+                && entry.opinion.belief >= 0.45
+                && (entry.subject == concept || entry.target == concept)
+        }) {
+            return Some(true);
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]

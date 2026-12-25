@@ -227,8 +227,8 @@ fn print_usage() {
     println!("  neuroaxis-cli <command> [args...]");
     println!();
     println!("RUNTIME & EVALUATION:");
-    println!("  chat         Interactive Core v3 REPL (--lang, --exec-mode, --voice, --no-vocoder, --attach SOCK)");
-    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --socket, --cam, --mic, --voice)");
+    println!("  chat         Interactive Core v3 REPL (--lang, --thought-ir, --broca-url, --exec-mode, --voice, --no-vocoder, --attach SOCK)");
+    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --broca-url, --socket, --cam, --mic, --voice)");
     println!("  ui           Zero-GPU web thinking-flow cockpit (--bind, --socket)");
     println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
     println!("  eval         Leak-free comparative cognitive scorecard (--session, --full, --mujoco, --compare)");

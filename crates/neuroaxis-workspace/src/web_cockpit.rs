@@ -113,6 +113,11 @@ pub struct ThinkingFlowEvent {
     pub graph_edges: Vec<CockpitGraphEdge>,
     pub actions: Vec<String>,
     pub memory_stats: RuntimeMemoryStats,
+    /// Optional explicit, ToM-unfolded `ThoughtIR` for live inspection (`M125-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_ir: Option<neuroaxis_core::ThoughtIR>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_ir_sexpr: Option<String>,
 }
 
 /// Live GPU VRAM and CPU RAM telemetry surfaced in the cockpit header & memory card.
@@ -788,6 +793,8 @@ pub fn thinking_flow_event_from_eeg(
         graph_edges,
         actions,
         memory_stats: thought.memory_stats.clone(),
+        thought_ir: tel.thought_ir.clone(),
+        thought_ir_sexpr: tel.thought_ir.as_ref().map(|ir| ir.to_sexpr()),
     }
 }
 
@@ -1144,6 +1151,8 @@ fn handle_http_connection(
                         "answer": answer,
                         "broca_answer": broca_answer,
                         "vocoder_source": vocoder_out.as_ref().map(|v| format!("{:?}", v.source)),
+                        "thought_ir": tel.thought_ir,
+                        "thought_ir_sexpr": tel.thought_ir.as_ref().map(|ir| ir.to_sexpr()),
                         "active_concepts": tel.active_concepts.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "recalled_associations": tel.recalled_associations.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "surprise": tel.prediction_surprise,
@@ -1714,6 +1723,7 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
       <button onclick="inspectWord()">Inspect</button>
     </div>
     <div id="inspect-out" class="log" style="margin-top:8px;max-height:110px;">Concept inspection output appears here.</div>
+    <pre id="thought-ir-box" class="log" style="margin-top:8px;max-height:120px;white-space:pre-wrap;word-break:break-word;">ThoughtIR S-expr appears here.</pre>
   </section>
 
   <section>
@@ -1881,6 +1891,10 @@ function renderEvent(ev) {
   drawStereo(aud);
 
   document.getElementById('ev-input').textContent = ev.input_summary || '';
+  if (ev.thought_ir_sexpr) {
+    const tbox = document.getElementById('thought-ir-box');
+    if (tbox) tbox.textContent = ev.thought_ir_sexpr;
+  }
   drawGraph(ev.graph_nodes, ev.graph_edges);
   document.getElementById('active-pills').innerHTML = (ev.active_concepts || [])
     .map(([id, lbl, w]) => `<span class="pill">C${id} ${esc(lbl)} (${w.toFixed(2)})</span>`).join('');
@@ -2029,6 +2043,10 @@ async function sendChat() {
     });
     const res = await r.json();
     const msg = res.ok ? `You: ${text}\nNeuroaxis [E${res.epoch}]: ${res.answer}` : `Error: ${res.error}`;
+    if (res.ok && res.thought_ir_sexpr) {
+      const tbox = document.getElementById('thought-ir-box');
+      if (tbox) tbox.textContent = res.thought_ir_sexpr;
+    }
     const d = document.createElement('div'); d.style.whiteSpace = 'pre-wrap'; d.textContent = msg;
     log.prepend(d);
   } catch (e) {
@@ -2268,6 +2286,8 @@ mod tests {
             graph_edges: Vec::new(),
             actions: vec!["synthetic".to_string()],
             memory_stats: RuntimeMemoryStats::default(),
+            thought_ir: None,
+            thought_ir_sexpr: None,
         });
         let mut got_event = false;
         for _ in 0..10 {
@@ -2359,6 +2379,11 @@ mod tests {
         assert!(chat_hdr.starts_with("HTTP/1.1 200 OK"), "chat_hdr={chat_hdr}");
         let chat_val: serde_json::Value = serde_json::from_str(chat_body).expect("chat json");
         assert_eq!(chat_val["ok"], serde_json::Value::Bool(true));
+        assert!(chat_val.get("thought_ir").is_some(), "missing thought_ir key");
+        assert!(chat_val.get("thought_ir_sexpr").is_some(), "missing thought_ir_sexpr key");
+        if let Some(sexpr) = chat_val["thought_ir_sexpr"].as_str() {
+            assert!(sexpr.starts_with("(thought "), "unexpected sexpr: {sexpr}");
+        }
 
         // GET /api/status reports live daemon RSS & VRAM telemetry
         let st_resp = http_exchange(addr, "GET /api/status HTTP/1.1\r\nHost: localhost\r\n\r\n");

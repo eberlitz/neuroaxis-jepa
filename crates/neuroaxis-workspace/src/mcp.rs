@@ -806,10 +806,15 @@ impl NeuroaxisMcpProxy {
                 })
             });
 
+        let thought_ir_json = thought.telemetry.thought_ir.as_ref();
+        let thought_ir_sexpr = thought_ir_json.map(|ir| ir.to_sexpr());
+
         Ok(json!({
             "mode": if use_paragraph { "paragraph" } else { "utterance" },
             "input": { "lang": lang.as_str(), "text": trimmed },
             "talker": talker_json,
+            "thought_ir": thought_ir_json,
+            "thought_ir_sexpr": thought_ir_sexpr,
             "thought": format_thought_summary(&thought)
         }))
     }
@@ -1312,7 +1317,9 @@ fn format_thought_summary(thought: &ThoughtState) -> Value {
         "router_gates": router_gates,
         "sleep_events": sleep_events,
         "actions": actions,
-        "memory_stats": thought.memory_stats
+        "memory_stats": thought.memory_stats,
+        "thought_ir": tel.thought_ir,
+        "thought_ir_sexpr": tel.thought_ir.as_ref().map(|ir| ir.to_sexpr())
     })
 }
 
@@ -1733,6 +1740,11 @@ mod tests {
         ));
         assert_eq!(chat1["mode"], "utterance");
         assert!(chat1["thought"]["epoch"].as_u64().unwrap_or(0) >= 1);
+        assert!(chat1.get("thought_ir").is_some(), "missing thought_ir key");
+        assert!(chat1.get("thought_ir_sexpr").is_some(), "missing thought_ir_sexpr key");
+        if let Some(sexpr) = chat1["thought_ir_sexpr"].as_str() {
+            assert!(sexpr.starts_with("(thought "), "unexpected sexpr: {sexpr}");
+        }
 
         // Multi-clause paragraph chat.
         let chat2 = parse_tool_payload(&parse_reply(

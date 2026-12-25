@@ -459,11 +459,12 @@ fn print_chat_help() {
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
     println!("  /stats                         Show memory graph, Core v3, StasisGate, SelfModel & plasticity stats");
     println!("  /vocoder                       Show native TextVocoder, CodeVocoder & Core v3 status/stats");
+    println!("  /thought-ir [on|off]           Toggle live ThoughtIR S-expr inspection readout (M125-1)");
     println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
     println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
     println!("  /save                          Persist live session (memory.cbor, WAL, neural state, learners)");
     println!("  /help                          Show this help");
-    println!("  Flags: [--lang TAG] [--exec-mode deliberative|realtime] [--no-vocoder] [--no-code-vocoder] [--voice] [--concepts M]");
+    println!("  Flags: [--lang TAG] [--thought-ir] [--thought-ir-json] [--broca-url LOCAL_URL] [--broca-model NAME] [--exec-mode deliberative|realtime] [--no-vocoder] [--no-code-vocoder] [--voice] [--concepts M]");
     println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
     println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
     println!("  /quit                          Save local session (or detach if --attach) and exit");
@@ -718,6 +719,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
         .transpose()?;
     let exit_when_queue_empty = args.iter().any(|a| a == "--exit-when-idle");
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let broca_endpoint = parse_broca_endpoint_flags(args)?;
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     let use_host_fast_path = !args.iter().any(|a| a == "--no-host-fast-path");
     let enable_system1 = !args.iter().any(|a| a == "--no-system1");
@@ -849,6 +851,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.interleave_jobs = !no_interleave;
     cfg.modality_dropout_prob = modality_dropout;
     cfg.talker_endpoint = talker_endpoint.clone();
+    cfg.broca_realizer_endpoint = broca_endpoint.clone();
     cfg.enable_inner_voice = enable_inner_voice;
     cfg.use_host_fast_path = use_host_fast_path;
     cfg.enable_system1 = enable_system1;
@@ -1034,6 +1037,9 @@ fn print_code_outcome(out: &neuroaxis_workspace::CodeSynthesisOutcome) {
 pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
+    let broca_endpoint = parse_broca_endpoint_flags(args)?;
+    let mut show_thought_ir = args.iter().any(|a| a == "--thought-ir" || a == "--thought-ir-json");
+    let show_thought_ir_json = args.iter().any(|a| a == "--thought-ir-json");
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
     let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
@@ -1043,7 +1049,14 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let disable_voice = args.iter().any(|a| a == "--no-voice");
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::Deliberative)?;
     if let Some(socket_arg) = parse_string_flag(args, "--attach")? {
-        return run_chat_attached(Path::new(&socket_arg), &lang_arg, talker_endpoint);
+        return run_chat_attached(
+            Path::new(&socket_arg),
+            &lang_arg,
+            talker_endpoint,
+            broca_endpoint,
+            show_thought_ir,
+            show_thought_ir_json,
+        );
     }
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let starter = args.iter().any(|a| a == "--starter");
@@ -1078,6 +1091,11 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             endpoint: ep,
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
+    });
+    let broca_realizer = broca_endpoint.clone().map(|ep| {
+        neuroaxis_workspace::LocalBrocaRealizer::new(
+            neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+        )
     });
     let text_voc_exists = ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
     let mut native_vocoder = if !disable_vocoder && (text_voc_exists || explicit_vocoder) {
@@ -1197,6 +1215,19 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         }
         if trimmed == "/help" {
             print_chat_help();
+            continue;
+        }
+        if trimmed == "/thought-ir" || trimmed.starts_with("/thought-ir ") {
+            let arg = trimmed.strip_prefix("/thought-ir").unwrap_or("").trim();
+            show_thought_ir = match arg {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                _ => !show_thought_ir,
+            };
+            println!(
+                "ThoughtIR readout: {}",
+                if show_thought_ir { "ON" } else { "OFF" }
+            );
             continue;
         }
         if trimmed == "/talker" {
@@ -1724,6 +1755,48 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             Some(t)
         };
         if let Some(tel) = last_tel {
+            if show_thought_ir || broca_realizer.is_some() {
+                let ir = tel.thought_ir.clone().unwrap_or_else(|| {
+                    engine.build_thought_ir(
+                        &tel,
+                        trimmed,
+                        engine.discourse_memory().current_speaker().map(|(id, _)| *id),
+                    )
+                });
+                if show_thought_ir {
+                    println!("  [ThoughtIR] {}", ir.to_sexpr());
+                    if show_thought_ir_json {
+                        if let Ok(j) = ir.to_json_pretty() {
+                            println!("{j}");
+                        }
+                    }
+                }
+                if let Some(ref realizer) = broca_realizer {
+                    use neuroaxis_workspace::ThoughtIrRealizer;
+                    match realizer.realize(&ir) {
+                        Ok(ut) => {
+                            let fb = ut
+                                .fallback_reason
+                                .as_deref()
+                                .map(|r| format!(" [fallback: {r}]"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [Broca/{:?} {:.0}ms]{fb}: {}",
+                                ut.backend, ut.latency_ms, ut.text
+                            );
+                            if !ut.faithfulness.faithful {
+                                println!(
+                                    "  [Faithfulness WARN]: {}",
+                                    ut.faithfulness.warnings.join("; ")
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            println!("  [Broca ERROR]: {e}");
+                        }
+                    }
+                }
+            }
             let mut spoken_reply = tel
                 .actions
                 .iter()
@@ -1857,6 +1930,9 @@ fn run_chat_attached(
     socket_path: &Path,
     lang_arg: &str,
     talker_endpoint: Option<neuroaxis_workspace::LlmTalkerEndpoint>,
+    broca_endpoint: Option<neuroaxis_workspace::LocalBrocaEndpoint>,
+    mut show_thought_ir: bool,
+    show_thought_ir_json: bool,
 ) -> Result<(), String> {
     let client = IpcClient::connect(socket_path)
         .map_err(|e| format!("failed attaching to daemon '{}': {e}", socket_path.display()))?;
@@ -1878,6 +1954,11 @@ fn run_chat_attached(
             endpoint: ep,
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
+    });
+    let broca_realizer = broca_endpoint.clone().map(|ep| {
+        neuroaxis_workspace::LocalBrocaRealizer::new(
+            neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+        )
     });
 
     println!(
@@ -1927,6 +2008,19 @@ fn run_chat_attached(
         }
         if trimmed == "/help" {
             print_chat_help();
+            continue;
+        }
+        if trimmed == "/thought-ir" || trimmed.starts_with("/thought-ir ") {
+            let arg = trimmed.strip_prefix("/thought-ir").unwrap_or("").trim();
+            show_thought_ir = match arg {
+                "on" | "1" | "true" => true,
+                "off" | "0" | "false" => false,
+                _ => !show_thought_ir,
+            };
+            println!(
+                "ThoughtIR readout: {}",
+                if show_thought_ir { "ON" } else { "OFF" }
+            );
             continue;
         }
         if trimmed == "/talker" {
@@ -2388,6 +2482,45 @@ fn run_chat_attached(
                 .map_err(|e| format!("step failed: {e}"))?
         };
         print_telemetry(&t.telemetry);
+        if show_thought_ir || broca_realizer.is_some() {
+            if let Some(ref ir) = t.telemetry.thought_ir {
+                if show_thought_ir {
+                    println!("  [ThoughtIR] {}", ir.to_sexpr());
+                    if show_thought_ir_json {
+                        if let Ok(j) = ir.to_json_pretty() {
+                            println!("{j}");
+                        }
+                    }
+                }
+                if let Some(ref realizer) = broca_realizer {
+                    use neuroaxis_workspace::ThoughtIrRealizer;
+                    match realizer.realize(ir) {
+                        Ok(ut) => {
+                            let fb = ut
+                                .fallback_reason
+                                .as_deref()
+                                .map(|r| format!(" [fallback: {r}]"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [Broca/{:?} {:.0}ms]{fb}: {}",
+                                ut.backend, ut.latency_ms, ut.text
+                            );
+                            if !ut.faithfulness.faithful {
+                                println!(
+                                    "  [Faithfulness WARN]: {}",
+                                    ut.faithfulness.warnings.join("; ")
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            println!("  [Broca ERROR]: {e}");
+                        }
+                    }
+                }
+            } else if show_thought_ir {
+                println!("  [ThoughtIR] (none emitted for this tick)");
+            }
+        }
         if let Ok(Some(voc)) = client.latest_vocoder_output() {
             if voc.epoch == t.telemetry.epoch && !voc.text.trim().is_empty() {
                 let fb = voc

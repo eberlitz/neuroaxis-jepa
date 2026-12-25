@@ -907,7 +907,7 @@ fn call_http_openai_talker(
     Ok(text.to_string())
 }
 
-fn decode_http_response_body(headers: &str, raw_body: &str) -> Result<String, String> {
+pub(crate) fn decode_http_response_body(headers: &str, raw_body: &str) -> Result<String, String> {
     let status_line = headers.lines().next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
@@ -1158,6 +1158,7 @@ mod tests {
                 is_inner_voice: false,
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: None,
                 actions,
             },
             context_state: ws,

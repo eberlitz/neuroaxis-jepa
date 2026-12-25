@@ -14,6 +14,12 @@ pub mod epistemic;
 pub mod jepa1;
 pub mod scientist;
 pub mod system1;
+pub mod thought_ir;
+pub use thought_ir::{
+    AffectToneHint, ConceptUnfoldDefinition, ConceptUnfoldResolver, DEFAULT_UNFOLD_MAX_DEPTH,
+    THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct, is_raw_unnamed_id_surface,
+    unfold_concept_for_listener, unfold_for_listener,
+};
 pub use affect::{
     AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState,
     compute_resource_pressure,
@@ -885,6 +891,9 @@ pub struct EpochTelemetry {
     pub is_imagination: bool,
     #[serde(default)]
     pub affect: AffectSnapshot,
+    /// Optional explicit, ToM-unfolded `ThoughtIR` emitted on active speech/Q&A ticks (`M125-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_ir: Option<ThoughtIR>,
     pub actions: Vec<CognitiveAction>,
 }
 

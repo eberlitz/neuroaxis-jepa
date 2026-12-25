@@ -1362,6 +1362,7 @@ pub fn run_cognitive_eval(
                 is_inner_voice: false,
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: None,
                 actions: Vec::new(),
             },
             context_state: vec![0.0; dim],

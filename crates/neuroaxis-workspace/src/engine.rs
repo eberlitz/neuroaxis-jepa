@@ -2616,6 +2616,34 @@ impl CognitiveEngine {
         self.last_qa_result.as_ref()
     }
 
+    /// Builds an explicit, ToM-unfolded [`neuroaxis_core::ThoughtIR`] read-only from the
+    /// finalized telemetry of a turn (`M125-1`). Zero mutations to memory or workspace state.
+    pub fn build_thought_ir(
+        &self,
+        telemetry: &EpochTelemetry,
+        raw_user_text: &str,
+        listener_id: Option<ConceptId>,
+    ) -> neuroaxis_core::ThoughtIR {
+        let thought = neuroaxis_core::ThoughtState {
+            epoch: telemetry.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: self.preferred_lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: self.sleep_cycles,
+            telemetry: telemetry.clone(),
+            context_state: self.cached_context_state.clone(),
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+        crate::discourse_planner::build_thought_ir_for_thought(
+            self,
+            &thought,
+            raw_user_text,
+            listener_id,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn set_last_qa_result_for_test(&mut self, qa: Option<crate::qa::MemoryQaResult>) {
         self.last_qa_result = qa;
@@ -6092,7 +6120,7 @@ impl CognitiveEngine {
         }
 
         self.last_qa_result = qa_answer.clone();
-        Ok(EpochTelemetry {
+        let mut telemetry = EpochTelemetry {
             epoch: self.epoch,
             input_summary,
             active_concepts,
@@ -6112,8 +6140,25 @@ impl CognitiveEngine {
             is_inner_voice: is_inner_voice_tick,
             is_imagination: is_imagination_tick,
             affect: affect_snap,
+            thought_ir: None,
             actions,
-        })
+        };
+        // Emit explicit, ToM-unfolded `ThoughtIR` strictly on active non-idle/non-sleep/non-internal
+        // spoken or Q&A ticks (`M125-1`, zero overhead on idle/sleep/imagination soak ticks).
+        if !is_idle
+            && !did_sleep
+            && !is_internal_provenance
+            && (has_spoken_action || qa_answer.is_some())
+        {
+            let raw_text = match &input {
+                SensoryInput::Utterance { text, .. } => text.as_str(),
+                _ => "",
+            };
+            let listener_id = self.discourse_memory.current_speaker().map(|(id, _)| *id);
+            let ir = self.build_thought_ir(&telemetry, raw_text, listener_id);
+            telemetry.thought_ir = Some(ir);
+        }
+        Ok(telemetry)
     }
 
     /// Processes a multi-sentence or compound paragraph as ordered clause utterances while

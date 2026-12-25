@@ -337,6 +337,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub talker_endpoint: Option<LlmTalkerEndpoint>,
     #[serde(default)]
+    pub broca_realizer_endpoint: Option<crate::thought_realizer::LocalBrocaEndpoint>,
+    #[serde(default)]
     pub enable_inner_voice: bool,
     #[serde(default)]
     pub inner_voice_config: InnerVoiceConfig,
@@ -395,6 +397,7 @@ impl DaemonConfig {
             interleave_jobs: true,
             modality_dropout_prob: default_modality_dropout_prob(),
             talker_endpoint: None,
+            broca_realizer_endpoint: None,
             enable_inner_voice: false,
             inner_voice_config: InnerVoiceConfig::default(),
             use_host_fast_path: true,
@@ -1584,7 +1587,23 @@ impl NeuroaxisDaemon {
             }
         }
         let mut text_vocoder_loaded = false;
-        if cfg.enable_text_vocoder {
+        if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
+            let realizer = crate::thought_realizer::LocalBrocaRealizer::new(
+                crate::thought_realizer::LocalBrocaConfig::for_endpoint(broca_ep.clone()),
+            );
+            reg.register(Box::new(
+                crate::thought_realizer::ThoughtIrRoutedDecoder::new(
+                    "thought_ir_local_broca",
+                    Box::new(realizer),
+                )
+                .with_vocoder_slot(Arc::clone(&latest_vocoder_slot)),
+            ));
+            text_vocoder_loaded = true;
+            eprintln!(
+                "[daemon] Option 2 LocalBrocaRealizer active on {}",
+                broca_ep.describe()
+            );
+        } else if cfg.enable_text_vocoder {
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
                 match TextVocoderPipeline::load_from_dir(
                     TextVocoderPipelineConfig::default(),

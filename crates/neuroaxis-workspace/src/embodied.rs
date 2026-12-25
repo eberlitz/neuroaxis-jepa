@@ -2074,6 +2074,7 @@ mod tests {
                 is_inner_voice: false,
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: None,
                 actions: if is_idle {
                     vec![CognitiveAction::InternalRuminate]
                 } else {

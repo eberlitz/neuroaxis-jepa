@@ -1200,6 +1200,7 @@ mod tests {
                     is_inner_voice: false,
                     is_imagination: false,
                     affect: AffectSnapshot::default(),
+                    thought_ir: None,
                     actions,
                 },
             }

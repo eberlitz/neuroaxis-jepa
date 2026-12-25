@@ -2757,6 +2757,7 @@ pub(crate) fn run_vocoder_demo(args: &[String]) -> Result<(), String> {
             is_inner_voice: false,
             is_imagination: false,
             affect: neuroaxis_core::AffectSnapshot::default(),
+            thought_ir: None,
             actions,
         }
     };

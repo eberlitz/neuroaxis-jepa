@@ -1957,6 +1957,7 @@ mod tests {
                         is_inner_voice: false,
                         is_imagination: false,
                         affect: neuroaxis_core::AffectSnapshot::default(),
+                        thought_ir: None,
                         actions,
                     },
                     context_state: vec![0.1; 64],

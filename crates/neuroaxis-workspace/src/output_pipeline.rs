@@ -1140,6 +1140,7 @@ mod tests {
                 is_inner_voice: false,
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: None,
                 actions,
             },
             context_state: deterministic_unit_vec(77, 32),

@@ -77,6 +77,7 @@ pub mod text_multiview;
 pub mod text_planes;
 pub mod text_train;
 pub mod thought_bench;
+pub mod thought_realizer;
 pub mod tom;
 pub mod tom_bench;
 pub mod trimodal_pretrain;
@@ -90,6 +91,12 @@ pub mod web_cockpit;
 pub mod wernicke;
 pub mod world_model;
 
+pub use thought_realizer::{
+    FaithfulnessReport, LocalBrocaConfig, LocalBrocaEndpoint, LocalBrocaRealizer,
+    RealizedUtterance, ThoughtIrDebugRealizer, ThoughtIrDecoderStats, ThoughtIrRealizer,
+    ThoughtIrRoutedDecoder, ThoughtRealizerBackend, build_dumb_mouth_prompts,
+    verify_realization_faithfulness,
+};
 pub use trimodal_pretrain::{
     StaticAudioAnchor, StaticVisionAnchor, TriModalEpochReport, TriModalPreparedClip,
     TriModalSigLipParams, TriModalTrainConfig, TriModalTrainResult, build_m121_audio_env_meta,

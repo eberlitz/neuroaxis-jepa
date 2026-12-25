@@ -8,9 +8,12 @@
 use std::collections::HashSet;
 
 use neuroaxis_core::{
-    ConceptId, PartOfSpeech, SemanticRelationKind, ThoughtState, cosine_similarity, l2_norm,
+    AffectSnapshot, AffectToneHint, ConceptId, ConceptUnfoldDefinition, ConceptUnfoldResolver,
+    DEFAULT_UNFOLD_MAX_DEPTH, LanguageTag, PartOfSpeech, SemanticRelationKind,
+    THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct, ThoughtState,
+    cosine_similarity, is_raw_unnamed_id_surface, l2_norm, unfold_for_listener,
 };
-use neuroaxis_memory::RelationSource;
+use neuroaxis_memory::{AssociativeMemory, RelationSource};
 
 use crate::construction_bank::ClauseRole;
 use crate::discourse::DialogueAct;
@@ -915,6 +918,897 @@ pub fn plan_event_pragmatic_frame(
     f
 }
 
+// ---------------------------------------------------------------------------
+// M125-1: Memory/ToM-backed recursive ThoughtIR unfolding & builders
+// ---------------------------------------------------------------------------
+
+/// Read-only resolver binding `neuroaxis-core`'s recursive [`unfold_for_listener`] to
+/// `AssociativeMemory`'s lexical tables, `ProceduralSkillLibrary`, confirmed relations,
+/// and `M62` Theory-of-Mind (`EpistemicWorldState`).
+pub struct MemoryTomUnfoldResolver<'a> {
+    pub memory: &'a AssociativeMemory,
+}
+
+impl<'a> MemoryTomUnfoldResolver<'a> {
+    pub fn new(memory: &'a AssociativeMemory) -> Self {
+        Self { memory }
+    }
+
+    fn clean_surface_for(&self, cid: ConceptId, lang: &LanguageTag) -> Option<String> {
+        let canon = self.memory.canonical_id(cid);
+        if self.memory.is_nameless(canon) {
+            return None;
+        }
+        let raw = self.memory.label_for(canon, lang).replace('_', " ");
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_raw_unnamed_id_surface(trimmed) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
+    fn has_compositional_definition(&self, cid: ConceptId, lang: &LanguageTag) -> bool {
+        let canon = self.memory.canonical_id(cid);
+        if let Some(surface) = self.clean_surface_for(canon, lang) {
+            let norm = surface.to_ascii_lowercase();
+            if self
+                .memory
+                .procedural_skills()
+                .skills
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&norm))
+            {
+                return true;
+            }
+        }
+        self.memory.all_relations_for(canon).iter().any(|r| {
+            r.is_confirmed()
+                && self.memory.canonical_id(r.subject) == canon
+                && self.memory.canonical_id(r.target) != canon
+                && matches!(
+                    r.relation,
+                    SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
+                )
+        })
+    }
+}
+
+impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
+    fn listener_known_surface(
+        &self,
+        concept: ConceptId,
+        lang: &LanguageTag,
+        listener: Option<ConceptId>,
+    ) -> Option<String> {
+        let canon = self.memory.canonical_id(concept);
+        let surface = self.clean_surface_for(canon, lang)?;
+        if let Some(listener_cid) = listener {
+            let listener_canon = self.memory.canonical_id(listener_cid);
+            match self
+                .memory
+                .epistemic_state()
+                .agent_knows_concept(listener_canon, canon)
+            {
+                Some(false) => return None,
+                Some(true) => return Some(surface),
+                None => {
+                    if self.has_compositional_definition(canon, lang) {
+                        return None;
+                    }
+                    return Some(surface);
+                }
+            }
+        }
+        Some(surface)
+    }
+
+    fn concept_definition(
+        &self,
+        concept: ConceptId,
+        lang: &LanguageTag,
+    ) -> Option<ConceptUnfoldDefinition> {
+        let canon = self.memory.canonical_id(concept);
+        let mut component_steps = Vec::new();
+        let mut definitional_relations = Vec::new();
+        let mut abstraction_level = 0u8;
+
+        // 1. Check procedural skills by matching label (M125-4 will also attach direct concept_id).
+        if let Some(surface) = self.clean_surface_for(canon, lang) {
+            if let Some(skill) = self
+                .memory
+                .procedural_skills()
+                .skills
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&surface))
+            {
+                abstraction_level = 1;
+                for st in &skill.steps {
+                    let step_cid = self.memory.canonical_id(st.action_kind);
+                    if step_cid != canon {
+                        component_steps.push(step_cid);
+                    }
+                }
+            }
+        }
+
+        // 2. Collect confirmed compositional (DependsOn/Holonym) and definitional relations.
+        for r in self.memory.all_relations_for(canon) {
+            if !r.is_confirmed() || self.memory.canonical_id(r.subject) != canon {
+                continue;
+            }
+            let tgt = self.memory.canonical_id(r.target);
+            if tgt == canon {
+                continue;
+            }
+            if matches!(
+                r.relation,
+                SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
+            ) {
+                abstraction_level = abstraction_level.max(1);
+                if !component_steps.contains(&tgt) && component_steps.len() < 8 {
+                    component_steps.push(tgt);
+                }
+            } else if matches!(
+                r.relation,
+                SemanticRelationKind::Hypernym
+                    | SemanticRelationKind::HasProperty
+                    | SemanticRelationKind::UsedFor
+                    | SemanticRelationKind::LocatedIn
+                    | SemanticRelationKind::Causes
+                    | SemanticRelationKind::PartOf
+            ) && definitional_relations.len() < 4
+            {
+                let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+                    r.relation.label_pt()
+                } else {
+                    r.relation.label_en()
+                };
+                let pred_id = synthetic_relation_concept_id(r.relation);
+                definitional_relations.push((pred_id, pred_lbl.to_string(), tgt));
+            }
+        }
+
+        let fallback_descriptor = self
+            .memory
+            .concept(canon)
+            .and_then(|node| {
+                node.origin_modality.as_ref().map(|m| match m.as_str() {
+                    "vision" => "visual entity".to_string(),
+                    "audio" => "sound event".to_string(),
+                    "tactile" => "tactile stimulus".to_string(),
+                    "motor" => "motor action".to_string(),
+                    _ => "entity".to_string(),
+                })
+            })
+            .or_else(|| {
+                let cat = self.memory.category_display_name(canon);
+                if !cat.trim().is_empty()
+                    && !is_raw_unnamed_id_surface(&cat)
+                    && !cat.eq_ignore_ascii_case("unknown")
+                {
+                    Some(cat.replace('_', " "))
+                } else {
+                    None
+                }
+            });
+
+        if component_steps.is_empty()
+            && definitional_relations.is_empty()
+            && fallback_descriptor.is_none()
+        {
+            None
+        } else {
+            Some(ConceptUnfoldDefinition {
+                abstraction_level,
+                args: Vec::new(),
+                component_steps,
+                definitional_relations,
+                fallback_descriptor,
+            })
+        }
+    }
+}
+
+fn synthetic_relation_concept_id(rel: SemanticRelationKind) -> ConceptId {
+    let idx = match rel {
+        SemanticRelationKind::Hypernym => 1,
+        SemanticRelationKind::HasProperty => 2,
+        SemanticRelationKind::LocatedIn => 3,
+        SemanticRelationKind::UsedFor => 4,
+        SemanticRelationKind::PartOf => 5,
+        SemanticRelationKind::Causes => 6,
+        SemanticRelationKind::DependsOn => 7,
+        SemanticRelationKind::Holonym => 8,
+        _ => 9,
+    };
+    ConceptId(0xFFFF_0000u32 + idx)
+}
+
+fn lookup_concept_or_placeholder(
+    mem: &AssociativeMemory,
+    lang: &LanguageTag,
+    surface: &str,
+) -> (ConceptId, String) {
+    let clean = surface.replace('_', " ").trim().to_string();
+    if let Some(&(cid, _)) = mem.resolve_lexeme(lang, &clean).first() {
+        let canon = mem.canonical_id(cid);
+        let lbl = mem.label_for(canon, lang).replace('_', " ");
+        let final_lbl = if is_raw_unnamed_id_surface(&lbl) {
+            clean
+        } else {
+            lbl
+        };
+        return (canon, final_lbl);
+    }
+    (ConceptId(0), clean)
+}
+
+fn node_from_surface(mem: &AssociativeMemory, lang: &LanguageTag, surface: &str) -> ThoughtNode {
+    let clean = surface.trim();
+    if clean.is_empty() || is_raw_unnamed_id_surface(clean) {
+        return ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: 0.75,
+            gap: Some("unnamed concept".to_string()),
+        };
+    }
+    let (cid, lbl) = lookup_concept_or_placeholder(mem, lang, clean);
+    if is_raw_unnamed_id_surface(&lbl) {
+        ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: 0.75,
+            gap: Some("unnamed concept".to_string()),
+        }
+    } else {
+        ThoughtNode::NamedConcept {
+            id: cid,
+            surface: lbl,
+        }
+    }
+}
+
+fn push_verbatim_clean(spans: &mut Vec<String>, candidate: &str) {
+    let clean = candidate.trim();
+    if !clean.is_empty()
+        && !is_raw_unnamed_id_surface(clean)
+        && !spans.iter().any(|s| s.eq_ignore_ascii_case(clean))
+    {
+        spans.push(clean.to_string());
+    }
+}
+
+fn tone_label_from_stance(stance: PragmaticStance, certainty: f32) -> &'static str {
+    if certainty < 0.55 {
+        return "uncertain";
+    }
+    match stance {
+        PragmaticStance::Warm => "warm",
+        PragmaticStance::Neutral => "neutral",
+        PragmaticStance::Curious => "curious",
+        PragmaticStance::Cautious => "cautious",
+        PragmaticStance::Affirmative => "affirmative",
+        PragmaticStance::Negative => "negative",
+    }
+}
+
+/// Converts an [`EventPragmaticFrame`] into a ToM-unfolded [`ThoughtIR`] (`M125-1`).
+pub fn build_thought_ir_from_frame(
+    engine: &CognitiveEngine,
+    frame: &EventPragmaticFrame,
+    listener_id: Option<ConceptId>,
+    epoch: u64,
+) -> ThoughtIR {
+    let mem = engine.memory();
+    let lang = LanguageTag::new(&frame.lang);
+    let mut nodes = Vec::new();
+    let mut verbatim_spans = Vec::new();
+    for sp in &frame.copy_spans {
+        push_verbatim_clean(&mut verbatim_spans, sp);
+    }
+
+    let speech_act = match frame.move_kind {
+        CommunicativeMove::SocialGreeting => {
+            nodes.push(ThoughtNode::NamedConcept {
+                id: ConceptId(0),
+                surface: "greeting".to_string(),
+            });
+            ThoughtSpeechAct::SocialGreeting
+        }
+        CommunicativeMove::ExpressAffect => {
+            let tone_word = if frame.affect_valence > 0.2 {
+                "positive"
+            } else if frame.affect_valence < -0.2 {
+                "strained"
+            } else {
+                "calm"
+            };
+            nodes.push(ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: (1.0 - frame.certainty).clamp(0.0, 1.0),
+                gap: Some(tone_word.to_string()),
+            });
+            ThoughtSpeechAct::ExpressAffect
+        }
+        CommunicativeMove::AskClarification => {
+            nodes.push(ThoughtNode::EpistemicState {
+                known: false,
+                uncertainty: (1.0 - frame.certainty).clamp(0.35, 1.0),
+                gap: frame.grounded_answer.clone().or_else(|| {
+                    frame
+                        .epistemic_gap_target
+                        .map(|cid| mem.label_for(mem.canonical_id(cid), &lang).replace('_', " "))
+                        .filter(|s| !is_raw_unnamed_id_surface(s))
+                }),
+            });
+            ThoughtSpeechAct::AskClarification
+        }
+        CommunicativeMove::ExplainCause => {
+            let cause_lbl = frame.causal_source.as_deref().unwrap_or("");
+            let effect_lbl = frame.causal_target.as_deref().unwrap_or("");
+            let cause = node_from_surface(mem, &lang, cause_lbl);
+            let effect = node_from_surface(mem, &lang, effect_lbl);
+            if !cause_lbl.is_empty() {
+                push_verbatim_clean(&mut verbatim_spans, cause_lbl);
+            }
+            if !effect_lbl.is_empty() {
+                push_verbatim_clean(&mut verbatim_spans, effect_lbl);
+            }
+            nodes.push(ThoughtNode::Causal {
+                cause: Box::new(cause),
+                effect: Box::new(effect),
+            });
+            ThoughtSpeechAct::ExplainCause
+        }
+        CommunicativeMove::CompareEntities => {
+            let a_lbl = frame.primary_subject.as_deref().unwrap_or("");
+            let b_lbl = frame.secondary_subject.as_deref().unwrap_or("");
+            if !a_lbl.is_empty() {
+                push_verbatim_clean(&mut verbatim_spans, a_lbl);
+            }
+            if !b_lbl.is_empty() {
+                push_verbatim_clean(&mut verbatim_spans, b_lbl);
+            }
+            let left = node_from_surface(mem, &lang, a_lbl);
+            let right = node_from_surface(mem, &lang, b_lbl);
+            nodes.push(ThoughtNode::Contrast {
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+            for shared in &frame.shared_features {
+                nodes.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                    predicate_label: "shared".to_string(),
+                    subject: Box::new(node_from_surface(mem, &lang, a_lbl)),
+                    object: Box::new(node_from_surface(mem, &lang, shared)),
+                    polarity: true,
+                    confidence: frame.certainty,
+                });
+            }
+            ThoughtSpeechAct::Compare
+        }
+        CommunicativeMove::VerifyPolarity => {
+            let pol = frame.polarity.unwrap_or(!frame.negated);
+            let subj = frame
+                .primary_subject
+                .as_deref()
+                .map(|s| node_from_surface(mem, &lang, s))
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: (1.0 - frame.certainty).clamp(0.0, 1.0),
+                    gap: None,
+                });
+            let obj = frame
+                .secondary_subject
+                .as_deref()
+                .or(frame.grounded_answer.as_deref())
+                .map(|s| node_from_surface(mem, &lang, s))
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: pol,
+                    uncertainty: (1.0 - frame.certainty).clamp(0.0, 1.0),
+                    gap: None,
+                });
+            nodes.push(ThoughtNode::Proposition {
+                predicate: frame
+                    .predicate
+                    .unwrap_or_else(|| synthetic_relation_concept_id(SemanticRelationKind::HasProperty)),
+                predicate_label: frame
+                    .predicate_label
+                    .clone()
+                    .unwrap_or_else(|| "is".to_string()),
+                subject: Box::new(subj),
+                object: Box::new(obj),
+                polarity: pol,
+                confidence: frame.certainty,
+            });
+            ThoughtSpeechAct::VerifyPolarity
+        }
+        CommunicativeMove::ReconcileBelief => {
+            let subj_lbl = frame.primary_subject.as_deref().unwrap_or("");
+            let truth_lbl = frame.secondary_subject.as_deref().unwrap_or("");
+            let believed_lbl = frame
+                .nested
+                .as_deref()
+                .and_then(|n| match n {
+                    NestedProposition::Belief { proposition, .. } => {
+                        proposition.secondary_subject.as_deref()
+                    }
+                    _ => None,
+                })
+                .unwrap_or("");
+            let pred_lbl = frame
+                .predicate_label
+                .clone()
+                .unwrap_or_else(|| "relates to".to_string());
+            let left = ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(SemanticRelationKind::Hypernym),
+                predicate_label: pred_lbl.clone(),
+                subject: Box::new(node_from_surface(mem, &lang, subj_lbl)),
+                object: Box::new(node_from_surface(mem, &lang, believed_lbl)),
+                polarity: false,
+                confidence: frame.certainty,
+            };
+            let right = ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(SemanticRelationKind::Hypernym),
+                predicate_label: pred_lbl,
+                subject: Box::new(node_from_surface(mem, &lang, subj_lbl)),
+                object: Box::new(node_from_surface(mem, &lang, truth_lbl)),
+                polarity: true,
+                confidence: frame.certainty.max(0.8),
+            };
+            nodes.push(ThoughtNode::Contrast {
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+            ThoughtSpeechAct::ReconcileBelief
+        }
+        CommunicativeMove::RecallEpisode => {
+            let items: Vec<ThoughtNode> = frame
+                .episodic_items
+                .iter()
+                .map(|s| node_from_surface(mem, &lang, s))
+                .collect();
+            if !items.is_empty() {
+                nodes.push(ThoughtNode::Sequence(items));
+            } else {
+                nodes.push(ThoughtNode::EpistemicState {
+                    known: false,
+                    uncertainty: 0.7,
+                    gap: Some("no matching episode".to_string()),
+                });
+            }
+            ThoughtSpeechAct::RecallEpisode
+        }
+        CommunicativeMove::AcknowledgeTeach => {
+            if let (Some(subj), Some(tgt)) = (
+                frame.primary_subject.as_deref(),
+                frame.secondary_subject.as_deref(),
+            ) {
+                nodes.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                    predicate_label: "learned".to_string(),
+                    subject: Box::new(node_from_surface(mem, &lang, subj)),
+                    object: Box::new(node_from_surface(mem, &lang, tgt)),
+                    polarity: true,
+                    confidence: 1.0,
+                });
+            }
+            ThoughtSpeechAct::AcknowledgeTeach
+        }
+        CommunicativeMove::CuriosityFollowUp => {
+            nodes.push(ThoughtNode::EpistemicState {
+                known: false,
+                uncertainty: (1.0 - frame.certainty).clamp(0.4, 1.0),
+                gap: frame.primary_subject.clone(),
+            });
+            ThoughtSpeechAct::AskClarification
+        }
+        CommunicativeMove::ExplainConcept | CommunicativeMove::FollowUpElaborate => {
+            for prop in &frame.propositions {
+                let rel = prop.relation.unwrap_or(SemanticRelationKind::HasProperty);
+                let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+                    rel.label_pt()
+                } else {
+                    rel.label_en()
+                };
+                push_verbatim_clean(&mut verbatim_spans, &prop.subject_span);
+                let obj_node = if let (Some(oid), Some(ospan)) =
+                    (prop.object_id, prop.object_span.as_deref())
+                {
+                    push_verbatim_clean(&mut verbatim_spans, ospan);
+                    ThoughtNode::NamedConcept {
+                        id: oid,
+                        surface: ospan.to_string(),
+                    }
+                } else {
+                    ThoughtNode::EpistemicState {
+                        known: true,
+                        uncertainty: 0.2,
+                        gap: None,
+                    }
+                };
+                nodes.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(rel),
+                    predicate_label: pred_lbl.to_string(),
+                    subject: Box::new(ThoughtNode::NamedConcept {
+                        id: prop.subject_id,
+                        surface: prop.subject_span.clone(),
+                    }),
+                    object: Box::new(obj_node),
+                    polarity: true,
+                    confidence: prop.relevance_score.clamp(0.0, 1.0),
+                });
+            }
+            if nodes.is_empty() {
+                if let Some(ref subj) = frame.primary_subject {
+                    push_verbatim_clean(&mut verbatim_spans, subj);
+                    nodes.push(node_from_surface(mem, &lang, subj));
+                } else if let Some(ref ans) = frame.grounded_answer {
+                    nodes.push(ThoughtNode::EpistemicState {
+                        known: true,
+                        uncertainty: (1.0 - frame.certainty).clamp(0.0, 1.0),
+                        gap: Some(ans.clone()),
+                    });
+                }
+            }
+            if frame.move_kind == CommunicativeMove::ExplainConcept && !frame.propositions.is_empty()
+            {
+                ThoughtSpeechAct::Answer
+            } else {
+                ThoughtSpeechAct::Assert
+            }
+        }
+    };
+
+    let raw_ir = ThoughtIR {
+        schema_version: THOUGHT_IR_SCHEMA_VERSION,
+        speech_act,
+        target_lang: lang,
+        listener_id,
+        nodes,
+        verbatim_spans,
+        affect_tone_hint: AffectToneHint {
+            valence: frame.affect_valence,
+            arousal: frame.affect_arousal,
+            certainty: frame.certainty,
+            tone: tone_label_from_stance(frame.stance, frame.certainty).to_string(),
+        },
+        expected_polarity: frame.polarity,
+        epoch,
+    };
+
+    let resolver = MemoryTomUnfoldResolver::new(mem);
+    unfold_for_listener(&raw_ir, &resolver, DEFAULT_UNFOLD_MAX_DEPTH)
+}
+
+/// Converts a [`crate::qa::MemoryQaResult`] (including abstentions) into a ToM-unfolded
+/// [`ThoughtIR`] (`M125-1`).
+pub fn build_thought_ir_from_qa(
+    engine: &CognitiveEngine,
+    qa: &crate::qa::MemoryQaResult,
+    lang: &LanguageTag,
+    listener_id: Option<ConceptId>,
+    affect: &AffectSnapshot,
+    epistemic_dispersion: f32,
+    epoch: u64,
+) -> ThoughtIR {
+    let mem = engine.memory();
+    let certainty = (1.0 - epistemic_dispersion).clamp(0.0, 1.0);
+    let mut nodes = Vec::new();
+    let mut verbatim_spans = Vec::new();
+
+    if !qa.grounded {
+        let gap = qa
+            .target_concept
+            .map(|c| mem.label_for(mem.canonical_id(c), lang).replace('_', " "))
+            .filter(|s| !is_raw_unnamed_id_surface(s))
+            .unwrap_or_else(|| "insufficient grounded evidence".to_string());
+        nodes.push(ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: epistemic_dispersion.max(0.75).clamp(0.0, 1.0),
+            gap: Some(gap),
+        });
+        let ir = ThoughtIR {
+            schema_version: THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: ThoughtSpeechAct::Abstain,
+            target_lang: lang.clone(),
+            listener_id,
+            nodes,
+            verbatim_spans,
+            affect_tone_hint: AffectToneHint::from_public_affect(affect, certainty, "uncertain"),
+            expected_polarity: None,
+            epoch,
+        };
+        return unfold_for_listener(
+            &ir,
+            &MemoryTomUnfoldResolver::new(mem),
+            DEFAULT_UNFOLD_MAX_DEPTH,
+        );
+    }
+
+    let speech_act = match &qa.kind {
+        crate::qa::MemoryQueryKind::WhyCauses { surface, target } => {
+            let tgt = target
+                .map(|c| {
+                    let canon = mem.canonical_id(c);
+                    let lbl = mem.label_for(canon, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: canon,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    push_verbatim_clean(&mut verbatim_spans, surface);
+                    node_from_surface(mem, lang, surface)
+                });
+            let src = qa
+                .active_concepts
+                .iter()
+                .find(|(c, _)| {
+                    target
+                        .map(|t| mem.canonical_id(*c) != mem.canonical_id(t))
+                        .unwrap_or(true)
+                })
+                .map(|(c, _)| {
+                    let canon = mem.canonical_id(*c);
+                    let lbl = mem.label_for(canon, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: canon,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: false,
+                    uncertainty: 0.6,
+                    gap: Some("unknown cause".to_string()),
+                });
+            nodes.push(ThoughtNode::Causal {
+                cause: Box::new(src),
+                effect: Box::new(tgt),
+            });
+            ThoughtSpeechAct::ExplainCause
+        }
+        crate::qa::MemoryQueryKind::ConnectConcepts {
+            a_surface,
+            a,
+            b_surface,
+            b,
+        } => {
+            let left = a
+                .map(|c| ThoughtNode::NamedConcept {
+                    id: mem.canonical_id(c),
+                    surface: mem.label_for(mem.canonical_id(c), lang).replace('_', " "),
+                })
+                .unwrap_or_else(|| node_from_surface(mem, lang, a_surface));
+            let right = b
+                .map(|c| ThoughtNode::NamedConcept {
+                    id: mem.canonical_id(c),
+                    surface: mem.label_for(mem.canonical_id(c), lang).replace('_', " "),
+                })
+                .unwrap_or_else(|| node_from_surface(mem, lang, b_surface));
+            push_verbatim_clean(&mut verbatim_spans, a_surface);
+            push_verbatim_clean(&mut verbatim_spans, b_surface);
+            nodes.push(ThoughtNode::Contrast {
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+            ThoughtSpeechAct::Compare
+        }
+        crate::qa::MemoryQueryKind::RecallEpisodic { .. } => {
+            let items: Vec<ThoughtNode> = qa
+                .active_concepts
+                .iter()
+                .take(5)
+                .map(|(c, _)| {
+                    let canon = mem.canonical_id(*c);
+                    let lbl = mem.label_for(canon, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: canon,
+                        surface: lbl,
+                    }
+                })
+                .collect();
+            nodes.push(ThoughtNode::Sequence(items));
+            ThoughtSpeechAct::RecallEpisode
+        }
+        _ if qa.polarity.is_some() => {
+            let pol = qa.polarity.unwrap_or(true);
+            let subj = qa
+                .active_concepts
+                .first()
+                .map(|(c, _)| mem.canonical_id(*c))
+                .or(qa.target_concept.map(|c| mem.canonical_id(c)))
+                .map(|cid| {
+                    let lbl = mem.label_for(cid, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: cid,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.2,
+                    gap: None,
+                });
+            let obj = qa
+                .target_concept
+                .map(|c| mem.canonical_id(c))
+                .map(|cid| {
+                    let lbl = mem.label_for(cid, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: cid,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: pol,
+                    uncertainty: 0.2,
+                    gap: None,
+                });
+            nodes.push(ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                predicate_label: "is".to_string(),
+                subject: Box::new(subj),
+                object: Box::new(obj),
+                polarity: pol,
+                confidence: certainty,
+            });
+            ThoughtSpeechAct::VerifyPolarity
+        }
+        _ => {
+            if let Some(cid) = qa.target_concept.map(|c| mem.canonical_id(c)) {
+                let lbl = mem.label_for(cid, lang).replace('_', " ");
+                push_verbatim_clean(&mut verbatim_spans, &lbl);
+                nodes.push(ThoughtNode::NamedConcept {
+                    id: cid,
+                    surface: lbl,
+                });
+            } else if !qa.active_concepts.is_empty() {
+                let items: Vec<ThoughtNode> = qa
+                    .active_concepts
+                    .iter()
+                    .take(4)
+                    .map(|(c, _)| {
+                        let canon = mem.canonical_id(*c);
+                        let lbl = mem.label_for(canon, lang).replace('_', " ");
+                        push_verbatim_clean(&mut verbatim_spans, &lbl);
+                        ThoughtNode::NamedConcept {
+                            id: canon,
+                            surface: lbl,
+                        }
+                    })
+                    .collect();
+                nodes.push(ThoughtNode::Sequence(items));
+            }
+            ThoughtSpeechAct::Answer
+        }
+    };
+
+    let raw_ir = ThoughtIR {
+        schema_version: THOUGHT_IR_SCHEMA_VERSION,
+        speech_act,
+        target_lang: lang.clone(),
+        listener_id,
+        nodes,
+        verbatim_spans,
+        affect_tone_hint: AffectToneHint::from_public_affect(affect, certainty, "neutral"),
+        expected_polarity: qa.polarity,
+        epoch,
+    };
+    unfold_for_listener(
+        &raw_ir,
+        &MemoryTomUnfoldResolver::new(mem),
+        DEFAULT_UNFOLD_MAX_DEPTH,
+    )
+}
+
+/// Converts a [`crate::scientist::SymbolicPlanOutcome`] into a ToM-unfolded [`ThoughtIR`]
+/// (`M125-1`), recursively unfolding any skill/action `ConceptId` unknown to `listener_id`.
+pub fn build_thought_ir_from_symbolic_plan(
+    engine: &CognitiveEngine,
+    outcome: &crate::scientist::SymbolicPlanOutcome,
+    lang: &LanguageTag,
+    listener_id: Option<ConceptId>,
+    epoch: u64,
+) -> ThoughtIR {
+    let mem = engine.memory();
+    let resolver = MemoryTomUnfoldResolver::new(mem);
+    let mut nodes = Vec::new();
+    let speech_act = if !outcome.solved {
+        nodes.push(ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: 0.9,
+            gap: Some("no plan found".to_string()),
+        });
+        ThoughtSpeechAct::Abstain
+    } else {
+        let steps: Vec<ThoughtNode> = outcome
+            .actions
+            .iter()
+            .map(|step| {
+                let args: Vec<ThoughtNode> = step
+                    .args
+                    .iter()
+                    .map(|a| {
+                        neuroaxis_core::unfold_concept_for_listener(
+                            mem.canonical_id(*a),
+                            lang,
+                            listener_id,
+                            &resolver,
+                            DEFAULT_UNFOLD_MAX_DEPTH,
+                        )
+                    })
+                    .collect();
+                let action_node = neuroaxis_core::unfold_concept_for_listener(
+                    mem.canonical_id(step.action_kind),
+                    lang,
+                    listener_id,
+                    &resolver,
+                    DEFAULT_UNFOLD_MAX_DEPTH,
+                );
+                if args.is_empty() {
+                    action_node
+                } else {
+                    ThoughtNode::Unfold {
+                        id: mem.canonical_id(step.action_kind),
+                        level: 1,
+                        args,
+                        children: vec![action_node],
+                    }
+                }
+            })
+            .collect();
+        nodes.push(ThoughtNode::Sequence(steps));
+        ThoughtSpeechAct::DescribePlan
+    };
+    let raw_ir = ThoughtIR {
+        schema_version: THOUGHT_IR_SCHEMA_VERSION,
+        speech_act,
+        target_lang: lang.clone(),
+        listener_id,
+        nodes,
+        verbatim_spans: Vec::new(),
+        affect_tone_hint: AffectToneHint::default(),
+        expected_polarity: None,
+        epoch,
+    };
+    unfold_for_listener(&raw_ir, &resolver, DEFAULT_UNFOLD_MAX_DEPTH)
+}
+
+/// Top-level helper building a ToM-unfolded [`ThoughtIR`] from a [`ThoughtState`] and optional
+/// raw user text (`M125-1`).
+pub fn build_thought_ir_for_thought(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    raw_user_text: &str,
+    listener_id: Option<ConceptId>,
+) -> ThoughtIR {
+    if let Some(qa) = engine.last_qa_result() {
+        if !qa.grounded {
+            return build_thought_ir_from_qa(
+                engine,
+                qa,
+                &thought.preferred_lang,
+                listener_id,
+                &thought.telemetry.affect,
+                thought.telemetry.epistemic_dispersion,
+                thought.epoch,
+            );
+        }
+    }
+    let act = if raw_user_text.trim_end().ends_with('?') {
+        DialogueAct::Query
+    } else {
+        DialogueAct::Assert
+    };
+    let frame = plan_event_pragmatic_frame(engine, thought, act, raw_user_text, 3);
+    build_thought_ir_from_frame(engine, &frame, listener_id, thought.epoch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,6 +1966,7 @@ mod tests {
             is_inner_voice: false,
             is_imagination: false,
             affect: neuroaxis_core::AffectSnapshot::default(),
+            thought_ir: None,
             actions: Vec::new(),
         };
         let thought = ThoughtState {
@@ -1321,6 +2216,7 @@ mod tests {
                 is_inner_voice: false,
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: None,
                 actions: Vec::new(),
             },
             memory_stats: RuntimeMemoryStats::default(),
@@ -1365,5 +2261,229 @@ mod tests {
         assert_eq!(en_pt.merge_missing_multilingual_dialogue_rules(), 0);
         assert!(en_pt.rules_for_lang(&LanguageTag::new("es")).is_empty());
         assert!(en_pt.rules_for_lang(&LanguageTag::new("de")).is_empty());
+    }
+
+    #[test]
+    fn m125_1_thought_ir_builds_qa_causal_belief_revision_abstention_and_plan() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add_word = |mem: &mut AssociativeMemory,
+                        word: &str,
+                        pos: PartOfSpeech,
+                        cat: SemanticCategory,
+                        seed: u64|
+         -> ConceptId {
+            let cid = mem
+                .insert_concept(cat, pos, None, deterministic_unit_vec(seed, dim), None, 0)
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, lang.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, lang.clone(), word);
+            cid
+        };
+        let rain = add_word(&mut mem, "rain", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, 101);
+        let wet = add_word(&mut mem, "wet_ground", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, 102);
+        let pick = add_word(&mut mem, "pick_up", PartOfSpeech::Verb, SemanticCategory::Action, 103);
+        let cube = add_word(&mut mem, "cube", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, 104);
+        let wcfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &device);
+        let engine = CognitiveEngine::new(model, mem, wcfg, device);
+        let aff = AffectSnapshot::default();
+
+        // 1. Grounded causal Q&A.
+        let causal_qa = crate::qa::MemoryQaResult {
+            kind: crate::qa::MemoryQueryKind::WhyCauses {
+                surface: "wet ground".to_string(),
+                target: Some(wet),
+            },
+            answer: "Rain causes wet ground.".to_string(),
+            active_concepts: vec![(rain, 0.9), (wet, 0.8)],
+            target_concept: Some(wet),
+            grounded: true,
+            polarity: None,
+        };
+        let ir_causal = build_thought_ir_from_qa(&engine, &causal_qa, &lang, None, &aff, 0.1, 1);
+        assert_eq!(ir_causal.speech_act, ThoughtSpeechAct::ExplainCause);
+        assert!(!ir_causal.has_raw_unnamed_id_leak());
+        assert!(ir_causal.to_sexpr().contains("(causal :cause \"rain\""));
+
+        // 2. Abstention on ungrounded Q&A.
+        let abstain_qa = crate::qa::MemoryQaResult {
+            kind: crate::qa::MemoryQueryKind::DefineConcept {
+                surface: "glorb".to_string(),
+                target: None,
+            },
+            answer: "I do not know.".to_string(),
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: false,
+            polarity: None,
+        };
+        let ir_abstain = build_thought_ir_from_qa(&engine, &abstain_qa, &lang, None, &aff, 0.9, 2);
+        assert_eq!(ir_abstain.speech_act, ThoughtSpeechAct::Abstain);
+        assert!(!ir_abstain.has_raw_unnamed_id_leak());
+        assert!(ir_abstain.to_sexpr().contains("(epistemic :known false"));
+
+        // 3. Belief revision frame.
+        let mut believed_prop = EventPragmaticFrame::empty(lang.as_str());
+        believed_prop.move_kind = CommunicativeMove::ExplainConcept;
+        believed_prop.stance = PragmaticStance::Cautious;
+        believed_prop.primary_subject = Some("rain".to_string());
+        believed_prop.secondary_subject = Some("dry".to_string());
+        let mut rev_frame = EventPragmaticFrame::empty(lang.as_str());
+        rev_frame.move_kind = CommunicativeMove::ReconcileBelief;
+        rev_frame.stance = PragmaticStance::Cautious;
+        rev_frame.primary_subject = Some("rain".to_string());
+        rev_frame.secondary_subject = Some("wet ground".to_string());
+        rev_frame.predicate_label = Some("causes".to_string());
+        rev_frame.nested = Some(Box::new(NestedProposition::Belief {
+            agent: None,
+            agent_label: "alice".to_string(),
+            proposition: Box::new(believed_prop),
+        }));
+        let ir_rev = build_thought_ir_from_frame(&engine, &rev_frame, None, 3);
+        assert_eq!(ir_rev.speech_act, ThoughtSpeechAct::ReconcileBelief);
+        assert!(!ir_rev.has_raw_unnamed_id_leak());
+        assert!(ir_rev.to_sexpr().contains("(contrast :left"));
+
+        // 4. Multi-step symbolic plan.
+        let plan_outcome = crate::scientist::SymbolicPlanOutcome {
+            solved: true,
+            actions: vec![neuroaxis_core::GroundedActionStep {
+                action_kind: pick,
+                args: vec![cube],
+                pre: Vec::new(),
+                add: Vec::new(),
+                del: Vec::new(),
+            }],
+            skill_invocations: 0,
+            nodes_expanded: 1,
+            match_checks: 1,
+            total_deliberation_cost: 0.1,
+        };
+        let ir_plan = build_thought_ir_from_symbolic_plan(&engine, &plan_outcome, &lang, None, 4);
+        assert_eq!(ir_plan.speech_act, ThoughtSpeechAct::DescribePlan);
+        assert!(!ir_plan.has_raw_unnamed_id_leak());
+        assert!(ir_plan.to_sexpr().contains("pick up"));
+        assert!(ir_plan.to_sexpr().contains("cube"));
+    }
+
+    #[test]
+    fn m125_1_tom_gated_unfolding_compresses_for_informed_and_unfolds_for_uninformed() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+
+        let add_word = |mem: &mut AssociativeMemory,
+                        word: &str,
+                        pos: PartOfSpeech,
+                        cat: SemanticCategory,
+                        seed: u64|
+         -> ConceptId {
+            let cid = mem
+                .insert_concept(cat, pos, None, deterministic_unit_vec(seed, dim), None, 0)
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, lang.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, lang.clone(), word);
+            cid
+        };
+        let alice = add_word(&mut mem, "alice", PartOfSpeech::Noun, SemanticCategory::LivingBeing, 200);
+        let bob = add_word(&mut mem, "bob", PartOfSpeech::Noun, SemanticCategory::LivingBeing, 201);
+        let grasp = add_word(&mut mem, "grasp", PartOfSpeech::Verb, SemanticCategory::Action, 202);
+        let lift = add_word(&mut mem, "lift", PartOfSpeech::Verb, SemanticCategory::Action, 203);
+        let place = add_word(&mut mem, "place", PartOfSpeech::Verb, SemanticCategory::Action, 204);
+        let l1_pick = add_word(&mut mem, "pick_cube", PartOfSpeech::Verb, SemanticCategory::Action, 205);
+        let l2_stack = add_word(&mut mem, "stack_tower", PartOfSpeech::Verb, SemanticCategory::Action, 206);
+
+        // L1 -> (grasp, lift), L2 -> (L1, place).
+        let _ = mem.learn_relation_with_source(
+            l1_pick,
+            SemanticRelationKind::DependsOn,
+            grasp,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let _ = mem.learn_relation_with_source(
+            l1_pick,
+            SemanticRelationKind::DependsOn,
+            lift,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let _ = mem.learn_relation_with_source(
+            l2_stack,
+            SemanticRelationKind::DependsOn,
+            l1_pick,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let _ = mem.learn_relation_with_source(
+            l2_stack,
+            SemanticRelationKind::DependsOn,
+            place,
+            0.95,
+            1,
+            RelationSource::HumanDirect,
+        );
+
+        // Alice knows `stack_tower` (`l2_stack`); Bob does not.
+        mem.epistemic_state_mut()
+            .record_agent_knows_concept(alice, l2_stack);
+        mem.epistemic_state_mut()
+            .record_agent_lacks_concept(bob, l2_stack);
+
+        let resolver = MemoryTomUnfoldResolver::new(&mem);
+        let base_ir = ThoughtIR {
+            speech_act: ThoughtSpeechAct::DescribePlan,
+            target_lang: lang.clone(),
+            listener_id: Some(alice),
+            nodes: vec![ThoughtNode::NamedConcept {
+                id: l2_stack,
+                surface: "stack tower".to_string(),
+            }],
+            ..Default::default()
+        };
+        let alice_ir = unfold_for_listener(&base_ir, &resolver, DEFAULT_UNFOLD_MAX_DEPTH);
+        assert_eq!(alice_ir.node_count(), 1);
+        assert!(matches!(
+            alice_ir.nodes.first(),
+            Some(ThoughtNode::NamedConcept { id, .. }) if *id == l2_stack
+        ));
+        assert!(!alice_ir.has_raw_unnamed_id_leak());
+
+        let mut bob_base = base_ir;
+        bob_base.listener_id = Some(bob);
+        let bob_ir = unfold_for_listener(&bob_base, &resolver, DEFAULT_UNFOLD_MAX_DEPTH);
+        assert!(
+            bob_ir.node_count() > alice_ir.node_count(),
+            "expected Bob's unfolded IR ({}) to be larger than Alice's compressed IR ({})",
+            bob_ir.node_count(),
+            alice_ir.node_count()
+        );
+        assert!(!bob_ir.has_raw_unnamed_id_leak());
+        let bob_sexpr = bob_ir.to_sexpr();
+        assert!(bob_sexpr.contains("(unfold"));
+        assert!(bob_sexpr.contains("grasp"));
+        assert!(bob_sexpr.contains("lift"));
+        assert!(bob_sexpr.contains("place"));
+
+        // Ensure JSON snapshot roundtrip preserves ToM listener vocabulary.
+        let snap = mem.epistemic_state().to_snapshot();
+        let json = serde_json::to_string(&snap).unwrap();
+        let decoded: neuroaxis_memory::EpistemicWorldSnapshot =
+            serde_json::from_str(&json).unwrap();
+        let restored = neuroaxis_memory::EpistemicWorldState::from_snapshot(decoded);
+        assert_eq!(restored.agent_knows_concept(alice, l2_stack), Some(true));
+        assert_eq!(restored.agent_knows_concept(bob, l2_stack), Some(false));
+
+        let _ = device;
     }
 }

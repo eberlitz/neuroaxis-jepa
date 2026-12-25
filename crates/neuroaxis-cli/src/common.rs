@@ -567,6 +567,19 @@ pub(crate) fn parse_talker_endpoint_flags(args: &[String]) -> Result<Option<neur
     Ok(None)
 }
 
+pub(crate) fn parse_broca_endpoint_flags(
+    args: &[String],
+) -> Result<Option<neuroaxis_workspace::LocalBrocaEndpoint>, String> {
+    let model = parse_string_flag(args, "--broca-model")?
+        .unwrap_or_else(|| "local-broca".to_string());
+    if let Some(url) = parse_string_flag(args, "--broca-url")? {
+        return neuroaxis_workspace::LocalBrocaEndpoint::parse_local_spec(&url, &model)
+            .map(Some)
+            .map_err(|e| e.to_string());
+    }
+    Ok(None)
+}
+
 
 pub(crate) fn copy_dir_recursive_simple(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("mkdir '{}': {e}", dst.display()))?;
