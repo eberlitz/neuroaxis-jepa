@@ -1758,6 +1758,113 @@ fn fetch_common_pile_m122(data_root: &Path) -> Result<(), XtaskError> {
     Ok(())
 }
 
+fn run_build_surface_lexicon(
+    data_root: &Path,
+    out_path: &Path,
+    min_freq: usize,
+    max_per_lang: usize,
+) -> Result<(), XtaskError> {
+    use std::collections::{BTreeMap, HashMap};
+
+    let childhood_dir = data_root.join("train/childhood_m110");
+    if !childhood_dir.is_dir() {
+        return Err(XtaskError::Cli(format!(
+            "missing childhood_m110 directory: {}",
+            childhood_dir.display()
+        )));
+    }
+    let mut lang_files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(&childhood_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Strict eval isolation (Invariant 7): never read validation splits.
+        if stem.starts_with("val_") {
+            continue;
+        }
+        lang_files.push((stem.to_ascii_lowercase(), path));
+    }
+    lang_files.sort();
+    if lang_files.is_empty() {
+        return Err(XtaskError::Cli(format!(
+            "no non-val *.jsonl files found under {}",
+            childhood_dir.display()
+        )));
+    }
+
+    let mut by_lang: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut total_words = 0usize;
+    for (lang, path) in lang_files {
+        let file = File::open(&path)?;
+        let reader = BufReader::new(file);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let txt = obj
+                .get("target_clause")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("text").and_then(Value::as_str))
+                .unwrap_or("");
+            if txt.is_empty() {
+                continue;
+            }
+            for raw_tok in txt.split(|c: char| !c.is_alphabetic()) {
+                if raw_tok.chars().count() < 2 {
+                    continue;
+                }
+                *counts.entry(raw_tok.to_lowercase()).or_insert(0) += 1;
+            }
+        }
+        let mut kept: Vec<(String, usize)> = counts
+            .into_iter()
+            .filter(|(_, c)| *c >= min_freq)
+            .collect();
+        kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        kept.truncate(max_per_lang);
+        let mut words: Vec<String> = kept.into_iter().map(|(w, _)| w).collect();
+        words.sort();
+        println!(
+            "[build-surface-lexicon] lang={lang} kept={} (min_freq={min_freq}, max={max_per_lang})",
+            words.len()
+        );
+        total_words += words.len();
+        by_lang.insert(lang, words);
+    }
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = out_path.with_extension("tsv.tmp");
+    {
+        let mut w = BufWriter::new(File::create(&tmp_path)?);
+        for (lang, words) in &by_lang {
+            for word in words {
+                writeln!(w, "{lang}\t{word}")?;
+            }
+        }
+        w.flush()?;
+    }
+    fs::rename(&tmp_path, out_path)?;
+    let size = fs::metadata(out_path)?.len();
+    println!(
+        "[build-surface-lexicon] wrote {} ({total_words} words, {:.2} MiB)",
+        out_path.display(),
+        size as f64 / MIB as f64
+    );
+    Ok(())
+}
+
 fn parse_flag_value(args: &[String], flag: &str) -> Result<Option<String>, XtaskError> {
     let mut i = 0usize;
     while i < args.len() {
@@ -1872,6 +1979,20 @@ fn main() -> Result<(), XtaskError> {
             downloaders::fetch_robotics(&data_root, libero_eps, tactile_eps)
         }
         "audit-licenses" => run_audit_licenses(&data_root),
+        "build-surface-lexicon" => {
+            let out_lex = parse_flag_value(rest, "--out")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_root.join("checkpoints/surface_lexicon.tsv"));
+            let min_freq = parse_flag_value(rest, "--min-freq")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(3);
+            let max_per_lang = parse_flag_value(rest, "--max-per-lang")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(60_000);
+            run_build_surface_lexicon(&data_root, &out_lex, min_freq, max_per_lang)
+        }
         "fetch-m122-all" => {
             fetch_openwordnet_pt(&data_root)?;
             fetch_code_m122(&data_root, sc2_rows)?;

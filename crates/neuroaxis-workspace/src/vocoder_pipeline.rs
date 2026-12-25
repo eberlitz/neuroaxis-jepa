@@ -1057,6 +1057,7 @@ pub struct TextVocoderPipeline {
     director: Option<crate::discourse_director::DiscourseDirector>,
     construction_bank: EpisodicConstructionBank,
     self_monitor: LeveltSelfMonitor,
+    surface_lexicon: Option<crate::inner_voice::SurfaceLexicon>,
     device: Device,
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
@@ -1180,6 +1181,7 @@ impl TextVocoderPipeline {
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
+            surface_lexicon: None,
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -1215,6 +1217,7 @@ impl TextVocoderPipeline {
             director: None,
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
+            surface_lexicon: None,
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -1257,6 +1260,10 @@ impl TextVocoderPipeline {
         let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
         pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg.clone()));
         pipe.construction_bank = construction_bank;
+        let lex_path = ckpt_dir.join("surface_lexicon.tsv");
+        if lex_path.is_file() {
+            pipe.surface_lexicon = crate::inner_voice::SurfaceLexicon::load_tsv(&lex_path).ok();
+        }
         let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
         if dir_path.is_file() {
             pipe.director =
@@ -1293,6 +1300,10 @@ impl TextVocoderPipeline {
         let mut pipe = Self::new(config, vocoder, bpe, infer_dev.clone());
         pipe.adapter_cache = Some(LazyLangAdapterCache::new(ckpt_dir, voc_cfg.clone()));
         pipe.construction_bank = construction_bank;
+        let lex_path = ckpt_dir.join("surface_lexicon.tsv");
+        if lex_path.is_file() {
+            pipe.surface_lexicon = crate::inner_voice::SurfaceLexicon::load_tsv(&lex_path).ok();
+        }
         let dir_path = ckpt_dir.join(format!("discourse_director_{dim}d.bpk"));
         if dir_path.is_file() {
             pipe.director =
@@ -2367,6 +2378,18 @@ impl TextVocoderPipeline {
                                                     &self.device,
                                                 );
                                             if let Some(w) = cand_dec.winner {
+                                                let mut extra_allowed: Vec<String> =
+                                                    emitted_clauses.clone();
+                                                extra_allowed.push(raw_user_text.to_string());
+                                                let gib =
+                                                    LeveltSelfMonitor::unknown_gibberish_words(
+                                                        &w.text,
+                                                        lang_str,
+                                                        &spec.copy_spans,
+                                                        &extra_allowed,
+                                                        self.surface_lexicon.as_ref(),
+                                                        engine_opt.map(CognitiveEngine::memory),
+                                                    );
                                                 let social_ok = if spec.is_social {
                                                     verify_social_draft_language_agnostic(
                                                         &w.text,
@@ -2379,7 +2402,12 @@ impl TextVocoderPipeline {
                                                 } else {
                                                     true
                                                 };
-                                                if social_ok {
+                                                if !gib.is_empty() {
+                                                    *self
+                                                        .rejection_reasons
+                                                        .entry("gibberish_token".to_string())
+                                                        .or_insert(0) += 1;
+                                                } else if social_ok {
                                                     self.stats.winner_k_counts[k] = self
                                                         .stats
                                                         .winner_k_counts[k]

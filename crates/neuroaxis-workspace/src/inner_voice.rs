@@ -552,6 +552,89 @@ pub struct LeveltMonitorDecision {
     pub scores: Vec<LeveltDraftScore>,
 }
 
+/// Data-driven per-language surface word lexicon built from non-val permissive corpora
+/// (`data/checkpoints/surface_lexicon.tsv`, `M124-1`). Used by `LeveltSelfMonitor` and
+/// `bench dialogue --open-dialogue` to detect glued/garbled BPE non-words without hardcoding
+/// vocabularies (Invariant 1).
+#[derive(Debug, Clone, Default)]
+pub struct SurfaceLexicon {
+    by_lang: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl SurfaceLexicon {
+    pub fn from_pairs(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut by_lang: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for (lang, word) in pairs {
+            by_lang
+                .entry(lang.to_ascii_lowercase())
+                .or_default()
+                .insert(word.to_lowercase());
+        }
+        Self { by_lang }
+    }
+
+    pub fn load_tsv(path: &std::path::Path) -> Result<Self, WorkspaceError> {
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            WorkspaceError::Store(format!("read surface lexicon {}: {e}", path.display()))
+        })?;
+        let mut by_lang: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((lang, word)) = trimmed.split_once('\t') {
+                let l = lang.trim().to_ascii_lowercase();
+                let w = word.trim().to_lowercase();
+                if !l.is_empty() && !w.is_empty() {
+                    by_lang.entry(l).or_default().insert(w);
+                }
+            }
+        }
+        Ok(Self { by_lang })
+    }
+
+    pub fn save_tsv(&self, path: &std::path::Path) -> Result<(), WorkspaceError> {
+        let mut langs: Vec<&String> = self.by_lang.keys().collect();
+        langs.sort();
+        let mut out = String::new();
+        for lang in langs {
+            let mut words: Vec<&String> = self.by_lang[lang].iter().collect();
+            words.sort();
+            for word in words {
+                out.push_str(lang);
+                out.push('\t');
+                out.push_str(word);
+                out.push('\n');
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                WorkspaceError::Store(format!("mkdir {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(path, out).map_err(|e| {
+            WorkspaceError::Store(format!("write surface lexicon {}: {e}", path.display()))
+        })
+    }
+
+    pub fn has_lang(&self, lang: &str) -> bool {
+        self.by_lang.contains_key(&lang.to_ascii_lowercase())
+    }
+
+    pub fn contains(&self, lang: &str, word: &str) -> bool {
+        self.by_lang
+            .get(&lang.to_ascii_lowercase())
+            .is_some_and(|set| set.contains(&word.to_lowercase()))
+    }
+
+    pub fn len_total(&self) -> usize {
+        self.by_lang.values().map(std::collections::HashSet::len).sum()
+    }
+}
+
 /// Covert pre-emission monitor rejecting degenerate, ungrounded, or off-plan Broca drafts.
 #[derive(Debug, Clone, Default)]
 pub struct LeveltSelfMonitor {
@@ -807,9 +890,159 @@ impl LeveltSelfMonitor {
         let starts_yes = matches!(first_tok, "yes" | "sim" | "sí" | "si" | "ja");
         if expected {
             !starts_no && !has_no && has_yes
+        } else if starts_yes || !has_no {
+            false
+        } else if starts_no && toks.len() >= 3 {
+            // M124-1: Reject self-contradictory negative-lead affirmative copula assertions
+            // like "Nein und geyser ist stern." where no predicate negation or contrast follows.
+            let has_copula = toks[1..].iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "is" | "are" | "was" | "were" | "é" | "são" | "sao" | "es" | "son" | "ist" | "sind"
+                )
+            });
+            let has_later_neg_or_contrast = toks[1..].iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "not"
+                        | "no"
+                        | "não"
+                        | "nao"
+                        | "nicht"
+                        | "kein"
+                        | "keine"
+                        | "keinen"
+                        | "keiner"
+                        | "keinem"
+                        | "but"
+                        | "mas"
+                        | "pero"
+                        | "aber"
+                        | "instead"
+                        | "rather"
+                        | "however"
+                        | "porém"
+                        | "porem"
+                        | "sino"
+                        | "sondern"
+                        | "actually"
+                        | "verdade"
+                        | "realidad"
+                        | "tatsächlich"
+                        | "never"
+                        | "nunca"
+                        | "nie"
+                        | "neither"
+                )
+            });
+            !(has_copula && !has_later_neg_or_contrast)
         } else {
-            !starts_yes && has_no
+            true
         }
+    }
+
+    /// M124-1: Detects residual glued subwords attached to a `COPY_i` span
+    /// (e.g. `"igneaham"`, `"mineralham"`), allowing normal plurals/possessives (`-s`, `-es`, `'s`).
+    pub fn has_glued_copy_span(text: &str, copy_spans: &[String]) -> bool {
+        let lower_spans: Vec<String> = copy_spans
+            .iter()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
+            .filter(|t| t.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .collect();
+        if lower_spans.is_empty() {
+            return false;
+        }
+        let span_set: std::collections::HashSet<&str> =
+            lower_spans.iter().map(String::as_str).collect();
+        for raw in text.split_whitespace() {
+            let clean = raw
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'')
+                .to_lowercase();
+            if clean.is_empty() || span_set.contains(clean.as_str()) {
+                continue;
+            }
+            for sp in &lower_spans {
+                if let Some(rest) = clean.strip_prefix(sp.as_str()) {
+                    if rest.chars().count() >= 2
+                        && rest.chars().all(|c| c.is_alphabetic())
+                        && rest != "es"
+                        && rest != "en"
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// M124-1: Data-driven detection of glued/garbled BPE non-words using `copy_spans`,
+    /// `extra_allowed` (e.g., user turn / prior clauses), `SurfaceLexicon`, and `AssociativeMemory`.
+    /// Returns an empty list for unseeded languages not present in `lexicon` (except glued copy spans).
+    pub fn unknown_gibberish_words(
+        text: &str,
+        lang: &str,
+        copy_spans: &[String],
+        extra_allowed: &[String],
+        lexicon: Option<&SurfaceLexicon>,
+        memory: Option<&neuroaxis_memory::AssociativeMemory>,
+    ) -> Vec<String> {
+        let mut allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for s in copy_spans.iter().chain(extra_allowed.iter()) {
+            for tok in s.split(|c: char| !c.is_alphabetic()) {
+                if !tok.is_empty() {
+                    allowed.insert(tok.to_lowercase());
+                }
+            }
+        }
+        let has_lex = lexicon.is_some_and(|l| l.has_lang(lang));
+        let lang_tag = neuroaxis_core::LanguageTag::new(lang);
+        let lower_spans: Vec<String> = copy_spans
+            .iter()
+            .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
+            .filter(|t| t.chars().count() >= 3)
+            .map(str::to_lowercase)
+            .collect();
+
+        let mut bad: Vec<String> = Vec::new();
+        for raw in text.split(|c: char| !c.is_alphabetic()) {
+            let char_len = raw.chars().count();
+            if char_len < 2 {
+                continue;
+            }
+            let w = raw.to_lowercase();
+            if allowed.contains(&w) {
+                continue;
+            }
+            // Always flag glued copy spans even when no lexicon is attached.
+            let is_glued = lower_spans.iter().any(|sp| {
+                if let Some(rest) = w.strip_prefix(sp.as_str()) {
+                    rest.chars().count() >= 2 && rest != "es" && rest != "en"
+                } else {
+                    false
+                }
+            });
+            if is_glued {
+                if !bad.contains(&w) {
+                    bad.push(w);
+                }
+                continue;
+            }
+            if !has_lex {
+                continue;
+            }
+            if lexicon.is_some_and(|l| l.contains(lang, &w)) {
+                continue;
+            }
+            if memory.is_some_and(|m| !m.resolve_lexeme(&lang_tag, &w).is_empty()) {
+                continue;
+            }
+            if !bad.contains(&w) {
+                bad.push(w);
+            }
+        }
+        bad
     }
 
     /// M111 (`R-249`/`R-266`): Detects cross-clause repetition via shared 3-grams (for clauses
@@ -976,6 +1209,8 @@ impl LeveltSelfMonitor {
             let fluency = Self::fluency_score(text);
             let cpu_reject = if Self::is_degenerate(text) {
                 Some("degenerate")
+            } else if Self::has_glued_copy_span(text, copy_spans) {
+                Some("gibberish_token")
             } else if expected_polarity.is_some()
                 && !Self::check_polarity_faithfulness(text, expected_polarity, lang)
             {
@@ -1575,5 +1810,58 @@ mod tests {
             decision.scores[2].rejected_reason.is_none()
                 || decision.scores[2].rejected_reason == Some("low_round_trip_cosine")
         );
+    }
+
+    #[test]
+    fn m124_negative_polarity_and_glued_copy_span_checks() {
+        assert!(!LeveltSelfMonitor::check_polarity_faithfulness(
+            "Nein und geyser ist stern.",
+            Some(false),
+            "de"
+        ));
+        assert!(LeveltSelfMonitor::check_polarity_faithfulness(
+            "Nein, geyser ist ein quelle (nicht stern).",
+            Some(false),
+            "de"
+        ));
+        assert!(LeveltSelfMonitor::check_polarity_faithfulness(
+            "Não, liquen é um(a) organismo (não mineral).",
+            Some(false),
+            "pt"
+        ));
+        assert!(LeveltSelfMonitor::has_glued_copy_span(
+            "Obsidiana, pomes é igneaham, ignea.",
+            &["ignea".to_string(), "pomes".to_string()]
+        ));
+        assert!(!LeveltSelfMonitor::has_glued_copy_span(
+            "Both obsidian and pumice share igneous rock.",
+            &["obsidian".to_string(), "pumice".to_string()]
+        ));
+        // Unseeded language with no lexicon entry should only flag glued copy spans.
+        let lex = SurfaceLexicon::from_pairs(vec![
+            ("en".to_string(), "hello".to_string()),
+            ("es".to_string(), "hola".to_string()),
+            ("es".to_string(), "por".to_string()),
+        ]);
+        assert!(
+            LeveltSelfMonitor::unknown_gibberish_words(
+                "Bonjour monde.",
+                "fr",
+                &[],
+                &[],
+                Some(&lex),
+                None
+            )
+            .is_empty()
+        );
+        let gib = LeveltSelfMonitor::unknown_gibberish_words(
+            "¡Hola! enado por y.",
+            "es",
+            &[],
+            &[],
+            Some(&lex),
+            None,
+        );
+        assert_eq!(gib, vec!["enado".to_string()]);
     }
 }

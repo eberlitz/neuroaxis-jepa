@@ -8332,6 +8332,14 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                 .filter(|m| base_gate.decide(m).env_active)
                 .count() as f32
                 / env_train_mels.len().max(1) as f32;
+            let env_pure_rate = env_train_mels
+                .iter()
+                .filter(|m| {
+                    let d = base_gate.decide(m);
+                    d.env_active && !d.speech_active
+                })
+                .count() as f32
+                / env_train_mels.len().max(1) as f32;
             let ov_both_rate = ov_cal_mels
                 .iter()
                 .filter(|m| {
@@ -8341,12 +8349,13 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                 .count() as f32
                 / ov_cal_mels.len().max(1) as f32;
             println!(
-                "  Train logistic gate (n_sp={} n_env={} n_ov={}): sp_bypass={:.2}% env_active={:.2}% overlap_both={:.2}% | sp_th={:.2} en_th={:.2}",
+                "  Train logistic gate (n_sp={} n_env={} n_ov={}): sp_bypass={:.2}% env_active={:.2}% env_pure={:.2}% overlap_both={:.2}% | sp_th={:.2} en_th={:.2}",
                 sc_train_mels.len(),
                 env_train_mels.len(),
                 ov_cal_mels.len(),
                 sp_bypass_rate * 100.0,
                 env_act_rate * 100.0,
+                env_pure_rate * 100.0,
                 ov_both_rate * 100.0,
                 base_cfg.speech_threshold,
                 base_cfg.env_threshold,
@@ -8426,7 +8435,7 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
             let mut best_sc = base_sc_t1;
             for &env_only_w in &[0.10_f32, 0.15, 0.20, 0.25, 0.30, 0.35, 0.45, 0.55, 0.70, 0.85, 1.0]
             {
-                for &ov_w in &[0.10_f32, 0.15, 0.20, 0.35] {
+                for &ov_w in &[0.10_f32, 0.15, 0.20, 0.35, 0.45, 0.55] {
                     let cfg = AudioStreamGateConfig {
                         env_only_weight: env_only_w,
                         overlap_env_weight: ov_w,

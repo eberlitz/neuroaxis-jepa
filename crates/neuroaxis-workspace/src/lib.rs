@@ -206,7 +206,7 @@ pub use imagination_renderer::{
 };
 pub use inner_voice::{
     InnerVoiceConfig, InnerVoiceInputPipeline, InnerVoiceLoop, InnerVoiceOutputPipeline,
-    InnerVoiceStats, InnerVoiceUtterance,
+    InnerVoiceStats, InnerVoiceUtterance, SurfaceLexicon,
 };
 pub use input_pipeline::{
     AudioInputPipeline, InputPipeline, PerceptualFrameOutcome, SensorInputPipeline,

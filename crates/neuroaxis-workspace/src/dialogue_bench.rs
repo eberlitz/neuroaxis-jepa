@@ -4203,6 +4203,12 @@ pub struct OpenDialogueSample {
     pub grounded: bool,
     pub hallucinated: bool,
     pub spurious_mints: usize,
+    #[serde(default)]
+    pub gibberish_words: Vec<String>,
+    #[serde(default)]
+    pub contradiction: bool,
+    #[serde(default)]
+    pub fluent_free: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4218,6 +4224,12 @@ pub struct OpenDialogueBenchReport {
     pub free_gen_turn_rate: f32,
     #[serde(default)]
     pub all_free_turn_rate: f32,
+    #[serde(default)]
+    pub fluent_free_turn_rate: f32,
+    #[serde(default)]
+    pub gibberish_token_count: usize,
+    #[serde(default)]
+    pub contradiction_count: usize,
     #[serde(default)]
     pub per_clause_free_rate: f32,
     pub template_prefix_repetition_rate: f32,
@@ -4535,10 +4547,20 @@ pub fn run_open_dialogue_bench(
     pipeline.warmup();
     let _ = bank_path;
 
+    let lex_path = ckpt_dir.join("surface_lexicon.tsv");
+    let surface_lexicon = if lex_path.is_file() {
+        crate::inner_voice::SurfaceLexicon::load_tsv(&lex_path).ok()
+    } else {
+        None
+    };
+
     let mut turn_count = 0usize;
     let mut move_appropriate_total = 0usize;
     let mut grounded_total = 0usize;
     let mut hallucination_count = 0usize;
+    let mut gibberish_token_count = 0usize;
+    let mut contradiction_count = 0usize;
+    let mut fluent_free_cases = 0usize;
     let mut spurious_concept_mint_count = 0usize;
     let mut free_gen_turns = 0usize;
     let mut free_clauses_total = 0usize;
@@ -4649,14 +4671,35 @@ pub fn run_open_dialogue_bench(
                 || final_lc.contains("qué significa"));
         let move_appropriate =
             !final_reply.trim().is_empty() && !is_false_clarify && kw_hit && ent_hit && pol_hit;
+        let mut extra_allowed: Vec<String> = turns_text.clone();
+        extra_allowed.extend(case.expected_keywords_any.iter().cloned());
+        let gibberish_words = crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+            &final_reply,
+            &case.lang,
+            &case.required_entities,
+            &extra_allowed,
+            surface_lexicon.as_ref(),
+            Some(engine.memory()),
+        );
+        let contradiction = case.expected_polarity.as_deref() == Some("no")
+            && !crate::inner_voice::LeveltSelfMonitor::check_polarity_faithfulness(
+                &final_reply,
+                Some(false),
+                &case.lang,
+            );
         let grounded = move_appropriate
-            && !crate::inner_voice::LeveltSelfMonitor::is_degenerate(&final_reply);
-        let hallucinated = match case.expected_polarity.as_deref() {
-            Some("yes") => reply_has_polarity(&final_lc, "no", &case.lang) && !pol_hit,
-            Some("no") => reply_has_polarity(&final_lc, "yes", &case.lang) && !pol_hit,
-            _ => false,
-        };
+            && !crate::inner_voice::LeveltSelfMonitor::is_degenerate(&final_reply)
+            && !contradiction
+            && gibberish_words.is_empty();
+        let hallucinated = contradiction
+            || match case.expected_polarity.as_deref() {
+                Some("yes") => reply_has_polarity(&final_lc, "no", &case.lang) && !pol_hit,
+                Some("no") => reply_has_polarity(&final_lc, "yes", &case.lang) && !pol_hit,
+                _ => false,
+            };
         let last_was_free = modes.last().map(|m| m == "free_neural").unwrap_or(false);
+        let fluent_free =
+            last_was_free && move_appropriate && grounded && gibberish_words.is_empty() && !contradiction;
 
         if move_appropriate {
             move_appropriate_total += 1;
@@ -4666,6 +4709,13 @@ pub fn run_open_dialogue_bench(
         }
         if hallucinated {
             hallucination_count += 1;
+        }
+        if contradiction {
+            contradiction_count += 1;
+        }
+        gibberish_token_count += gibberish_words.len();
+        if fluent_free {
+            fluent_free_cases += 1;
         }
         spurious_concept_mint_count += case_spurious;
 
@@ -4712,6 +4762,9 @@ pub fn run_open_dialogue_bench(
             grounded,
             hallucinated,
             spurious_mints: case_spurious,
+            gibberish_words,
+            contradiction,
+            fluent_free,
         });
     }
 
@@ -4791,6 +4844,9 @@ pub fn run_open_dialogue_bench(
         spurious_concept_mint_count,
         free_gen_turn_rate: all_free_turn_rate,
         all_free_turn_rate,
+        fluent_free_turn_rate: fluent_free_cases as f32 / n_cases,
+        gibberish_token_count,
+        contradiction_count,
         per_clause_free_rate,
         template_prefix_repetition_rate: repeated_or_canned as f32 / n_turns,
         mode_counts,
@@ -4838,6 +4894,12 @@ pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
         "  all_free_turn_rate:              {:.2}% (free_gen_turn_rate={:.2}%)",
         r.all_free_turn_rate * 100.0,
         r.free_gen_turn_rate * 100.0
+    );
+    println!(
+        "  fluent_free_turn_rate:           {:.2}% (gibberish_tokens={} contradictions={})",
+        r.fluent_free_turn_rate * 100.0,
+        r.gibberish_token_count,
+        r.contradiction_count
     );
     println!(
         "  per_clause_free_rate:            {:.2}%",
@@ -4889,9 +4951,26 @@ pub fn print_open_dialogue_bench_report(r: &OpenDialogueBenchReport) {
         let user_t = s.turns_text.last().map(String::as_str).unwrap_or("");
         let reply_t = s.replies.last().map(String::as_str).unwrap_or("");
         let mode_t = s.modes.last().map(String::as_str).unwrap_or("none");
+        let extra_flags = if s.gibberish_words.is_empty() && !s.contradiction {
+            String::new()
+        } else {
+            format!(
+                " gib={:?} contra={}",
+                s.gibberish_words, s.contradiction
+            )
+        };
         println!(
-            "  [{} {} {} ok={} mint={} mode={}] U: \"{}\" -> A: \"{}\"",
-            s.id, s.lang, s.category, s.move_appropriate, s.spurious_mints, mode_t, user_t, reply_t
+            "  [{} {} {} ok={} fluent_free={} mint={} mode={}{}] U: \"{}\" -> A: \"{}\"",
+            s.id,
+            s.lang,
+            s.category,
+            s.move_appropriate,
+            s.fluent_free,
+            s.spurious_mints,
+            mode_t,
+            extra_flags,
+            user_t,
+            reply_t
         );
     }
 }
@@ -4976,6 +5055,141 @@ mod m108_open_dialogue_tests {
         assert!(by_cat.values().all(|&n| n == 4));
         assert_eq!(by_lang.len(), 4);
         assert!(by_lang.values().all(|&n| n == 7));
+    }
+
+    #[test]
+    fn m124_open_dialogue_fluency_check_flags_gibberish_and_contradictions() {
+        let lex = crate::inner_voice::SurfaceLexicon::from_pairs(
+            [
+                ("en", "hello"),
+                ("en", "am"),
+                ("en", "calm"),
+                ("en", "steady"),
+                ("en", "and"),
+                ("en", "ready"),
+                ("en", "to"),
+                ("en", "talk"),
+                ("pt", "olá"),
+                ("pt", "estou"),
+                ("pt", "calmo"),
+                ("pt", "pronto"),
+                ("pt", "para"),
+                ("pt", "conversar"),
+                ("pt", "tanto"),
+                ("pt", "quanto"),
+                ("pt", "compartilham"),
+                ("pt", "neblina"),
+                ("pt", "causa"),
+                ("pt", "obsidiana"),
+                ("pt", "pomes"),
+                ("es", "hola"),
+                ("es", "estoy"),
+                ("es", "tranquilo"),
+                ("es", "listo"),
+                ("es", "para"),
+                ("es", "conversar"),
+                ("es", "por"),
+                ("de", "hallo"),
+                ("de", "mir"),
+                ("de", "geht"),
+                ("de", "es"),
+                ("de", "ruhig"),
+                ("de", "und"),
+                ("de", "ich"),
+                ("de", "bin"),
+                ("de", "bereit"),
+                ("de", "für"),
+                ("de", "unser"),
+                ("de", "gespräch"),
+                ("de", "verursacht"),
+            ]
+            .into_iter()
+            .map(|(l, w)| (l.to_string(), w.to_string())),
+        );
+        // Garbled BPE soup samples must be flagged.
+        assert!(
+            !crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                "¡Hola! enado por y.",
+                "es",
+                &[],
+                &[],
+                Some(&lex),
+                None,
+            )
+            .is_empty()
+        );
+        assert!(
+            !crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                "Obsidiana, pomes é igneaham, ignea.",
+                "pt",
+                &["obsidiana".to_string(), "pomes".to_string(), "ignea".to_string()],
+                &[],
+                Some(&lex),
+                None,
+            )
+            .is_empty()
+        );
+        assert!(
+            !crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                "Monzon y alud esarten.",
+                "es",
+                &["monzon".to_string(), "alud".to_string()],
+                &[],
+                Some(&lex),
+                None,
+            )
+            .is_empty()
+        );
+        assert!(
+            !crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                "Monsun und lawine istilen.",
+                "de",
+                &["monsun".to_string(), "lawine".to_string()],
+                &[],
+                Some(&lex),
+                None,
+            )
+            .is_empty()
+        );
+        assert!(
+            !crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                "Neblina causa oc éart hamt ut neblina o é.",
+                "pt",
+                &["neblina".to_string()],
+                &[],
+                Some(&lex),
+                None,
+            )
+            .is_empty()
+        );
+        // Valid EN/PT/ES/DE sentences must produce 0 gibberish words.
+        for (lang, text, spans) in [
+            ("en", "Hello! I am calm, steady, and ready to talk.", vec![]),
+            ("pt", "Olá! Estou calmo e pronto para conversar.", vec![]),
+            ("es", "¡Hola! Estoy tranquilo y listo para conversar.", vec![]),
+            (
+                "de",
+                "Hallo! Mir geht es ruhig und ich bin bereit für unser Gespräch.",
+                vec![],
+            ),
+            (
+                "pt",
+                "Tanto obsidiana quanto pomes compartilham ignea.",
+                vec!["obsidiana", "pomes", "ignea"],
+            ),
+            ("de", "Monsun verursacht lawine.", vec!["monsun", "lawine"]),
+        ] {
+            let cs: Vec<String> = spans.into_iter().map(str::to_string).collect();
+            let g = crate::inner_voice::LeveltSelfMonitor::unknown_gibberish_words(
+                text,
+                lang,
+                &cs,
+                &[],
+                Some(&lex),
+                None,
+            );
+            assert!(g.is_empty(), "false positive on '{text}': {g:?}");
+        }
     }
 }
 

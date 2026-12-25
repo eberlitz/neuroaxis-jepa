@@ -396,6 +396,7 @@ impl ByteBpeTokenizer {
     ) -> (String, Vec<Option<(usize, usize)>>) {
         let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
         let mut offsets: Vec<Option<(usize, usize)>> = vec![None; ids.len()];
+        let mut prev_copy_len = 0usize;
         for (idx, &id) in ids.iter().enumerate() {
             if id == BPE_EOS_ID || id == BPE_EOB_ID {
                 break;
@@ -420,17 +421,31 @@ impl ByteBpeTokenizer {
                         bytes.extend_from_slice(span.as_bytes());
                         let end = bytes.len();
                         offsets[idx] = Some((start, end));
+                        prev_copy_len = span.chars().count();
                     }
                 }
                 continue;
             }
             if let Some(tok_bytes) = self.id_to_bytes.get(id as usize) {
+                // M124-1: Prevent trailing subword gluing right after a multi-char COPY_i span
+                // (e.g. COPY("ignea") + "ham" -> "ignea ham") while preserving single-char UTF-8
+                // spans and code adjacency (e.g. COPY("foo") + ".bar", "(x)", "_2", ",").
+                if prev_copy_len >= 2 {
+                    if let (Some(&prev), Some(&first)) = (bytes.last(), tok_bytes.first()) {
+                        let prev_alnum = prev.is_ascii_alphanumeric() || prev >= 0x80;
+                        let first_alnum = first.is_ascii_alphanumeric() || first >= 0x80;
+                        if prev_alnum && first_alnum {
+                            bytes.push(b' ');
+                        }
+                    }
+                }
                 let start = bytes.len();
                 bytes.extend_from_slice(tok_bytes);
                 let end = bytes.len();
                 if end > start {
                     offsets[idx] = Some((start, end));
                 }
+                prev_copy_len = 0;
             }
         }
         (String::from_utf8_lossy(&bytes).into_owned(), offsets)
@@ -571,5 +586,25 @@ mod tests {
         let syms = vec!["á".to_string(), "página".to_string(), "ç".to_string()];
         let ids = tok.encode_with_copy_spans(src, &syms);
         assert_eq!(tok.decode_with_copy_spans(&ids, &syms), src);
+    }
+
+    #[test]
+    fn m124_copy_span_trailing_boundary_spaces_prose_but_preserves_code_adjacency() {
+        let tok = ByteBpeTokenizer::byte_only();
+        let copy_spans = vec!["ignea".to_string(), "foo".to_string()];
+        // Prose: COPY("ignea") + "ham" -> "ignea ham"
+        let mut ids_prose = vec![BPE_COPY_BASE_ID];
+        ids_prose.extend(tok.encode("ham"));
+        assert_eq!(tok.decode_with_copy_spans(&ids_prose, &copy_spans), "ignea ham");
+
+        // Code: COPY("foo") + ".bar", "(x)", "_2", "," -> untouched
+        for suffix in [".bar", "(x)", "_2", ","] {
+            let mut ids_code = vec![BPE_COPY_BASE_ID + 1];
+            ids_code.extend(tok.encode(suffix));
+            assert_eq!(
+                tok.decode_with_copy_spans(&ids_code, &copy_spans),
+                format!("foo{suffix}")
+            );
+        }
     }
 }

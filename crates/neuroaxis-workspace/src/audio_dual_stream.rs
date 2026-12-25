@@ -961,6 +961,11 @@ impl AudioStreamGate {
                     .filter(|&&(_p_sp, p_env)| p_env >= en_th)
                     .count() as f32
                     / env_n;
+                let env_pure = env_probs
+                    .iter()
+                    .filter(|&&(p_sp, p_env)| p_sp < sp_th && p_env >= en_th)
+                    .count() as f32
+                    / env_n;
                 let ov_both = if ov_probs.is_empty() {
                     env_act
                 } else {
@@ -970,13 +975,20 @@ impl AudioStreamGate {
                         .count() as f32
                         / ov_n
                 };
-                if sp_bypass >= 0.992 && ov_both >= 0.85 {
-                    let score = env_act + ov_both + sp_bypass;
+                // Tiny margin-centering tie-breaker so ties pick thresholds near 0.50
+                // instead of hugging the 0.10 grid floor.
+                let center_tie = -0.005 * (sp_th - 0.5).abs() - 0.005 * (en_th - 0.5).abs();
+                if sp_bypass >= 0.992 && ov_both >= 0.85 && env_pure >= 0.65 {
+                    let score = 2.0 * env_pure + env_act + ov_both + sp_bypass + center_tie;
                     if best_feasible.is_none_or(|(bs, _, _)| score > bs) {
                         best_feasible = Some((score, sp_th, en_th));
                     }
                 } else {
-                    let score = 4.0 * sp_bypass.min(0.995) + 3.0 * ov_both.min(0.88) + env_act;
+                    let score = 4.0 * sp_bypass.min(0.995)
+                        + 3.0 * ov_both.min(0.88)
+                        + 2.0 * env_pure
+                        + env_act
+                        + center_tie;
                     if best_fallback.is_none_or(|(bs, _, _)| score > bs) {
                         best_fallback = Some((score, sp_th, en_th));
                     }
@@ -993,7 +1005,7 @@ impl AudioStreamGate {
             env_threshold,
             pure_speech_margin: 0.0,
             env_only_weight: 1.0,
-            overlap_env_weight: 0.25,
+            overlap_env_weight: 0.45,
             speech_head: Some(speech_head),
             env_head: Some(env_head),
         }
@@ -1904,5 +1916,56 @@ mod tests {
             reports[0].total_loss,
             reports[4].total_loss
         );
+    }
+
+    #[test]
+    fn m124_audio_gate_calibrate_prevents_speech_threshold_floor_collapse() {
+        let mk_speech = |seed: usize| -> Vec<f32> {
+            let mut m = vec![-1.0_f32; AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES];
+            for t in 16..48 {
+                let amp = if (t / 4) % 2 == 0 { 2.5 } else { 0.3 };
+                for band in 8..22 {
+                    m[band * AUDIO_TIME_FRAMES + t] = amp + ((seed + band + t) % 3) as f32 * 0.05;
+                }
+            }
+            m
+        };
+        let mk_env = |seed: usize| -> Vec<f32> {
+            let mut m = vec![0.0_f32; AUDIO_MEL_BANDS * AUDIO_TIME_FRAMES];
+            for t in 0..AUDIO_TIME_FRAMES {
+                for band in 0..AUDIO_MEL_BANDS {
+                    if !(6..=28).contains(&band) {
+                        m[band * AUDIO_TIME_FRAMES + t] = 2.4 + ((seed + band) % 3) as f32 * 0.05;
+                    } else {
+                        m[band * AUDIO_TIME_FRAMES + t] = -0.8;
+                    }
+                }
+            }
+            m
+        };
+        let sp: Vec<Vec<f32>> = (0..24).map(mk_speech).collect();
+        let env: Vec<Vec<f32>> = (0..24).map(mk_env).collect();
+        let ov: Vec<Vec<f32>> = (0..24).map(|i| mix_log_mels_0db(&sp[i], &env[i])).collect();
+        let cfg = AudioStreamGate::calibrate(&sp, &env, &ov);
+        assert!(
+            cfg.speech_threshold > 0.15,
+            "speech_threshold collapsed to floor: {}",
+            cfg.speech_threshold
+        );
+        assert!(
+            cfg.overlap_env_weight >= 0.40,
+            "expected raised overlap_env_weight, got {}",
+            cfg.overlap_env_weight
+        );
+        let gate = AudioStreamGate::new(cfg);
+        let env_pure = env
+            .iter()
+            .filter(|m| {
+                let d = gate.decide(m);
+                d.env_active && !d.speech_active
+            })
+            .count() as f32
+            / env.len() as f32;
+        assert!(env_pure >= 0.65, "env_pure too low: {env_pure}");
     }
 }

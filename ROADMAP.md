@@ -603,8 +603,8 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M76c` (Starter-Pack Export):** Package and checksum the verified 100% permissive `M123` `data/checkpoints/` (`1.16 GiB`, `0` legacy `vision_encoder_512d.bpk`, `100%` `VisionDualTowerEncoder`) and clean seed session via `neuroaxis-cli pack`, after user sign-off on `data/backup_pre_m122/`.
-2. **Follow-Up Quality Tracks (Post-`M123`, `D-128`, [docs/PLAN_M123.md](docs/PLAN_M123.md)):** Curated clean Python multi-line corpus for `M115` (replacing noisy raw GitHub docstrings), conversational `TextVocoder` mix to lift `all_free_turn_rate` (`69.4% -> >= 80%`), and anchor-preserving `WiC` tuning (`54.7% -> >= 60%`).
+1. **`M124` (Honest Fluency, Decode Hygiene & Closure — [docs/PLAN_M124.md](docs/PLAN_M124.md)):** Close the `M123` open-dialogue BPE-soup / Goodhart gap, `AudioStreamGate::calibrate` floor collapse, `SenseHead` split-brain, `M115` Python `0%`, real `OutputRouter` imagination channels, live `SpatialTemporalPredictor`, and remaining Invariant 1 phrase tables.
+2. **`M76c` (Starter-Pack Export):** Package and checksum the verified 100% permissive `data/checkpoints/` (`1.16 GiB`, `0` legacy `vision_encoder_512d.bpk`, `100%` `VisionDualTowerEncoder`) and clean seed session via `neuroaxis-cli pack` after `M124` gates pass and user signs off on `data/backup_pre_m122/`.
 3. **Optional Plane-3 Micro-OCR / Bridges (`M89`, `M77`, `M78`):** Detached `< 3M` pure-Rust synthetic-font CRNN-CTC Micro-OCR for pixel-level text reading, or edge/LLM-delegation follow-ups.
 
 ## Open Questions for the User
