@@ -3073,6 +3073,49 @@ pub(crate) fn run_tom_bench_cli(args: &[String]) -> Result<(), String> {
 }
 
 
+pub(crate) fn run_abstraction_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let show_thought_ir = args.iter().any(|a| a == "--show-thought-ir");
+    let max_nodes = parse_usize_flag(args, "--max-nodes", 250)?;
+    let seed = parse_usize_flag(args, "--seed", 125)? as u64;
+
+    let cfg = neuroaxis_workspace::AbstractionBenchConfig {
+        seed,
+        max_nodes,
+        show_thought_ir,
+        ..neuroaxis_workspace::AbstractionBenchConfig::default()
+    };
+    let report = neuroaxis_workspace::run_abstraction_bench(&cfg);
+    neuroaxis_workspace::print_abstraction_bench_report(&report, show_thought_ir);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::AbstractionBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        neuroaxis_workspace::print_abstraction_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!(
+            "Wrote M125 Abstraction benchmark JSON to {}",
+            out_path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_scientist_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

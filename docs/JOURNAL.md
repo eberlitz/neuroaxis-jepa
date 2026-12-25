@@ -2326,3 +2326,20 @@
 
 
 
+
+### D-132 (Step 0) — `M125-3`: 3-Tier Compositional Abstraction Benchmark Baseline *(2026-12-25)*
+
+- **Scope:** Added `crates/neuroaxis-workspace/src/abstraction_bench.rs` and wired `neuroaxis-cli bench abstraction [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]` (`100%` CPU, `112.6 ms`, zero `.bpk` writes). Baseline persisted to `data/baselines/m125_step0_abstraction.json`.
+- **Domain:** Disjoint unseen entity `ConceptId` ranges per task across 4 chained 3-step motifs (`A -> B -> C -> D`, depth 3 / 6 / 12, fixed `max_nodes = 250`, `tasks_per_tier = 12`). Only the final step produces goal atoms (no intermediate breadcrumbs).
+- **Step-0 Measured Baseline (`seed=125`, `max_nodes=250`, `112.6 ms`):**
+  - `flat_primitive` (`skills=0`, `max_lvl=0`): T1 **`12/12 (100.0%)`** (`35.0` nodes), T2 **`0/12 (0.0%)`** (`251.0` nodes), T3 **`0/12 (0.0%)`** (`251.0` nodes).
+  - `wake_sleep_current` (`skills=12`, `max_lvl=1`): T1 **`12/12 (100.0%)`** (`1.0` node, `1.00` skill), T2 **`12/12 (100.0%)`** (`48.0` nodes, `2.00` skills), T3 **`0/12 (0.0%)`** (`251.0` nodes).
+  - Oracle L2 control test (`m125_3_oracle_l2_solves_tier3_within_budget`): PASS (`>= 90%` Tier-3 solved at `max_nodes = 250`).
+- **Hygiene Probes:**
+  - Noise resistance (`20` random non-repeating traces): **PASS** (`junk_minted = 0`).
+  - `ThoughtIR` unfolding & ToM: **PASS** (`raw_id_leaks = 0`, `pre_nodes = 9`, `post_informed = 1`, `post_uninformed = 9`, `compression = 88.9%`, `tom_diff = true`, `organic_l2 = false`).
+    - Pre-naming L2: `(unfold :level 1 (unfold :level 1 "fetch" "clean" "unlock") (unfold :level 1 "extract" "calibrate" "mount"))`
+    - Post-naming informed: `"stage transfer"`
+    - Post-naming uninformed: `(unfold :level 1 (unfold :level 1 "fetch" "clean" "unlock") (unfold :level 1 "extract" "calibrate" "mount"))`
+  - CBOR v4 persistence: **`roundtrip = PASS`** (`skills 12 -> 12`, reloaded T2 `100.0%`, T3 `0.0%`, `M125-5` gate `PENDING`).
+- **Step-0 Conclusion:** Separation cleanly verified — Flat fails T2 & T3, current flattened L1 Wake-Sleep fails T3 (`max_lvl = 1`). Ready for `M125-4` (`ConceptId` reification + non-flattening `plan_symbolic_task` traces).

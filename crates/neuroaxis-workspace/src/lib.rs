@@ -54,6 +54,7 @@ pub mod plasticity;
 pub mod plausibility_train;
 pub mod policy;
 pub mod prosody;
+pub mod abstraction_bench;
 pub mod qa;
 pub mod reactive;
 pub mod reasoning;
@@ -434,6 +435,11 @@ pub use rim::{
 pub use robotics_train::{
     RoboticsTrainConfig, RoboticsTrainReport, evaluate_robotics_models_ab,
     train_robotics_world_model,
+};
+pub use abstraction_bench::{
+    AbstractionBenchConfig, AbstractionBenchReport, ArmMetrics, CborPersistenceProbeReport,
+    NoiseProbeReport, ThoughtIrUnfoldingProbeReport, TierMetrics,
+    print_abstraction_bench_comparison, print_abstraction_bench_report, run_abstraction_bench,
 };
 pub use scientist::{
     CausalExperimentOutcome, CausalLabEnv, PrimitiveOp, SymbolicPlanOutcome, plan_symbolic_task,

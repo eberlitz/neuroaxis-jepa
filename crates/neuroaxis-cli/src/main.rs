@@ -152,6 +152,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "speaker" => bench::run_speaker_bench_cli(rest),
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
+        "abstraction" => bench::run_abstraction_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "thought" => bench::run_thought_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
@@ -307,6 +308,7 @@ fn print_bench_usage() {
     println!("  speaker       M79 Step-0 speaker-disjoint EER, closed-set top-1 & diarization purity");
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
+    println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");
