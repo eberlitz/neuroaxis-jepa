@@ -603,7 +603,7 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M124` (Honest Fluency, Decode Hygiene & Closure — [docs/PLAN_M124.md](docs/PLAN_M124.md)):** Close the `M123` open-dialogue BPE-soup / Goodhart gap, `AudioStreamGate::calibrate` floor collapse, `SenseHead` split-brain, `M115` Python `0%`, real `OutputRouter` imagination channels, live `SpatialTemporalPredictor`, and remaining Invariant 1 phrase tables.
+1. **`M124` (`M124-1..7` Done; `M124-8` Skipped — [docs/PLAN_M124.md](docs/PLAN_M124.md), `D-129`–`D-131`):** Closed the `M123` open-dialogue BPE-soup gap (`fluent_free=85.71%`, `all_free=83.33%`), `AudioStreamGate` floor collapse, `SenseHead` split-brain, `M115` Python (`0% -> 40%`), 10-channel `OutputRouter` imagination channels + `ThinkMore` sketch hook, live `SpatialTemporalPredictor`, and remaining Invariant 1 phrase tables. **Custom `60M` LM track aborted per user decision (`D-131`).**
 2. **`M76c` (Starter-Pack Export):** Package and checksum the verified 100% permissive `data/checkpoints/` (`1.16 GiB`, `0` legacy `vision_encoder_512d.bpk`, `100%` `VisionDualTowerEncoder`) and clean seed session via `neuroaxis-cli pack` after `M124` gates pass and user signs off on `data/backup_pre_m122/`.
 3. **Optional Plane-3 Micro-OCR / Bridges (`M89`, `M77`, `M78`):** Detached `< 3M` pure-Rust synthetic-font CRNN-CTC Micro-OCR for pixel-level text reading, or edge/LLM-delegation follow-ups.
 

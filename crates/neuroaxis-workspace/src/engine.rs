@@ -270,132 +270,6 @@ pub struct CognitiveEngine {
     device: Device,
 }
 
-/// Recognizes multilingual (`EN`/`PT`/`ES`/`DE`) social greetings, wellbeing check-ins,
-/// brief thanks, and farewells so they never mint spurious concepts or trigger clarify loops (`M108`).
-pub fn is_social_or_greeting_turn(_lang: &LanguageTag, text: &str) -> bool {
-    let lc = text.trim().to_lowercase();
-    if lc.is_empty() {
-        return false;
-    }
-    let norm: String = lc
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c.is_whitespace() || c == '\'' {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return false;
-    }
-    let word_count = collapsed.split_whitespace().count();
-    if word_count > 12 {
-        return false;
-    }
-    let phrases = [
-        "hello",
-        "hi",
-        "hey",
-        "good morning",
-        "good afternoon",
-        "good evening",
-        "how are you",
-        "how are you feeling",
-        "how are you doing",
-        "how do you feel",
-        "thank you",
-        "thanks",
-        "goodbye",
-        "bye",
-        "olá",
-        "ola",
-        "oi",
-        "bom dia",
-        "boa tarde",
-        "boa noite",
-        "tudo bem",
-        "como você está",
-        "como voce esta",
-        "como você se sente",
-        "como voce se sente",
-        "obrigado",
-        "obrigada",
-        "tchau",
-        "hola",
-        "buenos días",
-        "buenos dias",
-        "buenas tardes",
-        "buenas noches",
-        "cómo estás",
-        "como estas",
-        "qué tal",
-        "que tal",
-        "cómo te sientes",
-        "como te sientes",
-        "gracias",
-        "adiós",
-        "adios",
-        "hallo",
-        "guten tag",
-        "guten morgen",
-        "guten abend",
-        "servus",
-        "moin",
-        "wie geht es dir",
-        "wie geht's",
-        "wie fühlst du dich",
-        "wie fuhlst du dich",
-        "danke",
-        "tschüss",
-        "tschuss",
-    ];
-    phrases.iter().any(|p| {
-        collapsed == *p
-            || collapsed.starts_with(&format!("{p} "))
-            || collapsed.ends_with(&format!(" {p}"))
-            || collapsed.contains(&format!(" {p} "))
-    })
-}
-
-/// Recognizes multilingual (`EN`/`PT`/`ES`/`DE`) follow-up elaboration requests
-/// (e.g. `"Tell me more about it."`, `"Fale mais sobre isso."`) (`M108`).
-pub fn is_followup_elaborate_turn(text: &str) -> bool {
-    let lc = text.trim().to_lowercase();
-    let norm: String = lc
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c.is_whitespace() {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    let collapsed = norm.split_whitespace().collect::<Vec<_>>().join(" ");
-    [
-        "tell me more",
-        "say more",
-        "elaborate",
-        "go on",
-        "fale mais",
-        "conte mais",
-        "diga mais",
-        "me fale mais",
-        "cuéntame más",
-        "cuentame mas",
-        "dime más",
-        "dime mas",
-        "erzähl mir mehr",
-        "erzahl mir mehr",
-        "sag mir mehr",
-    ]
-    .iter()
-    .any(|p| collapsed.starts_with(p) || collapsed == *p)
-}
-
 /// Parses natural live-chat bilingual teaching utterances (`M106b`) without requiring `/lang`:
 /// - `"In French, 'chat' means cat."` -> `("fr", "chat", "cat")`
 /// - `"Em francês, 'chat' significa gato."` -> `("fr", "chat", "gato")`
@@ -2634,9 +2508,8 @@ impl CognitiveEngine {
                 if silent_p >= router.config().silent_inhibit_threshold {
                     return None;
                 }
-                let audio_p = probs[DecoderChannelKind::AudioSpeech.index()];
-                let visual_p = probs[DecoderChannelKind::ElectricalSignal.index()]
-                    .max(probs[DecoderChannelKind::MotorActuator.index()]);
+                let audio_p = probs[DecoderChannelKind::SoundImagination.index()];
+                let visual_p = probs[DecoderChannelKind::VisualImagination.index()];
                 const SKETCH_ROUTER_THRESHOLD: f32 = 0.20;
                 if audio_p >= SKETCH_ROUTER_THRESHOLD || visual_p >= SKETCH_ROUTER_THRESHOLD {
                     return Some(if audio_p > visual_p {
@@ -2691,6 +2564,43 @@ impl CognitiveEngine {
         Some((modality, out))
     }
 
+    /// Compile-time read-only variant of [`Self::maybe_deliberative_mental_sketch`] (`M124-6`)
+    /// using an external [`MentalSketchpad`] so subscribers holding `&CognitiveEngine` (such as
+    /// `TextVocoderPipeline` during `ThinkMore`) cannot mutate `AssociativeMemory` or `WorkspaceModel`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_deliberative_mental_sketch_readonly<F>(
+        &self,
+        pad: &mut crate::multimodal_monitor::MentalSketchpad,
+        turn_id: u64,
+        uncertainty: f32,
+        in_latent_rollout: bool,
+        target_z: &[f32],
+        render_and_score: F,
+    ) -> Option<(
+        crate::multimodal_monitor::SketchModality,
+        crate::multimodal_monitor::MentalSketchOutcome,
+    )>
+    where
+        F: FnOnce(
+            crate::multimodal_monitor::SketchModality,
+        ) -> crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>,
+    {
+        let modality =
+            self.select_deliberative_sketch_modality(uncertainty, in_latent_rollout, target_z)?;
+        let out = pad.maybe_sketch_read_only(
+            turn_id,
+            self.epoch,
+            uncertainty,
+            in_latent_rollout,
+            modality,
+            target_z,
+            &self.memory,
+            &self.preferred_lang,
+            || render_and_score(modality),
+        );
+        Some((modality, out))
+    }
+
     /// `SelfModel` confidence floor for trusting Neural Wernicke parses (`M98`, adapted from PR #6).
     pub fn dialogue_confidence_floor(&self) -> f32 {
         (1.0 - self.self_model.recheck_uncertainty_threshold).clamp(0.45, 0.85)
@@ -2704,6 +2614,11 @@ impl CognitiveEngine {
     /// Read-only access to the most recent structured [`MemoryQaResult`] emitted by the last turn (`M108`).
     pub fn last_qa_result(&self) -> Option<&crate::qa::MemoryQaResult> {
         self.last_qa_result.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_qa_result_for_test(&mut self, qa: Option<crate::qa::MemoryQaResult>) {
+        self.last_qa_result = qa;
     }
 
     /// Registers stable dialogue agent concepts (`user_speaker`, `neuroaxis_self`) once and binds
@@ -3557,6 +3472,7 @@ impl CognitiveEngine {
                                     .collect(),
                                 target_concept: None,
                                 grounded: true,
+                                polarity: None,
                             })
                     } else {
                         None
@@ -3615,6 +3531,7 @@ impl CognitiveEngine {
                         active_concepts: Vec::new(),
                         target_concept: None,
                         grounded: true,
+                        polarity: None,
                     });
                     syntactic_vec = workspace_summary.clone();
                 } else if let Some(ref gram_msg) = taught_grammar_msg {
@@ -3627,6 +3544,7 @@ impl CognitiveEngine {
                         active_concepts: Vec::new(),
                         target_concept: None,
                         grounded: true,
+                        polarity: None,
                     });
                 } else if clarification_handled {
                     // Handled above via multi-turn clarification.
@@ -3685,6 +3603,7 @@ impl CognitiveEngine {
                         active_concepts: act,
                         target_concept: tom_ans.answer_concept,
                         grounded: matches!(tom_ans.decision.action, neuroaxis_core::KnowDoAbstain::Answer),
+                        polarity: None,
                     });
                 } else if let Some(qa) =
                     crate::qa::try_answer_memory_query_with_grammar_and_topic(
@@ -3713,13 +3632,21 @@ impl CognitiveEngine {
                         }
                     }
                     qa_answer = Some(qa);
-                } else if m97_active && is_social_or_greeting_turn(lang, text) {
+                } else if m97_active
+                    && (self.grammar_rules.is_social_or_greeting(lang, text)
+                        || (m97_parsed_act == DialogueAct::Acknowledge
+                            && tokenize_words(text).len() <= 12
+                            && direct_active.is_empty()))
+                {
                     m97_parsed_act = DialogueAct::Acknowledge;
                     unknown_ratio = 0.0;
                     if let Some((_, _)) = self.discourse_memory.self_agent() {
                         syntactic_vec = workspace_summary.clone();
                     }
-                } else if m97_active && is_followup_elaborate_turn(text) {
+                } else if m97_active
+                    && (self.grammar_rules.is_followup_elaborate(lang, text)
+                        || m97_parsed_act == DialogueAct::FollowUp)
+                {
                     m97_parsed_act = DialogueAct::FollowUp;
                     unknown_ratio = 0.0;
                     if let Some((topic_cid, _)) = self.discourse_memory.last_topic() {
@@ -4562,10 +4489,15 @@ impl CognitiveEngine {
                                     }
                                 }
                             }
-                            let act_w = if out.was_induced {
+                            let base_w = if out.was_induced {
                                 1.0
                             } else {
                                 out.similarity.clamp(0.75, 1.0)
+                            };
+                            let act_w = if f.salience.is_finite() {
+                                (base_w * f.salience.clamp(0.5, 2.0)).clamp(0.4, 2.0)
+                            } else {
+                                base_w
                             };
                             direct_active.push((out.concept_id, act_w));
                             actions.extend(out.actions);
@@ -10881,11 +10813,48 @@ mod tests {
             .select_deliberative_sketch_modality(0.80, false, &target_z)
             .is_none());
 
-        // 4. Router with strong AudioSpeech (slot 7) bias overrides visual episode provenance.
+        // 4. Old proxy slots (ElectricalSignal, MotorActuator, AudioSpeech) do NOT trigger
+        //    router-selected sketching when no matching visual/audio episodes exist.
+        let mut proxy_cache =
+            HostOutputRouterCache::from_module(&silent_mod, r_cfg.clone()).expect("proxy cache");
+        let mut proxy_bias = [0.0_f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        proxy_bias[DecoderChannelKind::ElectricalSignal.index()] = 12.0;
+        proxy_bias[DecoderChannelKind::MotorActuator.index()] = 12.0;
+        proxy_bias[DecoderChannelKind::AudioSpeech.index()] = 12.0;
+        proxy_cache.head_b_mut_for_test().copy_from_slice(&proxy_bias);
+        engine.set_output_router(Some(proxy_cache));
+        // Clear episodes briefly via a fresh engine without non-text episodes to test pure router proxy removal.
+        let clean_mem = seed_english_lexicon(cfg.dim);
+        let mut clean_engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &device),
+            clean_mem,
+            cfg.clone(),
+            device.clone(),
+        );
+        let mut proxy_cache2 =
+            HostOutputRouterCache::from_module(&silent_mod, r_cfg.clone()).expect("proxy cache2");
+        proxy_cache2.head_b_mut_for_test().copy_from_slice(&proxy_bias);
+        clean_engine.set_output_router(Some(proxy_cache2));
+        assert!(clean_engine
+            .select_deliberative_sketch_modality(0.80, false, &target_z)
+            .is_none());
+
+        // 5. Real VisualImagination (slot 8) and SoundImagination (slot 9) channels drive selection.
+        let mut vis_cache =
+            HostOutputRouterCache::from_module(&silent_mod, r_cfg.clone()).expect("vis cache");
+        let mut vis_bias = [0.0_f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        vis_bias[DecoderChannelKind::VisualImagination.index()] = 12.0;
+        vis_cache.head_b_mut_for_test().copy_from_slice(&vis_bias);
+        clean_engine.set_output_router(Some(vis_cache));
+        assert_eq!(
+            clean_engine.select_deliberative_sketch_modality(0.80, false, &target_z),
+            Some(SketchModality::Visual)
+        );
+
         let mut audio_cache =
             HostOutputRouterCache::from_module(&silent_mod, r_cfg).expect("audio cache");
         let mut audio_bias = [0.0_f32; neuroaxis_core::NUM_DECODER_CHANNELS];
-        audio_bias[DecoderChannelKind::AudioSpeech.index()] = 12.0;
+        audio_bias[DecoderChannelKind::SoundImagination.index()] = 12.0;
         audio_cache.head_b_mut_for_test().copy_from_slice(&audio_bias);
         engine.set_output_router(Some(audio_cache));
         assert_eq!(

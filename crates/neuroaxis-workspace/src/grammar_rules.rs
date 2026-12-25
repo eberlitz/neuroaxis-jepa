@@ -205,6 +205,12 @@ pub enum GrammarRuleKind {
         key: String,
         template: String,
     },
+    /// Declarative pragmatic phrase cue (`"social_greeting"`, `"wellbeing_query"`,
+    /// `"followup_elaborate"`) retiring hardcoded 4-language greeting/followup tables (`M124-7`).
+    PragmaticCueRule {
+        phrase: String,
+        intent: String,
+    },
 }
 
 /// Gate controlling when an explicit System-2 rule or belief revision is entrenched enough
@@ -872,6 +878,16 @@ impl GrammarRuleStore {
                 "factual_correction",
                 "atualizado: {subj} {rel} {preferred}, não {rejected}.",
             ),
+            (
+                &en_tag,
+                "reconcile_belief",
+                "You thought {subj} was {believed}, but actually it is {truth}.",
+            ),
+            (
+                &pt_tag,
+                "reconcile_belief",
+                "Você pensava que {subj} era {believed}, mas na verdade é {truth}.",
+            ),
         ] {
             store.add_seeded_rule(
                 lang_tag.clone(),
@@ -881,18 +897,117 @@ impl GrammarRuleStore {
                 },
             );
         }
+        for (lang_tag, intent, phrases) in [
+            (
+                &en_tag,
+                "social_greeting",
+                &[
+                    "hello",
+                    "hi",
+                    "hey",
+                    "good morning",
+                    "good afternoon",
+                    "good evening",
+                    "thank you",
+                    "thanks",
+                    "goodbye",
+                    "bye",
+                ][..],
+            ),
+            (
+                &en_tag,
+                "wellbeing_query",
+                &[
+                    "how are you",
+                    "how are you feeling",
+                    "how are you doing",
+                    "how do you feel",
+                ][..],
+            ),
+            (
+                &en_tag,
+                "followup_elaborate",
+                &["tell me more", "say more", "elaborate", "go on"][..],
+            ),
+            (
+                &pt_tag,
+                "social_greeting",
+                &[
+                    "olá",
+                    "ola",
+                    "oi",
+                    "bom dia",
+                    "boa tarde",
+                    "boa noite",
+                    "obrigado",
+                    "obrigada",
+                    "tchau",
+                ][..],
+            ),
+            (
+                &pt_tag,
+                "wellbeing_query",
+                &[
+                    "tudo bem",
+                    "como você está",
+                    "como voce esta",
+                    "como você se sente",
+                    "como voce se sente",
+                ][..],
+            ),
+            (
+                &pt_tag,
+                "followup_elaborate",
+                &["fale mais", "conte mais", "diga mais", "me fale mais"][..],
+            ),
+        ] {
+            for &phrase in phrases {
+                store.add_seeded_rule(
+                    lang_tag.clone(),
+                    GrammarRuleKind::PragmaticCueRule {
+                        phrase: phrase.to_string(),
+                        intent: intent.to_string(),
+                    },
+                );
+            }
+        }
 
         store
     }
 
-    /// Merges any newly added EN/PT seeded default rules (e.g. `M97` deixis & localized status
-    /// phrases) into an older loaded [`GrammarRuleStore`] without duplicating existing IDs,
-    /// touching retracted/user-taught rules, or seeding L3 languages (`ES`/`DE`).
+    /// Merges any newly added EN/PT seeded default rules (e.g. `M97` deixis & status phrases,
+    /// `M124-7` pragmatic cues & `reconcile_belief`) into an older loaded [`GrammarRuleStore`]
+    /// without duplicating existing IDs, touching retracted/user-taught rules, or seeding L3 (`ES`/`DE`).
     pub fn merge_missing_seeded_defaults(&mut self) -> usize {
         let seeded = Self::with_seeded_en_pt_defaults();
         let mut added = 0usize;
         for rule in seeded.rules {
             if !self.rules.iter().any(|existing| existing.id == rule.id) {
+                self.rules.push(rule);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Merges missing rules from [`Self::seed_multilingual_dialogue_rules`] ONLY for languages
+    /// already present in `self.rules` (`M124-7`), so empty or EN/PT-only stores never gain L3 rules.
+    pub fn merge_missing_multilingual_dialogue_rules(&mut self) -> usize {
+        let present_langs: HashSet<String> = self
+            .rules
+            .iter()
+            .map(|r| r.lang.as_str().to_string())
+            .collect();
+        if present_langs.is_empty() {
+            return 0;
+        }
+        let mut temp = Self::new_empty();
+        temp.seed_multilingual_dialogue_rules();
+        let mut added = 0usize;
+        for rule in temp.rules {
+            if present_langs.contains(rule.lang.as_str())
+                && !self.rules.iter().any(|existing| existing.id == rule.id)
+            {
                 self.rules.push(rule);
                 added += 1;
             }
@@ -1024,6 +1139,97 @@ impl GrammarRuleStore {
                     surface: conj.to_string(),
                 },
             );
+        }
+        for (lang_tag, template) in [
+            (
+                &es_tag,
+                "Pensabas que {subj} era {believed}, pero en realidad es {truth}.",
+            ),
+            (
+                &de_tag,
+                "Du dachtest, {subj} sei {believed}, aber tatsächlich ist es {truth}.",
+            ),
+        ] {
+            self.add_seeded_rule(
+                lang_tag.clone(),
+                GrammarRuleKind::StatusPhraseRule {
+                    key: "reconcile_belief".to_string(),
+                    template: template.to_string(),
+                },
+            );
+        }
+        for (lang_tag, intent, phrases) in [
+            (
+                &es_tag,
+                "social_greeting",
+                &[
+                    "hola",
+                    "buenos días",
+                    "buenos dias",
+                    "buenas tardes",
+                    "buenas noches",
+                    "gracias",
+                    "adiós",
+                    "adios",
+                ][..],
+            ),
+            (
+                &es_tag,
+                "wellbeing_query",
+                &[
+                    "cómo estás",
+                    "como estas",
+                    "qué tal",
+                    "que tal",
+                    "cómo te sientes",
+                    "como te sientes",
+                ][..],
+            ),
+            (
+                &es_tag,
+                "followup_elaborate",
+                &["cuéntame más", "cuentame mas", "dime más", "dime mas"][..],
+            ),
+            (
+                &de_tag,
+                "social_greeting",
+                &[
+                    "hallo",
+                    "guten tag",
+                    "guten morgen",
+                    "guten abend",
+                    "servus",
+                    "moin",
+                    "danke",
+                    "tschüss",
+                    "tschuss",
+                ][..],
+            ),
+            (
+                &de_tag,
+                "wellbeing_query",
+                &[
+                    "wie geht es dir",
+                    "wie geht's",
+                    "wie fühlst du dich",
+                    "wie fuhlst du dich",
+                ][..],
+            ),
+            (
+                &de_tag,
+                "followup_elaborate",
+                &["erzähl mir mehr", "erzahl mir mehr", "sag mir mehr"][..],
+            ),
+        ] {
+            for &phrase in phrases {
+                self.add_seeded_rule(
+                    lang_tag.clone(),
+                    GrammarRuleKind::PragmaticCueRule {
+                        phrase: phrase.to_string(),
+                        intent: intent.to_string(),
+                    },
+                );
+            }
         }
     }
 
@@ -2125,6 +2331,97 @@ impl GrammarRuleStore {
             }
         }
         best.map(|(s, _)| s)
+    }
+
+    fn normalize_pragmatic_text(text: &str) -> String {
+        text.trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c.is_whitespace() || c == '\'' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Returns `true` iff any active `PragmaticCueRule` for `(lang, intent)` matches `text`
+    /// on a whole-phrase boundary (`M124-7`). Returns `false` on an empty store.
+    pub fn matches_pragmatic_cue(&self, lang: &LanguageTag, text: &str, intent: &str) -> bool {
+        let collapsed = Self::normalize_pragmatic_text(text);
+        if collapsed.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|r| {
+            if r.retracted || r.lang != *lang {
+                return false;
+            }
+            if let GrammarRuleKind::PragmaticCueRule {
+                phrase,
+                intent: r_intent,
+            } = &r.kind
+            {
+                if r_intent != intent {
+                    return false;
+                }
+                let p = Self::normalize_pragmatic_text(phrase);
+                if p.is_empty() {
+                    return false;
+                }
+                collapsed == p
+                    || collapsed.starts_with(&format!("{p} "))
+                    || collapsed.ends_with(&format!(" {p}"))
+                    || collapsed.contains(&format!(" {p} "))
+            } else {
+                false
+            }
+        })
+    }
+
+    /// Returns `true` when `text` is a short (`<= 12` words) greeting or wellbeing cue in `lang`.
+    pub fn is_social_or_greeting(&self, lang: &LanguageTag, text: &str) -> bool {
+        let collapsed = Self::normalize_pragmatic_text(text);
+        if collapsed.is_empty() || collapsed.split_whitespace().count() > 12 {
+            return false;
+        }
+        self.matches_pragmatic_cue(lang, &collapsed, "social_greeting")
+            || self.matches_pragmatic_cue(lang, &collapsed, "wellbeing_query")
+    }
+
+    /// Returns `true` when `text` matches a declarative wellbeing cue in `lang`.
+    pub fn is_wellbeing_query(&self, lang: &LanguageTag, text: &str) -> bool {
+        self.matches_pragmatic_cue(lang, text, "wellbeing_query")
+    }
+
+    /// Returns `true` when `text` starts with or equals a declarative follow-up elaboration cue in `lang`.
+    pub fn is_followup_elaborate(&self, lang: &LanguageTag, text: &str) -> bool {
+        let collapsed = Self::normalize_pragmatic_text(text);
+        if collapsed.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|r| {
+            if r.retracted || r.lang != *lang {
+                return false;
+            }
+            if let GrammarRuleKind::PragmaticCueRule {
+                phrase,
+                intent: r_intent,
+            } = &r.kind
+            {
+                if r_intent != "followup_elaborate" {
+                    return false;
+                }
+                let p = Self::normalize_pragmatic_text(phrase);
+                !p.is_empty() && (collapsed == p || collapsed.starts_with(&p))
+            } else {
+                false
+            }
+        })
     }
 
     /// Loads a saved [`GrammarRuleStore`] JSON checkpoint if present, or returns an empty store.

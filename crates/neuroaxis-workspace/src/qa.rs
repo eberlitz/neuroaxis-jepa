@@ -160,6 +160,7 @@ pub struct MemoryQaResult {
     pub active_concepts: Vec<(ConceptId, f32)>,
     pub target_concept: Option<ConceptId>,
     pub grounded: bool,
+    pub polarity: Option<bool>,
 }
 
 fn strip_leading_article_for_lang<'a>(s: &'a str, lang: &str) -> &'a str {
@@ -1358,6 +1359,7 @@ fn answer_define_concept(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -1553,6 +1555,7 @@ fn answer_define_concept(
         active_concepts,
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -1603,6 +1606,7 @@ fn answer_examples_of_category(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -1662,6 +1666,7 @@ fn answer_examples_of_category(
             active_concepts,
             target_concept: Some(cid),
             grounded: false,
+            polarity: None,
         };
     }
 
@@ -1684,6 +1689,7 @@ fn answer_examples_of_category(
         active_concepts,
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -1773,6 +1779,7 @@ fn answer_recall_episodic(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     }
 
@@ -1835,6 +1842,7 @@ fn answer_recall_episodic(
         active_concepts,
         target_concept,
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -1860,6 +1868,7 @@ fn answer_typed_chain_query(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -1934,6 +1943,7 @@ fn answer_typed_chain_query(
             active_concepts,
             target_concept: Some(cid),
             grounded: false,
+            polarity: None,
         };
     }
 
@@ -1943,6 +1953,7 @@ fn answer_typed_chain_query(
         active_concepts,
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -1970,6 +1981,7 @@ fn answer_how_long_ago(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -1994,6 +2006,7 @@ fn answer_how_long_ago(
             active_concepts: vec![(cid, 0.85)],
             target_concept: Some(cid),
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -2020,6 +2033,7 @@ fn answer_how_long_ago(
         active_concepts: vec![(cid, 1.0)],
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -2058,6 +2072,7 @@ fn answer_happened_relative(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -2126,6 +2141,7 @@ fn answer_happened_relative(
             active_concepts,
             target_concept: Some(cid),
             grounded: false,
+            polarity: None,
         };
     }
 
@@ -2157,6 +2173,7 @@ fn answer_happened_relative(
         active_concepts,
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -2554,6 +2571,7 @@ pub fn try_answer_memory_query_with_grammar_and_topic(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         });
     };
 
@@ -2602,6 +2620,7 @@ pub fn try_answer_memory_query_with_grammar_and_topic(
             active_concepts: vec![(cid, 1.0), (obj_cid, 0.90)],
             target_concept: Some(cid),
             grounded: true,
+            polarity: None,
         })
     } else {
         Some(MemoryQaResult {
@@ -2610,6 +2629,7 @@ pub fn try_answer_memory_query_with_grammar_and_topic(
             active_concepts: vec![(cid, 0.7)],
             target_concept: Some(cid),
             grounded: false,
+            polarity: None,
         })
     }
 }
@@ -2727,6 +2747,7 @@ fn answer_episodic_location_scoped(
             active_concepts,
             target_concept: Some(cid),
             grounded: true,
+            polarity: None,
         });
     }
 
@@ -2759,6 +2780,7 @@ fn answer_episodic_location_scoped(
         active_concepts: vec![(cid, 0.95), (loc_cid, loc_w.clamp(0.75, 1.0))],
         target_concept: Some(cid),
         grounded: true,
+        polarity: None,
     })
 }
 
@@ -2819,6 +2841,7 @@ fn answer_connect_concepts(
             active_concepts: Vec::new(),
             target_concept: a.or(b),
             grounded: false,
+            polarity: None,
         };
     };
     let ca = memory.canonical_id(raw_a);
@@ -2915,6 +2938,7 @@ fn answer_connect_concepts(
             active_concepts: active,
             target_concept: Some(ca),
             grounded: true,
+            polarity: None,
         };
     }
     let chain = crate::reasoning::AbstractReasoner::infer_transitive_path(memory, ca, cb, 4, lang)
@@ -2939,6 +2963,7 @@ fn answer_connect_concepts(
             active_concepts: active,
             target_concept: Some(ca),
             grounded: true,
+            polarity: None,
         };
     }
     let answer = if is_pt {
@@ -2952,6 +2977,7 @@ fn answer_connect_concepts(
         active_concepts: vec![(ca, 0.8), (cb, 0.8)],
         target_concept: Some(ca),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -2987,6 +3013,7 @@ fn answer_solve_analogy(
             active_concepts: Vec::new(),
             target_concept: c.or(a),
             grounded: false,
+            polarity: None,
         };
     };
     let ca = memory.canonical_id(ra);
@@ -3004,6 +3031,7 @@ fn answer_solve_analogy(
             active_concepts: vec![(cc, 0.95), (res.target, 0.92), (ca, 0.70), (cb, 0.70)],
             target_concept: Some(res.target),
             grounded: true,
+            polarity: None,
         };
     }
     let answer = if is_pt {
@@ -3017,6 +3045,7 @@ fn answer_solve_analogy(
         active_concepts: vec![(ca, 0.75), (cb, 0.75), (cc, 0.85)],
         target_concept: Some(cc),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3051,6 +3080,7 @@ fn answer_episodic_location_before(
             active_concepts: Vec::new(),
             target_concept: entity,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -3211,6 +3241,7 @@ fn answer_episodic_location_before(
                 ],
                 target_concept: Some(ent_cid),
                 grounded: true,
+                polarity: None,
             };
         }
     }
@@ -3292,6 +3323,7 @@ fn answer_episodic_location_before(
                             ],
                             target_concept: Some(ent_cid),
                             grounded: true,
+                            polarity: None,
                         };
                     }
                 }
@@ -3312,6 +3344,7 @@ fn answer_episodic_location_before(
         active_concepts: vec![(ent_cid, 0.80)],
         target_concept: Some(ent_cid),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3341,6 +3374,7 @@ fn answer_verify_yes_no_location(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -3405,6 +3439,7 @@ fn answer_verify_yes_no_location(
             active_concepts: vec![(ent_cid, 1.0), (m.location_cid, 0.90)],
             target_concept: Some(ent_cid),
             grounded: true,
+            polarity: Some(matches_loc),
         };
     }
 
@@ -3445,6 +3480,7 @@ fn answer_verify_yes_no_location(
                     active_concepts: vec![(ent_cid, 1.0)],
                     target_concept: Some(ent_cid),
                     grounded: true,
+                    polarity: if in_disj { None } else { Some(false) },
                 };
             }
         }
@@ -3466,6 +3502,7 @@ fn answer_verify_yes_no_location(
                 active_concepts: vec![(ent_cid, 1.0)],
                 target_concept: Some(ent_cid),
                 grounded: true,
+                polarity: Some(false),
             };
         }
     }
@@ -3505,6 +3542,7 @@ fn answer_verify_yes_no_location(
             active_concepts: vec![(ent_cid, 1.0), (first_loc, 0.85)],
             target_concept: Some(ent_cid),
             grounded: true,
+            polarity: Some(matches_loc),
         };
     }
 
@@ -3518,6 +3556,7 @@ fn answer_verify_yes_no_location(
         active_concepts: vec![(ent_cid, 0.85)],
         target_concept: Some(ent_cid),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3549,6 +3588,7 @@ fn answer_verify_yes_no_relation(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
     let s_cid = memory.canonical_id(s_cid_raw);
@@ -3591,6 +3631,7 @@ fn answer_verify_yes_no_relation(
                 active_concepts: vec![(s_cid, 1.0), (t_cid, 0.90)],
                 target_concept: Some(s_cid),
                 grounded: true,
+                polarity: Some(true),
             };
         }
     }
@@ -3616,6 +3657,7 @@ fn answer_verify_yes_no_relation(
             active_concepts: vec![(s_cid, 1.0), (other_hyp, 0.85)],
             target_concept: Some(s_cid),
             grounded: true,
+            polarity: Some(false),
         };
     }
     let t_lbl = target
@@ -3631,6 +3673,7 @@ fn answer_verify_yes_no_relation(
         active_concepts: vec![(s_cid, 0.85)],
         target_concept: Some(s_cid),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3658,6 +3701,7 @@ fn answer_predicative_query(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: false,
+            polarity: None,
         };
     };
 
@@ -3703,6 +3747,7 @@ fn answer_predicative_query(
             active_concepts: active,
             target_concept: Some(s_cid),
             grounded: true,
+            polarity: None,
         };
     }
 
@@ -3716,6 +3761,7 @@ fn answer_predicative_query(
         active_concepts: vec![(s_cid, 0.85)],
         target_concept: Some(s_cid),
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3788,6 +3834,7 @@ fn answer_how_many_carrying(
         active_concepts: cands.into_iter().take(2).map(|c| (c, 1.0)).collect(),
         target_concept: agent,
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -3828,6 +3875,7 @@ fn answer_what_carrying(
         active_concepts: cands.into_iter().take(2).map(|c| (c, 1.0)).collect(),
         target_concept: agent,
         grounded: true,
+        polarity: None,
     }
 }
 
@@ -3863,6 +3911,7 @@ fn answer_transfer_query(
             active_concepts: cid_opt.into_iter().map(|c| (c, 1.0)).collect(),
             target_concept: cid_opt,
             grounded: true,
+            polarity: None,
         };
     }
     MemoryQaResult {
@@ -3871,6 +3920,7 @@ fn answer_transfer_query(
         active_concepts: Vec::new(),
         target_concept: None,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3901,6 +3951,7 @@ fn answer_spatial_lookup(
             active_concepts: target.into_iter().map(|c| (c, 1.0)).collect(),
             target_concept: target,
             grounded: true,
+            polarity: None,
         };
     }
     MemoryQaResult {
@@ -3909,6 +3960,7 @@ fn answer_spatial_lookup(
         active_concepts: Vec::new(),
         target_concept: None,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3954,6 +4006,7 @@ fn answer_verify_spatial_relation(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: true,
+            polarity: Some(is_true),
         };
     }
     MemoryQaResult {
@@ -3962,6 +4015,7 @@ fn answer_verify_spatial_relation(
         active_concepts: Vec::new(),
         target_concept: None,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -3988,6 +4042,7 @@ fn answer_find_path(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: true,
+            polarity: None,
         };
     }
     MemoryQaResult {
@@ -3996,6 +4051,7 @@ fn answer_find_path(
         active_concepts: Vec::new(),
         target_concept: None,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -4020,6 +4076,7 @@ fn answer_attribute_query(
                 active_concepts: entity.into_iter().map(|c| (c, 1.0)).collect(),
                 target_concept: entity,
                 grounded: true,
+                polarity: None,
             };
         }
     }
@@ -4045,6 +4102,7 @@ fn answer_attribute_query(
                 active_concepts: entity.into_iter().map(|c| (c, 1.0)).collect(),
                 target_concept: entity,
                 grounded: true,
+                polarity: None,
             };
         }
     }
@@ -4054,6 +4112,7 @@ fn answer_attribute_query(
         active_concepts: entity.into_iter().map(|c| (c, 0.8)).collect(),
         target_concept: entity,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -4078,6 +4137,7 @@ fn answer_where_will_go(
                 active_concepts: agent.into_iter().map(|c| (c, 1.0)).collect(),
                 target_concept: agent,
                 grounded: true,
+                polarity: None,
             };
         }
         // 2. General semantic memory graph traversal (`state --[Causes / LocatedIn / UsedFor]--> Location`)
@@ -4099,6 +4159,7 @@ fn answer_where_will_go(
                         active_concepts: vec![(st_cid, 1.0), (tgt, 0.9)],
                         target_concept: Some(tgt),
                         grounded: true,
+                        polarity: None,
                     };
                 }
             }
@@ -4110,6 +4171,7 @@ fn answer_where_will_go(
         active_concepts: agent.into_iter().map(|c| (c, 0.8)).collect(),
         target_concept: agent,
         grounded: false,
+        polarity: None,
     }
 }
 
@@ -4146,6 +4208,7 @@ fn answer_why_did_action(
             active_concepts: Vec::new(),
             target_concept: None,
             grounded: true,
+            polarity: None,
         };
     }
     MemoryQaResult {
@@ -4154,6 +4217,7 @@ fn answer_why_did_action(
         active_concepts: Vec::new(),
         target_concept: None,
         grounded: false,
+        polarity: None,
     }
 }
 

@@ -1397,56 +1397,12 @@ impl NeuroaxisDaemon {
         let latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>> =
             Arc::new(Mutex::new(None));
         let style_reload_generation = Arc::new(AtomicU64::new(0));
-        let mut text_vocoder_loaded = false;
-        if cfg.enable_text_vocoder {
-            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
-                match TextVocoderPipeline::load_from_dir(
-                    TextVocoderPipelineConfig::default(),
-                    dir,
-                    concept_dim_pre,
-                    engine_device.clone(),
-                ) {
-                    Ok(mut pipe) => {
-                        let session_paths = crate::session::SessionPaths::in_dir(&cfg.session_dir);
-                        pipe.set_session_style_dir(&session_paths.style_adapters_dir);
-                        pipe.set_halting_prefs(engine.halting_prefs().clone());
-                        pipe = pipe
-                            .with_style_reload_generation(Arc::clone(&style_reload_generation));
-                        pipe.warmup();
-                        reg.register(Box::new(
-                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot))
-                                .with_verified_slot(Arc::clone(&latest_verified_slot)),
-                        ));
-                        text_vocoder_loaded = true;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
-                        );
-                    }
-                }
-            } else {
-                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
-            }
-        }
-        // Register AudioSpeechDecoder AFTER TextVocoderPipeline so voice speaks the M99 Broca reply (`M100`).
-        let mut voice_backend = "off".to_string();
-        if cfg.enable_voice_output {
-            let voice_cfg = VoiceProsodyConfig {
-                enable_pw_play: cfg.enable_voice_playback,
-                output_wav_dir: cfg
-                    .enable_voice_playback
-                    .then(|| cfg.session_dir.join("voice")),
-                ..VoiceProsodyConfig::default()
-            };
-            let mut voice_dec = AudioSpeechDecoder::new(voice_cfg)
-                .with_vocoder_slot(Arc::clone(&latest_vocoder_slot));
-            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
-                voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
-            }
-            voice_backend = voice_dec.voice_backend_label().to_string();
-            reg.register(Box::new(voice_dec));
-        }
+        let mut shared_visual_imagination: Option<
+            Arc<Mutex<crate::imagination_renderer::ImaginationRoutedDecoder>>,
+        > = None;
+        let mut shared_sound_imagination: Option<
+            Arc<Mutex<crate::sound_imagination::SoundImaginationRoutedDecoder>>,
+        > = None;
         if cfg.enable_imagination {
             if let Some(dir) = cfg.checkpoint_dir.as_deref() {
                 let arm_b_path = dir.join("imagination_arm_b_512d.bpk");
@@ -1531,7 +1487,7 @@ impl NeuroaxisDaemon {
                                 );
                             }
                         }
-                        reg.register(Box::new(dec));
+                        shared_visual_imagination = Some(Arc::new(Mutex::new(dec)));
                     }
                 }
                 let sound_imag_path = dir.join("sound_imagination_512d.bpk");
@@ -1571,10 +1527,165 @@ impl NeuroaxisDaemon {
                                 );
                             }
                         }
-                        reg.register(Box::new(dec));
+                        shared_sound_imagination = Some(Arc::new(Mutex::new(dec)));
                     }
                 }
             }
+        }
+        struct SharedRoutedDecoder<D: crate::output_pipeline::RoutedDecoder> {
+            id: neuroaxis_core::DecoderId,
+            channel: neuroaxis_core::DecoderChannelKind,
+            inner: Arc<Mutex<D>>,
+        }
+        impl<D: crate::output_pipeline::RoutedDecoder> SharedRoutedDecoder<D> {
+            fn wrap(
+                id: neuroaxis_core::DecoderId,
+                channel: neuroaxis_core::DecoderChannelKind,
+                inner: Arc<Mutex<D>>,
+            ) -> Self {
+                Self { id, channel, inner }
+            }
+        }
+        impl<D: crate::output_pipeline::RoutedDecoder> crate::output_pipeline::RoutedDecoder
+            for SharedRoutedDecoder<D>
+        {
+            fn decoder_id(&self) -> &neuroaxis_core::DecoderId {
+                &self.id
+            }
+            fn channel_kind(&self) -> neuroaxis_core::DecoderChannelKind {
+                self.channel.clone()
+            }
+            fn on_routed(
+                &mut self,
+                packet: &neuroaxis_core::RoutedOutputPacket,
+                engine: &CognitiveEngine,
+            ) {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.on_routed(packet, engine);
+                }
+            }
+            fn on_dormant(&mut self, epoch: u64) {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.on_dormant(epoch);
+                }
+            }
+            fn render_mental_sketch(
+                &mut self,
+                modality: crate::multimodal_monitor::SketchModality,
+                slots_flat: &[f32],
+                target_z: &[f32],
+                seed: u64,
+            ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>>
+            {
+                self.inner
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.render_mental_sketch(modality, slots_flat, target_z, seed))
+            }
+        }
+        let mut text_vocoder_loaded = false;
+        if cfg.enable_text_vocoder {
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                match TextVocoderPipeline::load_from_dir(
+                    TextVocoderPipelineConfig::default(),
+                    dir,
+                    concept_dim_pre,
+                    engine_device.clone(),
+                ) {
+                    Ok(mut pipe) => {
+                        let session_paths = crate::session::SessionPaths::in_dir(&cfg.session_dir);
+                        pipe.set_session_style_dir(&session_paths.style_adapters_dir);
+                        pipe.set_halting_prefs(engine.halting_prefs().clone());
+                        pipe = pipe
+                            .with_style_reload_generation(Arc::clone(&style_reload_generation));
+                        if shared_visual_imagination.is_some()
+                            || shared_sound_imagination.is_some()
+                        {
+                            let vis_arc = shared_visual_imagination.clone();
+                            let snd_arc = shared_sound_imagination.clone();
+                            pipe = pipe.with_sketch_renderer(Box::new(
+                                move |modality, slots_flat, target_z, seed| {
+                                    let empty =
+                                        crate::multimodal_monitor::MultimodalMonitorDecision {
+                                            winner: None,
+                                            scores: Vec::new(),
+                                            candidates_evaluated: 0,
+                                            rejected: true,
+                                            elapsed_ms: 0.0,
+                                        };
+                                    match modality {
+                                        crate::multimodal_monitor::SketchModality::Visual => vis_arc
+                                            .as_ref()
+                                            .and_then(|a| a.lock().ok())
+                                            .and_then(|mut g| {
+                                                use crate::output_pipeline::RoutedDecoder;
+                                                g.render_mental_sketch(
+                                                    modality, slots_flat, target_z, seed,
+                                                )
+                                            })
+                                            .unwrap_or(empty),
+                                        crate::multimodal_monitor::SketchModality::Audio => snd_arc
+                                            .as_ref()
+                                            .and_then(|a| a.lock().ok())
+                                            .and_then(|mut g| {
+                                                use crate::output_pipeline::RoutedDecoder;
+                                                g.render_mental_sketch(
+                                                    modality, slots_flat, target_z, seed,
+                                                )
+                                            })
+                                            .unwrap_or(empty),
+                                    }
+                                },
+                            ));
+                        }
+                        pipe.warmup();
+                        reg.register(Box::new(
+                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot))
+                                .with_verified_slot(Arc::clone(&latest_verified_slot)),
+                        ));
+                        text_vocoder_loaded = true;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
+                        );
+                    }
+                }
+            } else {
+                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
+            }
+        }
+        // Register AudioSpeechDecoder AFTER TextVocoderPipeline so voice speaks the M99 Broca reply (`M100`).
+        let mut voice_backend = "off".to_string();
+        if cfg.enable_voice_output {
+            let voice_cfg = VoiceProsodyConfig {
+                enable_pw_play: cfg.enable_voice_playback,
+                output_wav_dir: cfg
+                    .enable_voice_playback
+                    .then(|| cfg.session_dir.join("voice")),
+                ..VoiceProsodyConfig::default()
+            };
+            let mut voice_dec = AudioSpeechDecoder::new(voice_cfg)
+                .with_vocoder_slot(Arc::clone(&latest_vocoder_slot));
+            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
+                voice_dec = voice_dec.with_neural_checkpoints(dir, engine_device.clone());
+            }
+            voice_backend = voice_dec.voice_backend_label().to_string();
+            reg.register(Box::new(voice_dec));
+        }
+        if let Some(vis_arc) = shared_visual_imagination {
+            reg.register(Box::new(SharedRoutedDecoder::wrap(
+                neuroaxis_core::DecoderId::new("imagination_renderer_m66_m92"),
+                neuroaxis_core::DecoderChannelKind::VisualImagination,
+                vis_arc,
+            )));
+        }
+        if let Some(snd_arc) = shared_sound_imagination {
+            reg.register(Box::new(SharedRoutedDecoder::wrap(
+                neuroaxis_core::DecoderId::new("sound_imagination_m93"),
+                neuroaxis_core::DecoderChannelKind::SoundImagination,
+                snd_arc,
+            )));
         }
         let ep = engine.epoch();
         engine

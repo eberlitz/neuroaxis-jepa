@@ -2301,5 +2301,28 @@
   - `bench dialogue --soak`: **`GATES_PASSED=true`** (`mint=0`, `corruption=0`, `corrections=6/6`, `deixis=11/11`, `27.75ms`)
   - `bench dialogue --sense`: **`24/24 (100.0%)`** (`1.51ms`) | `demo code-synth`: **`12/12 (100.0%)`** (`+266.71 MiB` VRAM).
 
+### D-131 — Milestone `M124` Phase 3 (`M124-6` + `M124-7`): Real `OutputRouter` Imagination Channels, Live `SpatialTemporalPredictor` & Invariant 1 Cleanup *(2026-12-25 — Completed; `M124-8` Skipped)*
+
+- **Scope:** Landed `M124-6` and `M124-7` cleanly on `main` (local, not pushed). Optional `M124-8` (`sugarcrepe_ground_blend` + anchor-preserving `SenseHead`) was aborted mid-staging and its unrun edits reverted per user direction to abort the custom `60M` LM track.
+- **Changes Landed:**
+  1. **`M124-6` (10-Channel `OutputRouter` & Active `ThinkMore` Mental Sketching):**
+     - `crates/neuroaxis-core/src/lib.rs`: bumped `NUM_DECODER_CHANNELS` `8 -> 10` and added `DecoderChannelKind::VisualImagination` (slot `8`) and `DecoderChannelKind::SoundImagination` (slot `9`), updating `index`, `from_index`, `builtin_all`, and `label`.
+     - `imagination_renderer.rs` & `sound_imagination.rs`: switched from `Custom(...)` to the real `VisualImagination` / `SoundImagination` variants.
+     - `engine.rs`, `vocoder_pipeline.rs`, `discourse_director.rs`, `daemon.rs`, & `train.rs`: removed the `ElectricalSignal`/`MotorActuator`/`AudioSpeech` proxy in `select_deliberative_sketch_modality`, added compile-time read-only `maybe_deliberative_mental_sketch_readonly(&self, pad, ...)`, hooked read-only `MentalSketchpad` into `DirectorAction::ThinkMore` (`ThinkMoreSketchRenderer`, `stats.think_more_sketches_accepted`), shared GPU imagination decoders via `SharedRoutedDecoder<D>` (`0` extra VRAM), added `ground_ckpt` fallback in `run_train_router`, and updated `m123_7` / added `m124_6_think_more_hooks_deliberative_mental_sketch_readonly_imagination`.
+     - Retrained 10-channel `output_router_512d.bpk` via `scripts/run_rocm_job.sh` (`/tmp/m124_6_router.log`): baseline untrained `4.17%` -> **`Final Val Top-1 = 100.00%`**, **`cue_swap_flip = 0.00%` (`tv=0.0000, n=268`)**, **`semantic_swap_change = 100.00%` (`tv=1.0000, n=540`)**. Backup preserved at `data/checkpoints/backups/output_router_512d_pre_m124_6.bpk`.
+  2. **`M124-7` (Live `SpatialTemporalPredictor` & Invariant 1 Cleanup):**
+     - `neural_encoders.rs` & `perceptual.rs`: added `VideoTemporalOutcome`, `top_k_patch_l1_error`, and `NeuralPerceptualEncoders::encode_video_clip_spatial_temporal`; wired into `VisionFileOrFramePipeline::encode_video_clip` (`>= 4` frames) to modulate `SensoryFrame.salience` from top-`k=8` patch L1 predictive surprise and emit predicted-next + optional velocity Plane-1 slots into `JEPA-2` (tested by `m124_7_encode_video_clip_runs_spatial_temporal_predictor_and_modulates_salience`).
+     - `engine.rs`: modulated perceptual `act_w` with `f.salience.clamp(0.5, 2.0)` (no-op when `salience == 1.0`).
+     - `qa.rs`, `grammar_rules.rs`, `session.rs`, `engine.rs`, & `discourse_planner.rs`: added `MemoryQaResult.polarity: Option<bool>` (explicit in `answer_verify_yes_no_location`, `answer_verify_yes_no_relation`, `answer_verify_spatial_relation`), retired hardcoded `"yes"/"sim"/"sí"/"ja"/"no"/"não"/"nein"` parsing and hardcoded 4-language greeting/wellbeing/followup/`ReconcileBelief` tables into `GrammarRuleKind::PragmaticCueRule` + `StatusPhraseRule("reconcile_belief")` + `Wernicke` `DialogueAct`, added `merge_missing_multilingual_dialogue_rules()` (only touches languages already present in `store.rules`), and added `m124_7_invariant1_pragmatic_cues_polarity_and_reconcile_belief_zero_hardcoded`.
+- **Promoted Checkpoint SHA-256 (ONLY 1 of 50 files in `data/checkpoints/` changed):**
+  - `data/checkpoints/output_router_512d.bpk`: `17f7976d82352fc998c27476aff0de42f412a1a3bd8b8a57833b0fad13942d96` *(pre-`M124-6` backup in `data/checkpoints/backups/output_router_512d_pre_m124_6.bpk`)*.
+- **Verified Benchmark Results (on exact `M124-6` + `M124-7` code):**
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`92.41s`, `RSS=2,003.9 MiB`, `VRAM_idx=45.87 MiB`), Suite D **`router=[cue_flip=0.0%, sem_chg=100.0%]`**, `iv_containment=true (new_c=0, new_r=0, new_s=0)`, `COCO(n=100) R@10=33.00%`, `ESC-50(n=100) Top-1=17.00%`, `SpeechCmd(n=350) Top-1=84.57%`, `WiC(n=638)=54.70%`, `SugarCrepe(n=740)=51.62%`, `bAbI Core-4=100.0%`, `Ripple-Revision=100.0%`.
+  - `bench dialogue --open-dialogue`: **`move=100.00%`**, **`grounding=100.00%`**, `hall=0`, `mint=0`, **`all_free=83.33%`**, **`fluent_free=85.71%`** (`gib=0`, `contra=0`, `mean_clause=167.06ms`, `k=[33, 0, 0]`).
+  - `bench dialogue --soak`: **`GATES_PASSED=true`**, `mint=0`, `corruption=0`, `corrections=6/6`, `deixis=11/11`, `mean_turn=30.54ms`.
+  - `bench m113`: **`frozen_hashes_unchanged=true`**, `mut=0`, `rollout_decodes=0`, `coco_k2 mean=0.9266`, `simworld_k2 mean=0.9909`, `esc50_k2 low_a=0.0% caught=100.0%`.
+  - `bench l3`: `Probe 6: retired=4/4 [100%], empty_zero_hardcoded=true, en_pt_retention=100.0%` (`Overall 89.2%` strictly because `wiki_train=0` after `M122` reboot).
+- **Status / Next Direction:** Optional `M124-8` skipped and custom `60M` LM track aborted per user request; await user direction on next output-layer architecture before `M76c`.
+
 
 

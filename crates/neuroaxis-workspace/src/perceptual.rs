@@ -340,6 +340,31 @@ impl VisionFileOrFramePipeline {
                 .iter()
                 .filter_map(|&idx| frames.get(idx).cloned())
                 .collect();
+            if sampled_frames.len() >= 4 && enc.has_temporal_vision() {
+                if let Some(outcome) = enc.encode_video_clip_spatial_temporal(&sampled_frames)? {
+                    let mut slots = Vec::with_capacity(2);
+                    slots.push(outcome.pred_next_slot);
+                    if let Some(vel_slot) = outcome.velocity_slot {
+                        slots.push(vel_slot);
+                    }
+                    let slot_boxes = vec![[0.0, 0.0, 1.0, 1.0]; slots.len()];
+                    return Ok(SensoryFrame {
+                        modality: ModalityId::video(),
+                        embedding: outcome.clip_embedding,
+                        raw_features: None,
+                        text: None,
+                        salience: outcome.salience,
+                        source_summary: Some(format!(
+                            "VideoSpatialTemporalClip(frames={}, surprise={:.3})",
+                            frames.len(),
+                            outcome.predictive_surprise
+                        )),
+                        is_imagination: false,
+                        slots,
+                        slot_boxes,
+                    });
+                }
+            }
             if let Some(frame_embs) = enc.encode_rgb_batch(&sampled_frames)? {
                 if !frame_embs.is_empty() {
                     let mut mean_vec = vec![0.0f32; dim];
@@ -3599,5 +3624,56 @@ mod tests {
         let r = rects[0];
         assert!(r.x >= 80 && r.y >= 60, "dirty rect should localize bottom-right: {r:?}");
         assert!(grid.update_and_dirty_rects(&fb, 3).is_empty(), "unchanged frame has no dirty rects");
+    }
+
+    #[test]
+    fn m124_7_encode_video_clip_runs_spatial_temporal_predictor_and_modulates_salience() {
+        use crate::neural_encoders::{NeuralVisionEncoder, SpatialTemporalPredictor};
+        let device = burn::prelude::Device::flex();
+        device.seed(1247);
+        let dim = 32usize;
+        let vis = NeuralVisionEncoder::new(dim, &device);
+        let sp = SpatialTemporalPredictor::new(dim, &device);
+        let encs = NeuralPerceptualEncoders::for_vision_temporal_test(vis, sp, dim, device);
+        let pipe = VisionFileOrFramePipeline::with_neural(encs);
+
+        let dark = RgbImageFrame::new(32, 32, vec![12u8; 32 * 32 * 3]).expect("dark");
+        let mut bright_rgb = vec![12u8; 32 * 32 * 3];
+        for y in 0..32 {
+            for x in 0..32 {
+                let off = (y * 32 + x) * 3;
+                bright_rgb[off] = if (x + y) % 2 == 0 { 245 } else { 30 };
+                bright_rgb[off + 1] = 220;
+                bright_rgb[off + 2] = 240;
+            }
+        }
+        let bright = RgbImageFrame::new(32, 32, bright_rgb).expect("bright");
+
+        let static_clip = vec![dark.clone(); 5];
+        let jump_clip = vec![dark.clone(), dark.clone(), dark.clone(), dark.clone(), bright];
+        let short_clip = vec![dark.clone(); 3];
+
+        let sf_static = pipe.encode_video_clip(&static_clip, dim).expect("static");
+        let sf_jump = pipe.encode_video_clip(&jump_clip, dim).expect("jump");
+        let sf_short = pipe.encode_video_clip(&short_clip, dim).expect("short");
+
+        assert!(!sf_static.slots.is_empty(), "expected pred_next Plane-1 slot");
+        assert!(!sf_jump.slots.is_empty(), "expected pred_next Plane-1 slot on jump clip");
+        assert_eq!(sf_static.slots.len(), sf_static.slot_boxes.len());
+        assert_eq!(sf_jump.slots.len(), sf_jump.slot_boxes.len());
+        assert!((0.5..=2.0).contains(&sf_static.salience));
+        assert!((0.5..=2.0).contains(&sf_jump.salience));
+        assert!(
+            sf_jump.salience > sf_static.salience,
+            "expected sudden jump salience ({}) > static salience ({})",
+            sf_jump.salience,
+            sf_static.salience
+        );
+        assert!(sf_static
+            .source_summary
+            .as_deref()
+            .is_some_and(|s| s.starts_with("VideoSpatialTemporalClip(")));
+        assert!(sf_short.slots.is_empty());
+        assert!((sf_short.salience - 1.0).abs() < 1e-6);
     }
 }

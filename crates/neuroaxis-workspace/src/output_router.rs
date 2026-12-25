@@ -930,7 +930,7 @@ mod tests {
         device.seed(42);
         let dim = 32;
         let mem = seed_english_lexicon(dim);
-        let (train, val) = build_router_training_dataset(&mem, 320, 96, 2026);
+        let (train, val) = build_router_training_dataset(&mem, 400, 100, 2026);
         let cfg = OutputRouterConfig::for_dim(dim);
         let module = OutputRouterModule::new(&cfg, &device.clone().autodiff());
         let train_cfg = RouterTrainConfig {

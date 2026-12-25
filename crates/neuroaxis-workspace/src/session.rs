@@ -298,8 +298,9 @@ pub fn load_session_grammar_and_learner(
     let paths = SessionPaths::in_dir(dir);
     let loaded_grammar = if paths.grammar_rules_path.is_file() {
         let mut store = GrammarRuleStore::load_json(&paths.grammar_rules_path)?;
-        // Merge newly seeded EN/PT defaults (e.g. M97 deixis & status phrases) into older sessions.
+        // Merge newly seeded EN/PT defaults (e.g. M97 deixis, M124-7 pragmatic cues) into older sessions.
         store.merge_missing_seeded_defaults();
+        store.merge_missing_multilingual_dialogue_rules();
         *engine.grammar_rules_mut() = store;
         true
     } else {
@@ -449,7 +450,9 @@ pub fn build_configured_engine_from_dir(
     // Load modular M65b language packs as defaults before any session-local override.
     let grammar_p = ckpt_dir.join(format!("grammar_rules_{dim}d.json"));
     if grammar_p.is_file() {
-        if let Ok(store) = GrammarRuleStore::load_json(&grammar_p) {
+        if let Ok(mut store) = GrammarRuleStore::load_json(&grammar_p) {
+            store.merge_missing_seeded_defaults();
+            store.merge_missing_multilingual_dialogue_rules();
             *engine.grammar_rules_mut() = store;
         }
     }

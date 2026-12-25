@@ -1553,6 +1553,30 @@ impl NeuralPerceptualEncoders {
         self.temporal_vision.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_vision_temporal_test(
+        vision: NeuralVisionEncoder,
+        temporal_vision: SpatialTemporalPredictor,
+        dim: usize,
+        device: Device,
+    ) -> Self {
+        let infer_device = device.without_autodiff();
+        Self {
+            vision: Some(Arc::new(vision.valid().to_device(&infer_device))),
+            vision_dual: None,
+            vision_bind: None,
+            audio: None,
+            audio_env: None,
+            audio_gate: AudioStreamGate::default(),
+            speech_stream: None,
+            temporal_vision: Some(Arc::new(temporal_vision.valid().to_device(&infer_device))),
+            vision_input_hw: (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+            roi_cache: Arc::new(Mutex::new(RoiCropLruCache::default())),
+            device: infer_device,
+            dim,
+        }
+    }
+
     pub fn dim(&self) -> usize {
         self.dim
     }
@@ -1957,6 +1981,162 @@ impl NeuralPerceptualEncoders {
             .map(|embs| embs.into_iter().map(|e| (e, Vec::new())).collect()))
     }
 
+}
+
+/// Output of live `SpatialTemporalPredictor` video-clip encoding (`M124-7`).
+#[derive(Debug, Clone)]
+pub struct VideoTemporalOutcome {
+    pub clip_embedding: Vec<f32>,
+    pub pred_next_slot: Vec<f32>,
+    pub velocity_slot: Option<Vec<f32>>,
+    pub predictive_surprise: f32,
+    pub salience: f32,
+}
+
+fn top_k_patch_l1_error(pred_patch: &[f32], obs_patch: &[f32], patches: usize, channels: usize, k: usize) -> f32 {
+    if patches == 0 || channels == 0 || pred_patch.len() < patches * channels || obs_patch.len() < patches * channels {
+        return 0.0;
+    }
+    let mut errs = Vec::with_capacity(patches);
+    let inv_c = 1.0 / (channels as f32);
+    for p in 0..patches {
+        let off = p * channels;
+        let mut sum = 0.0f32;
+        for c in 0..channels {
+            sum += (pred_patch[off + c] - obs_patch[off + c]).abs();
+        }
+        let m = sum * inv_c;
+        errs.push(if m.is_finite() { m } else { 0.0 });
+    }
+    errs.sort_by(|a, b| b.total_cmp(a));
+    let take_n = k.clamp(1, errs.len());
+    errs[..take_n].iter().sum::<f32>() / (take_n as f32)
+}
+
+impl NeuralPerceptualEncoders {
+    /// Runs [`SpatialTemporalPredictor`] over sliding `VIDEO_CLIP_FRAMES`-frame (`4`) `8×8` spatial
+    /// patch windows to produce a predictive-coding surprise score, modulated `salience`,
+    /// predicted-next Plane-1 slot, and optional velocity Plane-1 slot (`M124-7`).
+    /// Returns `Ok(None)` when `frames.len() < 4` or vision/`SpatialTemporalPredictor` is absent.
+    pub fn encode_video_clip_spatial_temporal(
+        &self,
+        frames: &[RgbImageFrame],
+    ) -> Result<Option<VideoTemporalOutcome>, WorkspaceError> {
+        let n = frames.len();
+        if n < VIDEO_CLIP_FRAMES || !self.has_vision() {
+            return Ok(None);
+        }
+        let Some(sp_pred) = self.temporal_vision.as_deref() else {
+            return Ok(None);
+        };
+        let per_frame_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let mut flat_chw = Vec::with_capacity(n * per_frame_px);
+        for frame in frames {
+            flat_chw.extend_from_slice(&rgb_frame_to_chw(frame));
+        }
+        let Some((z_all, tok_all)) = self.encode_chw_batch_with_spatial(&flat_chw, n)? else {
+            return Ok(None);
+        };
+        let d = self.dim.max(1);
+        let p = SPATIAL_TEMPORAL_PATCHES;
+        let c = SPATIAL_TEMPORAL_CHANNELS;
+        let frame_tok_stride = p * c;
+        if z_all.len() != n * d || tok_all.len() != n * frame_tok_stride {
+            return Ok(None);
+        }
+
+        let num_win = n - VIDEO_CLIP_FRAMES + 1;
+        let mut win_data = Vec::with_capacity(num_win * VIDEO_CLIP_FRAMES * frame_tok_stride);
+        for w in 0..num_win {
+            let start = w * frame_tok_stride;
+            let end = (w + VIDEO_CLIP_FRAMES) * frame_tok_stride;
+            win_data.extend_from_slice(&tok_all[start..end]);
+        }
+        let win_t = Tensor::<4>::from_data(
+            TensorData::new(win_data, [num_win, VIDEO_CLIP_FRAMES, p, c]),
+            &self.device,
+        );
+        let (clip_z_t, _clip_raw, pred_sp_t, pred_z_t) =
+            sp_pred.forward_spatial_clip_grid(win_t, 8, 8, None);
+        let clip_z_all = clip_z_t
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let pred_sp_all = pred_sp_t
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let pred_z_all = pred_z_t
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+
+        let mut predictive_surprise = 0.0f32;
+        if n > VIDEO_CLIP_FRAMES {
+            for w in 0..(n - VIDEO_CLIP_FRAMES) {
+                let pred_slice = &pred_sp_all[w * frame_tok_stride..(w + 1) * frame_tok_stride];
+                let obs_idx = w + VIDEO_CLIP_FRAMES;
+                let obs_slice =
+                    &tok_all[obs_idx * frame_tok_stride..(obs_idx + 1) * frame_tok_stride];
+                let err = top_k_patch_l1_error(pred_slice, obs_slice, p, c, 8);
+                if err > predictive_surprise {
+                    predictive_surprise = err;
+                }
+            }
+        } else {
+            let pred_slice = &pred_sp_all[0..frame_tok_stride];
+            let obs_slice = &tok_all[(n - 1) * frame_tok_stride..n * frame_tok_stride];
+            predictive_surprise = top_k_patch_l1_error(pred_slice, obs_slice, p, c, 8);
+        }
+        let salience = if predictive_surprise.is_finite() {
+            (0.65 + (predictive_surprise * 1.5).tanh() * 1.35).clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+
+        let mut mean_z = vec![0.0f32; d];
+        for f_emb in z_all.chunks_exact(d) {
+            for (dst, &src) in mean_z.iter_mut().zip(f_emb.iter()) {
+                *dst += src;
+            }
+        }
+        let inv_n = 1.0 / (n as f32);
+        for v in &mut mean_z {
+            *v *= inv_n;
+        }
+        let mean_z = l2_normalize(&mean_z);
+        let final_w = num_win - 1;
+        let clip_z = l2_normalize(&clip_z_all[final_w * d..(final_w + 1) * d]);
+        let pred_next_z = l2_normalize(&pred_z_all[final_w * d..(final_w + 1) * d]);
+        let mixed: Vec<f32> = mean_z
+            .iter()
+            .zip(clip_z.iter())
+            .map(|(&m, &cz)| 0.80 * m + 0.20 * cz)
+            .collect();
+        let clip_embedding = l2_normalize(&mixed);
+        let last_z = l2_normalize(&z_all[(n - 1) * d..n * d]);
+        let delta: Vec<f32> = pred_next_z
+            .iter()
+            .zip(last_z.iter())
+            .map(|(&pn, &lz)| pn - lz)
+            .collect();
+        let velocity_slot =
+            (neuroaxis_core::l2_norm(&delta) > 1e-5).then(|| l2_normalize(&delta));
+
+        Ok(Some(VideoTemporalOutcome {
+            clip_embedding,
+            pred_next_slot: pred_next_z,
+            velocity_slot,
+            predictive_surprise,
+            salience,
+        }))
+    }
+}
+
+impl NeuralPerceptualEncoders {
     /// Encodes a batch of RGB frames in one forward pass when [`NeuralVisionEncoder`] is loaded.
     pub fn encode_rgb_batch(
         &self,

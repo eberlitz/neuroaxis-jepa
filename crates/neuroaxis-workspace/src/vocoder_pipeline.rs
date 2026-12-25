@@ -378,6 +378,8 @@ pub struct TextVocoderPipelineStats {
     pub winner_k_counts: [u64; 3],
     #[serde(default)]
     pub fallback_clauses: u64,
+    #[serde(default)]
+    pub think_more_sketches_accepted: u64,
 }
 
 /// Realizes specialized [`crate::discourse_planner::EventPragmaticFrame`] moves cleanly across
@@ -1041,6 +1043,18 @@ fn format_clause_sentence(raw: &str) -> String {
     s
 }
 
+/// Callback invoked inside `DirectorAction::ThinkMore` (`M124-6`) to run a read-only
+/// visual/auditory mental sketch via shared imagination decoders (`0` extra VRAM).
+pub type ThinkMoreSketchRenderer = Box<
+    dyn FnMut(
+            crate::multimodal_monitor::SketchModality,
+            &[f32],
+            &[f32],
+            u64,
+        ) -> crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>
+        + Send,
+>;
+
 /// Native Block-Masked-Diffusion `TextVocoder` output pipeline with strict `Idle`/`Sleep`
 /// silence, `M109` `DiscourseDirector` + `M110`/`M111` re-entrant clause-by-clause free `BD3-LM`
 /// (`B=8`) + `ReMDM` + adaptive CFG loop, `LeveltSelfMonitor` gating, and `EpisodicConstructionBank`
@@ -1058,6 +1072,10 @@ pub struct TextVocoderPipeline {
     construction_bank: EpisodicConstructionBank,
     self_monitor: LeveltSelfMonitor,
     surface_lexicon: Option<crate::inner_voice::SurfaceLexicon>,
+    mental_sketchpad: crate::multimodal_monitor::MentalSketchpad,
+    sketch_renderer: Option<ThinkMoreSketchRenderer>,
+    last_think_more_sketch:
+        Option<(crate::multimodal_monitor::SketchModality, neuroaxis_core::SensoryFrame)>,
     device: Device,
     stats: TextVocoderPipelineStats,
     last_output: Option<TalkerOutput>,
@@ -1221,6 +1239,9 @@ impl TextVocoderPipeline {
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
             surface_lexicon: None,
+            mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
+            sketch_renderer: None,
+            last_think_more_sketch: None,
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -1257,6 +1278,9 @@ impl TextVocoderPipeline {
             construction_bank: EpisodicConstructionBank::default_multilingual(),
             self_monitor: LeveltSelfMonitor::default(),
             surface_lexicon: None,
+            mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
+            sketch_renderer: None,
+            last_think_more_sketch: None,
             device: device.without_autodiff(),
             stats: TextVocoderPipelineStats::default(),
             last_output: None,
@@ -1469,6 +1493,25 @@ impl TextVocoderPipeline {
     pub fn with_verified_slot(mut self, slot: Arc<Mutex<Option<VerifiedReplyMeta>>>) -> Self {
         self.latest_verified_slot = Some(slot);
         self
+    }
+
+    /// Attaches a read-only visual/auditory sketch renderer invoked during `DirectorAction::ThinkMore`
+    /// (`M124-6`), reusing shared imagination decoder instances with zero extra VRAM.
+    pub fn with_sketch_renderer(mut self, renderer: ThinkMoreSketchRenderer) -> Self {
+        self.sketch_renderer = Some(renderer);
+        self
+    }
+
+    /// Read-only access to the pipeline's `ThinkMore` [`MentalSketchpad`] (`M124-6`).
+    pub fn mental_sketchpad(&self) -> &crate::multimodal_monitor::MentalSketchpad {
+        &self.mental_sketchpad
+    }
+
+    /// Most recent quarantined imagination frame produced inside `ThinkMore` (`M124-6`).
+    pub fn last_think_more_sketch(
+        &self,
+    ) -> Option<&(crate::multimodal_monitor::SketchModality, neuroaxis_core::SensoryFrame)> {
+        self.last_think_more_sketch.as_ref()
     }
 
     /// Takes the most recent verified live reply metadata produced by this pipeline (`M100`).
@@ -2318,6 +2361,68 @@ impl TextVocoderPipeline {
                                                         break;
                                                     }
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                                // M124-6: Read-only deliberative mental sketch inside `ThinkMore`.
+                                // Hard-blocked in latent rollouts (`false` here: real turn), cooldown-gated,
+                                // OutputRouter-gated on `VisualImagination`/`SoundImagination`, and strictly
+                                // quarantined (`is_imagination == true`) with compile-time `&CognitiveEngine`.
+                                if let (Some(engine), Some(renderer)) =
+                                    (engine_opt, self.sketch_renderer.as_mut())
+                                {
+                                    let slots_flat: Vec<f32> =
+                                        live_slots.iter().flatten().copied().collect();
+                                    let sketch_res = engine.maybe_deliberative_mental_sketch_readonly(
+                                        &mut self.mental_sketchpad,
+                                        thought.epoch,
+                                        thought.telemetry.epistemic_dispersion,
+                                        false,
+                                        &z_pred,
+                                        |modality| {
+                                            renderer(modality, &slots_flat, &z_pred, thought.epoch)
+                                        },
+                                    );
+                                    if let Some((
+                                        modality,
+                                        crate::multimodal_monitor::MentalSketchOutcome::Recalled {
+                                            frame,
+                                            hits,
+                                            ..
+                                        },
+                                    )) = sketch_res
+                                    {
+                                        if frame.is_imagination {
+                                            self.stats.think_more_sketches_accepted =
+                                                self.stats.think_more_sketches_accepted.saturating_add(1);
+                                            self.last_think_more_sketch =
+                                                Some((modality, frame.clone()));
+                                            let sketch_vec = hits
+                                                .first()
+                                                .and_then(|(cid, _, _)| {
+                                                    engine.memory().concept_embedding(
+                                                        engine.memory().canonical_id(*cid),
+                                                    )
+                                                })
+                                                .filter(|v| l2_norm(v) > 1e-6)
+                                                .map(l2_normalize)
+                                                .or_else(|| {
+                                                    (l2_norm(&frame.embedding) > 1e-6)
+                                                        .then(|| l2_normalize(&frame.embedding))
+                                                });
+                                            if let Some(sv) = sketch_vec {
+                                                recalled_emb = Some(match recalled_emb {
+                                                    Some(prev) if prev.len() == sv.len() => {
+                                                        let blended: Vec<f32> = prev
+                                                            .iter()
+                                                            .zip(sv.iter())
+                                                            .map(|(&a, &b)| 0.5 * a + 0.5 * b)
+                                                            .collect();
+                                                        l2_normalize(&blended)
+                                                    }
+                                                    _ => sv,
+                                                });
                                             }
                                         }
                                     }
@@ -3578,5 +3683,191 @@ mod tests {
             cos_0_1 < 0.9999,
             "Core v3 inter-clause step must preserve slot differentiation (cos_0_1={cos_0_1})"
         );
+    }
+
+    #[test]
+    fn m124_6_think_more_hooks_deliberative_mental_sketch_readonly_imagination() {
+        use crate::discourse_director::{DiscourseDirector, DiscourseDirectorConfig};
+        use crate::multimodal_monitor::{
+            MultimodalCandidateScore, MultimodalMonitorDecision, SketchModality,
+        };
+        use crate::output_router::{HostOutputRouterCache, OutputRouterConfig, OutputRouterModule};
+        use neuroaxis_core::deterministic_unit_vec;
+        use neuroaxis_memory::seed_english_lexicon;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dev = Device::flex();
+        dev.seed(1246);
+        let dim = 64usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..Default::default()
+        };
+        let mem = seed_english_lexicon(dim);
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&ws_cfg, &dev),
+            mem,
+            ws_cfg.clone(),
+            dev.clone(),
+        );
+        let c0 = engine.memory().concept_order()[0];
+        let target_z = engine
+            .memory()
+            .concept_embedding(c0)
+            .expect("target concept emb")
+            .to_vec();
+        let concepts_before = engine.memory().concept_count();
+        let synapses_before = engine.memory().total_synapse_count();
+        let episodes_before = engine.memory().episode_count();
+
+        // Build router biased strongly toward VisualImagination (slot 8).
+        let r_cfg = OutputRouterConfig::for_dim(dim);
+        let r_mod = OutputRouterModule::new(&r_cfg, &dev);
+        let mut vis_router =
+            HostOutputRouterCache::from_module(&r_mod, r_cfg.clone()).expect("vis router");
+        let mut vis_bias = [0.0f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        vis_bias[DecoderChannelKind::VisualImagination.index()] = 12.0;
+        vis_router.head_b_mut_for_test().copy_from_slice(&vis_bias);
+        engine.set_output_router(Some(vis_router));
+
+        // Build tiny DiscourseDirector forcing ThinkMore (index 0) before SpeakClause.
+        let mut dir = DiscourseDirector::new(
+            &DiscourseDirectorConfig {
+                dim,
+                num_slots: 4,
+                hidden_dim: 32,
+                max_horizon: 4,
+                num_actions: 3,
+            },
+            &dev,
+        );
+        dir.force_action_for_test(0, &dev);
+
+        let voc_cfg = TextVocoderConfig {
+            vocab_size: 256,
+            d_model: dim,
+            n_heads: 4,
+            d_ff: 128,
+            n_layers: 1,
+            block_size: 4,
+            max_seq_len: 32,
+            slot_dim: dim,
+            max_slots: 4,
+            cond_dim: neuroaxis_grounding::VOCODER_COND_DIM,
+            max_copy_slots: 4,
+            ..TextVocoderConfig::tiny_for_test()
+        };
+        let voc = TextVocoder::new(&voc_cfg, &dev);
+        let bpe = ByteBpeTokenizer::byte_only();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let tz_cb = target_z.clone();
+        let mut pipe = TextVocoderPipeline::new(
+            TextVocoderPipelineConfig {
+                decode: VocoderDecodeConfig {
+                    max_blocks: 1,
+                    denoise_steps: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            voc,
+            bpe,
+            dev.clone(),
+        )
+        .with_sketch_renderer(Box::new(move |modality, _slots, _target, seed| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(modality, SketchModality::Visual);
+            MultimodalMonitorDecision {
+                winner: Some((
+                    (vec![0.1, 0.2, 0.3], tz_cb.clone()),
+                    MultimodalCandidateScore {
+                        index: 0,
+                        seed,
+                        cycle_cosine: 0.90,
+                        signal_quality_ok: true,
+                        rejected_reason: None,
+                    },
+                )),
+                scores: Vec::new(),
+                candidates_evaluated: 1,
+                rejected: false,
+                elapsed_ms: 0.1,
+            }
+        }));
+        pipe.director = Some(dir);
+
+        // 1. High epistemic dispersion + VisualImagination router fires at most ONCE (cooldown-gated).
+        let mut thought = make_thought(10, false, false, "fallback");
+        thought.telemetry.epistemic_dispersion = 0.75;
+        thought.telemetry.active_concepts = vec![(c0, "water".to_string(), 1.0)];
+        let slots = vec![target_z.clone(), deterministic_unit_vec(7, dim)];
+        let _ = pipe.synthesize_for_thought_with_context(
+            &thought,
+            Some(DialogueAct::Query),
+            "water",
+            Some(&engine),
+            None,
+            Some(&target_z),
+            None,
+            &slots,
+            std::slice::from_ref(&target_z),
+            &["water".to_string()],
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pipe.stats().think_more_sketches_accepted, 1);
+        let (sk_mod, sk_frame) = pipe
+            .last_think_more_sketch()
+            .expect("expected recorded ThinkMore sketch");
+        assert_eq!(*sk_mod, SketchModality::Visual);
+        assert!(sk_frame.is_imagination);
+
+        // 2. Low epistemic dispersion never invokes sketch_renderer.
+        let mut low_thought = make_thought(11, false, false, "fallback");
+        low_thought.telemetry.epistemic_dispersion = 0.10;
+        low_thought.telemetry.active_concepts = vec![(c0, "water".to_string(), 1.0)];
+        let _ = pipe.synthesize_for_thought_with_context(
+            &low_thought,
+            Some(DialogueAct::Query),
+            "water",
+            Some(&engine),
+            None,
+            Some(&target_z),
+            None,
+            &slots,
+            std::slice::from_ref(&target_z),
+            &["water".to_string()],
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Silent router never invokes sketch_renderer even under high dispersion.
+        let mut silent_router =
+            HostOutputRouterCache::from_module(&r_mod, r_cfg).expect("silent router");
+        let mut silent_bias = [0.0f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        silent_bias[DecoderChannelKind::Silent.index()] = 12.0;
+        silent_router.head_b_mut_for_test().copy_from_slice(&silent_bias);
+        engine.set_output_router(Some(silent_router));
+        let mut hi_thought = make_thought(12, false, false, "fallback");
+        hi_thought.telemetry.epistemic_dispersion = 0.85;
+        hi_thought.telemetry.active_concepts = vec![(c0, "water".to_string(), 1.0)];
+        let _ = pipe.synthesize_for_thought_with_context(
+            &hi_thought,
+            Some(DialogueAct::Query),
+            "water",
+            Some(&engine),
+            None,
+            Some(&target_z),
+            None,
+            &slots,
+            std::slice::from_ref(&target_z),
+            &["water".to_string()],
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 4. Strictly zero memory mutations.
+        assert_eq!(engine.memory().concept_count(), concepts_before);
+        assert_eq!(engine.memory().total_synapse_count(), synapses_before);
+        assert_eq!(engine.memory().episode_count(), episodes_before);
     }
 }

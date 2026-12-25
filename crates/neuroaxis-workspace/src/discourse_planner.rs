@@ -542,31 +542,6 @@ impl EventPragmaticFrame {
     }
 }
 
-fn is_wellbeing_query(text: &str) -> bool {
-    let lc = text.trim().to_lowercase();
-    [
-        "how are you",
-        "how do you feel",
-        "tudo bem",
-        "como você está",
-        "como voce esta",
-        "como você se sente",
-        "como voce se sente",
-        "cómo estás",
-        "como estas",
-        "qué tal",
-        "que tal",
-        "cómo te sientes",
-        "como te sientes",
-        "wie geht es dir",
-        "wie geht's",
-        "wie fühlst du dich",
-        "wie fuhlst du dich",
-    ]
-    .iter()
-    .any(|p| lc.contains(p))
-}
-
 /// Plans a structured [`EventPragmaticFrame`] for the current turn (`M108`, `R-264`).
 /// Specialized moves (`social_affect`, `compare`, `causal`, `episodic`, `verify_polarity`,
 /// `acknowledge_teach`) are populated directly from grounded engine state and `engine.last_qa_result()`;
@@ -614,9 +589,17 @@ pub fn plan_event_pragmatic_frame(
         propositions: Vec::new(),
     };
 
-    // 1. Social greeting / wellbeing check-in (never mints concepts, never clarifies "hello").
-    if crate::engine::is_social_or_greeting_turn(&lang, raw_user_text) {
-        let mv = if is_wellbeing_query(raw_user_text) {
+    // 1. Social greeting / wellbeing check-in via declarative GrammarRuleStore or Wernicke act
+    //    (zero hardcoded 4-language phrase lists, M124-7 / Invariant 1).
+    let is_social = engine.grammar_rules().is_social_or_greeting(&lang, raw_user_text)
+        || (act == DialogueAct::Acknowledge
+            && engine.last_qa_result().is_none()
+            && raw_user_text.split_whitespace().count() <= 12
+            && thought.telemetry.active_concepts.is_empty());
+    if is_social {
+        let is_wellbeing = engine.grammar_rules().is_wellbeing_query(&lang, raw_user_text)
+            || (raw_user_text.contains('?') && act == DialogueAct::Acknowledge);
+        let mv = if is_wellbeing {
             CommunicativeMove::ExpressAffect
         } else {
             CommunicativeMove::SocialGreeting
@@ -801,23 +784,7 @@ pub fn plan_event_pragmatic_frame(
                 target_surface,
                 ..
             } => {
-                let ans_lc = qa.answer.to_lowercase();
-                let pol = if ans_lc.starts_with("yes")
-                    || ans_lc.starts_with("sim")
-                    || ans_lc.starts_with("sí")
-                    || ans_lc.starts_with("si,")
-                    || ans_lc.starts_with("ja")
-                {
-                    Some(true)
-                } else if ans_lc.starts_with("no")
-                    || ans_lc.starts_with("não")
-                    || ans_lc.starts_with("nao")
-                    || ans_lc.starts_with("nein")
-                {
-                    Some(false)
-                } else {
-                    None
-                };
+                let pol = qa.polarity;
                 let stance = match pol {
                     Some(true) => PragmaticStance::Affirmative,
                     Some(false) => PragmaticStance::Negative,
@@ -885,20 +852,17 @@ pub fn plan_event_pragmatic_frame(
                             agent_label: speaker_lbl,
                             proposition: Box::new(believed_prop),
                         }));
-                        f.grounded_answer = Some(match lang_str.as_str() {
-                            "pt" => format!(
-                                "Você pensava que {s_lbl} era {a_lbl}, mas na verdade é {w_lbl}."
-                            ),
-                            "es" => format!(
-                                "Pensabas que {s_lbl} era {a_lbl}, pero en realidad es {w_lbl}."
-                            ),
-                            "de" => format!(
-                                "Du dachtest, {s_lbl} sei {a_lbl}, aber tatsächlich ist es {w_lbl}."
-                            ),
-                            _ => format!(
-                                "You thought {s_lbl} was {a_lbl}, but actually it is {w_lbl}."
-                            ),
-                        });
+                        f.grounded_answer = Some(
+                            engine
+                                .grammar_rules()
+                                .status_phrase(&lang, "reconcile_belief")
+                                .map(|tpl| {
+                                    tpl.replace("{subj}", &s_lbl)
+                                        .replace("{believed}", &a_lbl)
+                                        .replace("{truth}", &w_lbl)
+                                })
+                                .unwrap_or_else(|| format!("{s_lbl}: {a_lbl} -> {w_lbl}.")),
+                        );
                         return f;
                     }
                 }
@@ -910,7 +874,7 @@ pub fn plan_event_pragmatic_frame(
     if !matches!(
         act,
         DialogueAct::Query | DialogueAct::LexicalCorrect | DialogueAct::FactualCorrect
-    ) && !crate::engine::is_followup_elaborate_turn(raw_user_text)
+    ) && !engine.grammar_rules().is_followup_elaborate(&lang, raw_user_text)
     {
         if let Some((subj_lbl, tgt_lbl)) = thought.telemetry.actions.iter().find_map(|a| match a {
             neuroaxis_core::CognitiveAction::LearnRelation {
@@ -932,7 +896,9 @@ pub fn plan_event_pragmatic_frame(
 
     // 5. Default: delegate to M103 `plan_preverbal_propositions` untouched, wiring
     //    `GoalKind::EpistemicGap`-style curiosity target when uncertainty is elevated.
-    let mv = if act == DialogueAct::FollowUp || crate::engine::is_followup_elaborate_turn(raw_user_text) {
+    let mv = if act == DialogueAct::FollowUp
+        || engine.grammar_rules().is_followup_elaborate(&lang, raw_user_text)
+    {
         CommunicativeMove::FollowUpElaborate
     } else {
         CommunicativeMove::ExplainConcept
@@ -1258,5 +1224,146 @@ mod tests {
             cau_frame.nested.as_deref(),
             Some(NestedProposition::CausalLink { posterior_strength, .. }) if *posterior_strength > 0.0
         ));
+    }
+
+    #[test]
+    fn m124_7_invariant1_pragmatic_cues_polarity_and_reconcile_belief_zero_hardcoded() {
+        use crate::grammar_rules::{GrammarRuleKind, GrammarRuleStore};
+        use crate::qa::{MemoryQaResult, MemoryQueryKind};
+
+        // 1. Empty GrammarRuleStore has zero hardcoded pragmatic cues or reconcile_belief phrases.
+        let empty = GrammarRuleStore::new_empty();
+        for tag in ["en", "pt", "es", "de", "fr"] {
+            let l = LanguageTag::new(tag);
+            assert!(!empty.is_social_or_greeting(&l, "hello how are you"));
+            assert!(!empty.is_wellbeing_query(&l, "how are you"));
+            assert!(!empty.is_followup_elaborate(&l, "tell me more"));
+            assert!(empty.status_phrase(&l, "reconcile_belief").is_none());
+        }
+
+        // 2. Teach a 5th language ("fr") online via declarative rules only (zero Rust hardcoding).
+        let fr = LanguageTag::new("fr");
+        let mut fr_rules = GrammarRuleStore::new_empty();
+        fr_rules.add_rule(
+            fr.clone(),
+            GrammarRuleKind::PragmaticCueRule {
+                phrase: "bonjour".to_string(),
+                intent: "social_greeting".to_string(),
+            },
+            1,
+        );
+        fr_rules.add_rule(
+            fr.clone(),
+            GrammarRuleKind::PragmaticCueRule {
+                phrase: "comment ça va".to_string(),
+                intent: "wellbeing_query".to_string(),
+            },
+            1,
+        );
+        fr_rules.add_rule(
+            fr.clone(),
+            GrammarRuleKind::StatusPhraseRule {
+                key: "reconcile_belief".to_string(),
+                template: "Tu pensais que {subj} était {believed}, mais c'est {truth}.".to_string(),
+            },
+            1,
+        );
+        assert!(fr_rules.is_social_or_greeting(&fr, "Bonjour!"));
+        assert!(fr_rules.is_wellbeing_query(&fr, "Comment ça va?"));
+        assert_eq!(
+            fr_rules.status_phrase(&fr, "reconcile_belief"),
+            Some("Tu pensais que {subj} était {believed}, mais c'est {truth}.")
+        );
+
+        // 3. Wernicke Acknowledge triggers ExpressAffect on an unseen language without hardcoded words.
+        let device = burn::prelude::Device::flex();
+        let dim = 32usize;
+        let wcfg = WorkspaceConfig { dim, ..WorkspaceConfig::default() };
+        let mem = AssociativeMemory::new(dim);
+        let mut engine = CognitiveEngine::new(
+            crate::model::WorkspaceModel::new(&wcfg, &device),
+            mem,
+            wcfg,
+            device,
+        );
+        *engine.grammar_rules_mut() = GrammarRuleStore::new_empty();
+        let thought = ThoughtState {
+            epoch: 1,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: fr.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            context_state: vec![0.0; dim],
+            telemetry: neuroaxis_core::EpochTelemetry {
+                epoch: 1,
+                input_summary: "Bonjour! Comment ça va?".to_string(),
+                active_concepts: Vec::new(),
+                recalled_associations: Vec::new(),
+                workspace_energy: 0.0,
+                slot_energies: Vec::new(),
+                prediction_surprise: 0.0,
+                active_specialists: Vec::new(),
+                active_dynamic_specialists: Vec::new(),
+                policy_probs: [
+                    (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.1),
+                    (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.1),
+                    (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.1),
+                    (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.7),
+                ],
+                free_energy: 0.0,
+                epistemic_dispersion: 0.1,
+                elapsed_dt_secs: 0.1,
+                subjective_time_density: 1.0,
+                timestamp_unix_secs: 0,
+                router_gates: Vec::new(),
+                is_inner_voice: false,
+                is_imagination: false,
+                affect: neuroaxis_core::AffectSnapshot::default(),
+                actions: Vec::new(),
+            },
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+        let fr_frame = plan_event_pragmatic_frame(
+            &engine,
+            &thought,
+            DialogueAct::Acknowledge,
+            "Bonjour! Comment ça va?",
+            2,
+        );
+        assert_eq!(fr_frame.move_kind, CommunicativeMove::ExpressAffect);
+
+        // 4. VerifyPolarity reads `MemoryQaResult.polarity` directly (independent of answer text prefix!).
+        engine.set_last_qa_result_for_test(Some(MemoryQaResult {
+            kind: MemoryQueryKind::VerifyYesNoRelation {
+                subject_surface: "chat".to_string(),
+                subject: None,
+                target_surface: "oiseau".to_string(),
+                target: None,
+            },
+            answer: "zzz arbitrary non-english text".to_string(),
+            active_concepts: Vec::new(),
+            target_concept: None,
+            grounded: true,
+            polarity: Some(false),
+        }));
+        let pol_frame = plan_event_pragmatic_frame(
+            &engine,
+            &thought,
+            DialogueAct::Query,
+            "Est-ce que le chat est un oiseau?",
+            2,
+        );
+        assert_eq!(pol_frame.move_kind, CommunicativeMove::VerifyPolarity);
+        assert_eq!(pol_frame.polarity, Some(false));
+        assert!(pol_frame.negated);
+        assert_eq!(pol_frame.stance, PragmaticStance::Negative);
+
+        // 5. `merge_missing_multilingual_dialogue_rules` never injects L3 rules into empty or EN/PT-only stores.
+        let mut en_pt = GrammarRuleStore::with_seeded_en_pt_defaults();
+        assert_eq!(en_pt.merge_missing_multilingual_dialogue_rules(), 0);
+        assert!(en_pt.rules_for_lang(&LanguageTag::new("es")).is_empty());
+        assert!(en_pt.rules_for_lang(&LanguageTag::new("de")).is_empty());
     }
 }

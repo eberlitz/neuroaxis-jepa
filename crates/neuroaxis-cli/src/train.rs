@@ -1731,7 +1731,14 @@ pub(crate) fn run_train_router(args: &[String]) -> Result<(), String> {
     let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
         .unwrap_or_else(|| data_root.join("checkpoints"));
     let _ = std::fs::create_dir_all(&ckpt_dir);
-    let ground_ckpt = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ground_ckpt_staged = ckpt_dir.join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM));
+    let ground_ckpt = if ground_ckpt_staged.is_file() {
+        ground_ckpt_staged
+    } else {
+        data_root
+            .join("checkpoints")
+            .join(ckpt_name("grounding", DEFAULT_CONCEPT_DIM))
+    };
     if !ground_ckpt.is_file() {
         return Err(format!(
             "missing grounding checkpoint '{}'; run `neuroaxis-cli train grounding` first",

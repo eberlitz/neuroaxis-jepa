@@ -833,7 +833,7 @@ impl SoundImaginationRoutedDecoder {
     ) -> Self {
         Self {
             id: DecoderId(id.into()),
-            channel: DecoderChannelKind::Custom("sound_imagination".to_string()),
+            channel: DecoderChannelKind::SoundImagination,
             renderer,
             vocos,
             audio_encoder: None,

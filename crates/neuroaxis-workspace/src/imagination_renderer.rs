@@ -1804,7 +1804,7 @@ impl ImaginationRoutedDecoder {
     pub fn new(id: impl Into<String>, renderer: ImaginationRenderer, device: Device) -> Self {
         Self {
             id: DecoderId(id.into()),
-            channel: DecoderChannelKind::Custom("vision_imagination".to_string()),
+            channel: DecoderChannelKind::VisualImagination,
             renderer,
             ref_renderer: None,
             motion_lora: None,

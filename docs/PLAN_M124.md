@@ -30,9 +30,9 @@ flowchart TD
 | `M124-3` | Phase 1 | **Done (`D-129`)** | `session.rs` gated `sense_head_64d.bpk` behind `NEUROAXIS_USE_SENSE_HEAD=1` (matches `eval.rs`); verified `--broca` (`dialogue_bench.rs:1230`) still loads `text_vocoder_adapter_*_512d.bpk` (`64.4 MiB`, retrained in `M124-4`) |
 | `M124-4` | Phase 2 | **Done (`D-130`)** | Clean 74-chunk `childhood_m110` (`Colab A100-40GB`) + orthogonal-intent `v2` calibration (`6 ep, lr=8e-5`): `val_response_ppl 10,339.61 -> 316.20` (`32.7×` better), **`fluent_free 28.57% -> 85.71%`**, `all_free 80.56%`, `gibberish_token 49 -> 0`, `mean_clause 165.07 ms`, `k=[32, 0, 0]`, `--broca d2=0.9258 / fid=100% / cos=0.6096 / acc=91.67%` |
 | `M124-5` | Phase 2 | **Done (`D-130`)** | Fixed `block_size=8` default + parametric `COPY_i` Python + docstring purge: `m85 210/210`, **`m115 Pass@1 54.3% -> 74.3%` (`Python 0% -> 40%`, `CopyFid 100%`)**, **`m116 83.3%/87.5%/87.5%`**, `demo code-synth 12/12` |
-| `M124-6` | Phase 3 | Pending | Real `VisualImagination` / `SoundImagination` channels on `DecoderChannelKind` + `OutputRouter`, active `ThinkMore` `MentalSketchpad` |
-| `M124-7` | Phase 3 | Pending | Live `SpatialTemporalPredictor` wiring in `perceptual.rs::encode_video_clip` + retire remaining 4-lang hardcoded phrase tables |
-| `M124-8` | Phase 3 (opt) | Pending | Anchor-preserving `WiC` `SenseHead` (`>= 58%`, `0` vision reg) + `VisionDualTower` `sugarcrepe_ground_blend` recalibration |
+| `M124-6` | Phase 3 | **Done (`D-131`)** | `NUM_DECODER_CHANNELS = 10` (`VisualImagination`/`SoundImagination`), retrained `output_router_512d.bpk` (`100%` val top-1, `cue_flip=0.0%`, `sem_chg=100%`), proxy removed, read-only `ThinkMore` `MentalSketchpad` hook (`SharedRoutedDecoder`, `0` extra VRAM) |
+| `M124-7` | Phase 3 | **Done (`D-131`)** | Live `SpatialTemporalPredictor` in `perceptual.rs::encode_video_clip` (`>= 4` frames), `MemoryQaResult.polarity: Option<bool>`, retired 4-lang greeting/wellbeing/followup/`ReconcileBelief` tables into `GrammarRuleStore` (`empty_zero_hardcoded=true`, `fluent_free=85.71%`, `all_free=83.33%`) |
+| `M124-8` | Phase 3 (opt) | **Skipped** | Dropped unrun edits per user decision to stop here and abort the custom `60M` LM track |
 
 ---
 

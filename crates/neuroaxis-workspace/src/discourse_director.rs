@@ -272,6 +272,20 @@ impl DiscourseDirector {
         self.num_params()
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_action_for_test(&mut self, action_idx: usize, device: &Device) {
+        let mut bias = vec![-12.0f32; 3];
+        if action_idx < 3 {
+            bias[action_idx] = 12.0;
+        }
+        let w_dims = self.action_head.weight.val().dims();
+        self.action_head.weight = burn::module::Param::from_tensor(Tensor::<2>::zeros(w_dims, device));
+        self.action_head.bias = Some(burn::module::Param::from_tensor(Tensor::<1>::from_data(
+            TensorData::new(bias, [3]),
+            device,
+        )));
+    }
+
     /// Batched forward pass over pure-`512d` tensors.
     ///
     /// - `slots`: `[B, num_slots, dim]`

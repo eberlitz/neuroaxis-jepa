@@ -77,8 +77,8 @@ pub const TIME_CELL_FEAT_DIM: usize = 24;
 /// Compact asymmetric quasimetric / progression coordinate width (`Intrinsic-Energy JEPA` / `SD-JEPA`).
 pub const PROGRESS_DIM: usize = 32;
 
-/// Number of canonical downstream decoder channels routed by `OutputRouterModule` (`M22`).
-pub const NUM_DECODER_CHANNELS: usize = 8;
+/// Number of canonical downstream decoder channels routed by `OutputRouterModule` (`M22`, `M124-6`).
+pub const NUM_DECODER_CHANNELS: usize = 10;
 
 /// Language-agnostic identifier for an internal semantic concept.
 ///
@@ -1090,6 +1090,10 @@ pub enum DecoderChannelKind {
     TextVocoder,
     /// Native grammar-masked AST-hole code synthesizer (`M58`, shares agent slot 6).
     CodeSynth,
+    /// Dedicated visual imagination renderer channel (`M124-6`, slot 8).
+    VisualImagination,
+    /// Dedicated acoustic imagination renderer channel (`M124-6`, slot 9).
+    SoundImagination,
     Custom(String),
 }
 
@@ -1105,6 +1109,8 @@ impl DecoderChannelKind {
             Self::MotorActuator => 5,
             Self::AgentBridge | Self::CodeSynth => 6,
             Self::AudioSpeech | Self::Custom(_) => 7,
+            Self::VisualImagination => 8,
+            Self::SoundImagination => 9,
         }
     }
 
@@ -1118,11 +1124,14 @@ impl DecoderChannelKind {
             4 => Self::ElectricalSignal,
             5 => Self::MotorActuator,
             6 => Self::AgentBridge,
+            7 => Self::Custom("custom".to_string()),
+            8 => Self::VisualImagination,
+            9 => Self::SoundImagination,
             _ => Self::Custom("custom".to_string()),
         }
     }
 
-    /// Canonical list of all 8 router channel slots in index order.
+    /// Canonical list of all 10 router channel slots in index order.
     pub fn builtin_all() -> [Self; NUM_DECODER_CHANNELS] {
         [
             Self::Silent,
@@ -1133,6 +1142,8 @@ impl DecoderChannelKind {
             Self::MotorActuator,
             Self::AgentBridge,
             Self::Custom("custom".to_string()),
+            Self::VisualImagination,
+            Self::SoundImagination,
         ]
     }
 
@@ -1149,6 +1160,8 @@ impl DecoderChannelKind {
             Self::AudioSpeech => "audio_speech",
             Self::TextVocoder => "text_vocoder",
             Self::CodeSynth => "code_synth",
+            Self::VisualImagination => "visual_imagination",
+            Self::SoundImagination => "sound_imagination",
             Self::Custom(name) => name.as_str(),
         }
     }
