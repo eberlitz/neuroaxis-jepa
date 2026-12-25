@@ -1365,6 +1365,29 @@ impl AssociativeMemory {
         &mut self.procedural_skills
     }
 
+    /// Runs Sleep-time Wake-Sleep MDL compression with trace rewriting and `ConceptId`
+    /// reification, followed by `Minton (1990)` low-utility pruning (`M125-5`).
+    ///
+    /// Drains `wake_trace_buffer`, mints nameless abstraction `ConceptId`s for accepted skills,
+    /// retains partially-compressed traces (`len >= 2`) for higher-order compression on later
+    /// sleeps, and returns `(admitted_skill_ids, pruned_count)`.
+    pub fn consolidate_procedural_skills_mdl(&mut self, epoch: u64) -> (Vec<u64>, usize) {
+        let mut lib = std::mem::take(&mut self.procedural_skills);
+        let mut traces: Vec<Vec<neuroaxis_core::GroundedActionStep>> =
+            lib.wake_trace_buffer.drain(..).collect();
+        let admitted = lib.extract_common_subskills_mdl(&mut traces, epoch, |children| {
+            self.mint_abstraction_concept(children, None, epoch).ok()
+        });
+        for tr in traces {
+            if tr.len() >= 2 {
+                let _ = lib.record_wake_trace(tr, false);
+            }
+        }
+        let pruned = lib.prune_low_utility_in_sleep(epoch, 200);
+        self.procedural_skills = lib;
+        (admitted, pruned)
+    }
+
     /// Mints a first-class nameless abstraction concept composing `child_concepts` (`M125-4`).
     ///
     /// Attaches `DependsOn` and `Holonym` edges (confirmed `RelationSource::HumanDirect`) plus
@@ -14455,5 +14478,109 @@ mod m97_priming_tests {
         assert!((r_sk.mdl_gain - 4.25).abs() < 1e-6);
         assert!(restored.is_nameless(skill_cid));
         assert!(!restored.is_nameless(cid));
+    }
+
+    #[test]
+    fn m125_5_memory_consolidate_procedural_skills_mdl_mints_l1_and_l2_and_roundtrips_cbor() {
+        let mut mem = AssociativeMemory::new(16);
+        let mut add_act = |seed: u64| -> ConceptId {
+            mem.insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(seed, 16),
+                None,
+                1,
+            )
+            .expect("act")
+        };
+        let a1 = add_act(201);
+        let a2 = add_act(202);
+        let a3 = add_act(203);
+        let b1 = add_act(204);
+        let b2 = add_act(205);
+        let b3 = add_act(206);
+        let p = |id: u32, x: ConceptId| neuroaxis_core::GroundedAtom {
+            predicate: ConceptId(id),
+            args: vec![x],
+        };
+        let step = |act: ConceptId, x: ConceptId, pre_id: u32, add_id: u32| {
+            neuroaxis_core::GroundedActionStep {
+                action_kind: act,
+                args: vec![x],
+                pre: vec![p(pre_id, x)],
+                add: vec![p(add_id, x)],
+                del: vec![],
+            }
+        };
+
+        // Wake 1: 3 distinct-entity instances of motif A (3 steps) and motif B (3 steps).
+        for e in 0..3u32 {
+            let x = ConceptId(800 + e);
+            assert!(mem.procedural_skills_mut().record_wake_trace(
+                vec![step(a1, x, 10, 11), step(a2, x, 11, 12), step(a3, x, 12, 13)],
+                false,
+            ));
+            assert!(mem.procedural_skills_mut().record_wake_trace(
+                vec![step(b1, x, 13, 14), step(b2, x, 14, 15), step(b3, x, 15, 16)],
+                false,
+            ));
+        }
+        // Sleep 1: mints L1_A and L1_B with nameless ConceptIds.
+        let (admitted_l1, _pruned1) = mem.consolidate_procedural_skills_mdl(1);
+        assert_eq!(admitted_l1.len(), 2, "expected 2 L1 skills");
+        let l1_a = mem
+            .procedural_skills()
+            .skills
+            .iter()
+            .find(|s| s.steps.first().map(|st| st.action_kind) == Some(a1))
+            .and_then(|s| s.concept_id)
+            .expect("L1_A cid");
+        let l1_b = mem
+            .procedural_skills()
+            .skills
+            .iter()
+            .find(|s| s.steps.first().map(|st| st.action_kind) == Some(b1))
+            .and_then(|s| s.concept_id)
+            .expect("L1_B cid");
+        assert!(mem.is_nameless(l1_a) && mem.is_nameless(l1_b));
+
+        // Wake 2: 3 distinct-entity non-flattened [L1_A, L1_B] traces.
+        for e in 0..3u32 {
+            let x = ConceptId(900 + e);
+            assert!(mem.procedural_skills_mut().record_wake_trace(
+                vec![step(l1_a, x, 10, 13), step(l1_b, x, 13, 16)],
+                false,
+            ));
+        }
+        // Sleep 2: mints L2 over L1_A, L1_B.
+        let (admitted_l2, _pruned2) = mem.consolidate_procedural_skills_mdl(2);
+        assert_eq!(admitted_l2.len(), 1, "expected 1 L2 skill");
+        let l2_sk = mem
+            .procedural_skills()
+            .skill_by_id(admitted_l2[0])
+            .expect("L2 skill");
+        assert_eq!(l2_sk.abstraction_level, 2);
+        assert!(l2_sk.mdl_gain > 0.0);
+        let l2_cid = l2_sk.concept_id.expect("L2 cid");
+        assert!(mem.is_nameless(l2_cid));
+        let rels = mem.all_relations_for(l2_cid);
+        assert!(rels.iter().any(|r| r.relation == SemanticRelationKind::DependsOn && r.target == l1_a));
+        assert!(rels.iter().any(|r| r.relation == SemanticRelationKind::Holonym && r.target == l1_b));
+
+        // Keep one pending trace to verify wake_trace_buffer CBOR v4 round-trip.
+        assert!(mem.procedural_skills_mut().record_wake_trace(
+            vec![step(a1, ConceptId(999), 10, 11), step(a2, ConceptId(999), 11, 12)],
+            false,
+        ));
+        let path = std::env::temp_dir().join(format!(
+            "neuroaxis_m125_5_cbor_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&path).expect("save");
+        let loaded = AssociativeMemory::load_cbor(&path).expect("load");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.procedural_skills().max_abstraction_level(), 2);
+        assert_eq!(loaded.procedural_skills().wake_trace_buffer.len(), 1);
     }
 }

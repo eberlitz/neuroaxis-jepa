@@ -53,7 +53,7 @@ const P_SEALED: ConceptId = ConceptId(910_020);
 const P_CERTIFIED: ConceptId = ConceptId(910_021);
 const P_DISTRACT: ConceptId = ConceptId(910_099);
 
-// Disjoint primitive action-kind IDs.
+// Disjoint primitive action-kind IDs (used as defaults for standalone/legacy helpers).
 const A_FETCH: ConceptId = ConceptId(920_001);
 const A_CLEAN: ConceptId = ConceptId(920_002);
 const A_UNLOCK: ConceptId = ConceptId(920_003);
@@ -67,6 +67,60 @@ const A_LOAD: ConceptId = ConceptId(920_010);
 const A_VERIFY: ConceptId = ConceptId(920_011);
 const A_SEAL: ConceptId = ConceptId(920_012);
 const A_DISTRACT: ConceptId = ConceptId(920_099);
+
+#[derive(Debug, Clone, Copy)]
+struct PrimitiveActions {
+    fetch: ConceptId,
+    clean: ConceptId,
+    unlock: ConceptId,
+    extract: ConceptId,
+    calibrate: ConceptId,
+    mount: ConceptId,
+    wire: ConceptId,
+    energize: ConceptId,
+    sync: ConceptId,
+    load: ConceptId,
+    verify: ConceptId,
+    seal: ConceptId,
+}
+
+impl Default for PrimitiveActions {
+    fn default() -> Self {
+        Self {
+            fetch: A_FETCH,
+            clean: A_CLEAN,
+            unlock: A_UNLOCK,
+            extract: A_EXTRACT,
+            calibrate: A_CALIBRATE,
+            mount: A_MOUNT,
+            wire: A_WIRE,
+            energize: A_ENERGIZE,
+            sync: A_SYNC,
+            load: A_LOAD,
+            verify: A_VERIFY,
+            seal: A_SEAL,
+        }
+    }
+}
+
+impl PrimitiveActions {
+    fn seed_into(mem: &mut AssociativeMemory, lang: &LanguageTag) -> Self {
+        Self {
+            fetch: insert_named_concept(mem, "fetch", lang, 101),
+            clean: insert_named_concept(mem, "clean", lang, 102),
+            unlock: insert_named_concept(mem, "unlock", lang, 103),
+            extract: insert_named_concept(mem, "extract", lang, 104),
+            calibrate: insert_named_concept(mem, "calibrate", lang, 105),
+            mount: insert_named_concept(mem, "mount", lang, 106),
+            wire: insert_named_concept(mem, "wire", lang, 107),
+            energize: insert_named_concept(mem, "energize", lang, 108),
+            sync: insert_named_concept(mem, "sync", lang, 109),
+            load: insert_named_concept(mem, "load", lang, 110),
+            verify: insert_named_concept(mem, "verify", lang, 111),
+            seal: insert_named_concept(mem, "seal", lang, 112),
+        }
+    }
+}
 
 const NOISE_ACTION_BASE: u32 = 950_000;
 const NOISE_PRED_BASE: u32 = 960_000;
@@ -235,7 +289,12 @@ fn push_distractors(
 
 /// Builds a single 3-step primitive motif task (Tier 1).
 /// Every entity parameter referenced in `steps`, `add`, or `del` appears in `net_pre`.
-fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInstance {
+fn build_tier1_task(
+    base_id: u32,
+    motif: Motif,
+    distractors: usize,
+    acts: &PrimitiveActions,
+) -> TaskInstance {
     let mut init = BTreeSet::new();
     let mut ops = Vec::new();
     let anchor;
@@ -250,7 +309,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             init.insert(atom(P_DOOR_LOCKED, &[d]));
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_FETCH,
+                    action_kind: acts.fetch,
                     args: vec![k, r],
                     pre: vec![atom(P_KEY_AT, &[k, r])],
                     add: vec![atom(P_KEY_HELD, &[k])],
@@ -259,7 +318,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_CLEAN,
+                    action_kind: acts.clean,
                     args: vec![k],
                     pre: vec![atom(P_KEY_HELD, &[k])],
                     add: vec![atom(P_KEY_CLEAN, &[k])],
@@ -268,7 +327,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_UNLOCK,
+                    action_kind: acts.unlock,
                     args: vec![k, d],
                     pre: vec![atom(P_KEY_CLEAN, &[k]), atom(P_DOOR_LOCKED, &[d])],
                     add: vec![atom(P_DOOR_UNLOCKED, &[d])],
@@ -287,7 +346,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             init.insert(atom(P_BENCH_FREE, &[b]));
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_EXTRACT,
+                    action_kind: acts.extract,
                     args: vec![t, d],
                     pre: vec![atom(P_DOOR_UNLOCKED, &[d]), atom(P_TOOL_STORED, &[t, d])],
                     add: vec![atom(P_TOOL_HELD, &[t])],
@@ -296,7 +355,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_CALIBRATE,
+                    action_kind: acts.calibrate,
                     args: vec![t],
                     pre: vec![atom(P_TOOL_HELD, &[t])],
                     add: vec![atom(P_TOOL_CAL, &[t])],
@@ -305,7 +364,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_MOUNT,
+                    action_kind: acts.mount,
                     args: vec![t, b],
                     pre: vec![atom(P_TOOL_CAL, &[t]), atom(P_BENCH_FREE, &[b])],
                     add: vec![atom(P_MOUNTED, &[t, b]), atom(P_STAGE1_READY, &[b])],
@@ -325,7 +384,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             init.insert(atom(P_MOD_READY, &[m]));
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_WIRE,
+                    action_kind: acts.wire,
                     args: vec![b, p],
                     pre: vec![atom(P_MOUNTED, &[t, b]), atom(P_PORT_OPEN, &[p])],
                     add: vec![atom(P_WIRED, &[p])],
@@ -334,7 +393,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_ENERGIZE,
+                    action_kind: acts.energize,
                     args: vec![p],
                     pre: vec![atom(P_WIRED, &[p])],
                     add: vec![atom(P_POWERED, &[p])],
@@ -343,7 +402,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_SYNC,
+                    action_kind: acts.sync,
                     args: vec![p, m],
                     pre: vec![atom(P_POWERED, &[p]), atom(P_MOD_READY, &[m])],
                     add: vec![atom(P_SYNCED, &[m])],
@@ -360,7 +419,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             init.insert(atom(P_SLOT_EMPTY, &[s]));
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_LOAD,
+                    action_kind: acts.load,
                     args: vec![m, s],
                     pre: vec![atom(P_SYNCED, &[m]), atom(P_SLOT_EMPTY, &[s])],
                     add: vec![atom(P_LOADED, &[s])],
@@ -369,7 +428,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_VERIFY,
+                    action_kind: acts.verify,
                     args: vec![s],
                     pre: vec![atom(P_LOADED, &[s])],
                     add: vec![atom(P_VERIFIED, &[s])],
@@ -378,7 +437,7 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_SEAL,
+                    action_kind: acts.seal,
                     args: vec![s],
                     pre: vec![atom(P_VERIFIED, &[s])],
                     add: vec![atom(P_SEALED, &[s]), atom(P_CERTIFIED, &[s])],
@@ -395,7 +454,12 @@ fn build_tier1_task(base_id: u32, motif: Motif, distractors: usize) -> TaskInsta
 
 /// Builds a 6-step compositional task (Tier 2): `A -> B` or `C -> D`.
 /// Only the final step produces the goal atoms (no intermediate goal breadcrumbs).
-fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskInstance {
+fn build_tier2_task(
+    base_id: u32,
+    kind: Tier2Kind,
+    distractors: usize,
+    acts: &PrimitiveActions,
+) -> TaskInstance {
     let mut init = BTreeSet::new();
     let mut ops = Vec::new();
     let anchor;
@@ -415,7 +479,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
 
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_FETCH,
+                    action_kind: acts.fetch,
                     args: vec![k, r],
                     pre: vec![atom(P_KEY_AT, &[k, r])],
                     add: vec![atom(P_KEY_HELD, &[k])],
@@ -424,7 +488,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_CLEAN,
+                    action_kind: acts.clean,
                     args: vec![k],
                     pre: vec![atom(P_KEY_HELD, &[k])],
                     add: vec![atom(P_KEY_CLEAN, &[k])],
@@ -433,7 +497,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_UNLOCK,
+                    action_kind: acts.unlock,
                     args: vec![k, d],
                     pre: vec![atom(P_KEY_CLEAN, &[k]), atom(P_DOOR_LOCKED, &[d])],
                     add: vec![atom(P_DOOR_UNLOCKED, &[d])],
@@ -442,7 +506,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_EXTRACT,
+                    action_kind: acts.extract,
                     args: vec![t, d],
                     pre: vec![atom(P_DOOR_UNLOCKED, &[d]), atom(P_TOOL_STORED, &[t, d])],
                     add: vec![atom(P_TOOL_HELD, &[t])],
@@ -451,7 +515,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_CALIBRATE,
+                    action_kind: acts.calibrate,
                     args: vec![t],
                     pre: vec![atom(P_TOOL_HELD, &[t])],
                     add: vec![atom(P_TOOL_CAL, &[t])],
@@ -460,7 +524,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_MOUNT,
+                    action_kind: acts.mount,
                     args: vec![t, b],
                     pre: vec![atom(P_TOOL_CAL, &[t]), atom(P_BENCH_FREE, &[b])],
                     add: vec![atom(P_MOUNTED, &[t, b]), atom(P_STAGE1_READY, &[b])],
@@ -483,7 +547,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
 
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_WIRE,
+                    action_kind: acts.wire,
                     args: vec![b, p],
                     pre: vec![atom(P_MOUNTED, &[t, b]), atom(P_PORT_OPEN, &[p])],
                     add: vec![atom(P_WIRED, &[p])],
@@ -492,7 +556,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_ENERGIZE,
+                    action_kind: acts.energize,
                     args: vec![p],
                     pre: vec![atom(P_WIRED, &[p])],
                     add: vec![atom(P_POWERED, &[p])],
@@ -501,7 +565,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_SYNC,
+                    action_kind: acts.sync,
                     args: vec![p, m],
                     pre: vec![atom(P_POWERED, &[p]), atom(P_MOD_READY, &[m])],
                     add: vec![atom(P_SYNCED, &[m])],
@@ -510,7 +574,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_LOAD,
+                    action_kind: acts.load,
                     args: vec![m, s],
                     pre: vec![atom(P_SYNCED, &[m]), atom(P_SLOT_EMPTY, &[s])],
                     add: vec![atom(P_LOADED, &[s])],
@@ -519,7 +583,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_VERIFY,
+                    action_kind: acts.verify,
                     args: vec![s],
                     pre: vec![atom(P_LOADED, &[s])],
                     add: vec![atom(P_VERIFIED, &[s])],
@@ -528,7 +592,7 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
             });
             ops.push(PrimitiveOp {
                 step: GroundedActionStep {
-                    action_kind: A_SEAL,
+                    action_kind: acts.seal,
                     args: vec![s],
                     pre: vec![atom(P_VERIFIED, &[s])],
                     add: vec![atom(P_SEALED, &[s]), atom(P_CERTIFIED, &[s])],
@@ -544,8 +608,8 @@ fn build_tier2_task(base_id: u32, kind: Tier2Kind, distractors: usize) -> TaskIn
 }
 
 /// Builds a 12-step compositional task (Tier 3): `A -> B -> C -> D`.
-/// Only the final step (`A_SEAL`) produces the goal atoms.
-fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
+/// Only the final step (`seal`) produces the goal atoms.
+fn build_tier3_task(base_id: u32, distractors: usize, acts: &PrimitiveActions) -> TaskInstance {
     let r = ConceptId(base_id);
     let k = ConceptId(base_id + 1);
     let d = ConceptId(base_id + 2);
@@ -568,7 +632,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
     let mut ops = vec![
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_FETCH,
+                action_kind: acts.fetch,
                 args: vec![k, r],
                 pre: vec![atom(P_KEY_AT, &[k, r])],
                 add: vec![atom(P_KEY_HELD, &[k])],
@@ -577,7 +641,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_CLEAN,
+                action_kind: acts.clean,
                 args: vec![k],
                 pre: vec![atom(P_KEY_HELD, &[k])],
                 add: vec![atom(P_KEY_CLEAN, &[k])],
@@ -586,7 +650,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_UNLOCK,
+                action_kind: acts.unlock,
                 args: vec![k, d],
                 pre: vec![atom(P_KEY_CLEAN, &[k]), atom(P_DOOR_LOCKED, &[d])],
                 add: vec![atom(P_DOOR_UNLOCKED, &[d])],
@@ -595,7 +659,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_EXTRACT,
+                action_kind: acts.extract,
                 args: vec![t, d],
                 pre: vec![atom(P_DOOR_UNLOCKED, &[d]), atom(P_TOOL_STORED, &[t, d])],
                 add: vec![atom(P_TOOL_HELD, &[t])],
@@ -604,7 +668,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_CALIBRATE,
+                action_kind: acts.calibrate,
                 args: vec![t],
                 pre: vec![atom(P_TOOL_HELD, &[t])],
                 add: vec![atom(P_TOOL_CAL, &[t])],
@@ -613,7 +677,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_MOUNT,
+                action_kind: acts.mount,
                 args: vec![t, b],
                 pre: vec![atom(P_TOOL_CAL, &[t]), atom(P_BENCH_FREE, &[b])],
                 add: vec![atom(P_MOUNTED, &[t, b]), atom(P_STAGE1_READY, &[b])],
@@ -622,7 +686,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_WIRE,
+                action_kind: acts.wire,
                 args: vec![b, p],
                 pre: vec![atom(P_MOUNTED, &[t, b]), atom(P_PORT_OPEN, &[p])],
                 add: vec![atom(P_WIRED, &[p])],
@@ -631,7 +695,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_ENERGIZE,
+                action_kind: acts.energize,
                 args: vec![p],
                 pre: vec![atom(P_WIRED, &[p])],
                 add: vec![atom(P_POWERED, &[p])],
@@ -640,7 +704,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_SYNC,
+                action_kind: acts.sync,
                 args: vec![p, m],
                 pre: vec![atom(P_POWERED, &[p]), atom(P_MOD_READY, &[m])],
                 add: vec![atom(P_SYNCED, &[m])],
@@ -649,7 +713,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_LOAD,
+                action_kind: acts.load,
                 args: vec![m, s],
                 pre: vec![atom(P_SYNCED, &[m]), atom(P_SLOT_EMPTY, &[s])],
                 add: vec![atom(P_LOADED, &[s])],
@@ -658,7 +722,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_VERIFY,
+                action_kind: acts.verify,
                 args: vec![s],
                 pre: vec![atom(P_LOADED, &[s])],
                 add: vec![atom(P_VERIFIED, &[s])],
@@ -667,7 +731,7 @@ fn build_tier3_task(base_id: u32, distractors: usize) -> TaskInstance {
         },
         PrimitiveOp {
             step: GroundedActionStep {
-                action_kind: A_SEAL,
+                action_kind: acts.seal,
                 args: vec![s],
                 pre: vec![atom(P_VERIFIED, &[s])],
                 add: vec![atom(P_SEALED, &[s]), atom(P_CERTIFIED, &[s])],
@@ -732,10 +796,22 @@ fn eval_suite(
     }
 }
 
-fn build_eval_suites(tasks_per_tier: usize, distractors_t12: usize, distractors_t3: usize) -> (Vec<TaskInstance>, Vec<TaskInstance>, Vec<TaskInstance>) {
+fn build_eval_suites(
+    tasks_per_tier: usize,
+    distractors_t12: usize,
+    distractors_t3: usize,
+    acts: &PrimitiveActions,
+) -> (Vec<TaskInstance>, Vec<TaskInstance>, Vec<TaskInstance>) {
     let motifs = [Motif::A, Motif::B, Motif::C, Motif::D];
     let eval_t1: Vec<TaskInstance> = (0..tasks_per_tier)
-        .map(|i| build_tier1_task(50_000 + (i as u32) * 32, motifs[i % motifs.len()], distractors_t12))
+        .map(|i| {
+            build_tier1_task(
+                50_000 + (i as u32) * 32,
+                motifs[i % motifs.len()],
+                distractors_t12,
+                acts,
+            )
+        })
         .collect();
     let eval_t2: Vec<TaskInstance> = (0..tasks_per_tier)
         .map(|i| {
@@ -744,11 +820,11 @@ fn build_eval_suites(tasks_per_tier: usize, distractors_t12: usize, distractors_
             } else {
                 Tier2Kind::CD
             };
-            build_tier2_task(60_000 + (i as u32) * 32, kind, distractors_t12)
+            build_tier2_task(60_000 + (i as u32) * 32, kind, distractors_t12, acts)
         })
         .collect();
     let eval_t3: Vec<TaskInstance> = (0..tasks_per_tier)
-        .map(|i| build_tier3_task(70_000 + (i as u32) * 32, distractors_t3))
+        .map(|i| build_tier3_task(70_000 + (i as u32) * 32, distractors_t3, acts))
         .collect();
     (eval_t1, eval_t2, eval_t3)
 }
@@ -812,36 +888,27 @@ fn insert_nameless_concept(mem: &mut AssociativeMemory, seed: u64) -> ConceptId 
     .unwrap_or(ConceptId(0))
 }
 
-fn run_thought_ir_probe(organic_l2_used: bool) -> ThoughtIrUnfoldingProbeReport {
-    let lang = LanguageTag::new("en");
-    let mut mem = AssociativeMemory::new(16);
+fn run_thought_ir_probe_on_memory(
+    mem: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    target_l2_cid: Option<ConceptId>,
+) -> ThoughtIrUnfoldingProbeReport {
+    let (l2_cid, organic_l2_used) = if let Some(cid) = target_l2_cid {
+        (cid, true)
+    } else {
+        // Fallback synthetic probe if no organic L2 was minted.
+        let fetch = insert_named_concept(mem, "fetch_fb", lang, 101);
+        let clean = insert_named_concept(mem, "clean_fb", lang, 102);
+        let l1_a = insert_nameless_concept(mem, 201);
+        mem.learn_relation_with_source(l1_a, SemanticRelationKind::DependsOn, fetch, 0.9, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(l1_a, SemanticRelationKind::DependsOn, clean, 0.9, 1, RelationSource::HumanDirect);
+        let l2 = insert_nameless_concept(mem, 301);
+        mem.learn_relation_with_source(l2, SemanticRelationKind::DependsOn, l1_a, 0.9, 2, RelationSource::HumanDirect);
+        (l2, false)
+    };
 
-    // Grounded primitive actions
-    let fetch = insert_named_concept(&mut mem, "fetch", &lang, 101);
-    let clean = insert_named_concept(&mut mem, "clean", &lang, 102);
-    let unlock = insert_named_concept(&mut mem, "unlock", &lang, 103);
-    let extract = insert_named_concept(&mut mem, "extract", &lang, 104);
-    let calibrate = insert_named_concept(&mut mem, "calibrate", &lang, 105);
-    let mount = insert_named_concept(&mut mem, "mount", &lang, 106);
-
-    // Nameless L1 abstractions composing primitive actions
-    let l1_a = insert_nameless_concept(&mut mem, 201);
-    mem.learn_relation_with_source(l1_a, SemanticRelationKind::DependsOn, fetch, 0.9, 1, RelationSource::HumanDirect);
-    mem.learn_relation_with_source(l1_a, SemanticRelationKind::DependsOn, clean, 0.9, 1, RelationSource::HumanDirect);
-    mem.learn_relation_with_source(l1_a, SemanticRelationKind::DependsOn, unlock, 0.9, 1, RelationSource::HumanDirect);
-
-    let l1_b = insert_nameless_concept(&mut mem, 202);
-    mem.learn_relation_with_source(l1_b, SemanticRelationKind::DependsOn, extract, 0.9, 1, RelationSource::HumanDirect);
-    mem.learn_relation_with_source(l1_b, SemanticRelationKind::DependsOn, calibrate, 0.9, 1, RelationSource::HumanDirect);
-    mem.learn_relation_with_source(l1_b, SemanticRelationKind::DependsOn, mount, 0.9, 1, RelationSource::HumanDirect);
-
-    // Nameless L2 abstraction composing L1_A and L1_B
-    let l2_ab = insert_nameless_concept(&mut mem, 301);
-    mem.learn_relation_with_source(l2_ab, SemanticRelationKind::DependsOn, l1_a, 0.9, 2, RelationSource::HumanDirect);
-    mem.learn_relation_with_source(l2_ab, SemanticRelationKind::DependsOn, l1_b, 0.9, 2, RelationSource::HumanDirect);
-
-    let listener_informed = insert_named_concept(&mut mem, "engineer", &lang, 401);
-    let listener_uninformed = insert_named_concept(&mut mem, "novice", &lang, 402);
+    let listener_informed = insert_named_concept(mem, "engineer", lang, 401);
+    let listener_uninformed = insert_named_concept(mem, "novice", lang, 402);
 
     let node_has_leak = |n: &ThoughtNode| -> bool {
         ThoughtIR {
@@ -853,33 +920,33 @@ fn run_thought_ir_probe(organic_l2_used: bool) -> ThoughtIrUnfoldingProbeReport 
 
     // 1. Before naming L2: full recursive unfolding with zero raw unnamed ID leaks.
     let pre_node = {
-        let resolver = MemoryTomUnfoldResolver::new(&mem);
-        unfold_concept_for_listener(l2_ab, &lang, None, &resolver, DEFAULT_UNFOLD_MAX_DEPTH)
+        let resolver = MemoryTomUnfoldResolver::new(mem);
+        unfold_concept_for_listener(l2_cid, lang, None, &resolver, DEFAULT_UNFOLD_MAX_DEPTH)
     };
     let pre_naming_nodes = pre_node.node_count();
     let pre_naming_raw_id_leaks = usize::from(node_has_leak(&pre_node));
     let pre_naming_sexpr = pre_node.to_sexpr();
 
     // 2. After teaching a name for L2 and recording ToM listener knowledge.
-    mem.bind_lexeme_hebbian("stage_transfer", lang.clone(), l2_ab, 0.95);
+    mem.bind_lexeme_hebbian("stage_transfer", lang.clone(), l2_cid, 0.95);
     mem.epistemic_state_mut()
-        .record_agent_knows_concept(listener_informed, l2_ab);
+        .record_agent_knows_concept(listener_informed, l2_cid);
     mem.epistemic_state_mut()
-        .record_agent_lacks_concept(listener_uninformed, l2_ab);
+        .record_agent_lacks_concept(listener_uninformed, l2_cid);
 
     let (post_inf, post_uninf) = {
-        let resolver = MemoryTomUnfoldResolver::new(&mem);
+        let resolver = MemoryTomUnfoldResolver::new(mem);
         (
             unfold_concept_for_listener(
-                l2_ab,
-                &lang,
+                l2_cid,
+                lang,
                 Some(listener_informed),
                 &resolver,
                 DEFAULT_UNFOLD_MAX_DEPTH,
             ),
             unfold_concept_for_listener(
-                l2_ab,
-                &lang,
+                l2_cid,
+                lang,
                 Some(listener_uninformed),
                 &resolver,
                 DEFAULT_UNFOLD_MAX_DEPTH,
@@ -916,29 +983,27 @@ fn run_thought_ir_probe(organic_l2_used: bool) -> ThoughtIrUnfoldingProbeReport 
 }
 
 fn run_cbor_probe(
-    lib: &ProceduralSkillLibrary,
+    mem: &AssociativeMemory,
+    acts: &PrimitiveActions,
     seed: u64,
     max_nodes: usize,
     tasks_per_tier: usize,
     distractors_t12: usize,
     distractors_t3: usize,
 ) -> CborPersistenceProbeReport {
-    let skills_before = lib.len();
-    let mut mem = AssociativeMemory::new(16);
-    *mem.procedural_skills_mut() = lib.clone();
+    let skills_before = mem.procedural_skills().len();
 
     let path = std::env::temp_dir().join(format!(
-        "neuroaxis_m125_3_cbor_{}_{}.cbor",
+        "neuroaxis_m125_5_cbor_{}_{}.cbor",
         std::process::id(),
         seed
     ));
     let roundtrip_ok = if mem.save_cbor(&path).is_ok() {
         let loaded = AssociativeMemory::load_cbor(&path);
         let _ = std::fs::remove_file(&path);
-        if let Ok(loaded_mem) = loaded {
-            let mut reloaded_lib = loaded_mem.procedural_skills().clone();
-            let skills_after = reloaded_lib.len();
-            let eta = reloaded_lib.deliberation_cost_eta;
+        if let Ok(mut loaded_mem) = loaded {
+            let skills_after = loaded_mem.procedural_skills().len();
+            let eta = loaded_mem.procedural_skills().deliberation_cost_eta;
             let eval_t2: Vec<TaskInstance> = (0..tasks_per_tier)
                 .map(|i| {
                     let kind = if i % 2 == 0 {
@@ -946,14 +1011,14 @@ fn run_cbor_probe(
                     } else {
                         Tier2Kind::CD
                     };
-                    build_tier2_task(80_000 + (i as u32) * 32, kind, distractors_t12)
+                    build_tier2_task(80_000 + (i as u32) * 32, kind, distractors_t12, acts)
                 })
                 .collect();
             let eval_t3: Vec<TaskInstance> = (0..tasks_per_tier)
-                .map(|i| build_tier3_task(85_000 + (i as u32) * 32, distractors_t3))
+                .map(|i| build_tier3_task(85_000 + (i as u32) * 32, distractors_t3, acts))
                 .collect();
-            let m2 = eval_suite(2, &eval_t2, Some(&mut reloaded_lib), max_nodes, eta, 3);
-            let m3 = eval_suite(3, &eval_t3, Some(&mut reloaded_lib), max_nodes, eta, 3);
+            let m2 = eval_suite(2, &eval_t2, Some(loaded_mem.procedural_skills_mut()), max_nodes, eta, 3);
+            let m3 = eval_suite(3, &eval_t3, Some(loaded_mem.procedural_skills_mut()), max_nodes, eta, 3);
             let ok = skills_before == skills_after && skills_after > 0;
             return CborPersistenceProbeReport {
                 skills_before,
@@ -980,15 +1045,19 @@ fn run_cbor_probe(
     }
 }
 
-/// Runs the `M125-3` 3-tier compositional abstraction benchmark and hygiene probes.
+/// Runs the `M125-3` / `M125-5` 3-tier compositional abstraction benchmark and hygiene probes.
 pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchReport {
     let t0 = Instant::now();
     let distractors_t12 = 8usize;
     let distractors_t3 = 6usize;
     let eta = ProceduralSkillLibrary::default().deliberation_cost_eta;
+    let lang = LanguageTag::new("en");
+
+    let mut ws_mem = AssociativeMemory::new(16);
+    let acts = PrimitiveActions::seed_into(&mut ws_mem, &lang);
 
     let (eval_t1, eval_t2, eval_t3) =
-        build_eval_suites(cfg.tasks_per_tier, distractors_t12, distractors_t3);
+        build_eval_suites(cfg.tasks_per_tier, distractors_t12, distractors_t3, &acts);
 
     // 1. Flat (primitive-only) arm
     let flat = ArmMetrics {
@@ -1000,76 +1069,78 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
         max_abstraction_level: 0,
     };
 
-    // 2. Wake-Sleep arm (real current pipeline: Wake 1 -> Sleep 1 -> Wake 2 -> Sleep 2)
-    let mut ws_lib = ProceduralSkillLibrary::default();
+    // 2. Real Wake-Sleep MDL loop (Wake 1 -> Sleep 1 [L1] -> Wake 2 -> Sleep 2 [L2])
     let motifs = [Motif::A, Motif::B, Motif::C, Motif::D];
-    let mut t1_traces = Vec::new();
     let mut train_idx = 0u32;
     for motif in motifs {
         for _ in 0..cfg.train_tasks_per_motif {
-            let task = build_tier1_task(10_000 + train_idx * 32, motif, distractors_t12);
+            let task = build_tier1_task(10_000 + train_idx * 32, motif, distractors_t12, &acts);
             let out = plan_symbolic_task(&task.init, &task.goal, &task.ops, None, cfg.max_nodes, eta, 1);
             if out.solved {
-                t1_traces.push(out.actions);
+                let _ = ws_mem.procedural_skills_mut().record_wake_trace(out.actions, false);
             }
             train_idx += 1;
         }
     }
-    let _sleep1_added = ws_lib.extract_common_subskills_in_sleep(&t1_traces, 1);
+    let _sleep1 = ws_mem.consolidate_procedural_skills_mdl(1);
 
-    let mut t2_traces = Vec::new();
     for i in 0..(cfg.train_tasks_per_motif * 2) {
         let kind = if i % 2 == 0 {
             Tier2Kind::AB
         } else {
             Tier2Kind::CD
         };
-        let task = build_tier2_task(20_000 + (i as u32) * 32, kind, distractors_t12);
+        let task = build_tier2_task(20_000 + (i as u32) * 32, kind, distractors_t12, &acts);
         let out = plan_symbolic_task(
             &task.init,
             &task.goal,
             &task.ops,
-            Some(&mut ws_lib),
+            Some(ws_mem.procedural_skills_mut()),
             cfg.max_nodes,
             eta,
             2,
         );
         if out.solved {
-            t2_traces.push(out.actions);
+            let _ = ws_mem.procedural_skills_mut().record_wake_trace(out.actions, false);
         }
     }
-    let _sleep2_added = ws_lib.extract_common_subskills_in_sleep(&t2_traces, 2);
+    let _sleep2 = ws_mem.consolidate_procedural_skills_mdl(2);
 
-    // Step-0 ProceduralSkillLibrary has no abstraction_level field yet (M125-4 adds it).
-    let ws_max_level = if ws_lib.is_empty() { 0 } else { 1 };
-    let ws_skills_count = ws_lib.len();
+    let ws_max_level = ws_mem.procedural_skills().max_abstraction_level();
+    let ws_skills_count = ws_mem.procedural_skills().len();
     let wake_sleep = ArmMetrics {
-        name: "wake_sleep_current".to_string(),
-        tier1: eval_suite(1, &eval_t1, Some(&mut ws_lib), cfg.max_nodes, eta, 3),
-        tier2: eval_suite(2, &eval_t2, Some(&mut ws_lib), cfg.max_nodes, eta, 3),
-        tier3: eval_suite(3, &eval_t3, Some(&mut ws_lib), cfg.max_nodes, eta, 3),
+        name: "wake_sleep_mdl".to_string(),
+        tier1: eval_suite(1, &eval_t1, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
+        tier2: eval_suite(2, &eval_t2, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
+        tier3: eval_suite(3, &eval_t3, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
         skills_count: ws_skills_count,
         max_abstraction_level: ws_max_level,
     };
 
-    // 3. Mandatory hygiene probes
+    // 3. Mandatory hygiene probes (CBOR before ThoughtIR mutates L2's name for ToM test).
     let noise_probe = run_noise_probe(cfg.seed);
-    let thought_ir_probe = run_thought_ir_probe(ws_max_level >= 2);
     let cbor_probe = run_cbor_probe(
-        &ws_lib,
+        &ws_mem,
+        &acts,
         cfg.seed,
         cfg.max_nodes,
         cfg.tasks_per_tier,
         distractors_t12,
         distractors_t3,
     );
+    let organic_l2_cid = ws_mem
+        .procedural_skills()
+        .skills
+        .iter()
+        .find(|s| s.abstraction_level >= 2 && s.concept_id.is_some())
+        .and_then(|s| s.concept_id);
+    let thought_ir_probe = run_thought_ir_probe_on_memory(&mut ws_mem, &lang, organic_l2_cid);
 
     let step0_separation_verified = flat.tier1.solve_rate >= 0.99
         && flat.tier2.solve_rate <= 0.01
         && flat.tier3.solve_rate <= 0.01
         && wake_sleep.tier1.solve_rate >= 0.99
-        && wake_sleep.tier2.solve_rate >= 0.90
-        && wake_sleep.tier3.solve_rate <= 0.01;
+        && wake_sleep.tier2.solve_rate >= 0.90;
 
     let m125_5_gate_passed = wake_sleep.tier1.solve_rate >= 0.99
         && wake_sleep.tier2.solve_rate >= 0.90
@@ -1194,18 +1265,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m125_3_step0_separation_and_hygiene_probes() {
+    fn m125_5_wake_sleep_mdl_clears_recursive_abstraction_gate() {
         let cfg = AbstractionBenchConfig::default();
         let report = run_abstraction_bench(&cfg);
         assert!(
-            report.step0_separation_verified,
-            "expected Step-0 separation (flat T1=100%, T2=0%, T3=0%; ws T1=100%, T2>=90%, T3=0%), got:\nflat: T1={:.2} T2={:.2} T3={:.2} (nodes {:.1}/{:.1}/{:.1})\nws:   T1={:.2} T2={:.2} T3={:.2} (nodes {:.1}/{:.1}/{:.1}, skills={})",
+            report.flat.tier1.solve_rate >= 0.99
+                && report.flat.tier2.solve_rate <= 0.01
+                && report.flat.tier3.solve_rate <= 0.01,
+            "flat baseline should solve T1 and fail T2/T3: T1={:.2} T2={:.2} T3={:.2}",
             report.flat.tier1.solve_rate,
             report.flat.tier2.solve_rate,
             report.flat.tier3.solve_rate,
-            report.flat.tier1.mean_nodes_expanded,
-            report.flat.tier2.mean_nodes_expanded,
-            report.flat.tier3.mean_nodes_expanded,
+        );
+        assert!(
+            report.m125_5_gate_passed,
+            "M125-5 gate failed:\nws: T1={:.2} T2={:.2} T3={:.2} (nodes {:.1}/{:.1}/{:.1}, skills={}, max_lvl={})\nnoise={} (junk={})\nthought_ir={} (organic={}, leaks={}, comp={:.2}, tom={})\ncbor={} (t3={:.2})",
             report.wake_sleep.tier1.solve_rate,
             report.wake_sleep.tier2.solve_rate,
             report.wake_sleep.tier3.solve_rate,
@@ -1213,42 +1287,33 @@ mod tests {
             report.wake_sleep.tier2.mean_nodes_expanded,
             report.wake_sleep.tier3.mean_nodes_expanded,
             report.wake_sleep.skills_count,
-        );
-        assert!(
+            report.wake_sleep.max_abstraction_level,
             report.noise_probe.passed,
-            "noise probe minted {} junk concepts",
-            report.noise_probe.junk_concepts_minted
-        );
-        assert!(
+            report.noise_probe.junk_concepts_minted,
             report.thought_ir_probe.passed,
-            "ThoughtIR probe failed: leaks={} pre={} inf={} uninf={} comp={:.2} tom={}",
+            report.thought_ir_probe.organic_l2_used,
             report.thought_ir_probe.pre_naming_raw_id_leaks,
-            report.thought_ir_probe.pre_naming_nodes,
-            report.thought_ir_probe.post_naming_informed_nodes,
-            report.thought_ir_probe.post_naming_uninformed_nodes,
             report.thought_ir_probe.compression_ratio,
             report.thought_ir_probe.tom_differentiated,
+            report.cbor_probe.passed,
+            report.cbor_probe.reloaded_tier3_solve_rate,
         );
-        assert!(report.cbor_probe.roundtrip_ok);
-        assert!(
-            report.cbor_probe.reloaded_tier2_solve_rate >= 0.90,
-            "reloaded T2 rate was {:.2}",
-            report.cbor_probe.reloaded_tier2_solve_rate
-        );
+        assert!(report.thought_ir_probe.organic_l2_used);
     }
 
     #[test]
     fn m125_3_oracle_l2_solves_tier3_within_budget() {
+        let acts = PrimitiveActions::default();
         let mut oracle_lib = ProceduralSkillLibrary::default();
-        let t2_ab = build_tier2_task(90_000, Tier2Kind::AB, 0);
-        let t2_cd = build_tier2_task(91_000, Tier2Kind::CD, 0);
+        let t2_ab = build_tier2_task(90_000, Tier2Kind::AB, 0, &acts);
+        let t2_cd = build_tier2_task(91_000, Tier2Kind::CD, 0, &acts);
         let ab_steps: Vec<GroundedActionStep> = t2_ab.ops.iter().map(|o| o.step.clone()).collect();
         let cd_steps: Vec<GroundedActionStep> = t2_cd.ops.iter().map(|o| o.step.clone()).collect();
         assert!(oracle_lib.compile_trace_to_skill("oracle_l2_ab", &ab_steps, 1).is_some());
         assert!(oracle_lib.compile_trace_to_skill("oracle_l2_cd", &cd_steps, 1).is_some());
 
         let eval_t3: Vec<TaskInstance> = (0..12)
-            .map(|i| build_tier3_task(70_000 + (i as u32) * 32, 6))
+            .map(|i| build_tier3_task(70_000 + (i as u32) * 32, 6, &acts))
             .collect();
         let eta = oracle_lib.deliberation_cost_eta;
         let m3 = eval_suite(3, &eval_t3, Some(&mut oracle_lib), 250, eta, 2);

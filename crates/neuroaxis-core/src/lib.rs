@@ -30,9 +30,10 @@ pub use epistemic::{
 };
 pub use scientist::{
     CausalHypothesis, CausalPosterior, GroundedActionStep, GroundedAtom, InterventionAction,
-    ProceduralSkill, ProceduralSkillLibrary, SkillArg, SkillInstantiation, SkillStep,
-    SkillUtilityStats, SymbolicAtom, expected_information_gain, interventional_outcome_prob,
-    select_best_intervention, unfold_grounded_step, update_causal_posterior,
+    MAX_WAKE_TRACE_BUFFER, ProceduralSkill, ProceduralSkillLibrary, SkillArg, SkillInstantiation,
+    SkillStep, SkillUtilityStats, SymbolicAtom, expected_information_gain,
+    interventional_outcome_prob, select_best_intervention, unfold_grounded_step,
+    update_causal_posterior,
 };
 pub use jepa1::{
     GroundedGoalCodebook, GroundedGoalEntry, JEPA1_CHUNK_LEN, JEPA1_LATENT_DIM,

@@ -1804,12 +1804,30 @@ impl CognitiveEngine {
         self.memory.procedural_skills_mut()
     }
 
-    /// Runs sleep-time `Minton (1990)` (`R-130`) low-utility pruning over the procedural skill library.
-    pub fn consolidate_procedural_skills_in_sleep(&mut self) -> usize {
-        let epoch = self.epoch;
+    /// Records a real verified wake planning trace into the skill library's bounded buffer
+    /// (`M125-5`). Rejects imagined traces (`M67` quarantine).
+    pub fn record_wake_plan_trace(
+        &mut self,
+        trace: Vec<neuroaxis_core::GroundedActionStep>,
+        is_imagination: bool,
+    ) -> bool {
         self.memory
             .procedural_skills_mut()
-            .prune_low_utility_in_sleep(epoch, 200)
+            .record_wake_trace(trace, is_imagination)
+    }
+
+    /// Runs sleep-time MDL compression + `ConceptId` reification + trace rewriting, followed by
+    /// `Minton (1990)` (`R-130`) low-utility pruning (`M125-5`), returning `(admitted, pruned)`.
+    pub fn consolidate_procedural_skills_in_sleep_report(&mut self) -> (usize, usize) {
+        let epoch = self.epoch;
+        let (admitted, pruned) = self.memory.consolidate_procedural_skills_mdl(epoch);
+        (admitted.len(), pruned)
+    }
+
+    /// Runs sleep-time MDL compression + `Minton (1990)` (`R-130`) low-utility pruning over the
+    /// procedural skill library, returning the number of pruned skills.
+    pub fn consolidate_procedural_skills_in_sleep(&mut self) -> usize {
+        self.consolidate_procedural_skills_in_sleep_report().1
     }
 
     /// Runs up to `max_rollouts` bounded, quarantined `M114` multi-step mental rehearsal rollouts (`P1-B`).
@@ -5029,6 +5047,7 @@ impl CognitiveEngine {
                 next_cycle,
                 self.epoch,
             );
+            let _ = self.consolidate_procedural_skills_in_sleep();
             self.vram_index.sync_modified_rows(&mut self.memory);
             self.sleep_cycles = next_cycle;
             actions.push(CognitiveAction::ConsolidateSleep {

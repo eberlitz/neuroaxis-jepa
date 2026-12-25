@@ -1,0 +1,16 @@
+{
+  "gpu-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/guard_gpu_commands.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

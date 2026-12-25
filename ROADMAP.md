@@ -5,6 +5,7 @@
 > 2. **Close the Recursive Concept & Abstraction Invention Loop (`M125` Phase 2):** Reify learned procedures/schemas as first-class `ConceptId`s, stop flattening traces, run wake-sleep MDL compression + trace rewriting to compose Level-`k+1` abstractions out of Level-`k` concepts, and add `512d` neural recognition guidance + predicate invention.
 > 3. **Swap to Dedicated Serial `ThoughtIR → Text` Realizer (`M126`, Target Option 1):** Replace the temporary Option 2 research bridge cleanly behind `ThoughtIrRealizer` with a compact `100M–300M` serial realizer (`~200–600 MiB` RAM, pure phrasing/grammar, zero trivia/reasoning).
 > 4. **Explicitly Rejected (Option 3):** Pure symbolic construction grammar will **not** be used as the natural-text output engine.
+> 5. **Evaluation Governance:** Every `M125+` milestone is evaluated under the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (skill-acquisition efficiency, external blind benchmarks, strict raw-`ThoughtIR` grading separated from Option 2/Option 1 realizers, and 4-column efficiency reporting).
 >
 > **Token-Hygiene Policy:** Completed Phases 0–11 (`M0`–`M61` + `M60b`) are archived verbatim in [`docs/archive/ROADMAP_PHASES_0_11.md`](docs/archive/ROADMAP_PHASES_0_11.md). Phases 12–13 (`M62`–`M65c`) are summarised below; their full probe tables live in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`D-056`–`D-061`). Roll finished phases into `docs/archive/` so this file stays compact.
 >

@@ -2343,3 +2343,27 @@
     - Post-naming uninformed: `(unfold :level 1 (unfold :level 1 "fetch" "clean" "unlock") (unfold :level 1 "extract" "calibrate" "mount"))`
   - CBOR v4 persistence: **`roundtrip = PASS`** (`skills 12 -> 12`, reloaded T2 `100.0%`, T3 `0.0%`, `M125-5` gate `PENDING`).
 - **Step-0 Conclusion:** Separation cleanly verified — Flat fails T2 & T3, current flattened L1 Wake-Sleep fails T3 (`max_lvl = 1`). Ready for `M125-4` (`ConceptId` reification + non-flattening `plan_symbolic_task` traces).
+
+### D-132 (`M125-4` + `M125-5`) — ConceptId Reification, Non-Flattening Traces & Organic Wake-Sleep MDL Compression *(2026-12-25)*
+
+- **Scope:** Landed `M125-4` (`f5279eb`, pushed to `origin/main`) and `M125-5` (pure-Rust, `100%` CPU, `0` `.bpk` writes, `0` changes to `data/baselines/m125_step0_abstraction.json` or `data/backup_pre_m122/`).
+- **Changes Landed:**
+  1. **`M125-4` (`f5279eb`):** Added `#[serde(default)]` `concept_id`, `abstraction_level`, and `mdl_gain` on `ProceduralSkill`; grounded effects + `skill_concept_id` on `SkillInstantiation`; cycle-safe `unfold_grounded_step` (active recursion stack); `AssociativeMemory::mint_abstraction_concept` + `reify_procedural_skill` (nameless, non-quarantined, deduplicated compositional embedding, `DependsOn`/`Holonym` edges); non-flattening `plan_symbolic_task` traces for reified skills; direct `concept_id` lookup in `MemoryTomUnfoldResolver`.
+  2. **`M125-5`:** Added bounded `wake_trace_buffer` (`MAX_WAKE_TRACE_BUFFER = 256`, rejects `is_imagination == true` per `M67`), shared `abstract_trace_window` helper, greedy iterative `extract_common_subskills_mdl` (`ΔMDL = occ*(L-1) - L > 0`, support `>= 2` distinct traces, non-overlapping trace rewriting into abstract `GroundedActionStep`s), `AssociativeMemory::consolidate_procedural_skills_mdl`, and wired into `CognitiveEngine::consolidate_procedural_skills_in_sleep` inside the sleep cycle. Updated `abstraction_bench` to run the real `Wake 1 -> Sleep 1 -> Wake 2 -> Sleep 2` loop with organic L2 `ThoughtIR` and CBOR v4 probes.
+- **Measured A/B vs. Step-0 Baseline (`bench abstraction --compare data/baselines/m125_step0_abstraction.json --show-thought-ir`, `55.1 ms`):**
+  - `flat_primitive`: T1 `100.0%` (`35.0` nodes), T2 `0.0%` (`251.0` nodes), T3 `0.0%` (`251.0` nodes).
+  - `wake_sleep_mdl` (`skills=6`, **`max_abstraction_level = 1 -> 2`**):
+    - **Tier 1:** `100.0% -> 100.0%` (`1.0 -> 1.0` node, `1.00` skill, `depth=1.0`).
+    - **Tier 2:** `100.0% -> 100.0%` (**`48.0 -> 1.0` node**, `1.00` skill, `depth=1.0`).
+    - **Tier 3:** **`0.0% -> 100.0% (+100.0 pp)`** (**`251.0 -> 9.0` nodes**, `2.00` skills, `depth=2.0`).
+  - **Noise probe:** **PASS** (`20` traces, **`0` junk concepts**).
+  - **Organic L2 `ThoughtIR` probe:** **PASS** (`organic_l2=true`, `raw_id_leaks=0`, `pre_nodes=9`, `post_informed=1`, `post_uninformed=9`, **`compression=88.9%`**, `tom_diff=true`).
+    - `[pre-naming L2]`: `(unfold :level 2 (unfold :level 1 "fetch" "clean" "unlock") (unfold :level 1 "extract" "calibrate" "mount"))`
+    - `[post-naming informed]`: `"stage transfer"`
+    - `[post-naming uninformed]`: `(unfold :level 2 (unfold :level 1 "fetch" "clean" "unlock") (unfold :level 1 "extract" "calibrate" "mount"))`
+  - **CBOR v4 persistence probe:** **PASS** (`skills 6 -> 6`, `reloaded_t2=100.0%`, **`reloaded_t3=100.0%`**, `m125_5_gate=PASS`).
+- **Verification Gates:**
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **`673/674`** passed on full run + `m81_meta_params_bounds_directionality_and_policy_isolation` passed (`1/1`, `0.075s`, transient `6e-8` 1-ULP float diff).
+  - `bench scientist`: **`98.6%`** (`0.075s`, `0` regressions).
+  - Ready for `M125-6` (`512d` goal-delta neural recognition guidance & relational predicate invention).

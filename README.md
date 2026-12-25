@@ -137,7 +137,7 @@ Measured on the `M123`/`M124` permissive build (`AMD Radeon 8060S`, `32 GiB` VRA
 
 ## Benchmarks & Eval Scorecard
 
-All scores below are from the **`M123`/`M124` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training).
+All scores below are from the **`M123`/`M124` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training). Going forward (`M125+`), all brain evaluations are governed by the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (skill-acquisition efficiency, external zero-memorization suites like `ConceptARC`/`ARC-AGI`, open-book tool benchmarks, and strict raw-`ThoughtIR` grading separated from Option 2/Option 1 text realizers).
 
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
@@ -278,6 +278,7 @@ Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MI
 ## Further Reading
 
 - [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — Active north-star plan: `ThoughtIR`-first output (Option 2 local dumb mouth → Option 1 dedicated `100M–300M` realizer) + Recursive Concept/Abstraction Invention Loop.
+- [docs/EVAL_CHARTER.md](docs/EVAL_CHARTER.md) — 5-Pillar Brain Evaluation Charter (external zero-memorization benchmarks, Option-2 anti-cheating rule, and 4-column efficiency reporting).
 - [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and upcoming tracks (`M125`–`M126`, `M76c`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
 - [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127` (`M122`), `D-128` (`M123`), and `D-129`–`D-131` (`M124`).

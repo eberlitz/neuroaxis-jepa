@@ -92,7 +92,7 @@ flowchart TD
 | `M125-2` | Phase 1 (First) | **Done** | `ThoughtIrRealizer` trait + `ThoughtIrDebugRealizer` (S-expr, no Option 3 templates) + loopback-only **Option 2** `LocalBrocaRealizer` (`--broca-url` / `--broca-model` on `chat` & `daemon`) + `ThoughtIrRoutedDecoder` + `verify_realization_faithfulness` (polarity EN/PT/ES/DE, verbatim spans, extra entities/numbers; `0` memory/core writes, `0` frozen `.bpk` writes) |
 | `M125-3` | Phase 2 (Step 0) | **Done** | `neuroaxis-cli bench abstraction` (`112.6 ms`, `max_nodes=250`, unseen entities) saved to `data/baselines/m125_step0_abstraction.json`: Flat T1/T2/T3 `100%/0%/0%` (`35/251/251` nodes); current Wake-Sleep (`12` L1 skills, `max_lvl=1`) T1/T2/T3 `100%/100%/0%` (`1/48/251` nodes); noise `0/20` junk; `ThoughtIR` `0` raw ID leaks, `88.9%` compression (`9->1` informed vs. `9` uninformed, ToM PASS); CBOR v4 round-trip PASS (`12->12`, T2 `100%`, T3 `0%`); Oracle L2 unit test passes T3 |
 | `M125-4` | Phase 2 | **Done** | Additive `concept_id` / `abstraction_level` / `mdl_gain` on `ProceduralSkill`; `AssociativeMemory::mint_abstraction_concept` + `reify_procedural_skill` (nameless + compositional vec + `DependsOn`/`Holonym` edges, non-quarantined); non-flattening `plan_symbolic_task` traces for reified skills + cycle-safe `unfold_grounded_step` + direct `concept_id` lookup in `MemoryTomUnfoldResolver`; CBOR v4 round-trip PASS |
-| `M125-5` | Phase 2 | Pending | Bounded `wake_trace_buffer` + live `consolidate_procedural_skills_in_sleep` MDL gate (`ΔMDL > 0`) + trace rewriting so Sleep 1 mints L1 and Sleep 2 mints L2 (`>= 80%` Tier-3 solve rate, `0` junk concepts on random noise) |
+| `M125-5` | Phase 2 | **Done** | Bounded `wake_trace_buffer` (cap `256`, `M67` rejects `is_imagination`) + greedy `extract_common_subskills_mdl` (`ΔMDL = occ*(L-1) - L > 0`, trace rewriting, `ConceptId` reification) + `AssociativeMemory::consolidate_procedural_skills_mdl` wired into `CognitiveEngine` sleep: **`bench abstraction` `55.1 ms` — T1 `100%` (`1.0` node), T2 `100%` (`48.0 -> 1.0`), T3 `0.0% -> 100.0% (+100.0 pp, 251.0 -> 9.0 nodes)`, `skills=6`, `max_lvl=2`**, noise `0/20` junk, **organic L2 `ThoughtIR` `0` leaks / `88.9%` compression / ToM PASS**, CBOR v4 reload **`6->6`, T2/T3 `100%`**, `bench scientist` **`98.6%`**, `m125_5_gate=PASS` |
 | `M125-6` | Phase 2 | Pending | `512d` goal-delta (`Δz`) neural recognition ranking for skill expansion + MDL-gated relational predicate invention (`ConceptId` for recurring multi-hop/property subgraphs) |
 | `M126` | Phase 3 (Target) | Planned | **Option 1:** Dedicated `100M–300M` serial `ThoughtIR → Text` realizer (`~200–600 MiB` RAM, pure phrasing/grammar, zero trivia/reasoning) hot-swapping out Option 2 behind `ThoughtIrRealizer` |
 
@@ -191,9 +191,11 @@ flowchart TD
 
 ## Global Verification Gate (`M125` Closure)
 
+All `M125`–`M126` evaluations follow the **[5-Pillar Brain Evaluation Charter](EVAL_CHARTER.md)** (4-column reporting: External Blind Score, Ablation Control Delta, Raw `ThoughtIR` vs. Realized Prose with strict Option-2 anti-cheating isolation, and Efficiency Cost).
+
 Before closing `M125` and logging `D-132` in `docs/JOURNAL.md`:
 1. `cargo clippy --offline --workspace --all-targets -- -D warnings` — **0 warnings**.
 2. `cargo nextest run --offline --workspace` — **100% pass**, including all 4 end-to-end cognitive invariant tests.
-3. `cargo run --release --offline -p neuroaxis-cli -- bench abstraction` — Tier 1/2/3, noise, `ThoughtIR` unfolding (pre/post naming + ToM), and CBOR reload gates PASS.
+3. `cargo run --release --offline -p neuroaxis-cli -- bench abstraction` — Tier 1/2/3, noise, `ThoughtIR` unfolding (pre/post naming + ToM), and CBOR reload gates PASS *(internal unit gate; external transfer tracked under Pillar 1 `ConceptARC` / DreamCoder suites per `EVAL_CHARTER.md`)*.
 4. `cargo run --release --offline -p neuroaxis-cli -- bench scientist` — **`0` regressions** (`>= 98.6%`).
 5. `cargo run --release --offline -p neuroaxis-cli -- eval --session data/sessions/live` — **`Composite 100.0 / 100.0`**, `quar_leaks = 0`, `prov_leaks = 0`, `0` frozen `.bpk` SHA-256 changes, `0` license violations (`cargo xtask audit-licenses`).

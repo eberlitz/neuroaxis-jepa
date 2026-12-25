@@ -3,7 +3,7 @@
 //!
 //! Strictly language-agnostic (`ConceptId`-keyed), zero `burn`, zero panics in production.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -487,6 +487,9 @@ pub struct CodeProceduralSkill {
     pub stats: SkillUtilityStats,
 }
 
+/// Maximum number of real verified wake traces kept for sleep MDL compression (`M125-5`).
+pub const MAX_WAKE_TRACE_BUFFER: usize = 256;
+
 /// Bounded, utility-pruned procedural skill library (`R-046`, `R-098`, `R-128`–`R-131`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProceduralSkillLibrary {
@@ -502,6 +505,10 @@ pub struct ProceduralSkillLibrary {
     /// Explicit deliberation cost `η > 0` per decision step (`Harb et al. 2018`, `R-131`).
     #[serde(default = "default_deliberation_cost_eta")]
     pub deliberation_cost_eta: f32,
+    /// Bounded buffer of real verified wake traces awaiting sleep MDL compression (`M125-5`).
+    /// Never stores imagined traces (`is_imagination == true`, `M67`).
+    #[serde(default)]
+    pub wake_trace_buffer: VecDeque<Vec<GroundedActionStep>>,
 }
 
 fn default_next_skill_id() -> u64 {
@@ -524,6 +531,7 @@ impl Default for ProceduralSkillLibrary {
             next_skill_id: default_next_skill_id(),
             max_skills: default_max_skills(),
             deliberation_cost_eta: default_deliberation_cost_eta(),
+            wake_trace_buffer: VecDeque::new(),
         }
     }
 }
@@ -564,6 +572,23 @@ impl ProceduralSkillLibrary {
             .map(|s| s.abstraction_level)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Records a real verified wake planning trace into the bounded `wake_trace_buffer` (`M125-5`).
+    /// Rejects imagined traces (`M67` quarantine) and traces shorter than 2 steps.
+    pub fn record_wake_trace(
+        &mut self,
+        trace: Vec<GroundedActionStep>,
+        is_imagination: bool,
+    ) -> bool {
+        if is_imagination || trace.len() < 2 {
+            return false;
+        }
+        while self.wake_trace_buffer.len() >= MAX_WAKE_TRACE_BUFFER {
+            self.wake_trace_buffer.pop_front();
+        }
+        self.wake_trace_buffer.push_back(trace);
+        true
     }
 
     /// Anti-unifies a verified concrete multi-step `trace` (`len >= 2`) into a reusable
@@ -728,50 +753,170 @@ impl ProceduralSkillLibrary {
         Some(id)
     }
 
+    /// Wake-Sleep library compression (`DreamCoder` `R-046`, `LILO` `R-129`, `M125-5`):
+    /// greedily selects recurring `2..=3`-step sub-traces with support across `>= 2` distinct
+    /// traces and strictly positive net MDL gain:
+    ///
+    /// `delta_mdl = non_overlapping_occurrences * (len - 1) - len > 0`
+    ///
+    /// For each accepted skill, invokes `mint_concept(&child_action_kinds)` to reify a first-class
+    /// `ConceptId`; when `Some(cid)` is returned, binds `skill.concept_id = Some(cid)` and rewrites
+    /// every non-overlapping matching window across `traces` into a single abstract
+    /// [`GroundedActionStep`] so subsequent sleep cycles naturally discover higher-level skills.
+    pub fn extract_common_subskills_mdl<F>(
+        &mut self,
+        traces: &mut [Vec<GroundedActionStep>],
+        epoch: u64,
+        mut mint_concept: F,
+    ) -> Vec<u64>
+    where
+        F: FnMut(&[ConceptId]) -> Option<ConceptId>,
+    {
+        const MAX_ITERS: usize = 32;
+        let mut admitted = Vec::new();
+        let mut existing_sigs: HashSet<u64> = self
+            .skills
+            .iter()
+            .map(|s| s.structural_signature())
+            .collect();
+
+        for _ in 0..MAX_ITERS {
+            let mut candidates: BTreeMap<u64, (usize, usize, Vec<GroundedActionStep>)> =
+                BTreeMap::new();
+            for win_len in [2usize, 3usize] {
+                let mut trace_support: BTreeMap<u64, HashSet<usize>> = BTreeMap::new();
+                let mut sample_sub: BTreeMap<u64, Vec<GroundedActionStep>> = BTreeMap::new();
+                let mut occ_per_sig: BTreeMap<u64, usize> = BTreeMap::new();
+
+                for (ti, tr) in traces.iter().enumerate() {
+                    if tr.len() < win_len {
+                        continue;
+                    }
+                    let mut sigs_in_trace: Vec<(usize, u64)> = Vec::new();
+                    for start in 0..=(tr.len() - win_len) {
+                        let sub = &tr[start..start + win_len];
+                        let Some(abs) = abstract_trace_window(sub) else {
+                            continue;
+                        };
+                        let sig = abs.signature();
+                        if existing_sigs.contains(&sig) {
+                            continue;
+                        }
+                        trace_support.entry(sig).or_default().insert(ti);
+                        sample_sub.entry(sig).or_insert_with(|| sub.to_vec());
+                        sigs_in_trace.push((start, sig));
+                    }
+                    // Count non-overlapping occurrences per signature greedily left-to-right.
+                    let mut last_end: HashMap<u64, usize> = HashMap::new();
+                    for (start, sig) in sigs_in_trace {
+                        let end_prev = last_end.get(&sig).copied().unwrap_or(0);
+                        if start >= end_prev {
+                            *occ_per_sig.entry(sig).or_insert(0) += 1;
+                            last_end.insert(sig, start + win_len);
+                        }
+                    }
+                }
+
+                for (sig, support_set) in trace_support {
+                    let support = support_set.len();
+                    let occ = occ_per_sig.get(&sig).copied().unwrap_or(0);
+                    if support >= 2 && occ >= 2 {
+                        if let Some(sub) = sample_sub.remove(&sig) {
+                            candidates.insert(sig, (win_len, occ, sub));
+                        }
+                    }
+                }
+            }
+
+            // Pick candidate with strictly positive ΔMDL = occ*(L-1) - L maximizing ΔMDL.
+            let mut best: Option<(f32, usize, u64, Vec<GroundedActionStep>)> = None;
+            for (sig, (win_len, occ, sub)) in candidates {
+                let delta_mdl =
+                    (occ as f32) * (win_len.saturating_sub(1) as f32) - (win_len as f32);
+                if delta_mdl <= 0.0 {
+                    continue;
+                }
+                let replace = match &best {
+                    None => true,
+                    Some((b_mdl, b_len, b_sig, _)) => {
+                        if (delta_mdl - *b_mdl).abs() > 1e-6 {
+                            delta_mdl > *b_mdl
+                        } else if win_len != *b_len {
+                            win_len > *b_len
+                        } else {
+                            sig < *b_sig
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((delta_mdl, win_len, sig, sub));
+                }
+            }
+
+            let Some((best_mdl, best_len, best_sig, best_sub)) = best else {
+                break;
+            };
+
+            let name = format!("sleep_macro_{:04x}", best_sig & 0xFFFF);
+            let prev_len = self.skills.len();
+            let Some(skill_id) = self.compile_trace_to_skill(name, &best_sub, epoch) else {
+                existing_sigs.insert(best_sig);
+                continue;
+            };
+            existing_sigs.insert(best_sig);
+            if self.skills.len() <= prev_len {
+                continue;
+            }
+            if let Some(sk) = self.skill_by_id_mut(skill_id) {
+                sk.mdl_gain = best_mdl;
+            }
+            let child_kinds: Vec<ConceptId> = best_sub.iter().map(|s| s.action_kind).collect();
+            if let Some(cid) = mint_concept(&child_kinds) {
+                let _ = self.bind_skill_concept(skill_id, cid);
+                // Rewrite matching non-overlapping windows across all traces using the new ConceptId.
+                for tr in traces.iter_mut() {
+                    if tr.len() < best_len {
+                        continue;
+                    }
+                    let mut rewritten = Vec::with_capacity(tr.len());
+                    let mut i = 0usize;
+                    while i < tr.len() {
+                        if i + best_len <= tr.len() {
+                            if let Some(abs) = abstract_trace_window(&tr[i..i + best_len]) {
+                                if abs.signature() == best_sig {
+                                    rewritten.push(GroundedActionStep {
+                                        action_kind: cid,
+                                        args: abs.bindings,
+                                        pre: abs.net_pre_vec,
+                                        add: abs.net_add_vec,
+                                        del: abs.net_del_vec,
+                                    });
+                                    i += best_len;
+                                    continue;
+                                }
+                            }
+                        }
+                        rewritten.push(tr[i].clone());
+                        i += 1;
+                    }
+                    *tr = rewritten;
+                }
+            }
+            admitted.push(skill_id);
+        }
+        admitted
+    }
+
     /// Wake-Sleep library compression (`DreamCoder` `R-046`, `LILO` `R-129`): scans recurring
-    /// 2..=3-step sub-traces occurring across `>= 2` traces and promotes them into reusable skills.
+    /// 2..=3-step sub-traces occurring across `>= 2` traces with positive net MDL gain (`M125-5`).
     pub fn extract_common_subskills_in_sleep(
         &mut self,
         traces: &[Vec<GroundedActionStep>],
         epoch: u64,
     ) -> usize {
-        let mut freq: BTreeMap<u64, (usize, Vec<GroundedActionStep>)> = BTreeMap::new();
-        for tr in traces {
-            let mut seen_in_trace = HashSet::new();
-            for win_len in [2usize, 3usize] {
-                if tr.len() < win_len {
-                    continue;
-                }
-                for start in 0..=(tr.len() - win_len) {
-                    let sub = &tr[start..start + win_len];
-                    let mut tmp = ProceduralSkillLibrary::default();
-                    if tmp.compile_trace_to_skill("tmp", sub, epoch).is_some() {
-                        if let Some(sk) = tmp.skills.first() {
-                            let sig = sk.structural_signature();
-                            if seen_in_trace.insert(sig) {
-                                freq.entry(sig)
-                                    .and_modify(|e| e.0 += 1)
-                                    .or_insert_with(|| (1, sub.to_vec()));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut added = 0usize;
-        let before_len = self.skills.len();
-        for (sig, (count, sub)) in freq {
-            if count >= 2 {
-                let name = format!("sleep_macro_{:04x}", sig & 0xFFFF);
-                let prev = self.skills.len();
-                let _ = self.compile_trace_to_skill(name, &sub, epoch);
-                if self.skills.len() > prev {
-                    added += 1;
-                }
-            }
-        }
-        let _ = before_len;
-        added
+        let mut owned = traces.to_vec();
+        self.extract_common_subskills_mdl(&mut owned, epoch, |_| None)
+            .len()
     }
 
     /// Sleep-time `Minton (1990)` (`R-130`) Utility-Problem pruning:
@@ -1102,6 +1247,136 @@ impl ProceduralSkillLibrary {
         }
         (out, total_checks)
     }
+}
+
+struct AbstractedWindow {
+    num_params: u8,
+    preconditions: Vec<SymbolicAtom>,
+    steps: Vec<SkillStep>,
+    bindings: Vec<ConceptId>,
+    net_pre_vec: Vec<GroundedAtom>,
+    net_add_vec: Vec<GroundedAtom>,
+    net_del_vec: Vec<GroundedAtom>,
+}
+
+impl AbstractedWindow {
+    fn signature(&self) -> u64 {
+        let mut bytes = Vec::with_capacity(128);
+        bytes.push(self.num_params);
+        for a in &self.preconditions {
+            bytes.extend_from_slice(&a.predicate.0.to_le_bytes());
+            for arg in &a.args {
+                match arg {
+                    SkillArg::Var(v) => {
+                        bytes.push(1);
+                        bytes.push(*v);
+                    }
+                    SkillArg::Const(c) => {
+                        bytes.push(2);
+                        bytes.extend_from_slice(&c.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        bytes.push(0xFF);
+        for st in &self.steps {
+            bytes.extend_from_slice(&st.action_kind.0.to_le_bytes());
+            for arg in &st.args {
+                match arg {
+                    SkillArg::Var(v) => {
+                        bytes.push(1);
+                        bytes.push(*v);
+                    }
+                    SkillArg::Const(c) => {
+                        bytes.push(2);
+                        bytes.extend_from_slice(&c.0.to_le_bytes());
+                    }
+                }
+            }
+        }
+        stable_hash(&bytes)
+    }
+}
+
+fn abstract_trace_window(trace: &[GroundedActionStep]) -> Option<AbstractedWindow> {
+    if trace.len() < 2 {
+        return None;
+    }
+    let mut net_pre: BTreeSet<GroundedAtom> = BTreeSet::new();
+    let mut produced: BTreeSet<GroundedAtom> = BTreeSet::new();
+    let mut net_add: BTreeSet<GroundedAtom> = BTreeSet::new();
+    let mut net_del: BTreeSet<GroundedAtom> = BTreeSet::new();
+
+    for step in trace {
+        for p in &step.pre {
+            if !produced.contains(p) {
+                net_pre.insert(p.clone());
+            }
+        }
+        for d in &step.del {
+            produced.remove(d);
+            net_add.remove(d);
+            if net_pre.contains(d) {
+                net_del.insert(d.clone());
+            }
+        }
+        for a in &step.add {
+            produced.insert(a.clone());
+            net_del.remove(a);
+            net_add.insert(a.clone());
+        }
+    }
+    if net_pre.is_empty() || net_add.is_empty() {
+        return None;
+    }
+
+    let mut var_map: HashMap<ConceptId, u8> = HashMap::new();
+    let mut bindings: Vec<ConceptId> = Vec::new();
+    let mut intern = |cid: ConceptId| -> SkillArg {
+        if let Some(&v) = var_map.get(&cid) {
+            SkillArg::Var(v)
+        } else {
+            let idx = var_map.len().min(u8::MAX as usize) as u8;
+            var_map.insert(cid, idx);
+            bindings.push(cid);
+            SkillArg::Var(idx)
+        }
+    };
+
+    let preconditions: Vec<SymbolicAtom> = net_pre
+        .iter()
+        .map(|g| SymbolicAtom {
+            predicate: g.predicate,
+            args: g.args.iter().map(|&c| intern(c)).collect(),
+        })
+        .collect();
+    let steps: Vec<SkillStep> = trace
+        .iter()
+        .map(|st| SkillStep {
+            action_kind: st.action_kind,
+            args: st.args.iter().map(|&c| intern(c)).collect(),
+        })
+        .collect();
+    for g in &net_add {
+        for &c in &g.args {
+            let _ = intern(c);
+        }
+    }
+    for g in &net_del {
+        for &c in &g.args {
+            let _ = intern(c);
+        }
+    }
+    let num_params = var_map.len().min(u8::MAX as usize) as u8;
+    Some(AbstractedWindow {
+        num_params,
+        preconditions,
+        steps,
+        bindings,
+        net_pre_vec: net_pre.into_iter().collect(),
+        net_add_vec: net_add.into_iter().collect(),
+        net_del_vec: net_del.into_iter().collect(),
+    })
 }
 
 fn ground_atom(atom: &SymbolicAtom, bindings: &[ConceptId]) -> Option<GroundedAtom> {
@@ -1668,5 +1943,116 @@ mod tests {
             del: vec![],
         };
         assert_eq!(unfold_grounded_step(&lib, &mut_step, 8), vec![(cyc_m1, vec![ConceptId(7)])]);
+    }
+
+    #[test]
+    fn m125_5_mdl_gate_rewrites_traces_and_rejects_noise_and_imagination() {
+        let p = |id: u32, x: ConceptId| GroundedAtom {
+            predicate: ConceptId(id),
+            args: vec![x],
+        };
+        let step = |act: u32, x: ConceptId, pre_id: u32, add_id: u32| GroundedActionStep {
+            action_kind: ConceptId(act),
+            args: vec![x],
+            pre: vec![p(pre_id, x)],
+            add: vec![p(add_id, x)],
+            del: vec![],
+        };
+
+        let mut lib = ProceduralSkillLibrary::default();
+        // M67: imagined traces must be rejected from wake_trace_buffer.
+        assert!(!lib.record_wake_trace(
+            vec![step(1, ConceptId(10), 10, 11), step(2, ConceptId(10), 11, 12)],
+            true,
+        ));
+        assert!(lib.wake_trace_buffer.is_empty());
+        // Bounded cap check.
+        for i in 0..(MAX_WAKE_TRACE_BUFFER + 10) {
+            let x = ConceptId(1000 + i as u32);
+            assert!(lib.record_wake_trace(
+                vec![step(1, x, 10, 11), step(2, x, 11, 12)],
+                false,
+            ));
+        }
+        assert_eq!(lib.wake_trace_buffer.len(), MAX_WAKE_TRACE_BUFFER);
+
+        // Greedy MDL picks L=3 (ΔMDL = 3*2 - 3 = 3) over L=2 sub-windows (ΔMDL = 3*1 - 2 = 1)
+        // and rewrites each length-3 trace to a single abstract step.
+        let mut lib2 = ProceduralSkillLibrary::default();
+        let mut next_cid = 50_000u32;
+        let mut traces_a: Vec<Vec<GroundedActionStep>> = (0..3u32)
+            .map(|i| {
+                let x = ConceptId(200 + i);
+                vec![
+                    step(10, x, 1, 2),
+                    step(11, x, 2, 3),
+                    step(12, x, 3, 4),
+                ]
+            })
+            .collect();
+        let admitted_a = lib2.extract_common_subskills_mdl(&mut traces_a, 1, |_| {
+            let c = ConceptId(next_cid);
+            next_cid += 1;
+            Some(c)
+        });
+        assert_eq!(admitted_a.len(), 1);
+        let l1_a = lib2.skill_by_id(admitted_a[0]).unwrap();
+        assert_eq!(l1_a.steps.len(), 3);
+        assert_eq!(l1_a.abstraction_level, 1);
+        assert!((l1_a.mdl_gain - 3.0).abs() < 1e-5);
+        let l1_a_cid = l1_a.concept_id.unwrap();
+        assert!(traces_a.iter().all(|tr| tr.len() == 1 && tr[0].action_kind == l1_a_cid));
+
+        // Add L1_B and then verify Sleep 2 compresses [L1_A, L1_B] into abstraction_level = 2.
+        let mut traces_b: Vec<Vec<GroundedActionStep>> = (0..3u32)
+            .map(|i| {
+                let x = ConceptId(300 + i);
+                vec![
+                    step(20, x, 4, 5),
+                    step(21, x, 5, 6),
+                    step(22, x, 6, 7),
+                ]
+            })
+            .collect();
+        let admitted_b = lib2.extract_common_subskills_mdl(&mut traces_b, 1, |_| {
+            let c = ConceptId(next_cid);
+            next_cid += 1;
+            Some(c)
+        });
+        let l1_b_cid = lib2.skill_by_id(admitted_b[0]).unwrap().concept_id.unwrap();
+
+        // 3 traces of [L1_A, L1_B]: ΔMDL = 3*(2-1) - 2 = 1.0 > 0.
+        let mut traces_t2: Vec<Vec<GroundedActionStep>> = (0..3u32)
+            .map(|i| {
+                let x = ConceptId(400 + i);
+                vec![
+                    step(l1_a_cid.0, x, 1, 4),
+                    step(l1_b_cid.0, x, 4, 7),
+                ]
+            })
+            .collect();
+        let admitted_l2 = lib2.extract_common_subskills_mdl(&mut traces_t2, 2, |_| {
+            let c = ConceptId(next_cid);
+            next_cid += 1;
+            Some(c)
+        });
+        assert_eq!(admitted_l2.len(), 1);
+        let l2 = lib2.skill_by_id(admitted_l2[0]).unwrap();
+        assert_eq!(l2.abstraction_level, 2);
+        assert!((l2.mdl_gain - 1.0).abs() < 1e-5);
+        assert_eq!(lib2.max_abstraction_level(), 2);
+
+        // Non-repeating noise mints 0 skills.
+        let noise: Vec<Vec<GroundedActionStep>> = (0..20u32)
+            .map(|i| {
+                let x = ConceptId(9000 + i);
+                vec![
+                    step(5000 + i * 3, x, 100 + i * 3, 101 + i * 3),
+                    step(5001 + i * 3, x, 101 + i * 3, 102 + i * 3),
+                ]
+            })
+            .collect();
+        let mut noise_lib = ProceduralSkillLibrary::default();
+        assert_eq!(noise_lib.extract_common_subskills_in_sleep(&noise, 1), 0);
     }
 }
