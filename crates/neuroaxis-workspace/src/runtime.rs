@@ -1549,6 +1549,7 @@ impl RuntimeWorkerState {
                     Some(pipe) => crate::code_deliberation::deliberative_repair_code(
                         pipe,
                         engine,
+                        None,
                         &task_name,
                         lang.id(),
                         &goal,

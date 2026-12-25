@@ -1068,6 +1068,8 @@ pub fn deliberative_synthesize_code(
 ///    oracle-verified skill transfer.
 /// 3. Parses failing diagnostic (`AssertionMismatch` vs `SyntaxOrCompile` vs `RuntimeError`)
 ///    and stages a `RelationSource::ThoughtHypothesis` (`M114`).
+/// 3. For `AssertionMismatch` / `RuntimeError`, optionally runs failure-gated `InnerVoice`
+///    diagnosis (`M123-8`) to synthesize 1 quarantined clause and advance `deliberated_slots`.
 /// 4. For compiler errors, tries localized single-line masking first. For semantic logic bugs
 ///    (`AssertionMismatch` / `RuntimeError`) or failed single-line repair, masks the whole
 ///    function body AST canvas or runs deliberative multi-block free re-generation.
@@ -1077,6 +1079,7 @@ pub fn deliberative_synthesize_code(
 pub fn deliberative_repair_code(
     pipe: &mut CodeVocoderPipeline,
     engine: &mut CognitiveEngine,
+    vocoder_opt: Option<&crate::vocoder_pipeline::TextVocoderPipeline>,
     task_name: &str,
     lang_id: &str,
     goal: &str,
@@ -1171,6 +1174,20 @@ pub fn deliberative_repair_code(
             "whole_body_and_multi_block"
         }
     ));
+
+    if let Some(ref mut d_slots) = traj.deliberated_slots {
+        if let Some(utt) = maybe_inner_voice_code_diagnosis(
+            &diag,
+            vocoder_opt,
+            engine.memory(),
+            &ctx_enc,
+            &ws_model,
+            d_slots,
+            &device,
+        ) {
+            traj.design_trace.push(format!("inner_voice: {utt}"));
+        }
+    }
 
     let label = match &diag.kind {
         CodeFailureKind::AssertionMismatch { .. } => "assertion_mismatch",
@@ -1339,13 +1356,14 @@ pub fn deliberative_repair_code(
 
     // Strategy C (fallback): deliberative free multi-block re-generation conditioned on block plan.
     if !best_ver.tests_passed {
-        if let Ok(syn) = pipe.synthesize_free_blocks_with_spec(
+        if let Ok(syn) = pipe.synthesize_free_blocks_with_spec_and_slots(
             task_name,
             &spec.id,
             &block_plan_goal,
             symbol_table,
             test_harness,
             max_tokens,
+            traj.deliberated_slots.as_deref(),
             engine.memory(),
             &ctx_enc,
             &ws_model,
@@ -1422,6 +1440,54 @@ pub fn deliberative_repair_code(
         debug_strategy_used,
         elapsed_ms: t0.elapsed().as_secs_f32() * 1000.0,
     })
+}
+
+/// Runs failure/uncertainty-gated read-only `InnerVoice` diagnosis during code repair (`M123-8`).
+///
+/// Strictly a no-op unless `diag.kind` is `AssertionMismatch` or `RuntimeError`, `vocoder_opt`
+/// is loaded, and `slots` is non-empty. Synthesizes 1 concise quarantined clause conditioned on
+/// `slots`, re-encodes it with `ctx_enc`, and advances `slots` by 1 quarantined read-only
+/// `Core v3` forward step (`0` memory writes, `0` weight mutations).
+pub fn maybe_inner_voice_code_diagnosis(
+    diag: &ParsedCodeDiagnostic,
+    vocoder_opt: Option<&crate::vocoder_pipeline::TextVocoderPipeline>,
+    memory: &AssociativeMemory,
+    ctx_enc: &ContextualTextEncoder,
+    ws_model: &WorkspaceModel,
+    slots: &mut [Vec<f32>],
+    device: &Device,
+) -> Option<String> {
+    if !matches!(
+        diag.kind,
+        CodeFailureKind::AssertionMismatch { .. } | CodeFailureKind::RuntimeError { .. }
+    ) || slots.is_empty()
+    {
+        return None;
+    }
+    let voc = vocoder_opt?;
+    if !voc.is_loaded() {
+        return None;
+    }
+    let cond = neuroaxis_grounding::build_vocoder_cond_vec(
+        neuroaxis_grounding::VOCODER_LANG_CODE,
+        neuroaxis_grounding::VOCODER_INTENT_REPAIR,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.5,
+        0.0,
+        0.5,
+    );
+    let clause = voc.synthesize_quarantined_diagnosis_clause(slots, &cond)?;
+    let word_lookup = build_word_embedding_lookup(memory);
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let vecs = ctx_enc
+        .encode_sentences_with_lookup(std::slice::from_ref(&clause), lookup_fn, device)
+        .ok()?;
+    let zen = l2_normalize(vecs.first()?);
+    crate::vocoder_pipeline::advance_clause_slots_quarantined(slots, &zen, Some(ws_model), device);
+    Some(clause)
 }
 
 // ============================================================================
@@ -1965,6 +2031,7 @@ pub fn run_m116_bench(
             let out = deliberative_repair_code(
                 pipe,
                 engine,
+                None,
                 &t.name,
                 &t.lang_id,
                 &t.goal,
@@ -2341,5 +2408,109 @@ mod tests {
         let rs_ops = build_semantic_op_hole_canvases(rs_arith);
         assert_eq!(rs_ops.len(), 1);
         assert!(rs_ops[0].contains("/*HOLE:binop*/"));
+    }
+
+    #[test]
+    fn m123_8_inner_voice_diagnosis_gates_on_failure_kind_and_advances_slots_readonly() {
+        use crate::model::WorkspaceConfig;
+        use crate::vocoder_pipeline::{TextVocoderPipeline, TextVocoderPipelineConfig};
+        use neuroaxis_grounding::{
+            ByteBpeTokenizer, ContextualTextConfig, TextVocoder, TextVocoderConfig,
+        };
+
+        let device = Device::flex();
+        device.seed(1238);
+        let ws_cfg = WorkspaceConfig {
+            dim: 64,
+            num_slots: 4,
+            ..Default::default()
+        };
+        let ws_model = WorkspaceModel::new(&ws_cfg, &device);
+        let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(64), &device);
+        let mem = AssociativeMemory::new(64);
+        let base_concepts = mem.concept_count();
+        let base_episodes = mem.episode_count();
+
+        let bpe =
+            ByteBpeTokenizer::train_from_texts(&["check value mismatch error".to_string()], 512);
+        let v_cfg = TextVocoderConfig::tiny_for_test();
+        let voc = TextVocoder::new(&v_cfg, &device);
+        let pipe = TextVocoderPipeline::new(
+            TextVocoderPipelineConfig::default(),
+            voc,
+            bpe,
+            device.clone(),
+        );
+        assert!(pipe.is_loaded());
+
+        let base_slot = l2_normalize(&vec![0.25_f32; 64]);
+        let mut slots = vec![base_slot.clone(); 4];
+
+        // 1. Gated off on None vocoder.
+        let assert_diag = ParsedCodeDiagnostic {
+            kind: CodeFailureKind::AssertionMismatch {
+                expected: Some("2".to_string()),
+                actual: Some("3".to_string()),
+                expr: Some("assert_eq!(2, 3)".to_string()),
+            },
+            summary: "assert failed".to_string(),
+            raw_excerpt: "assert_eq!(2, 3)".to_string(),
+        };
+        assert!(maybe_inner_voice_code_diagnosis(
+            &assert_diag,
+            None,
+            &mem,
+            &ctx_enc,
+            &ws_model,
+            &mut slots,
+            &device,
+        )
+        .is_none());
+        assert_eq!(slots[0], base_slot);
+
+        // 2. Gated off on SyntaxOrCompile and ToolchainUnavailable even with loaded vocoder.
+        for kind in [
+            CodeFailureKind::SyntaxOrCompile { line: Some(1) },
+            CodeFailureKind::ToolchainUnavailable,
+        ] {
+            let d = ParsedCodeDiagnostic {
+                kind,
+                summary: "non-semantic".to_string(),
+                raw_excerpt: String::new(),
+            };
+            assert!(maybe_inner_voice_code_diagnosis(
+                &d,
+                Some(&pipe),
+                &mem,
+                &ctx_enc,
+                &ws_model,
+                &mut slots,
+                &device,
+            )
+            .is_none());
+            assert_eq!(slots[0], base_slot);
+        }
+
+        // 3. On AssertionMismatch / RuntimeError, fires read-only (0 memory writes).
+        // Tiny random weights may yield degenerate text (safely filtered to None),
+        // so assert zero panics, zero memory mutation, and slot update iff Some(utt).
+        let before_slots = slots.clone();
+        let maybe_utt = maybe_inner_voice_code_diagnosis(
+            &assert_diag,
+            Some(&pipe),
+            &mem,
+            &ctx_enc,
+            &ws_model,
+            &mut slots,
+            &device,
+        );
+        if let Some(ref utt) = maybe_utt {
+            assert!(!utt.trim().is_empty());
+            assert_ne!(slots, before_slots);
+        } else {
+            assert_eq!(slots, before_slots);
+        }
+        assert_eq!(mem.concept_count(), base_concepts);
+        assert_eq!(mem.episode_count(), base_episodes);
     }
 }

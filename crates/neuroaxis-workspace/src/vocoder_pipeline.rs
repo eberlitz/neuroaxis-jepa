@@ -1302,6 +1302,42 @@ impl TextVocoderPipeline {
         Ok(pipe)
     }
 
+    /// Synthesizes 1 concise quarantined (`is_imagination`) verbal diagnosis clause from
+    /// deliberated workspace slots (`M123-8`). Strictly read-only (`&self`), zero memory writes.
+    pub fn synthesize_quarantined_diagnosis_clause(
+        &self,
+        slots: &[Vec<f32>],
+        cond_vec: &[f32; neuroaxis_grounding::VOCODER_COND_DIM],
+    ) -> Option<String> {
+        let (Some(voc), Some(bpe)) = (self.vocoder.as_ref(), self.bpe.as_ref()) else {
+            return None;
+        };
+        if slots.is_empty() {
+            return None;
+        }
+        let mut decode_cfg = self.config.decode.clone();
+        decode_cfg.max_blocks = 2;
+        decode_cfg.min_blocks = 1;
+        let res = voc
+            .generate_blocks_with_adapter(
+                bpe,
+                slots,
+                cond_vec,
+                &[],
+                &[],
+                &decode_cfg,
+                None,
+                &self.device,
+            )
+            .ok()?;
+        let text = res.text.trim();
+        if res.all_finite && !text.is_empty() && !LeveltSelfMonitor::is_degenerate(text) {
+            Some(text.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn set_adapters_dir(&mut self, dir: &Path) {
         if let Some(cache) = self.adapter_cache.as_mut() {
             cache.set_ckpt_dir(dir);
