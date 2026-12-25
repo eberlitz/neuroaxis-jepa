@@ -3162,6 +3162,18 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if cfg.permissive_code_dir.is_none() {
+        let default_perm = neuroaxis_ingest::resolve_train_dir(&data_root).join("permissive_code_m115");
+        if default_perm.is_dir() {
+            cfg.permissive_code_dir = Some(default_perm);
+        } else if cfg.profile != neuroaxis_grounding::TextVocoderProfile::Compact19M {
+            return Err(format!(
+                "missing permissive code corpus '{}'; run `cargo xtask fetch-permissive-code-m115`, pass `--permissive-code-dir <PATH>`, or pass `--profile compact` explicitly",
+                default_perm.display()
+            ));
+        }
+    }
+
     let (device, dtype_label, adapter_desc) = init_training_gpu()?;
     if !explicit_batch_size {
         cfg.batch_size = recommended_vocoder_batch_size(&device);

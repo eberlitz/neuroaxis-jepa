@@ -2121,3 +2121,69 @@
     - **`h=1`:** `spatial_pred_max` **`49.2%`** > `copy_last_max` `49.0%` (`+0.2 pp`), `spatial_pred_mean` `51.0%` > `copy_last_mean` `50.0%` (`+1.0 pp`; `Fixed +5.2 pp`, `cont +4.9 pp`, `imm +4.7 pp`).
     - **`h=2`:** `spatial_pred_mean` **`54.1% ± 4.9`** > `copy_last_mean` `50.0%` (**`+4.1 pp`**, beating BOTH `copy_last_mean` and `inertia_mean` on ALL 4 principles: `perm 51.8% vs 48.2%`, `sol 54.6% vs 53.2%`, `cont 52.4% vs 48.8%`, `imm 57.0% vs 47.7%` [`+9.3 pp`], AND both cameras: `Fixed 52.2% vs 46.3%` [`+5.9 pp`], `Moving 55.0% vs 51.9%` [`+3.1 pp`]).
 - **Decision (Option A):** Accepted `H6` smoke gate as baseline win breaking the `D-125` copy-last wall; removed `data/checkpoints_h6_probe`; proceeding to `H7`–`H10` (`M122` permissive-only reboot into `data/checkpoints_m122_staging`).
+
+---
+
+## `D-127` — `M122` Unified v1.0 Permissive-Only Reboot (`H7`–`H10` Cutover & Verification) *(2026-12-25)*
+
+- **Scope & Cutover:** Completed Stages 1–3 (`H7`–`H9`) across hybrid GPU split (local AMD Strix Halo `8060S` `ROCm/HIP` + Google Colab `A100-SXM4-80GB` `CUDA`) and executed atomic cutover (`H10`) into `data/checkpoints/` (`1,163.9 MiB` / `1.14 GiB` top-level files; `0` `conceptnet_commonsense_en.tsv`; `cargo run --offline -p neuroaxis-xtask -- audit-licenses` = **PASS, `0` violations**). Pre-`M122` backup preserved intact at `data/backup_pre_m122/` (`2.8G`) for user sign-off.
+- **Code Hygiene Landed Alongside Cutover:**
+  - `crates/neuroaxis-workspace/src/{multimodal_monitor.rs,imagination_renderer.rs,daemon.rs,jepa_geom.rs,robotics_train.rs}`: migrated 5 legacy `vision_encoder_512d.bpk` loaders to prefer `VisionDualTowerEncoder` (`vision_dual_tower_512d.bpk`) with fallback while legacy `vision_encoder_512d.bpk` (`10.1 MiB`) remains on disk.
+  - `crates/neuroaxis-workspace/src/code_vocoder_train.rs` & `crates/neuroaxis-cli/src/train.rs`: changed `CodeVocoderTrainConfig::default()` to `Desktop60M` / `polyglot: true` / `p_uncond: 0.12`, auto-selecting `data/train/permissive_code_m115` and failing closed instead of silently downgrading to `Compact19M`.
+  - `crates/neuroaxis-cli/src/bench.rs`: removed stale `data/train/esc50` references (`run_m93_bench_cli` empty-pool guard + `run_m117_bench_cli` eval-only path).
+- **Verified Final-Runs-Only Training Cost & Time (`28` final jobs; superseded runs & rebuilds excluded):**
+
+| Stage | Model / Job | Machine / GPU | Duration | Peak VRAM |
+|---|---|---|---:|---:|
+| **H7 (Stage 1)** | `grounding` (`512d` WordNet + permissive vision) | Strix Halo `8060S` (`ROCm`) | `1m 30s` (`90s`) | `< 4 GiB` |
+| **H7** | `encoders --audio-only` (`audio_encoder_512d`) | Strix Halo `8060S` (`ROCm`) | `12m 30s` (`750s`) | `< 4 GiB` |
+| **H7** | `audio-env` (`HTS-AT-Tiny`, `FSD50K`) | Strix Halo `8060S` (`ROCm BF16`) | `48m 32s` (`2,912s`) | `~10 GiB` |
+| **H7** | `text-encoder` (Stage 1+2) | Colab `A100-SXM4-80GB` (`CUDA`) | `29m 08s` (`1,748s`) | `23.1 GiB` |
+| **H7** | `text-encoder --long-context` (`M56`) | Colab `A100-SXM4-80GB` (`CUDA`) | `7m 01s` (`421s`) | `~18 GiB` |
+| **H7** | `sense-head --include-pt` (`64d` ColBERT) | Colab `A100-SXM4-80GB` (`CUDA`) | `9m 26s` (`566s`) | `63.9 GiB`* |
+| **H7** | `vision-dual` (`2D-RoPE 256×256 --multi-scale`, `bs=64`) | Colab `A100-SXM4-80GB` (`CUDA`) | `3h 29m 30s` (`12,570s`) | `18.7 GiB` |
+| **H7** | `vision-bind` (native `16×16` fovea + `hub_proj`) | Colab `A100-SXM4-80GB` (`CUDA`) | `25m 28s` (`1,528s`) | `1.0 GiB` |
+| **H7** | `trimodal` (`SpatialTemporalPredictor`, `12 ep`) | Strix Halo `8060S` (`ROCm`) | `30m 12s` (`1,812s`) | `~14 GiB` |
+| **H8 (Stage 2)** | `jepa` (`Core v3`) | Strix Halo `8060S` (`ROCm`) | `6m 20s` (`380s`) | `< 8 GiB` |
+| **H8** | `jepa-geom` (`M59` + `StasisGate`) | Strix Halo `8060S` (`ROCm`) | `2m 10s` (`130s`) | `< 8 GiB` |
+| **H8** | `rim` (`RIM Specialists`) | Strix Halo `8060S` (`ROCm`) | `1m 00s` (`60s`) | `< 4 GiB` |
+| **H8** | `policy` (`Active Inference`) | Strix Halo `8060S` (`ROCm`) | `10s` | `< 4 GiB` |
+| **H8** | `robotics` (`M51` tactile + JEPA) | Strix Halo `8060S` (`ROCm`) | `4m 20s` (`260s`) | `< 8 GiB` |
+| **H8** | `plausibility` (`M53a`) | Strix Halo `8060S` (`ROCm`) | `1m 20s` (`80s`) | `< 4 GiB` |
+| **H8** | `wernicke` (`M98`) | Strix Halo `8060S` (`ROCm`) | `1m 30s` (`90s`) | `< 4 GiB` |
+| **H8** | `discourse-director` (`M109`) | Strix Halo `8060S` (`ROCm`) | `1m 00s` (`60s`) | `< 4 GiB` |
+| **H8** | `speech-stream` (`FastConformer-CTC`) | Strix Halo `8060S` (`ROCm BF16`) | `6m 21s` (`381s`) | `< 12 GiB` |
+| **H8** | `router` (`OutputRouter`) | Strix Halo `8060S` (`ROCm`) | `40s` | `< 4 GiB` |
+| **H8** | `language` (`en`/`pt`/`es`/`de` packs) | Strix Halo CPU (`flex`) | `7s` | `< 2 GiB` RAM |
+| **H9 (Stage 3)** | `text-vocoder` (`Desktop60M`, `B=8`, `bs=128`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `55m 25s` (`3,325s`) | `78.7 GiB`* |
+| **H9** | `text-vocoder --m111-frame-calibrate` | Strix Halo `8060S` (`ROCm BF16`) | `4m 40s` (`280s`) | `~22 GiB` |
+| **H9** | `vocoder-adapters` (`en`/`pt`/`es`/`de`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `2m 09s` (`129s`) | `4.1 GiB` |
+| **H9** | `code-vocoder` (`Desktop60M` `M115`, `B=8`, `bs=128`) | Strix Halo `8060S` (`ROCm BF16`) | `27m 11s` (`1,631s`) | `~24 GiB` |
+| **H9** | `sound-imagination` (`M93`, `FSD50K`) | Strix Halo `8060S` (`ROCm`) | `6m 50s` (`410s`) | `< 8 GiB` |
+| **H9** | `imagination --arm b` (`M66`) | Colab `A100-SXM4-80GB` (`CUDA`) | `9m 21s` (`561s`) | `12.5 GiB` |
+| **H9** | `imagination --arm ref` (`M92`) | Colab `A100-SXM4-80GB` (`CUDA`) | `8m 51s` (`531s`) | `~12.5 GiB` |
+| **H9** | `imagination-lora` (`M94`) | Colab `A100-SXM4-80GB` (`CUDA`) | `7m 59s` (`479s`) | `< 12 GiB` |
+
+  - **Totals:** Colab `A100-SXM4-80GB` = **`6h 04m 18s`** (`21,858s`, `10` jobs, peak `78.7 GiB`*, CPU RAM `< 6 GiB`); Local Strix Halo `8060S` = **`2h 36m 23s`** (`9,383s`, `18` jobs, peak `~24 GiB`, `$0`); Combined = **`8h 40m 41s`** (`31,241s`, **`~6h 15m`** parallel wall-clock).
+  - *\*CubeCL's CUDA allocator retains freed VRAM pools across shapes/steps; `nvidia-smi` peak reflects allocator high-water mark, whereas `Desktop60M bs=128 BF16` ran cleanly inside `32 GiB` VRAM locally.*
+- **Verified Post-Cutover Benchmark Scorecard (vs. `data/baselines/pre_m122_eval.json` where applicable):**
+  - **`eval --full` (`1,564.63s`, `RSS=3,011.9 MiB`, `VRAM_idx=45.87 MiB`, `81,680` concepts):** `Composite 100.0 -> 100.0 (+0.0)`, `QA 100.0%`, `Quar/Prov Leaks 0`, `H=3 Plan 1.907 -> 1.844 ms (-0.063 ms)`, `bAbI QA/R@5 100.0%/100.0%` (`all-20 99.71%`), `SimLex EN/PT 0.4923 / 0.4708 (+0.0000)`, `LoCoMo R@5 56.7% -> 57.0% (+0.3%)`, `LongMemEval R@5 81.7% -> 79.8% (-1.9%)`, `FrontierMCQ 32.4% -> 31.9% (-0.5%)` (`PIQA 53.9%`, `CSQA 20.0%`, `WinoG 50.1%`, `ARC-E 37.0%`, `ARC-C 19.5%`, `MMLU-Pro 10.8%`; `537.75s`), `WiC dev 57.21% -> 52.98% (-4.23%)`, `COCO R@10 (eval n=1000) 14.50% -> 8.00% (-6.50%)`, `SugarCrepe (eval n=1424) 60.25% -> 53.58% (-6.67%)`, `SpeechCmd v2 (n=11005) 89.46% / 96.77%`. *(Note: `eval` ran before restoring `audio_env_encoder_512d`, so `eval`'s `ESC-50 6.75%` was pre-restore; post-restore `m117` below.)*
+  - **`bench m120` (`2D-RoPE 256×256 --multi-scale`, `10,765,618` params / `41.07 MiB`, val `n=512 R@1=19.14% / R@10=59.57%`):** `COCO val2017 (n=100)` **`R@1=7.00% | R@5=27.00% | R@10=43.00%`** (`+16.0 pp` vs `27.00%` Haar/ResSE baseline), `SugarCrepe (n=166)` `54.82%` (`add_obj=72.92%`, `replace_rel=58.62%`, `replace_obj=52.94%`, `swap_att=46.67%`).
+  - **`bench m117` (post-restore pristine `FSD50K` `audio_env_encoder_512d.{bpk,meta.json}`):** `FSD50K val (perm n=500)` **`Top-1=57.40% | Top-5=71.20% | cos=0.288`** (recovered after `trimodal` had overwritten it); `ESC-50 Fold 5 (n=400)` honest zero-shot standalone `13.25% / 34.00%`, dual-stream `9.75% / 24.50%`; `SpeechCmd v2 (n=1400)` `88.43% / 95.86%`; `Overlap both_streams_active=83.00%`.
+  - **`bench m91 --split Main --fps 5` (`IntPhys 2`, `n=394` pairs):** `h=1` **`spatial_pred_max 52.0%`** > `copy_last_max 49.0%` (`+3.0 pp`) > `inertia_max 48.5%` (`+3.5 pp`), beating both controls on all 4 principles (`cont 57.3%`, `imm 53.5%`, `perm 54.1%`, `sol 46.8%`) and both cameras (`Fixed 52.2%`, `Moving 51.9%`); `h=2` **`spatial_pred_mean 52.5%`** > `copy_last_mean 50.8%` (`+1.7 pp`) > `inertia_mean 49.5%` (`+3.0 pp`; `Fixed smooth3_max 57.5% vs 52.2%`).
+  - **`bench m85`:** **`210/210 (100.0% Syntax / Pass@1 / Pass@3)`** (`61.1s`, zero Rosetta `GFDL-1.2`).
+  - **`bench m115` (`Desktop60M`):** **`54.3% Pass@1`**, `74.3% Syntax`, **`99.3% CopyFid`** (`rust 80%`, `go 80%`, `css 80%`, `html 60%`, `ts 40%`, `js 40%`, `python 0%`; `91.8s`).
+  - **`bench m116 --deliberative-only`:** `debug=8/12 (66.7%) | design=6/8 (75.0%) | transfer=6/8 (75.0%) | skills_grad=7 | unverified_grad=0 | ep_leaks=0` (`58.8s`).
+  - **`bench dialogue --open-dialogue`:** `move=100.00% | grounding=96.43% | hall=0 | template_prefix=0.00% | distinct_2=0.8267 | all_free_turn_rate=63.89% | mean=256.42ms | p95=844.93ms | mean_clause=192.32ms | mint=28`. **`--director`:** `Core v3 open-loop yield_F1=74.63%`, `DiscourseDirector yield_F1=5.48%` (`4.84ms/step`, `bg_leaks=0`). **`--soak`:** PASS (`70s`).
+  - **`bench m93`:** PASS (`eval_fold_ingested=0`, `oracle_vocos cycle_cos=0.9430`, `seam_naive click_ratio=0.801`, `20s`).
+  - **`bench m94`:** PASS (`simworld2d_detour flick_l1=0.01922 / cyc_cos=0.6748`, `pushblock_heldout flick_l1=0.02635 / cyc_cos=0.6717`, `lora=453 KiB`, `frozen_hashes_unchanged=true`).
+  - **`bench m113`:** PASS (`low_a=0.0%`, `caught=100%`, `recall[Visual]=100%`, `frozen_hashes_unchanged=true`).
+  - **`bench thought`:** PASS (`derivation_recall=81.7%`, `false_derivations=0`, `graduation=100%/100%`, `rehearsal=100%`, `gap_recall=100%`, `leaked=0`, `1.92s`).
+  - **Verification:** `cargo nextest run --offline --workspace` = **`642/642` PASS**, `audit-licenses` = **`0` violations**, `README.md` rewritten to simplified final-only metrics + runtime/pre-training costs.
+- **Honest Open Follow-Ups (`M123+`):**
+  1. `bench m115` Python `0%` (add focused permissive Python multi-line training mix / inspect tokenizer & prompt formatting).
+  2. `all_free_turn_rate` `63.89%` (target `>= 80%`) and `DiscourseDirector` `yield_F1` `5.48%` (re-check class balance & training target vs `Core v3` open-loop `74.63%`).
+  3. `train trimodal` (`m121.rs`): prevent overwriting standalone FSD50K `audio_env_encoder_512d.{bpk,meta.json}` when `audio_lr_scale > 0`.
+  4. `sense-head --joint-backbone`: pad batches to fixed length to eliminate CubeCL variable-shape stalls on A100.
+  5. Retire legacy `vision_encoder_512d.bpk` (`10.1 MiB`) fallback from `data/checkpoints/` once all remaining indirect benches confirm dual-tower parity.
+  6. Optional Plane-3 pure-Rust synthetic-font CRNN-CTC Micro-OCR for pixel-level text reading.

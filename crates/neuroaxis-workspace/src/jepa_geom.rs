@@ -862,8 +862,47 @@ fn encode_2d_action(fwd: f32, yaw: f32) -> [f32; ACTION_COND_DIM] {
     ]
 }
 
+enum GeomVisionEncoder {
+    DualTower(Box<crate::vision_dual_tower::VisionDualTowerEncoder>),
+    Legacy(Box<NeuralVisionEncoder>),
+}
+
+impl GeomVisionEncoder {
+    fn load_preferred(ckpt_dir: &Path, dim: usize, infer_dev: &Device) -> Result<Self, WorkspaceError> {
+        let dual_path = ckpt_dir.join(format!(
+            "{}_{dim}d.bpk",
+            crate::vision_dual_tower::VISION_DUAL_TOWER_CKPT_BASENAME
+        ));
+        if dual_path.is_file() {
+            let enc = crate::vision_dual_tower::VisionDualTowerEncoder::new(dim, infer_dev)
+                .load_checkpoint(&dual_path)?
+                .valid()
+                .to_device(infer_dev);
+            return Ok(Self::DualTower(Box::new(enc)));
+        }
+        let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        let enc = NeuralVisionEncoder::new(dim, infer_dev)
+            .load_checkpoint(&vis_path)?
+            .valid()
+            .to_device(infer_dev);
+        Ok(Self::Legacy(Box::new(enc)))
+    }
+
+    fn forward_chw_valid(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_dev: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        match self {
+            Self::DualTower(d) => d.forward_chw_valid(flat_chw, batch_n, infer_dev),
+            Self::Legacy(l) => l.forward_chw_valid(flat_chw, batch_n, infer_dev),
+        }
+    }
+}
+
 fn encode_frames_batch(
-    vis_enc: &NeuralVisionEncoder,
+    vis_enc: &GeomVisionEncoder,
     frames: &[RgbImageFrame],
     dim: usize,
     infer_dev: &Device,
@@ -929,11 +968,7 @@ pub fn run_jepa_geom_bench(
         .valid()
         .to_device(&infer_dev);
 
-    let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-    let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
-        .load_checkpoint(&vis_path)?
-        .valid()
-        .to_device(&infer_dev);
+    let vis_enc = GeomVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev)?;
 
     let stasis_path = ckpt_dir.join(format!("stasis_gate_{dim}d.bpk"));
     let stasis_gate = if stasis_path.is_file() {
@@ -1558,7 +1593,7 @@ pub fn run_jepa_geom_bench(
 fn eval_libero_stratified_contact(
     ws_model: &WorkspaceModel,
     ws_cfg: &WorkspaceConfig,
-    vis_enc: &NeuralVisionEncoder,
+    vis_enc: &GeomVisionEncoder,
     stasis_gate: Option<&StasisGateModule>,
     robotics_root: &Path,
     dim: usize,
@@ -1861,11 +1896,7 @@ pub fn train_m59_causal_geometric(
         &ws_ckpt
     };
     let mut ws_model = WorkspaceModel::new(&ws_cfg, &train_dev).load_checkpoint(load_src)?;
-    let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-    let vis_enc = NeuralVisionEncoder::new(dim, &infer_dev)
-        .load_checkpoint(&vis_path)?
-        .valid()
-        .to_device(&infer_dev);
+    let vis_enc = GeomVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev)?;
     let mut stasis_gate = StasisGateModule::new(dim, &train_dev);
 
     // Capture WordNet core anchors from the pre-M59 checkpoint (mandatory anchor guard).

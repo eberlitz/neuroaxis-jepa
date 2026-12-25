@@ -1486,8 +1486,26 @@ impl NeuroaxisDaemon {
                                 }
                             }
                         }
+                        let dual_enc_path = dir.join(format!(
+                            "{}_{dim_imag}d.bpk",
+                            crate::vision_dual_tower::VISION_DUAL_TOWER_CKPT_BASENAME
+                        ));
                         let vis_enc_path = dir.join(format!("vision_encoder_{dim_imag}d.bpk"));
-                        if vis_enc_path.is_file() {
+                        if dual_enc_path.is_file() {
+                            use burn::module::Module;
+                            if let Ok(dual_enc) =
+                                crate::vision_dual_tower::VisionDualTowerEncoder::new(
+                                    dim_imag,
+                                    &infer_dev,
+                                )
+                                .load_checkpoint(&dual_enc_path)
+                            {
+                                dec = dec.with_dual_tower_self_monitor(
+                                    dual_enc.valid().to_device(&infer_dev),
+                                    crate::multimodal_monitor::MultimodalSelfMonitor::default(),
+                                );
+                            }
+                        } else if vis_enc_path.is_file() {
                             if let Ok(vis_enc) =
                                 crate::neural_encoders::NeuralVisionEncoder::new(
                                     dim_imag,

@@ -1787,7 +1787,7 @@ pub struct ImaginationRoutedDecoder {
     motion_lora: Option<MotionRegimeLoraBank>,
     pub detail_bank: Option<VisualDetailBank>,
     shared_detail_bank: Option<std::sync::Arc<std::sync::Mutex<VisualDetailBank>>>,
-    vision_encoder: Option<crate::neural_encoders::NeuralVisionEncoder>,
+    vision_encoder: Option<crate::multimodal_monitor::VisualMonitorEncoder>,
     monitor: Option<crate::multimodal_monitor::MultimodalSelfMonitor>,
     device: Device,
     steps: usize,
@@ -1857,7 +1857,22 @@ impl ImaginationRoutedDecoder {
         vision_encoder: crate::neural_encoders::NeuralVisionEncoder,
         monitor: crate::multimodal_monitor::MultimodalSelfMonitor,
     ) -> Self {
-        self.vision_encoder = Some(vision_encoder);
+        self.vision_encoder = Some(crate::multimodal_monitor::VisualMonitorEncoder::Legacy(
+            Box::new(vision_encoder),
+        ));
+        self.monitor = Some(monitor);
+        self
+    }
+
+    /// Attaches an M113 [`MultimodalSelfMonitor`] + preferred M120+ `VisionDualTowerEncoder`.
+    pub fn with_dual_tower_self_monitor(
+        mut self,
+        vision_encoder: crate::vision_dual_tower::VisionDualTowerEncoder,
+        monitor: crate::multimodal_monitor::MultimodalSelfMonitor,
+    ) -> Self {
+        self.vision_encoder = Some(crate::multimodal_monitor::VisualMonitorEncoder::DualTower(
+            Box::new(vision_encoder),
+        ));
         self.monitor = Some(monitor);
         self
     }
@@ -1981,7 +1996,7 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
 
         let accepted_chw: Option<(Vec<f32>, Option<f32>)> =
             if let (Some(vis_enc), Some(monitor)) = (&self.vision_encoder, &self.monitor) {
-                let dec = monitor.monitor_visual(
+                let dec = monitor.monitor_visual_any(
                     z,
                     packet.thought.epoch,
                     vis_enc,
@@ -2040,7 +2055,7 @@ impl RoutedDecoder for ImaginationRoutedDecoder {
             return None;
         }
         let expected_px = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
-        let dec = monitor.monitor_visual(
+        let dec = monitor.monitor_visual_any(
             target_z,
             seed,
             vis_enc,

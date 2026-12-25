@@ -201,11 +201,53 @@ fn frame_to_tactile_snapshot(rec: &RoboticsFrameRecord) -> Option<TactileSnapsho
     })
 }
 
+enum RoboticsVisionEncoder {
+    DualTower(Box<crate::vision_dual_tower::VisionDualTowerEncoder>),
+    Legacy(Box<NeuralVisionEncoder>),
+}
+
+impl RoboticsVisionEncoder {
+    fn load_preferred(ckpt_dir: &Path, dim: usize, infer_dev: &Device) -> Option<Self> {
+        let dual_path = ckpt_dir.join(format!(
+            "{}_{dim}d.bpk",
+            crate::vision_dual_tower::VISION_DUAL_TOWER_CKPT_BASENAME
+        ));
+        if dual_path.is_file() {
+            if let Ok(enc) = crate::vision_dual_tower::VisionDualTowerEncoder::new(dim, infer_dev)
+                .load_checkpoint(&dual_path)
+            {
+                return Some(Self::DualTower(Box::new(enc.valid().to_device(infer_dev))));
+            }
+        }
+        let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
+        if vis_path.is_file() {
+            if let Ok(enc) =
+                NeuralVisionEncoder::new(dim, infer_dev).load_checkpoint(&vis_path)
+            {
+                return Some(Self::Legacy(Box::new(enc.valid().to_device(infer_dev))));
+            }
+        }
+        None
+    }
+
+    fn forward_chw_valid(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        infer_dev: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        match self {
+            Self::DualTower(d) => d.forward_chw_valid(flat_chw, batch_n, infer_dev),
+            Self::Legacy(l) => l.forward_chw_valid(flat_chw, batch_n, infer_dev),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_episodes(
     index: &RoboticsDatasetIndex,
     memory: &AssociativeMemory,
-    vis_enc: Option<&NeuralVisionEncoder>,
+    vis_enc: Option<&RoboticsVisionEncoder>,
     ctx_text: Option<&ContextualTextEncoder>,
     grounding: Option<&ConceptualGroundingModel>,
     word_lookup: &std::collections::HashMap<String, Vec<f32>>,
@@ -686,15 +728,7 @@ pub fn train_robotics_world_model(
         )));
     }
 
-    let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-    let vis_enc = if vis_path.is_file() {
-        NeuralVisionEncoder::new(dim, &infer_dev)
-            .load_checkpoint(&vis_path)
-            .ok()
-            .map(|e| e.valid().to_device(&infer_dev))
-    } else {
-        None
-    };
+    let vis_enc = RoboticsVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev);
     let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
     let ctx_text = if ctx_path.is_file() {
         ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
@@ -1280,14 +1314,7 @@ pub fn evaluate_robotics_models_ab(
             robotics_root.display()
         )));
     }
-    let vis_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
-    let vis_enc = if vis_path.is_file() {
-        NeuralVisionEncoder::new(dim, &infer_dev)
-            .load_checkpoint(&vis_path)
-            .ok()
-    } else {
-        None
-    };
+    let vis_enc = RoboticsVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev);
     let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
     let ctx_text = if ctx_path.is_file() {
         ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)

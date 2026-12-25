@@ -1,7 +1,7 @@
 # `neuroaxis` — Dataset Licence & Checkpoint Lineage Audit (`M76a`)
 
 > **Disclaimer:** Not legal advice; verify upstream terms before publishing any weights or packs.
-> **Strategy (`D-067`):** Permissive-first. The default publishable pack (`M76c`) is trained only on **Permissive** or **Synthetic-distillable** data. Non-commercial, research-only, synthetic-restricted, and unclear sources are excluded from the permissive pack and used only in the local research tier after a documented wall (`M76b`).
+> **Strategy (`D-067` / `M122` Cutover `D-127`, 2026-12-25):** Permissive-first **COMPLETED**. All active checkpoints in `data/checkpoints/` (`1.14 GiB` top-level files) are trained solely on **Permissive** or disclosed **Synthetic-distillable** sources (`0` non-commercial, `0` share-alike, `0` unclear training blockers; `cargo run --offline -p neuroaxis-xtask -- audit-licenses` = **PASS, `0` violations**). Pre-`M122` checkpoints remain backed up at `data/backup_pre_m122/` pending sign-off.
 > **Signal-Density & Tooling Policy:** *Permissive ≠ high-value.* Reject weak/noisy-caption video (e.g., stylized Blender Open Movies or Prelinger archival films with repeated film-level titles) in favor of dense supervision (`DOCCI`, `Visual Genome` graphs, `ATOMIC 2020`, `FSD50K`, `LibriSpeech`, `MuJoCo`, `Kubric/MOVi`, `CLEVRER`). Build new data pipelines in pure Rust (`cargo xtask`), not `.sh`/`.py` scripts.
 
 ---
@@ -65,39 +65,31 @@
 
 ---
 
-## 3. Checkpoint Lineage Table
+## 3. Checkpoint Lineage Table (`M122` Permissive Cutover — Active `data/checkpoints/`)
 
-| Checkpoint | Direct training sources | Upstream checkpoints | Resulting tier (worst along chain) | Blocker for permissive pack |
+> **Status (`D-127`, 2026-12-25):** All active checkpoints below were retrained from scratch on permissive / disclosed synthetic-distillable sources (with `M87`/`M88` voice checkpoints reused as already 100% permissive). Legacy `vision_encoder_512d.bpk` (`10.1 MiB`) remains temporarily on disk only as fallback while the 5 runtime callers now prefer `vision_dual_tower_512d.bpk`.
+
+| Checkpoint | Direct training sources | Upstream checkpoints | Resulting tier | Blocker for permissive pack |
 |---|---|---|---|---|
-| `grounding_512d.bpk` | WordNet 3.0 (**Permissive**) + CIFAR-100 (**Unclear**) | None | **Unclear** | CIFAR-100 (no explicit licence) |
-| `vision_encoder_512d.bpk` | Flickr30k (**Non-commercial**) (+ opt-in CC3M/VG) | `grounding_512d.bpk` | **Non-commercial** | Flickr30k + upstream `grounding_512d.bpk` |
-| `audio_encoder_512d.bpk` | ESC-50 Folds 1–4 (**Non-commercial**) + SpeechCmd v2 (**Permissive**) | `grounding_512d.bpk` | **Non-commercial** | ESC-50 + upstream `grounding_512d.bpk` |
-| `audio_env_encoder_512d.bpk` *(promoted `D-121` / `M117`)* | FSD50K dev `CC0`/`CC BY` (`shared_esc50_ids=0`, **Permissive**) + ESC-50 Folds 1–4 (`5×`, **Non-commercial**) + SpeechCmd v2 train 0 dB overlap aug (**Permissive**) | `grounding_512d.bpk` | **Non-commercial** (`permissive_only=false`) | ESC-50 Folds 1–4 (queued for permissive reboot in `M122`; pure permissive `60.80%` ref kept at `data/checkpoints_m117_candidate/`) |
-| `contextual_text_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + Flickr30k captions (`--max-flickr`, `crates/neuroaxis-cli/src/train.rs:1925-1930`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + Flickr30k + SimpleWiki SA decision + upstream |
-| `sense_head_64d.bpk` *(opt-in, `M118`)* | WordNet 3.0 (**Permissive**) by default; optional `--include-pt` adds OpenWordNet-PT (`omwn/omw-data` `wn-data-por.tab` snapshot is **CC BY-SA 3.0**) | frozen `contextual_text_512d.bpk` | **Synthetic-restricted** (via upstream) | Upstream `contextual_text_512d.bpk`; default training is EN-only WordNet 3.0 |
-| `text_vocoder_512d.bpk` | SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) | `contextual_text_512d.bpk` / `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + SimpleWiki SA decision + upstream |
-| `code_vocoder_512d.bpk` | Procedural + repo Rust/Python (**Permissive**) | `grounding_512d.bpk` (cond alignment) | **Unclear** (via upstream) | Upstream `grounding_512d.bpk` only |
-| `vision_bind_512d.bpk` | `unknown — determine in M76a Step 0` | `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `vision_encoder_512d.bpk` |
-| `temporal_vision_512d.bpk` | LIBERO (**Permissive**) | `unknown — determine in M76a Step 0` | **Unclear** | Verify upstream encoder link |
-| `tactile_adapter_512d.bpk` | `WT-MM/lerobot_tactile` (**Permissive, declared**) | `unknown — determine in M76a Step 0` | **Unclear** | Verify upstream encoder link |
-| `workspace_jepa_512d.bpk` | MuJoCo / SimWorld2D (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
-| `workspace_jepa_v3_512d.bpk` | MuJoCo / SimWorld2D / LIBERO (**Permissive**) | `grounding_512d.bpk` / `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream hub alignment |
-| `stasis_gate_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**; `crates/neuroaxis-workspace/src/jepa_geom.rs:1836-1865`) | `workspace_jepa_v3_512d.bpk`, `vision_encoder_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` & `vision_encoder_512d` |
-| `policy_512d.bpk` | SimWorld2D / LIBERO / MuJoCo (**Permissive**) | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Upstream `workspace_jepa_v3` |
-| `rim_specialists_512d.bpk` | `unknown — determine in M76a Step 0` | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Verify direct sources + upstream |
-| `plausibility_512d.bpk` | ConceptNet 5 (**Share-alike**) + SimpleWiki (**Share-alike**) + TinyStories (**Synthetic-restricted**) + WordNet (**Permissive**) (`crates/neuroaxis-cli/src/train.rs:2195-2230`) | `grounding_512d.bpk` | **Synthetic-restricted** | TinyStories + ConceptNet/SimpleWiki SA + upstream |
-| `speech_decoder_512d.bpk` | `unknown — determine in M76a Step 0` (Broca v2 planner) | `grounding_512d.bpk` | **Unclear** | Verify direct sources |
-| `output_router_512d.bpk` | `unknown — determine in M76a Step 0` | `workspace_jepa_v3_512d.bpk` | **Non-commercial** (via upstream) | Verify direct sources |
-| `speech_stream_512d.bpk` | Speech Commands v2 train (**Permissive**) + internal Klatt synth (**Permissive**) | frozen `contextual_text_512d.bpk` (`crates/neuroaxis-workspace/src/speech_stream.rs:868-871`) | **Synthetic-restricted** (via upstream) | Upstream `contextual_text_512d.bpk` |
-| `voice_cfm_16k.bpk` | Speech Commands v2 train (**Permissive**) | None | **Permissive** | None |
-| `voice_vocos_16k.bpk` | Speech Commands v2 train (**Permissive**) | None | **Permissive** | None |
-| `voice_expressive_cfm_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | None | **Permissive** | None (opt-in `M87`) |
-| `voice_expressive_vocos_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | `voice_vocos_16k.bpk` (**Permissive**) | **Permissive** | None (opt-in `M87`) |
-| `voice_speaker_cfm_16k.bpk` | LibriSpeech `dev-clean` + Speech Commands v2 train (**Permissive**) | `speaker_encoder_192d.bpk` (**Permissive**) | **Permissive** | None (opt-in `M88`) |
-| `sound_imagination_512d.bpk` | ESC-50 Folds 1–4 (**Non-commercial**, `M93`) | `audio_encoder_512d.bpk` (**Non-commercial**) | **Non-commercial** | ESC-50 + upstream `audio_encoder_512d.bpk` (queued for permissive reboot in `M122`) |
-| `frame_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
-| `grammar_rules_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
-| `language_learner_512d.json` | live session / `grounding_512d`, OpenWordNet-PT / WordNet, Wikipedia/SimpleWiki train shards (`crates/neuroaxis-cli/src/train.rs:1649-1753`) | `grounding_512d.bpk` | **Share-alike** (via SimpleWiki) | SimpleWiki SA decision + upstream |
+| `grounding_512d.bpk` | WordNet 3.0 (**Permissive**) + OpenWordNet-PT `CC BY 4.0` + permissive vision (**Permissive**) | None | **Permissive** | None |
+| `vision_dual_tower_512d.bpk` *(2D-RoPE `256×256` multi-scale)* | `PD12M` (`CC0` images; Florence-2 `MIT` captions disclosed) + `DOCCI` (`CC BY 4.0`) + `Open Images` (`CC BY 2.0`) | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `vision_bind_512d.bpk` *(native `16×16` fovea + `hub_proj`)* | `PD12M` / `DOCCI` / `Open Images` (`CC BY 2.0` boxes) | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `audio_encoder_512d.bpk` | Speech Commands v2 train (`CC BY 4.0`, **Permissive**) | `grounding_512d.bpk` | **Permissive** | None |
+| `audio_env_encoder_512d.bpk` *(HTS-AT-Tiny)* | `FSD50K` dev `CC0`/`CC BY` (`shared_esc50_ids=0`, `31,498` train clips, `permissive_only=true`) | `grounding_512d.bpk` | **Permissive** | None |
+| `contextual_text_512d.bpk` | `Common Pile` (non-SA filtered) + `Cosmopedia` (`Apache-2.0`, disclosed) + `childhood_m110` | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `sense_head_64d.bpk` | WordNet 3.0 + upstream `own-pt/openWordnet-PT` (`CC BY 4.0`, **Permissive**) | frozen `contextual_text_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None (`D-066` disclosure) |
+| `temporal_vision_512d.bpk` + `fusion_hygiene_512d.bpk` | `trimodal_shards_m121_v3` (`MuJoCo` + `FSD50K` + `CLEVRER` `CC BY 4.0`) | `vision_dual_tower_512d.bpk`, `audio_env_encoder_512d.bpk`, `contextual_text_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None |
+| `text_vocoder_512d.bpk` (`Desktop60M`) + `4×` adapters | `childhood_m110` + `Common Pile` + `Cosmopedia` (`Apache-2.0`, disclosed) + `oasst1/2` (`Apache-2.0`) + `MASSIVE` (`CC BY 4.0`) | `contextual_text_512d.bpk` / `workspace_jepa_v3_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `code_vocoder_512d.bpk` (`Desktop60M` `M115`) | `the-stack-smol-xl` + `commitpackft` + `stackv2_edu` (permissive SPDX) + `mbpp` train (`CC BY 4.0`) + `self-oss-instruct-sc2-exec-filter-50k` (`ODC-By 1.0`, disclosed) | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `tactile_adapter_512d.bpk` | `WT-MM/lerobot_tactile` (`Apache-2.0`, declared) | `workspace_jepa_v3_512d.bpk` | **Permissive (declared)** | None |
+| `workspace_jepa_v3_512d.bpk`, `stasis_gate_512d.bpk`, `policy_512d.bpk`, `rim_specialists_512d.bpk`, `output_router_512d.bpk` | `MuJoCo` / `SimWorld2D` / `LIBERO` (`MIT`/`Apache-2.0`) | `grounding_512d.bpk` / `vision_dual_tower_512d.bpk` | **Permissive / Synthetic-distillable** | None |
+| `plausibility_512d.bpk` + `permissive_commonsense_en.tsv` | `ATOMIC 2020` (`CC BY 4.0`) + `Visual Genome` graphs (`CC BY 4.0`) + WordNet 3.0 | `grounding_512d.bpk` | **Permissive** | None |
+| `wernicke_512d.bpk`, `discourse_director_512d.bpk` | `MASSIVE` (`CC BY 4.0`) / `oasst1/2` (`Apache-2.0`) | `contextual_text_512d.bpk` / `workspace_jepa_v3_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None |
+| `speech_stream_512d.bpk` | Speech Commands v2 train (`CC BY 4.0`) + internal Klatt synth | frozen `contextual_text_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None |
+| `sound_imagination_512d.bpk` | `FSD50K` dev `CC0`/`CC BY` (`shared_esc50_ids=0`, **Permissive**) | `audio_env_encoder_512d.bpk` | **Permissive** | None |
+| `imagination_arm_b_512d.bpk`, `imagination_arm_c_ref_512d.bpk`, `imagination_motion_lora_512d.bpk` | `SimWorld2D` / `MuJoCo` / `PD12M` permissive frames | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None |
+| `voice_{cfm,vocos,expressive_cfm,expressive_vocos,speaker_cfm}_16k.bpk`, `speaker_encoder_192d.bpk` | `LibriSpeech dev-clean` + Speech Commands v2 train (`CC BY 4.0`, reused as-is) | None | **Permissive** | None |
+| `frame_learner_512d.json`, `grammar_rules_512d.json`, `language_learner_512d.json` | WordNet 3.0 + OpenWordNet-PT `CC BY 4.0` + permissive corpora | `grounding_512d.bpk` | **Permissive** | None |
 | `conceptnet_commonsense_en.tsv` | ConceptNet 5 (**Share-alike**) | None | **Share-alike** | ConceptNet CC BY-SA 4.0 decision |
 | **Seed session** (`data/sessions/live`) | WordNet 3.0, OpenWordNet-PT, ConceptNet 5, SimpleWiki, TinyStories (+ SciQ if ingested) | All active checkpoints | **Synthetic-restricted** | TinyStories (+ SciQ / SA decision) |
 

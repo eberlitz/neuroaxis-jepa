@@ -4574,39 +4574,45 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
         .sum::<f32>()
         / eval_items.len().max(1) as f32;
 
-    // 3. Trivial nearest-neighbor retrieval baseline (from train Folds 1-4).
-    let mut nn_enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
-    let mut nn_l1_sum = 0.0f32;
-    for it in &eval_items {
-        let mut best_idx = 0usize;
-        let mut best_sim = f32::NEG_INFINITY;
-        for ti in 0..train_mels_pool.len() {
-            let off = ti * DEFAULT_CONCEPT_DIM;
-            let sim = cosine_similarity(&it.z_gt, &train_z_pool[off..off + DEFAULT_CONCEPT_DIM]);
-            if sim > best_sim {
-                best_sim = sim;
-                best_idx = ti;
+    // 3. Trivial nearest-neighbor retrieval baseline (skipped when purged `data/train/esc50` is absent).
+    let (trivial_nn_cos, trivial_nn_l1) = if train_mels_pool.is_empty() {
+        (0.0f32, 0.0f32)
+    } else {
+        let mut nn_enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
+        let mut nn_l1_sum = 0.0f32;
+        for it in &eval_items {
+            let mut best_idx = 0usize;
+            let mut best_sim = f32::NEG_INFINITY;
+            for ti in 0..train_mels_pool.len() {
+                let off = ti * DEFAULT_CONCEPT_DIM;
+                let sim = cosine_similarity(&it.z_gt, &train_z_pool[off..off + DEFAULT_CONCEPT_DIM]);
+                if sim > best_sim {
+                    best_sim = sim;
+                    best_idx = ti;
+                }
+            }
+            let nn_mel = &train_mels_pool[best_idx];
+            nn_l1_sum += mean_l1(nn_mel, &it.mel_gt);
+            let nn_pcm = vocode_mel_to_pcm(&vocos_main, nn_mel, SOUND_IMAG_MEL_FRAMES, &device)
+                .map_err(|e| format!("vocode nn: {e}"))?;
+            nn_enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&nn_pcm, AUDIO_TARGET_SR));
+        }
+        let mut nn_cos_sum = 0.0f32;
+        for start in (0..eval_items.len()).step_by(64) {
+            let end = (start + 64).min(eval_items.len());
+            let emb = audio_enc
+                .encode_mel_batch(&nn_enc_in[start * enc_stride..end * enc_stride], end - start, &device)
+                .map_err(|e| format!("encode nn: {e}"))?;
+            for (local_i, item) in eval_items[start..end].iter().enumerate() {
+                let off = local_i * DEFAULT_CONCEPT_DIM;
+                nn_cos_sum += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
             }
         }
-        let nn_mel = &train_mels_pool[best_idx];
-        nn_l1_sum += mean_l1(nn_mel, &it.mel_gt);
-        let nn_pcm = vocode_mel_to_pcm(&vocos_main, nn_mel, SOUND_IMAG_MEL_FRAMES, &device)
-            .map_err(|e| format!("vocode nn: {e}"))?;
-        nn_enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&nn_pcm, AUDIO_TARGET_SR));
-    }
-    let mut trivial_nn_cos = 0.0f32;
-    for start in (0..eval_items.len()).step_by(64) {
-        let end = (start + 64).min(eval_items.len());
-        let emb = audio_enc
-            .encode_mel_batch(&nn_enc_in[start * enc_stride..end * enc_stride], end - start, &device)
-            .map_err(|e| format!("encode nn: {e}"))?;
-        for (local_i, item) in eval_items[start..end].iter().enumerate() {
-            let off = local_i * DEFAULT_CONCEPT_DIM;
-            trivial_nn_cos += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
-        }
-    }
-    trivial_nn_cos /= eval_items.len().max(1) as f32;
-    let trivial_nn_l1 = nn_l1_sum / eval_items.len().max(1) as f32;
+        (
+            nn_cos_sum / eval_items.len().max(1) as f32,
+            nn_l1_sum / eval_items.len().max(1) as f32,
+        )
+    };
 
     // 4. Oracle Vocos ceiling(s).
     let (oracle_main_cos, _) = eval_vocos_arm(&vocos_main, &vocos_path.display().to_string())?;
@@ -8637,7 +8643,6 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
         let fsd_audio_dir = train_dir.join("fsd50k/FSD50K.dev_audio");
         if fsd_dev_csv.is_file() && fsd_vocab_csv.is_file() {
             let filter = Esc50SourceFilter::from_csv_paths(&[
-                train_dir.join("esc50/meta/esc50.csv"),
                 eval_dir.join("esc50/meta/esc50.csv"),
             ])
             .map_err(|e| e.to_string())?;

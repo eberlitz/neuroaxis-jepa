@@ -26,7 +26,16 @@ use crate::neural_encoders::{
     AUDIO_TARGET_SR, NeuralAudioEncoder, NeuralVisionEncoder, VISION_INPUT_SIZE,
     waveform_to_log_mel_40x64,
 };
+use crate::vision_dual_tower::VisionDualTowerEncoder;
 use crate::WorkspaceError;
+
+/// Frozen visual encoder used by [`MultimodalSelfMonitor`] for cycle-consistency checks.
+pub enum VisualMonitorEncoder {
+    /// Preferred M120+ 2D-RoPE dual-tower encoder (`vision_dual_tower_512d.bpk`).
+    DualTower(Box<VisionDualTowerEncoder>),
+    /// Legacy single-tower encoder fallback (`vision_encoder_512d.bpk`).
+    Legacy(Box<NeuralVisionEncoder>),
+}
 
 type Device = burn::prelude::Device;
 
@@ -268,6 +277,40 @@ impl MultimodalSelfMonitor {
         }
     }
 
+    /// Re-encodes a `[0, 1]` CHW visual frame through either `VisionDualTowerEncoder` or legacy
+    /// `NeuralVisionEncoder`.
+    pub fn encode_visual_chw_01_any(
+        vis_enc: &VisualMonitorEncoder,
+        chw_01: &[f32],
+        device: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        let area = VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let expected = 3 * area;
+        if chw_01.len() != expected {
+            return Err(WorkspaceError::Store(format!(
+                "visual monitor expected {expected} floats, got {}",
+                chw_01.len()
+            )));
+        }
+        let infer_dev = device.clone().without_autodiff();
+        match vis_enc {
+            VisualMonitorEncoder::DualTower(dual) => {
+                let mut norm = vec![0.0_f32; expected];
+                for c in 0..3 {
+                    let base = c * area;
+                    for p in 0..area {
+                        norm[base + p] = (chw_01[base + p] - IMG_MEAN[c]) / IMG_STD[c];
+                    }
+                }
+                let z_vec = dual.forward_chw_valid(&norm, 1, &infer_dev)?;
+                Ok(l2_normalize(&z_vec))
+            }
+            VisualMonitorEncoder::Legacy(legacy) => {
+                Self::encode_visual_chw_01(legacy, chw_01, &infer_dev)
+            }
+        }
+    }
+
     /// Re-encodes a `[0, 1]` CHW visual frame through the frozen `NeuralVisionEncoder`.
     pub fn encode_visual_chw_01(
         vis_enc: &NeuralVisionEncoder,
@@ -326,6 +369,42 @@ impl MultimodalSelfMonitor {
             .encode_mel_batch(&mel, 1, &infer_dev)
             .map_err(|e| WorkspaceError::Store(format!("monitor audio encode: {e}")))?;
         Ok(l2_normalize(&emb))
+    }
+
+    /// Monitors visual imagination rendering using either `VisionDualTowerEncoder` (preferred) or
+    /// legacy `NeuralVisionEncoder`.
+    pub fn monitor_visual_any<F>(
+        &self,
+        target_z: &[f32],
+        base_seed: u64,
+        vis_enc: &VisualMonitorEncoder,
+        device: &Device,
+        mut render_fn: F,
+    ) -> MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>
+    where
+        F: FnMut(u64) -> Option<Vec<f32>>,
+    {
+        let target_norm = l2_normalize(target_z);
+        self.evaluate_candidates(
+            base_seed,
+            self.config.min_visual_cycle_cosine,
+            self.config.fast_accept_visual_cosine,
+            |pair: &(Vec<f32>, Vec<f32>)| self.check_visual_frame_health(&pair.0),
+            |seed| {
+                let chw = render_fn(seed)?;
+                if self.check_visual_frame_health(&chw).is_err() {
+                    return Some((chw, Vec::new()));
+                }
+                let z_re = Self::encode_visual_chw_01_any(vis_enc, &chw, device).ok()?;
+                Some((chw, z_re))
+            },
+            |pair: &(Vec<f32>, Vec<f32>)| {
+                if pair.1.len() != target_norm.len() {
+                    return None;
+                }
+                Some(cosine_similarity(&pair.1, &target_norm))
+            },
+        )
     }
 
     /// Monitors visual imagination rendering with best-of-`K` / optional fast-accept.

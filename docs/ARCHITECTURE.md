@@ -157,28 +157,35 @@ Instead of predicting surface subword tokens in a stateless request/response pas
 
 ---
 
-### 2.6 Active `512d` Checkpoint Inventory (`data/checkpoints/`)
+### 2.6 Active `512d` Checkpoint Inventory (`data/checkpoints/`, `M122` Permissive Cutover — `1.14 GiB` top-level)
 
-| File | Size (FP32) | Role & Notes |
+| File | Size | Role & Notes |
 |---|---|---|
-| `grounding_512d.bpk` | `25.0 MiB` | `512d` `VisionBackbone` + `DefinitionProjector` (WordNet + CIFAR-100) |
-| `vision_encoder_512d.bpk` | `10.1 MiB` | Plane-1 `SpatialResSeVisionTower` (`128×128`, exposes `[320, 8, 8]` spatial map) |
-| `audio_encoder_512d.bpk` | `11.3 MiB` | Plane-1 `BcResNetAudioTower` (`40×64` log-Mel, ESC-50 + SpeechCmd v2) |
+| `grounding_512d.bpk` | `25.0 MiB` | `512d` `VisionBackbone` + `DefinitionProjector` (WordNet + OpenWordNet-PT + permissive vision) |
+| `vision_dual_tower_512d.bpk` | `41.1 MiB` | Primary `VisionDualTowerEncoder` (`10.77M`, 2D-RoPE `256×256 --multi-scale`, `+ .stage1_ijepa.bpk`, `+ .meta.json`) |
+| `vision_bind_512d.bpk` | `4.4 MiB` | Additive M60/M60b `VisionBindModule` (native `16×16` fovea `FOVEA_PATCH_DIM=768` + `hub_proj`, `+ .meta.json`) |
+| `vision_encoder_512d.bpk` *(fallback)* | `10.1 MiB` | Legacy `SpatialResSeVisionTower` kept temporarily on disk after migrating 5 runtime callers to dual-tower |
+| `audio_encoder_512d.bpk` | `11.3 MiB` | Plane-1 `BcResNetAudioTower` (`40×64` log-Mel, SpeechCmd v2 permissive) |
+| `audio_env_encoder_512d.bpk` | `31.0 MiB` | Plane-1 `HTS-AT-Tiny` (`8.13M`, `FSD50K` `CC0`/`CC BY`, `permissive_only=true`, `+ .meta.json`) |
+| `speech_stream_512d.bpk` | `24.2 MiB` | Streaming `FastConformer-CTC` speech encoder (`M64`) |
 | `contextual_text_512d.bpk` | `33.0 MiB` | Plane-1 3-layer `128`-token `ContextualTextEncoder` (`+ .meta.json`) |
-| `temporal_vision_512d.bpk` | `3.3 MiB` | `V-JEPA` multi-frame temporal video encoder (`M51`) |
+| `sense_head_64d.bpk` | `4.1 MiB` | `M118` `64d` late-interaction `SenseHead` (EN + PT WordNet `CC BY 4.0`) |
+| `temporal_vision_512d.bpk` | `10.9 MiB` | `M121`/`H6` `SpatialTemporalPredictor` (`2.86M`, 2 TimeSformer blocks over `[4, 64, 320]`, `+ .meta.json`) |
+| `fusion_hygiene_512d.bpk` | `1.5 MiB` | `M119` `FusionHygieneAdapter` (`RMSNorm + α_k` gains, branch dropout, `z_shared`/`z_private`, `+ .meta.json`) |
 | `tactile_adapter_512d.bpk` | `292 KiB` | `ModalityId("tactile")` force-torque/touch encoder (`M51`) |
-| `workspace_jepa_v3_512d.bpk` | `49.3 MiB` | `JEPA-2 Core v3` (`12.91M`, `16` slots, recurrent depth `T∈[1..6]`, M59 factorized) |
-| `sense_head_64d.bpk` *(opt-in, absent by default)* | `128 KiB` | `M118` `64d` late-interaction `SenseHead` over frozen `contextual_text_512d.bpk` (`train sense-head`) |
-| `discourse_director_512d.bpk` | `13.6 MiB` | Detached pure-`512d` `JEPA-2` Discourse Director (`3.55M`, `{ThinkMore, SpeakClause, Yield}`, `M109`) |
+| `workspace_jepa_v3_512d.bpk` | `49.3 MiB` | `JEPA-2 Core v3` (`12.91M`, `16` slots, recurrent depth `T∈[1..6]`, M59 factorized; legacy `workspace_jepa_512d.bpk` `18.7 MiB`) |
 | `stasis_gate_512d.bpk` | `522 KiB` | Additive M59 `StasisGateModule` (U-barrier stasis calibration) |
-| `vision_bind_512d.bpk` | `3.4 MiB` | Additive M60/M60b `VisionBindModule` (`SR-RoPE` `Fovea` + `APT` + `FoveaTer` + `MotionGatedCanvas` + `M=8` Slots) |
-| `text_vocoder_512d.bpk` | `74.4 MiB` | Native `BD3-LM` `TextVocoder` (`19.50M` + `text_vocoder_bpe.json`) |
-| `code_vocoder_512d.bpk` | `74.4 MiB` | Native Grammar-Masked `CodeVocoder` (`19.50M` + `code_vocoder_bpe.json`) |
+| `discourse_director_512d.bpk` | `13.6 MiB` | Detached pure-`512d` `JEPA-2` Discourse Director (`3.55M`, `M109`, `+ .meta.json`) |
+| `wernicke_512d.bpk` | `6.2 MiB` | `M98` act/span tagger (`+ .meta.json`) |
+| `text_vocoder_512d.bpk` | `229.2 MiB` | `Desktop60M` `BD3-LM` `TextVocoder` (`B=8`, `V=16384`, `M111`-calibrated, `+ .meta.json`, `+ text_vocoder_bpe.json`, `+ 4× 16.1 MiB` `en`/`pt`/`es`/`de` adapters) |
+| `code_vocoder_512d.bpk` | `229.2 MiB` | `Desktop60M` `M115` Grammar-Masked `CodeVocoder` (`B=8`, `V=16384`, default profile, `+ .meta.json`, `+ code_vocoder_bpe.json`) |
+| `sound_imagination_512d.bpk` | `56.4 MiB` | `M93` non-speech sound imagination (`FSD50K` permissive) |
+| `imagination_arm_b_512d.bpk` / `arm_c_ref_512d.bpk` / `motion_lora_512d.bpk` | `43.4` / `49.7` / `0.45 MiB` | `M66`/`M92`/`M94` detached visual & video imagination decoders |
+| `voice_{cfm,vocos,expressive_cfm,expressive_vocos,speaker_cfm}_16k.bpk` + `speaker_encoder_192d.bpk` | `102.4 MiB` | `M64`/`M87`/`M88` pure-Rust `16 kHz` `Matcha-TTS + Vocos` neural voice & speaker encoder |
 | `rim_specialists_512d.bpk` | `21.6 MiB` | 4-cell Top-2 competitive `RimSpecialistBank` |
-| `plausibility_512d.bpk` | `5.5 MiB` | Non-LLM discriminative commonsense plausibility scorer (`M53`) |
-| `speech_decoder_512d.bpk` | `1.1 MiB` | Broca v2 neural speech planner (lightweight fallback alongside `TextVocoder`) |
-| `output_router_512d.bpk` | `553 KiB` | Sparse counterfactual-verified `OutputRouterModule` (`M22`) |
-| `policy_512d.bpk` | `521 KiB` | `ActiveInferencePolicy` Actor-Critic (`G(π)` action gating) |
+| `plausibility_512d.bpk` + `permissive_commonsense_en.tsv` | `5.5` + `33.5 MiB` | Discriminative commonsense scorer (`M53a`, `ATOMIC 2020` + `VG` graphs + WordNet) |
+| `output_router_512d.bpk` / `policy_512d.bpk` | `553` / `521 KiB` | Sparse `OutputRouterModule` (`M22`) / `ActiveInferencePolicy` Actor-Critic |
+| `{frame_learner,grammar_rules,language_learner}_512d.json` | `153 KiB` | Language-agnostic `GrammarRuleStore` and learner sidecars |
 
 ---
 
@@ -204,6 +211,7 @@ Detailed dated A/B measurements and decisions live in [`docs/JOURNAL.md`](JOURNA
 | `ADR-040` (`D-058`) | Phase 13 (`M64`) | Keep `512d` cognitive hub frozen while scaling desktop `TextVocoder` to `Desktop60M` (`60.07M`, `16,384` BPE, `256` ctx, `Fast-dLLM` + word-stutter-guarded `ReMDM`, `ppl 3.27 -> 2.11`), preserving `Compact19M` for `CodeVocoder` (`12/12` R1); add dual-head `FastConformer-CTC` streaming speech (`speech_stream_512d.bpk`), `~8.2M` `Matcha-TTS OT-CFM + Vocos iSTFT` neural voice (`RTF 0.066`, Klatt failover), and live `--cam` + `MeRoPE` + `WorldCrafter` `PoseQueriedCanvas` (`m64-bench 42.9% -> 73.1%`). |
 | `ADR-041` (`D-059`) | Phase 13 (`M65`) | Retire final `25%` (`4/4 = 100%`) of legacy EN/PT surface tables into `GrammarRuleStore`, add `VecMap` CSLS + `CVCL`/`MUVE` perceptual pivots + `Morfessor` MDL morphology + `Riedel`-gated induction (`l3_immersion.rs`, `95.0%` on ES/DE), and persist grammar/learner sidecars in `session.rs`. |
 | `ADR-042` (`D-060`) | Phase 13 (`M65b`) | Enforce physical `data/train/` vs. `data/eval/` isolation (`download_{train,eval}_data.sh`, `resolve_{train,eval}_*`, `eval_only` loaders, `Flickr30k` train curriculum replacing `coco_val2017`); generalize generator/decoder/discourse/vocoder/ConceptNet/OMW/memory/shadow-reader into pure data-driven `GrammarRuleStore` + CBOR `learned_morphology_suffixes`; add modular `train-language --lang <TAG>` (zero `.bpk`/session writes unless `--session`) and pre-quarantine automatic online sleep immersion. |
+| `ADR-043` (`D-126`–`D-127`) | `M122` Cutover | Unified v1.0 100% permissive reboot (`0` violations under `cargo xtask audit-licenses`, `1.14 GiB` `data/checkpoints/`): 2D-RoPE multi-scale `VisionDualTowerEncoder` (`256×256`), native `16×16` fovea + `hub_proj`, `SpatialTemporalPredictor` (`IntPhys 2 h=1 52.0% > 49.0%`, `h=2 52.5% > 50.8%`), `CodeVocoder Desktop60M` default (`fail-closed` CLI), and 5 runtime callers migrated off legacy `vision_encoder_512d.bpk`. |
 
 ---
 
@@ -252,3 +260,4 @@ All evaluations are strictly leak-free (`EngineEvalSnapshot` rollback between su
 | `2026-12-15` | **Phase 13 (`M65`, `D-059`, `ADR-041`, `R-142`–`R-150`)** | **M65 (`ADR-041`):** Retired final `25%` (`4/4 = 100%`) of legacy EN/PT surface tables in `discourse.rs` into `GrammarRuleStore` (`ClauseConnectiveRule`, `PronounRule`, `ConjunctionRule`, `DummyCopulaRule`, `DeterminerRule`, `NegationCueRule`, `QuestionSchemaRule`, `MorphologySuffixRule`), upgraded `LanguageSelfLearner` with perceptual-vector pivots (`CVCL`/`MUVE`), variance-whitened iterative `VecMap` symmetric-CSLS (`R-142`), and `Morfessor` MDL morphology (`R-146`), and added zero-hardcoded `l3_immersion.rs` (`FCG` distributional + `Mintz`/`Riedel`-gated induction) validated on real Spanish & German Wikipedia (`56,225` train sents) + `ESC-50` Folds `1–4` audio pivots (`l3-immersion-bench 24.7% -> 90.1% [+65.4 pp]`, `100%` EN/PT retention, `423/423` + `429/429` tests PASS, `Composite 100.0 / 100.0`). |
 | 2026-12-16 | **Phase 13 (`M65c`, `D-061`)** | **M65c:** Suite J in-/out-of-ontology diagnostic (relational-path criterion) + leaderboard footprint column + MMLU-Pro + OpenAI-compatible `/v1/chat/completions` & `/v1/embeddings` on `neuroaxis ui`; extended `neuroaxis-mujoco` tasks (approximate scenes); opt-in CC3M/Visual Genome vision loaders (COCO-val dHash de-dup) with automatic `data/checkpoints_prev/` backups (Stage-1-only run did not improve COCO/SugarCrepe, see `D-061`). `428` default workspace tests PASS. |
 | 2026-12-15 | **Phase 13 (`M65b`, `D-060`, `ADR-042`)** | **M65b (`ADR-042`):** Physically separated `data/train/` and `data/eval/` via hardlinked zero-leak split scripts (`Flickr30k` train curriculum replacing `coco_val2017`, `eval_only` loaders, dynamic `*_<lang>.jsonl` discovery); removed residual EN/PT behavior hardcoding across `generator`/`speech_decoder`/`discourse`/`vocoder`/`conceptnet_hydrate`/`neuroaxis-memory`/`daemon` via `GrammarRuleStore` (`NounModifierOrderRule`, `StatusPhraseRule`) & CBOR `learned_morphology_suffixes`; added modular CPU-only `train-language --lang <TAG>` (zero `.bpk`/session mutation), pre-quarantine automatic online sleep immersion, and full `EngineEvalSnapshot` rollback audit (`428/428` default + `434/434` `--features mujoco` tests PASS, `l3-immersion-bench 95.0%`, `Composite 100.0 / 100.0`). |
+| `2026-12-25` | **`M122` Reboot (`D-126`–`D-127`, `ADR-043`)** | **M122:** Completed 100% permissive from-scratch reboot (`H1`–`H10`, `28` final jobs: `6h 04m 18s` Colab `A100-SXM4-80GB` + `2h 36m 23s` Strix Halo `8060S` = `8h 40m 41s`, `~6h 15m` wall-clock, `1.14 GiB` checkpoints, `0` license violations). `eval --full Composite 100.0`, `m120 COCO R@10 43.0%`, `m117 FSD50K 57.4%/71.2%`, `m91 IntPhys 2 h=1 52.0% > 49.0% / h=2 52.5% > 50.8%`, `m85 210/210`, `m115 54.3% Pass@1`, `642/642` tests PASS. |
