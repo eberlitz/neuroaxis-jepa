@@ -1072,6 +1072,99 @@ pub struct TextVocoderPipeline {
     latest_verified_slot: Option<Arc<Mutex<Option<VerifiedReplyMeta>>>>,
 }
 
+/// Language-agnostic social-intent validator (`M123-6`, Invariant 1 — zero hardcoded vocabularies).
+/// Checks minimum length, semantic round-trip alignment with the social `EventPragmaticFrame`,
+/// and (when Wernicke is loaded) rejects interrogative/correction/clarification acts.
+pub(crate) fn verify_social_draft_language_agnostic(
+    text: &str,
+    round_trip_cosine: f32,
+    lang: &LanguageTag,
+    wernicke: Option<&crate::wernicke::WernickeHead>,
+    ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+    device: &Device,
+) -> bool {
+    if text.split_whitespace().count() < 2 {
+        return false;
+    }
+    if !round_trip_cosine.is_finite() || round_trip_cosine < 0.25 {
+        return false;
+    }
+    if let Some(wk) = wernicke {
+        if let Ok(pred) = wk.predict_turn(lang, text, &[], ctx_enc, device) {
+            return !matches!(
+                pred.act,
+                DialogueAct::Query
+                    | DialogueAct::Teach
+                    | DialogueAct::LexicalCorrect
+                    | DialogueAct::FactualCorrect
+                    | DialogueAct::Clarify
+            );
+        }
+    }
+    true
+}
+
+/// Advances inter-clause workspace slots via 1 quarantined read-only `Core v3` forward step
+/// (`M123-6`, zero weight or memory mutation) so slot differentiation is preserved across clauses.
+/// Falls back to linear blending only when detached without an engine.
+pub(crate) fn advance_clause_slots_quarantined(
+    live_slots: &mut [Vec<f32>],
+    zen: &[f32],
+    ws_model: Option<&crate::model::WorkspaceModel>,
+    device: &Device,
+) {
+    if let Some(model) = ws_model {
+        let ws_slots = model.num_slots();
+        let ws_dim = model.dim();
+        if ws_slots > 0 && ws_dim > 0 && zen.len() == ws_dim {
+            let mut flat = vec![0.0f32; ws_slots * ws_dim];
+            for (s_idx, s_vec) in live_slots.iter().enumerate().take(ws_slots) {
+                let copy_n = s_vec.len().min(ws_dim);
+                flat[s_idx * ws_dim..s_idx * ws_dim + copy_n].copy_from_slice(&s_vec[..copy_n]);
+            }
+            let cur_slots = Tensor::<3>::from_data(TensorData::new(flat, [1, ws_slots, ws_dim]), device);
+            let ent = Tensor::<3>::from_data(TensorData::new(zen.to_vec(), [1, 1, ws_dim]), device);
+            let mask = Tensor::<2>::ones([1, 1], device);
+            let mem = Tensor::<2>::from_data(TensorData::new(zen.to_vec(), [1, ws_dim]), device);
+            let out = model.forward_step_batched_entities_with_think_steps(
+                cur_slots,
+                ent,
+                Some(mask),
+                mem,
+                None,
+                None,
+                None,
+                1,
+                0,
+            );
+            if let Ok(next_vec) = out
+                .next_slots
+                .try_into_data()
+                .ok()
+                .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
+                .ok_or(())
+            {
+                if next_vec.len() == ws_slots * ws_dim && next_vec.iter().all(|v| v.is_finite()) {
+                    for (s_idx, s_vec) in live_slots.iter_mut().enumerate().take(ws_slots) {
+                        let off = s_idx * ws_dim;
+                        if s_vec.len() == ws_dim {
+                            s_vec.copy_from_slice(&next_vec[off..off + ws_dim]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    for s in live_slots.iter_mut().take(8) {
+        for (d, x) in s.iter_mut().enumerate() {
+            if let Some(&zv) = zen.get(d) {
+                *x = 0.5 * *x + 0.5 * zv;
+            }
+        }
+    }
+}
+
 impl TextVocoderPipeline {
     /// Creates an unloaded pipeline (always fails over cleanly to native Broca v2).
     pub fn disconnected(config: TextVocoderPipelineConfig, device: Device) -> Self {
@@ -2239,15 +2332,14 @@ impl TextVocoderPipeline {
                                                 );
                                             if let Some(w) = cand_dec.winner {
                                                 let social_ok = if spec.is_social {
-                                                    let wl = w.text.to_lowercase();
-                                                    let cues: &[&str] = match lang_str {
-                                                        "pt" => &["olá", "ola", "oi", "calmo", "tranquilo", "sereno", "bem"],
-                                                        "es" => &["hola", "tranquilo", "sereno", "calma", "bien"],
-                                                        "de" => &["hallo", "ruhig", "gut", "entspannt", "guten"],
-                                                        _ => &["hello", "hi", "calm", "steady", "glad", "well"],
-                                                    };
-                                                    w.text.split_whitespace().count() >= 3
-                                                        && cues.iter().any(|c| wl.contains(c))
+                                                    verify_social_draft_language_agnostic(
+                                                        &w.text,
+                                                        w.round_trip_cosine,
+                                                        &thought.preferred_lang,
+                                                        engine_opt.and_then(|e| e.wernicke()),
+                                                        ctx_enc,
+                                                        &self.device,
+                                                    )
                                                 } else {
                                                     true
                                                 };
@@ -2348,13 +2440,12 @@ impl TextVocoderPipeline {
                                     ) {
                                         if let Some(ze) = vs.pop().filter(|v| l2_norm(v) > 1e-6) {
                                             let zen = l2_normalize(&ze);
-                                            for s in live_slots.iter_mut().take(8) {
-                                                for (d, x) in s.iter_mut().enumerate() {
-                                                    if let Some(&zv) = zen.get(d) {
-                                                        *x = 0.5 * *x + 0.5 * zv;
-                                                    }
-                                                }
-                                            }
+                                            advance_clause_slots_quarantined(
+                                                &mut live_slots,
+                                                &zen,
+                                                engine_opt.map(CognitiveEngine::model),
+                                                &self.device,
+                                            );
                                             z_curr = zen;
                                         }
                                     }
@@ -3307,5 +3398,60 @@ mod tests {
         prefs.per_lang_max_clauses.insert("en".to_string(), 1);
         let cap_concise = prefs.effective_max_clauses("en", max_discourse_blocks.max(initial_clauses).max(1));
         assert_eq!(cap_concise, 1);
+    }
+
+    #[test]
+    fn m123_6_social_check_is_language_agnostic_and_clause_step_preserves_slot_diversity() {
+        let dev = Device::flex();
+        let fr = LanguageTag::new("fr");
+        // 5th language ("fr") passes purely on semantic alignment with zero hardcoded word lists.
+        assert!(verify_social_draft_language_agnostic(
+            "Bonjour je vais bien",
+            0.42,
+            &fr,
+            None,
+            None,
+            &dev,
+        ));
+        assert!(!verify_social_draft_language_agnostic(
+            "Bonjour",
+            0.42,
+            &fr,
+            None,
+            None,
+            &dev,
+        ));
+        assert!(!verify_social_draft_language_agnostic(
+            "Bonjour je vais bien",
+            0.10,
+            &fr,
+            None,
+            None,
+            &dev,
+        ));
+
+        // Quarantined Core v3 clause step preserves distinct per-slot representations.
+        let dim = 32usize;
+        let ws_cfg = crate::model::WorkspaceConfig {
+            num_slots: 4,
+            dim,
+            ..Default::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&ws_cfg, &dev);
+        let mut slots: Vec<Vec<f32>> = (0..4)
+            .map(|i| {
+                let mut v = vec![0.0f32; dim];
+                v[i] = 1.0;
+                v
+            })
+            .collect();
+        let zen = l2_normalize(&vec![0.25f32; dim]);
+        advance_clause_slots_quarantined(&mut slots, &zen, Some(&model), &dev);
+        assert!(slots.iter().flatten().all(|v| v.is_finite()));
+        let cos_0_1 = neuroaxis_core::cosine_similarity(&slots[0], &slots[1]);
+        assert!(
+            cos_0_1 < 0.9999,
+            "Core v3 inter-clause step must preserve slot differentiation (cos_0_1={cos_0_1})"
+        );
     }
 }
