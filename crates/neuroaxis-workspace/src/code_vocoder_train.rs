@@ -72,6 +72,8 @@ pub struct CodeVocoderTrainConfig {
     pub target_tokens: usize,
     /// Milestone 115: max permissive docs per RAM-bounded streaming chunk.
     pub chunk_docs: usize,
+    /// Pre-flight probe mode: run exactly 1 chunk and emit throughput summary.
+    pub probe_only: bool,
 }
 
 impl Default for CodeVocoderTrainConfig {
@@ -90,12 +92,13 @@ impl Default for CodeVocoderTrainConfig {
             out_dir: None,
             polyglot_samples_per_lang: 4_000,
             profile: TextVocoderProfile::Desktop60M,
-            block_size: VOCODER_BLOCK_SIZE,
+            block_size: 8,
             max_blocks: 16,
             p_uncond: 0.12,
             permissive_code_dir: None,
             target_tokens: 30_000_000,
             chunk_docs: 8_000,
+            probe_only: false,
         }
     }
 }
@@ -1002,6 +1005,67 @@ fn build_procedural_code_docs(count: usize, seed: u64) -> Vec<RawCodeDoc> {
 /// P1-A / H4: generates untyped & typed multi-line Python functions featuring loops,
 /// conditionals, accumulators, and local helpers (zero eval overlap) so Python training
 /// allocates >= 35% weight to realistic multi-line code.
+/// M124-5: Extracts `[fn_name, arg0, arg1, ...]` from a Python `def name(args):` header
+/// (skipping `self`/`cls` and type annotations) so real permissive Python snippets align `COPY_i`.
+fn extract_python_def_symbols(code: &str) -> Vec<String> {
+    let Some(def_line) = code.lines().find(|l| {
+        let t = l.trim_start();
+        t.starts_with("def ") && t.contains('(') && t.contains(')')
+    }) else {
+        return Vec::new();
+    };
+    let trimmed = def_line.trim_start();
+    let after_def = &trimmed[4..];
+    let Some(open) = after_def.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = after_def[open + 1..].find(')') else {
+        return Vec::new();
+    };
+    let fn_name = after_def[..open].trim();
+    let mut syms = Vec::new();
+    if !fn_name.is_empty()
+        && fn_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        syms.push(fn_name.to_string());
+    }
+    let args_raw = &after_def[open + 1..open + 1 + close];
+    for part in args_raw.split(',') {
+        let name = part
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches('*');
+        if name.is_empty()
+            || name == "self"
+            || name == "cls"
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        if !syms.iter().any(|s| s == name) {
+            syms.push(name.to_string());
+        }
+        if syms.len() >= BPE_MAX_COPY_SLOTS {
+            break;
+        }
+    }
+    syms
+}
+
+fn has_bloated_python_docstring(code: &str) -> bool {
+    // M124-5: Exclude ALL triple-quoted Python docstrings to prevent `"""` spam during free decode.
+    code.contains("\"\"\"") || code.contains("'''")
+}
+
+/// M124-5: Parametric `SplitMix64` `COPY_i`-bound multi-line Python generator (replaces the old
+/// 8 static zero-copy duplicate strings that poisoned `COPY_i` generalization in `M123-10`).
 fn build_python_multiline_rebalance_docs(count: usize) -> Vec<RawCodeDoc> {
     let py_cond = build_vocoder_cond_vec(
         VOCODER_LANG_CODE,
@@ -1014,51 +1078,113 @@ fn build_python_multiline_rebalance_docs(count: usize) -> Vec<RawCodeDoc> {
         0.0,
         0.05,
     );
-    let py_multiline_templates: &[(&str, &str)] = &[
-        (
-            "python: sum positive values from a list using a loop accumulator",
-            "def sum_pos(xs):\n    total = 0\n    for x in xs:\n        if x > 0:\n            total += x\n    return total",
-        ),
-        (
-            "python: count items matching threshold with an accumulator",
-            "def count_above(values, limit):\n    hits = 0\n    for v in values:\n        if v >= limit:\n            hits += 1\n    return hits",
-        ),
-        (
-            "python: filter even integers preserving input order",
-            "def only_evens(nums):\n    res = []\n    for n in nums:\n        if n % 2 == 0:\n            res.append(n)\n    return res",
-        ),
-        (
-            "python: compute running prefix sums for a numeric sequence",
-            "def prefix_sums(seq: list[int]) -> list[int]:\n    acc = 0\n    out = []\n    for item in seq:\n        acc += item\n        out.append(acc)\n    return out",
-        ),
-        (
-            "python: group words by length using a dictionary accumulator",
-            "def group_by_len(words):\n    buckets = {}\n    for w in words:\n        k = len(w)\n        if k not in buckets:\n            buckets[k] = []\n        buckets[k].append(w)\n    return buckets",
-        ),
-        (
-            "python: return first index satisfying helper predicate or -1",
-            "def find_first_big(items, cutoff):\n    def is_big(val):\n        return val > cutoff\n    for i, x in enumerate(items):\n        if is_big(x):\n            return i\n    return -1",
-        ),
-        (
-            "python: compute integer power by repeated multiplication",
-            "def int_pow(base: int, exp: int) -> int:\n    res = 1\n    for _ in range(exp):\n        res *= base\n    return res",
-        ),
-        (
-            "python: deduplicate sequence while preserving first-seen order",
-            "def unique_ordered(xs):\n    seen = set()\n    out = []\n    for x in xs:\n        if x not in seen:\n            seen.add(x)\n            out.append(x)\n    return out",
-        ),
+    let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_and_m115_eval();
+    let nouns = [
+        "rate", "gain", "bias", "load", "temp", "peak", "step", "cost", "flux", "span",
+        "band", "slot", "rank", "mark", "unit", "cell", "tick", "zone", "port", "lane",
+        "node", "item", "chip", "volt", "mass", "drop",
     ];
+    let helpers = ["inc", "dbl", "sq", "half", "bump", "neg"];
+    let arg_a = ["xs", "vals", "nums", "items", "seq", "arr"];
+    let arg_x = ["x", "v", "n", "k", "cur", "raw"];
+    let lims = ["lim", "cap", "cut", "thr", "bound"];
+    let accs = ["acc", "total", "res", "hits", "out_sum"];
+    let mut rng = 0x1245_CAFE_BABE_0007_u64;
+    let mut next_u = || -> usize {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as usize
+    };
+
+    let lo_names = ["lo", "min_v", "floor_v", "bot"];
     let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let (goal, code) = py_multiline_templates[i % py_multiline_templates.len()];
-        out.push(RawCodeDoc {
-            lang_id: "python".to_string(),
-            goal: goal.to_string(),
-            code: code.to_string(),
-            body_parts: None,
-            symbols: Vec::new(),
-            cond: py_cond,
-        });
+    let mut attempts = 0usize;
+    while out.len() < count && attempts < count * 3 {
+        attempts += 1;
+        let noun = nouns[next_u() % nouns.len()];
+        let h_verb = helpers[next_u() % helpers.len()];
+        let seq = arg_a[next_u() % arg_a.len()];
+        let x = arg_x[next_u() % arg_x.len()];
+        let lo = lo_names[next_u() % lo_names.len()];
+        let lim = lims[next_u() % lims.len()];
+        let acc = accs[next_u() % accs.len()];
+        let suf = next_u() % 97;
+        let fn_name = format!("{noun}_py_{suf}");
+        let h_name = format!("{h_verb}_h_{suf}");
+        let (goal, code, syms) = match next_u() % 12 {
+            0 => (
+                format!("write python def {fn_name}({seq}) summing positive values with a loop accumulator"),
+                format!("def {fn_name}({seq}):\n    {acc} = 0\n    for {x} in {seq}:\n        if {x} > 0:\n            {acc} += {x}\n    return {acc}"),
+                vec![fn_name, seq.to_string(), acc.to_string(), x.to_string()],
+            ),
+            1 => (
+                format!("write python def {fn_name}({seq}, {lim}) counting items >= {lim}"),
+                format!("def {fn_name}({seq}, {lim}):\n    {acc} = 0\n    for {x} in {seq}:\n        if {x} >= {lim}:\n            {acc} += 1\n    return {acc}"),
+                vec![fn_name, seq.to_string(), lim.to_string(), acc.to_string(), x.to_string()],
+            ),
+            2 => (
+                format!("write python def {fn_name}({seq}) filtering even integers into a new list"),
+                format!("def {fn_name}({seq}):\n    out = []\n    for {x} in {seq}:\n        if {x} % 2 == 0:\n            out.append({x})\n    return out"),
+                vec![fn_name, seq.to_string(), x.to_string()],
+            ),
+            3 => (
+                format!("write python def {fn_name}({seq}) summing even values with a loop"),
+                format!("def {fn_name}({seq}):\n    {acc} = 0\n    for {x} in {seq}:\n        if {x} % 2 == 0:\n            {acc} += {x}\n    return {acc}"),
+                vec![fn_name, seq.to_string(), acc.to_string(), x.to_string()],
+            ),
+            4 => (
+                format!("write python def {fn_name}({x}, {lim}) clamping {x} to [0, {lim}]"),
+                format!("def {fn_name}({x}, {lim}):\n    if {x} < 0:\n        return 0\n    if {x} > {lim}:\n        return {lim}\n    return {x}"),
+                vec![fn_name, x.to_string(), lim.to_string()],
+            ),
+            5 => (
+                format!("write python def {fn_name}({x}, {lim}) returning absolute difference magnitude"),
+                format!("def {fn_name}({x}, {lim}):\n    diff = {x} - {lim}\n    if diff < 0:\n        return -diff\n    return diff"),
+                vec![fn_name, x.to_string(), lim.to_string()],
+            ),
+            6 => (
+                format!("write python helper {h_name}(n) and {fn_name}({x}, {lim}) returning {h_name}({x}) + {lim}"),
+                format!("def {h_name}(n):\n    return n * 2\n\ndef {fn_name}({x}, {lim}):\n    return {h_name}({x}) + {lim}"),
+                vec![h_name, fn_name, x.to_string(), lim.to_string()],
+            ),
+            7 => (
+                format!("write python def {fn_name}({seq}) returning prefix sums"),
+                format!("def {fn_name}({seq}):\n    {acc} = 0\n    out = []\n    for {x} in {seq}:\n        {acc} += {x}\n        out.append({acc})\n    return out"),
+                vec![fn_name, seq.to_string(), acc.to_string(), x.to_string()],
+            ),
+            8 => (
+                format!("write python def {fn_name}({x}, {lim}) computing integer power by loop"),
+                format!("def {fn_name}({x}, {lim}):\n    {acc} = 1\n    for _ in range({lim}):\n        {acc} *= {x}\n    return {acc}"),
+                vec![fn_name, x.to_string(), lim.to_string(), acc.to_string()],
+            ),
+            9 => (
+                format!("write python def {fn_name}({seq}) deduplicating while preserving order"),
+                format!("def {fn_name}({seq}):\n    seen = set()\n    out = []\n    for {x} in {seq}:\n        if {x} not in seen:\n            seen.add({x})\n            out.append({x})\n    return out"),
+                vec![fn_name, seq.to_string(), x.to_string()],
+            ),
+            10 => (
+                format!("write python def {fn_name}({x}, {lo}, {lim}) clamping {x} between {lo} and {lim}"),
+                format!("def {fn_name}({x}, {lo}, {lim}):\n    if {x} < {lo}:\n        return {lo}\n    if {x} > {lim}:\n        return {lim}\n    return {x}"),
+                vec![fn_name, x.to_string(), lo.to_string(), lim.to_string()],
+            ),
+            _ => (
+                format!("write python def {fn_name}({seq}) counting strictly positive values with a loop"),
+                format!("def {fn_name}({seq}):\n    {acc} = 0\n    for {x} in {seq}:\n        if {x} > 0:\n            {acc} += 1\n    return {acc}"),
+                vec![fn_name, seq.to_string(), acc.to_string(), x.to_string()],
+            ),
+        };
+        if !dedup.is_leaked(&syms[0], &code) {
+            out.push(RawCodeDoc {
+                lang_id: "python".to_string(),
+                goal,
+                code,
+                body_parts: None,
+                symbols: syms,
+                cond: py_cond,
+            });
+        }
     }
     out
 }
@@ -1078,12 +1204,20 @@ fn load_permissive_m122_code_docs(
         if code_t.len() < 16 || code_t.len() > 2400 || dedup.is_leaked("", code_t) {
             return;
         }
+        if lang == "python" && has_bloated_python_docstring(code_t) {
+            return;
+        }
+        let symbols = if lang == "python" {
+            extract_python_def_symbols(code_t)
+        } else {
+            Vec::new()
+        };
         out.push(RawCodeDoc {
             lang_id: lang.to_string(),
             goal: goal.trim().chars().take(240).collect(),
             code: code_t.to_string(),
             body_parts: None,
-            symbols: Vec::new(),
+            symbols,
             cond,
         });
     };
@@ -2156,7 +2290,15 @@ fn load_permissive_code_chunk(
             if row.code.trim().len() < 16 {
                 continue;
             }
-            let name_hint = row.symbols.first().map(String::as_str).unwrap_or("");
+            if row.lang == "python" && has_bloated_python_docstring(&row.code) {
+                continue;
+            }
+            let syms = if row.symbols.is_empty() && row.lang == "python" {
+                extract_python_def_symbols(&row.code)
+            } else {
+                row.symbols
+            };
+            let name_hint = syms.first().map(String::as_str).unwrap_or("");
             if dedup.is_leaked(name_hint, &row.code) {
                 continue;
             }
@@ -2166,7 +2308,7 @@ fn load_permissive_code_chunk(
                 goal: row.goal,
                 code: row.code,
                 body_parts: None,
-                symbols: row.symbols.into_iter().take(BPE_MAX_COPY_SLOTS).collect(),
+                symbols: syms.into_iter().take(BPE_MAX_COPY_SLOTS).collect(),
                 cond: code_cond,
             });
             taken += 1;
@@ -2207,6 +2349,16 @@ struct FlexCodeSample {
     copy_keys_idx: Option<usize>,
 }
 
+fn validate_code_replay_expr_docs(docs: &[RawCodeDoc]) -> Result<(), WorkspaceError> {
+    if let Some((idx, bad)) = docs.iter().enumerate().find(|(_, d)| d.body_parts.is_none()) {
+        return Err(WorkspaceError::Store(format!(
+            "replay_expr_docs[{idx}] (lang={}) has body_parts=None; Loop C only consumes ExprBody docs — move free multi-block docs into free_poly_docs",
+            bad.lang_id
+        )));
+    }
+    Ok(())
+}
+
 /// Milestone 115 (`CODE-4`): Chunked streaming `Desktop60M` `B=8` + `p_uncond` CFG + `32`-token
 /// `ExprBody` AST canvas replay trainer on strictly permissive code (`zero GFDL-1.2`).
 fn train_code_vocoder_permissive_streaming(
@@ -2243,7 +2395,6 @@ fn train_code_vocoder_permissive_streaming(
 
     // 1. Prepare balanced permissive replay pool (`ExprBody` 32-tok canvases + 12-family free multi-block docs).
     let mut replay_expr_docs = build_procedural_code_docs(6_000, cfg.seed);
-    replay_expr_docs.extend(build_python_multiline_rebalance_docs((6_000 * 35) / 100));
     let poly_expr = crate::code_vocoder_polyglot::build_polyglot_procedural_docs(
         3_000,
         cfg.seed ^ 0x115A_0007,
@@ -2258,13 +2409,16 @@ fn train_code_vocoder_permissive_streaming(
     replay_expr_docs.extend(poly_expr);
     replay_expr_docs.extend(go_expr_extra.clone());
     replay_expr_docs.extend(go_expr_extra);
+    validate_code_replay_expr_docs(&replay_expr_docs)?;
     deterministic_shuffle(&mut replay_expr_docs, cfg.seed ^ 0x115E_0001);
 
-    let free_poly_docs = crate::code_vocoder_polyglot::build_polyglot_free_multiblock_docs(
+    let mut free_poly_docs = crate::code_vocoder_polyglot::build_polyglot_free_multiblock_docs(
         2_000,
         cfg.seed ^ 0x115F_0002,
         &dedup,
     );
+    free_poly_docs.extend(build_python_multiline_rebalance_docs(800));
+    deterministic_shuffle(&mut free_poly_docs, cfg.seed ^ 0x115F_0003);
 
     // 2. Load held-out validation docs (zero train overlap).
     let (val_free_docs, _) = load_permissive_code_chunk(perm_dir, "val_", 0, 200, &dedup);
@@ -2321,6 +2475,14 @@ fn train_code_vocoder_permissive_streaming(
     voc_cfg.vocab_size = bpe.vocab_size();
     voc_cfg.block_size = free_blk;
     voc_cfg.max_seq_len = 256;
+    voc_cfg.training_mode = Some("code_m115_permissive".to_string());
+    if can_warm_start {
+        if let Some(existing) = neuroaxis_grounding::TextVocoderConfig::load_meta_for_ckpt(&ckpt_path) {
+            voc_cfg
+                .validate_warm_start_compat(&existing)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        }
+    }
     voc_cfg
         .save_meta_for_ckpt(&ckpt_path)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -2455,7 +2617,13 @@ fn train_code_vocoder_permissive_streaming(
 
     let bs = cfg.batch_size.max(8);
     let per_lang_cap = (cfg.chunk_docs / crate::code_vocoder_polyglot::M85_LANGUAGES.len()).max(200);
-    let max_chunks = if can_warm_start { 5usize } else { 16usize };
+    let max_chunks = if cfg.probe_only {
+        1usize
+    } else if can_warm_start {
+        5usize
+    } else {
+        16usize
+    };
     let mut total_tokens_seen = 0usize;
     let mut total_blocks = 0usize;
     let mut copy_annotated_blocks = 0usize;
@@ -2751,6 +2919,25 @@ fn train_code_vocoder_permissive_streaming(
                     ));
                     expr_blocks_added += 1;
                 }
+            }
+        }
+
+        if chunk_idx == 0 {
+            let py_free_cnt = free_poly_docs
+                .iter()
+                .filter(|d| d.lang_id == "python")
+                .count();
+            println!(
+                "[M115 Pool Audit] stack_blocks={stack_blocks_added} free_poly_blocks={poly_blocks_added} (py_docs={py_free_cnt}) expr_blocks={expr_blocks_added}"
+            );
+            if stack_blocks_added == 0
+                || poly_blocks_added == 0
+                || expr_blocks_added == 0
+                || py_free_cnt == 0
+            {
+                return Err(WorkspaceError::Store(format!(
+                    "M115 chunk 0 pool audit failed: stack={stack_blocks_added}, free_poly={poly_blocks_added}, py_free_docs={py_free_cnt}, expr={expr_blocks_added}"
+                )));
             }
         }
 
@@ -3089,7 +3276,13 @@ fn train_code_vocoder_permissive_streaming(
             valid_model
                 .save_checkpoint(&ckpt_path)
                 .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            voc_cfg.val_response_ppl_x100 =
+                Some((val_free_mdlm.exp().min(9999.0) * 100.0).round() as u32);
+            voc_cfg
+                .save_meta_for_ckpt(&ckpt_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         }
+        let ch_secs = ch_t0.elapsed().as_secs_f64();
         println!(
             "  [M115 ch {}/{} toks={:.2}M] steps={} train={:.4} (mdlm={:.4}, copy={:.4}) | val_free={:.4} (ppl={:.2}) val_expr={:.4} acc={:.1}% val_copy={:.4}{} ({:.1}s)",
             chunk_idx + 1,
@@ -3105,8 +3298,14 @@ fn train_code_vocoder_permissive_streaming(
             val_expr_acc * 100.0,
             val_free_copy,
             if improved { " *best*" } else { "" },
-            ch_t0.elapsed().as_secs_f64()
+            ch_secs
         );
+        if cfg.probe_only {
+            println!(
+                "[PROBE] chunk=1 elapsed={ch_secs:.1}s steps={step_cnt} ({:.2} steps/s) bs={bs}",
+                step_cnt as f64 / ch_secs.max(1e-6)
+            );
+        }
     }
 
     println!(
@@ -3422,21 +3621,43 @@ mod tests {
 
     #[test]
     fn python_multiline_rebalance_docs_have_loops_and_conditionals() {
-        let docs = build_python_multiline_rebalance_docs(16);
-        assert_eq!(docs.len(), 16);
+        let docs = build_python_multiline_rebalance_docs(40);
+        assert_eq!(docs.len(), 40);
+        let dedup = crate::code_vocoder_polyglot::EvalDedupIndex::from_m85_and_m115_eval();
+        let mut unique_names = std::collections::HashSet::new();
+        let bpe = ByteBpeTokenizer::train_from_texts(
+            &docs.iter().map(|d| d.code.clone()).collect::<Vec<_>>(),
+            512,
+        );
         for d in &docs {
             assert_eq!(d.lang_id, "python");
+            assert!(d.body_parts.is_none(), "expected free multi-block doc (body_parts: None): {}", d.code);
             assert!(d.code.starts_with("def "), "expected def header: {}", d.code);
             assert!(
                 d.code.lines().count() >= 4,
                 "expected multi-line function: {}",
                 d.code
             );
-            assert!(
-                d.code.contains("for ") && (d.code.contains("if ") || d.code.contains("+=") || d.code.contains("*=")),
-                "expected loop/conditional/accumulator in: {}",
-                d.code
-            );
+            assert!(!d.symbols.is_empty(), "expected COPY_i symbols populated: {}", d.code);
+            assert!(!dedup.is_leaked(&d.symbols[0], &d.code), "eval leak detected: {}", d.code);
+            let encoded = bpe.encode_with_copy_spans(&d.code, &d.symbols);
+            let copy_hits = encoded
+                .iter()
+                .filter(|&&t| t >= BPE_COPY_BASE_ID && t < BPE_COPY_BASE_ID + (BPE_MAX_COPY_SLOTS as u16))
+                .count();
+            assert!(copy_hits >= 2, "expected >= 2 COPY_i tokens, got {copy_hits} for {}", d.code);
+            unique_names.insert(d.symbols[0].clone());
         }
+        assert!(unique_names.len() >= 15, "expected randomized parametric names, got {}", unique_names.len());
+        let extracted = extract_python_def_symbols("def clamp_x(self, v: int, hi: int = 10) -> int:\n    return v");
+        assert_eq!(extracted, vec!["clamp_x", "v", "hi"]);
+    }
+
+    #[test]
+    fn validate_code_replay_expr_docs_rejects_missing_body_parts() {
+        let docs = build_python_multiline_rebalance_docs(2);
+        let err = validate_code_replay_expr_docs(&docs)
+            .expect_err("body_parts: None doc must be rejected from replay_expr_docs");
+        assert!(err.to_string().contains("body_parts=None"), "got: {err}");
     }
 }

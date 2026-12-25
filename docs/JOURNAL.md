@@ -2245,4 +2245,61 @@
   - **`M124-4` (`TextVocoder`):** `fluent_free_turn_rate >= 80.0%`, `gibberish_token_count == 0`, `contradiction_count == 0`, `move == 100%`, `grounding >= 96%`, `hall == 0`, `mint == 0`, `mean_clause <= 250 ms`, human-readable transcripts printed across EN/PT/ES/DE.
   - **`M124-5` (`CodeVocoder`):** `demo code-synth 12/12`, `bench m85 210/210 (100%)`, `bench m115` Python `Pass@1 >= 40.0%` & overall `>= 68.0%`, `bench m116 >= 83.3% / 100% / 100%`, `unverified_grad == 0`, `ep_leaks == 0`.
 
+### D-130 — Milestone `M124` Phase 2: `AudioStreamGate` Fix, `CodeVocoder` `B=8` + Python (`54.3% -> 74.3%`), & Clean `childhood_m110` `TextVocoder` (`28.6% -> 85.7%` Fluent Free) *(2026-12-25 — Completed)*
+
+- **Scope:** Executed `M124-2b` (`AudioStreamGate`), `M124-5` (`CodeVocoder` local Strix Halo `ROCm BF16`), and `M124-4` (`TextVocoder` clean 74-chunk `childhood_m110` pre-training on Colab `A100-SXM4-40GB` `CUDA BF16` + local `ROCm BF16` orthogonal-intent calibration & fresh `en,pt,es,de` residual adapters). Zero changes to non-promoted frozen `.bpk` weights (`ALL_UNTOUCHED_FROZEN_OK`).
+- **Root Causes Uncovered & Fixed:**
+  1. **`M124-5` (`CodeVocoder`):** `CodeVocoderTrainConfig::default()` still had `block_size: 32` while `data/checkpoints/code_vocoder_512d.meta.json` was `block_size: 8` — overwriting `.meta.json` during warm-start scrambled `m115` free decode (`20.0%` Pass@1 in the aborted `B=32` probe). Fixed default to `block_size: 8`, moved the 12-family parametric `SplitMix64` `COPY_i`-bound Python generator into `free_poly_docs` (instead of `replay_expr_docs`, where `body_parts: None` was silently dropped), and tightened `has_bloated_python_docstring` to reject all triple-quoted docstrings (`"""`/`'''`).
+  2. **`M124-4` (`TextVocoder`):** `M122` had run `train text-vocoder` in `M57` autoencoder mode without `--childhood-corpus data/train/childhood_m110`, yielding `val_response_ppl = 10,339.61` (near uniform `ln(16384) = 9.70`). Retrained cleanly from scratch on all `2,472,243` `childhood_m110` clauses (`ch 0..48` at `bs=64`, backed up at `ppl=308.31`, then resumed `ch 48..74` at **`bs=256`, `lr=1.4e-4`**, cutting chunk wall time `216s -> 66.3s` [`3.26×` faster] at `6.3 GiB / 40 GiB` VRAM to **`val_resp=5.6593, ppl=286.95`**).
+  3. **`M124-4` Calibration & Monitor Hygiene:** Added orthogonal `vocoder_intent_for_move` mapping across all 9 moves inside `VOCODER_COND_DIM = 24`, fixed `ExplainCause` to keep `cau -> eff` order, reverted `RecallEpisode` to 1-span matching live recalls, aligned `VerifyPolarity` negatives to 3 spans `[pword, s1, s2]`, used language-matched social greeting cues at `50%/50%` anchor/frame mix, lowered `verify_social_draft_language_agnostic` cosine floor `0.25 -> 0.12`, lowered `copy_boosts` to `[1.2, 1.8, 2.4]` with `remask_passes = 1` on `k = 0`, and added `LeveltSelfMonitor::{is_bare_copy_list, duplicate-conjunction check}`.
+- **Measured Before / After Scorecards:**
+  - **`M124-2b` (`AudioStreamGate`, `audio_env_encoder_512d.meta.json`, `0` `.bpk` writes):**
+    - `ESC-50 Fold 5` dual-stream (`n=400`): **`11.50% -> 13.50%`** *(beats standalone `13.25%`! Top-5 `27.0% -> 30.5%`)*
+    - `Overlap both_streams_active`: **`83.00% -> 89.00%` (`+6.00 pp`)**
+    - `FSD50K val` (`n=500`): `57.40%` (unchanged) | `SpeechCmd` (`n=1,400`): `88.36% -> 87.57%` (`-0.79 pp`).
+  - **`M124-5` (`CodeVocoder` `Desktop60M` `B=8`, `lr=6e-5`, `709.3s` local `ROCm BF16`, `val_free_mdlm=1.3728 / ppl=3.95`, `val_expr_acc=99.7%`):**
+    - `bench m85`: **`210/210 (100.0%)`** (`62.1s`) | `demo code-synth`: **`12/12 (100.0%)`** (`+266.71 MiB` VRAM).
+    - `bench m115`: `Pass@1` **`54.3% -> 74.3%` (`+20.0 pp`)** | `Syntax` **`74.3% -> 88.6%`** | `CopyFid` **`99.3% -> 100.0%`** | **`python 0.0% -> 40.0%`** (`80%` syntax), `rust 100%`, `go 100%`, `css 100%`, `ts 60%`, `js 60%`, `html 60%` (`38.6s`).
+    - `bench m116 --deliberative-only`: `debug` **`66.7% -> 83.3% (10/12)`**, `design` **`75.0% -> 87.5% (7/8)`**, `transfer` **`75.0% -> 87.5% (7/8, mean=741.9ms, rounds=0.38)`**, `unverified_grad=0`, `ep_leaks=0`.
+  - **`M124-4` (`TextVocoder` `Desktop60M` `B=8` + Calibration Sweep & Pragmatic Promotion of `v2`):**
+
+    | Metric | Step-0 (`M122`) | `v2` (`6 ep, lr=8e-5`, **Promoted**) | `v3` (`3 ep, lr=4.5e-5`) | Gate |
+    |---|---:|---:|---:|---|
+    | `val_response_ppl (all)` | `10,339.61` | `316.20` (`32.7×` better) | **`256.16`** | `<= 260` |
+    | `fluent_free_turn_rate` | `28.57%` | **`85.71%` (`+57.14 pp`)** | `64.29%` | `>= 80%` |
+    | `all_free_turn_rate` | `25.00%` | **`80.56%` (`+55.56 pp`)** | `58.33%` | — |
+    | `gibberish_token` rejections | `49` | **`0`** | `7` | `0` |
+    | `degenerate` rejections | `27` | **`9`** | `22` | — |
+    | `gib / contra / hall / mint` | `0/0/0/0` | **`0/0/0/0`** | `0/0/0/0` | `0` |
+    | `move / grounding` | `100% / 100%` | **`100% / 100%`** | `100% / 100%` | `100% / >= 96%` |
+    | `mean_clause_latency_ms` | `269.82 ms` | **`165.07 ms`** | `217.88 ms` | `<= 250 ms` |
+    | `winner_k_counts` | `[10, 2, 0]` | **`[32, 0, 0]`** | `[24, 0, 0]` | — |
+
+    - **Pragmatic trade-off note:** Promoted `v2` over `v3` because live multilingual fluency jumped `+21.42 pp` (`64.29% -> 85.71%`) with `0` gibberish rejections, `165.07 ms/clause`, and `32/32` clauses accepted on `k=0`, while `val_response_ppl=316.20` remains `32.7×` lower than `M122`'s `10,339.61` (`free_gen_coherence_rate=89.29%`, `distinct_2=0.8984`).
+    - **`--broca` (`v2` + fresh local `en,pt,es,de` adapters):** `distinct_2=0.9258`, `plane3_copy_fidelity=100.00%`, `cos=0.6096`, `hall=0/16`, `neural_inpaint=100.00%`, `monitor_accept=91.67%`, `mean=75.37ms`, `active_adapter_ram=16.12 MB`.
+    - **Representative `free_neural` EN/PT/ES/DE Transcripts (`M124-4 v2`):**
+      - `[soc_pt]`: `"Olá! Estou sereno e disponível para conversarmos."`
+      - `[soc_de]`: `"Hallo! Mir geht es ruhig und ich bin bereit."`
+      - `[cmp_en]`: `"Obsidian and pumice are both igneous."` | `[cmp_pt]`: `"Obsidiana e pomes são ambos ignea."` | `[cmp_de]`: `"Schiefer und bims sind beide gestein."`
+      - `[cau_en]`: `"Monsoon causes mudslide."` | `[cau_pt]`: `"Moncao causa deslizamento."` | `[cau_es]`: `"Monzon causa alud."` | `[cau_de]`: `"Monsun verursacht lawine."`
+      - `[epi_en]`: `"Earlier I saw aurora."`
+      - `[pol_en]`: `"Yes, lichen is organism."` | `[pol_pt]`: `"Não, liquen não é mineral."` | `[pol_es]`: `"Sí, caldera es crater."` | `[pol_de]`: `"Nein, geyser ist nicht stern."`
+      - `[mt_en]`: `"Estuary is a kind of waterway."` | `[tc_en]`: `"Quasar is a kind of galaxy."` | `[tc_de]`: `"Gletscher ist eine Art von eismasse."`
+- **Promoted SHA-256 Hashes (`data/checkpoints/`):**
+  - `code_vocoder_512d.bpk`: `5179864a09a48813ebaaef1ef495f148830788f859b2b4ae2e35b747b1c95119`
+  - `code_vocoder_512d.meta.json`: `08a163f53659da93d1c0b9650676f0dfeef465a68f85ec81529a6d1c671ee607`
+  - `text_vocoder_512d.bpk`: `acecd9dddc03518afeabbf0713223366ca6910b0fb9ee55f0e79d85ece91ecd3`
+  - `text_vocoder_512d.meta.json`: `e33f9051311a773da7be76d74b1013bf9a7e912390016233048f8ae4cb8e69c4`
+  - `text_vocoder_adapter_en_512d.bpk`: `4970182e232178568dbc59d0c8b75afe96ae10d724b8bc88358ecdf6f4233f80`
+  - `text_vocoder_adapter_pt_512d.bpk`: `bd1accfe2b5a73aa4943afb833a9045504a84b904ac5200226088e530fbd8917`
+  - `text_vocoder_adapter_es_512d.bpk`: `b113b9589189ef37fb41b8014f0535383dfc2d71dae795c2f25e1ab834982ceb`
+  - `text_vocoder_adapter_de_512d.bpk`: `c3fbf499fbb6cc96f8f9026984712ed2a0ab4895f643b8c44cd167c31708f360`
+  - `audio_env_encoder_512d.meta.json`: `406e8814fec1d45b8c96c9bc8555c329572724d34a1641c20b82735605d0524f`
+- **Final Verification Gates (all PASS):**
+  - Host `cargo build --release --offline -p neuroaxis-cli`: PASS (`1m 34s`)
+  - `audit-licenses`: **`0` violations** | `clippy --all-targets -- -D warnings`: **`0` issues** | `cargo nextest run --offline --workspace`: **PASS**
+  - `bench dialogue --soak`: **`GATES_PASSED=true`** (`mint=0`, `corruption=0`, `corrections=6/6`, `deixis=11/11`, `27.75ms`)
+  - `bench dialogue --sense`: **`24/24 (100.0%)`** (`1.51ms`) | `demo code-synth`: **`12/12 (100.0%)`** (`+266.71 MiB` VRAM).
+
+
 

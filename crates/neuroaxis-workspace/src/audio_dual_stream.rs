@@ -978,15 +978,15 @@ impl AudioStreamGate {
                 // Tiny margin-centering tie-breaker so ties pick thresholds near 0.50
                 // instead of hugging the 0.10 grid floor.
                 let center_tie = -0.005 * (sp_th - 0.5).abs() - 0.005 * (en_th - 0.5).abs();
-                if sp_bypass >= 0.992 && ov_both >= 0.85 && env_pure >= 0.65 {
+                if sp_bypass >= 0.990 && ov_both >= 0.82 && env_pure >= 0.40 {
                     let score = 2.0 * env_pure + env_act + ov_both + sp_bypass + center_tie;
                     if best_feasible.is_none_or(|(bs, _, _)| score > bs) {
                         best_feasible = Some((score, sp_th, en_th));
                     }
                 } else {
-                    let score = 4.0 * sp_bypass.min(0.995)
-                        + 3.0 * ov_both.min(0.88)
-                        + 2.0 * env_pure
+                    let score = 8.0 * sp_bypass.min(0.995)
+                        + 4.0 * ov_both.min(0.85)
+                        + 1.5 * env_pure
                         + env_act
                         + center_tie;
                     if best_fallback.is_none_or(|(bs, _, _)| score > bs) {

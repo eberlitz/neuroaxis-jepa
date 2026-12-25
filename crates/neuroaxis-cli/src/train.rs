@@ -2641,7 +2641,9 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
     let mut cfg = neuroaxis_workspace::TextVocoderTrainConfig::default();
     let mut data_root = default_data_root();
     let mut explicit_batch_size = false;
+    let mut explicit_block_size = false;
     let mut m111_frame_calibrate = false;
+    let mut legacy_m57 = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -2714,6 +2716,7 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     cfg.block_size = v.parse().map_err(|_| format!("invalid --block-size '{v}'"))?;
+                    explicit_block_size = true;
                 }
             }
             "--out-ckpt" => {
@@ -2781,6 +2784,14 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
             "--m111-frame-calibrate" => {
                 m111_frame_calibrate = true;
             }
+            "--legacy-m57-autoencoder" => {
+                legacy_m57 = true;
+            }
+            "--probe" => {
+                cfg.probe_only = true;
+                cfg.epochs = 1;
+                cfg.max_chunks = Some(1);
+            }
             "--max-chunks" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -2793,6 +2804,22 @@ pub(crate) fn run_train_text_vocoder(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for train-text-vocoder: '{other}'")),
         }
         i += 1;
+    }
+
+    if !m111_frame_calibrate && !legacy_m57 && cfg.childhood_corpus_dir.is_none() {
+        let default_ch = neuroaxis_ingest::resolve_train_dir(&data_root).join("childhood_m110");
+        if default_ch.is_dir() {
+            cfg.childhood_corpus_dir = Some(default_ch);
+            if !explicit_block_size {
+                cfg.block_size = 8;
+                cfg.max_blocks = 3;
+            }
+        } else {
+            return Err(format!(
+                "missing childhood_m110 corpus '{}'; pass --childhood-corpus <PATH> or --legacy-m57-autoencoder explicitly",
+                default_ch.display()
+            ));
+        }
     }
 
     let (device, dtype_label, adapter_desc) = init_training_gpu()?;
@@ -3164,6 +3191,9 @@ pub(crate) fn run_train_code_vocoder(args: &[String]) -> Result<(), String> {
                         .parse()
                         .map_err(|_| format!("invalid --chunk-docs '{v}'"))?;
                 }
+            }
+            "--probe" => {
+                cfg.probe_only = true;
             }
             other => return Err(format!("unknown option for train-code-vocoder: '{other}'")),
         }

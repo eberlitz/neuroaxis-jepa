@@ -1073,6 +1073,45 @@ pub struct TextVocoderPipeline {
     latest_verified_slot: Option<Arc<Mutex<Option<VerifiedReplyMeta>>>>,
 }
 
+/// Authoritative orthogonal Move -> `VOCODER_INTENT_*` mapping shared by live synthesis
+/// (`vocoder_pipeline.rs`) and `M111`/`M124-4` frame calibration (`vocoder_train.rs`).
+/// Prevents intent-ID collision across distinct communicative moves inside the existing
+/// `VOCODER_COND_DIM = 24` conditioning vector (Invariant 6, zero `.bpk` layout change).
+pub(crate) fn vocoder_intent_for_move(
+    move_kind: crate::discourse_planner::CommunicativeMove,
+    polarity: Option<bool>,
+    aff_joy: f32,
+    aff_pain: f32,
+) -> usize {
+    use crate::discourse_planner::CommunicativeMove;
+    match move_kind {
+        CommunicativeMove::SocialGreeting | CommunicativeMove::ExpressAffect => {
+            if aff_joy >= aff_pain {
+                VOCODER_INTENT_EXPRESS_JOY
+            } else {
+                VOCODER_INTENT_EXPRESS_PAIN
+            }
+        }
+        CommunicativeMove::CompareEntities => VOCODER_INTENT_STATEMENT,
+        CommunicativeMove::ExplainCause => VOCODER_INTENT_FOLLOWUP,
+        CommunicativeMove::RecallEpisode => neuroaxis_grounding::VOCODER_INTENT_NARRATIVE,
+        CommunicativeMove::VerifyPolarity => {
+            if polarity == Some(false) {
+                neuroaxis_grounding::VOCODER_INTENT_REFUSAL
+            } else {
+                VOCODER_INTENT_ANSWER
+            }
+        }
+        CommunicativeMove::AcknowledgeTeach => VOCODER_INTENT_REPAIR,
+        CommunicativeMove::CuriosityFollowUp | CommunicativeMove::AskClarification => {
+            VOCODER_INTENT_ASK_CLARIFICATION
+        }
+        CommunicativeMove::ExplainConcept
+        | CommunicativeMove::FollowUpElaborate
+        | CommunicativeMove::ReconcileBelief => VOCODER_INTENT_REPORT_FACT,
+    }
+}
+
 /// Language-agnostic social-intent validator (`M123-6`, Invariant 1 — zero hardcoded vocabularies).
 /// Checks minimum length, semantic round-trip alignment with the social `EventPragmaticFrame`,
 /// and (when Wernicke is loaded) rejects interrogative/correction/clarification acts.
@@ -1087,7 +1126,7 @@ pub(crate) fn verify_social_draft_language_agnostic(
     if text.split_whitespace().count() < 2 {
         return false;
     }
-    if !round_trip_cosine.is_finite() || round_trip_cosine < 0.25 {
+    if !round_trip_cosine.is_finite() || round_trip_cosine < 0.12 {
         return false;
     }
     if let Some(wk) = wernicke {
@@ -1814,7 +1853,12 @@ impl TextVocoderPipeline {
                                     expected_polarity: None,
                                     anchor_vec,
                                     fallback_text: Some(fb),
-                                    intent_id: VOCODER_INTENT_ANSWER,
+                                    intent_id: vocoder_intent_for_move(
+                                        CommunicativeMove::CompareEntities,
+                                        None,
+                                        aff.joy,
+                                        aff.pain,
+                                    ),
                                     is_social: false,
                                 });
                             }
@@ -1854,7 +1898,12 @@ impl TextVocoderPipeline {
                                     expected_polarity: None,
                                     anchor_vec,
                                     fallback_text: Some(fb),
-                                    intent_id: VOCODER_INTENT_ANSWER,
+                                    intent_id: vocoder_intent_for_move(
+                                        CommunicativeMove::ExplainConcept,
+                                        None,
+                                        aff.joy,
+                                        aff.pain,
+                                    ),
                                     is_social: false,
                                 });
                             }
@@ -1920,15 +1969,12 @@ impl TextVocoderPipeline {
                                 .filter(|v| l2_norm(v) > 1e-6)
                                 .map(|v| l2_normalize(&v))
                         });
-                        let intent_id = if is_social {
-                            if aff.joy >= aff.pain {
-                                VOCODER_INTENT_EXPRESS_JOY
-                            } else {
-                                VOCODER_INTENT_EXPRESS_PAIN
-                            }
-                        } else {
-                            VOCODER_INTENT_ANSWER
-                        };
+                        let intent_id = vocoder_intent_for_move(
+                            frame.move_kind,
+                            frame.polarity,
+                            aff.joy,
+                            aff.pain,
+                        );
                         clause_specs.push(ClauseSpec {
                             copy_spans: c_spans,
                             copy_keys: c_keys,
@@ -1995,7 +2041,12 @@ impl TextVocoderPipeline {
                                 expected_polarity: None,
                                 anchor_vec,
                                 fallback_text: fb,
-                                intent_id: VOCODER_INTENT_ANSWER,
+                                intent_id: vocoder_intent_for_move(
+                                    crate::discourse_planner::CommunicativeMove::ExplainConcept,
+                                    None,
+                                    aff.joy,
+                                    aff.pain,
+                                ),
                                 is_social: false,
                             });
                         }
@@ -2034,7 +2085,12 @@ impl TextVocoderPipeline {
                         expected_polarity: None,
                         anchor_vec,
                         fallback_text: fb,
-                        intent_id: VOCODER_INTENT_ANSWER,
+                        intent_id: vocoder_intent_for_move(
+                            crate::discourse_planner::CommunicativeMove::ExplainConcept,
+                            None,
+                            aff.joy,
+                            aff.pain,
+                        ),
                         is_social: false,
                     });
                 }
@@ -2251,7 +2307,12 @@ impl TextVocoderPipeline {
                                                             expected_polarity: None,
                                                             anchor_vec,
                                                             fallback_text: fb,
-                                                            intent_id: VOCODER_INTENT_ANSWER,
+                                                            intent_id: vocoder_intent_for_move(
+                                                                crate::discourse_planner::CommunicativeMove::ExplainConcept,
+                                                                None,
+                                                                aff.joy,
+                                                                aff.pain,
+                                                            ),
                                                             is_social: false,
                                                         });
                                                         break;
@@ -2305,8 +2366,8 @@ impl TextVocoderPipeline {
                                 let p_start = emitted_tids.len().saturating_sub(max_prefix_toks);
                                 let pref_slice = emitted_tids[p_start..].to_vec();
 
-                                let cfg_scales = [0.0f32, 0.5, 0.8];
-                                let copy_boosts = [2.2f32, 3.0, 3.8];
+                                let cfg_scales = [0.6f32, 1.0, 1.4];
+                                let copy_boosts = [1.2f32, 1.8, 2.4];
                                 let temps = [0.0f32, 0.12, 0.22];
                                 let clause_max_blocks = 2usize;
                                 let mut drafts: Vec<String> = Vec::with_capacity(3);
@@ -2329,9 +2390,9 @@ impl TextVocoderPipeline {
                                     let dec_cfg = VocoderDecodeConfig {
                                         max_blocks: clause_max_blocks,
                                         min_blocks: 1,
-                                        denoise_steps: 4,
+                                        denoise_steps: 8,
                                         parallel_conf_threshold: 0.90,
-                                        remask_passes: if k == 0 { 0 } else { 1 },
+                                        remask_passes: 1,
                                         remask_conf_threshold: 0.50,
                                         remask_allow_unemitted_copy: true,
                                         cfg_scale: cfg_scales[k],

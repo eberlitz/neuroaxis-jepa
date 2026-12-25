@@ -78,6 +78,8 @@ pub struct TextVocoderTrainConfig {
     pub start_chunk: usize,
     /// M110: Optional maximum number of chunks to train in this run (for cosine LR annealing).
     pub max_chunks: Option<usize>,
+    /// Pre-flight probe mode: run exactly 1 chunk and emit throughput summary.
+    pub probe_only: bool,
 }
 
 impl Default for TextVocoderTrainConfig {
@@ -110,6 +112,7 @@ impl Default for TextVocoderTrainConfig {
             warm_start_ckpt: None,
             start_chunk: 0,
             max_chunks: None,
+            probe_only: false,
         }
     }
 }
@@ -1422,6 +1425,7 @@ pub fn train_text_vocoder(
     );
 
     // 6. Initialize (or warm-start) `TextVocoder` and train with Rao-Blackwellized `BD3-LM` + masked-PAD.
+    voc_cfg.training_mode = Some("m57_autoencoder".to_string());
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev);
     if cfg.warm_start && warm_src.is_file() {
         match vocoder.clone().load_checkpoint(&warm_src) {
@@ -3418,6 +3422,8 @@ fn train_text_vocoder_childhood(
         let (mr, _) = build_multirel_adapter_docs(memory, cfg.dim, lang, lang_id, cap, cfg.seed, &blocked_subjects);
         gnd_docs.extend(mr);
     }
+    let m124_frame_docs = build_m111_disjoint_frame_docs(cfg.dim, 1_000, cfg.seed ^ 0x111F_0001)?;
+    gnd_docs.extend(m124_frame_docs);
     let _ = blocked_utts;
     deterministic_shuffle(&mut gnd_docs, cfg.seed ^ 0x6401);
     let word_lookup = build_word_embedding_lookup(memory);
@@ -3478,6 +3484,7 @@ fn train_text_vocoder_childhood(
     let mut voc_cfg = cfg.profile.config_for_dim(cfg.dim);
     voc_cfg.vocab_size = bpe.vocab_size();
     voc_cfg.block_size = blk;
+    voc_cfg.training_mode = Some("childhood_m110".to_string());
     let ckpt_path = cfg
         .out_ckpt
         .clone()
@@ -3487,6 +3494,13 @@ fn train_text_vocoder_childhood(
         .clone()
         .unwrap_or_else(|| ckpt_dir.join(format!("text_vocoder_{}d.bpk", cfg.dim)));
 
+    if cfg.warm_start && warm_src.is_file() {
+        if let Some(existing) = neuroaxis_grounding::TextVocoderConfig::load_meta_for_ckpt(&warm_src) {
+            voc_cfg
+                .validate_warm_start_compat(&existing)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        }
+    }
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev);
     if cfg.warm_start && warm_src.is_file() {
         match vocoder.clone().load_checkpoint(&warm_src) {
@@ -3505,10 +3519,13 @@ fn train_text_vocoder_childhood(
     let chunk_size = cfg.chunk_clauses.clamp(4_096, 65_536);
     let n_chunks = interleaved.len().div_ceil(chunk_size);
     let start_ci = cfg.start_chunk.min(n_chunks);
-    let end_ci = cfg
-        .max_chunks
-        .map(|m| start_ci.saturating_add(m).min(n_chunks))
-        .unwrap_or(n_chunks);
+    let end_ci = if cfg.probe_only {
+        (start_ci + 1).min(n_chunks)
+    } else {
+        cfg.max_chunks
+            .map(|m| start_ci.saturating_add(m).min(n_chunks))
+            .unwrap_or(n_chunks)
+    };
     let active_chunks = end_ci.saturating_sub(start_ci).max(1);
     let total_chunks = active_chunks * cfg.epochs.max(1);
     let est_steps_per_chunk = (chunk_size * 2) / bs;
@@ -3586,9 +3603,24 @@ fn train_text_vocoder_childhood(
             let mut copy_bank: Vec<QuantizedSlots> = Vec::new();
             let mut gnd_copy_idx: Vec<Option<usize>> = vec![None; ch_gnd.len()];
             if !ch_gnd.is_empty() {
+                let gnd_cues: Vec<String> = ch_gnd
+                    .iter()
+                    .map(|d| {
+                        if d.explicit_slots.is_none() && d.is_grounded {
+                            if !d.copy_spans.is_empty() {
+                                d.copy_spans.join(" ")
+                            } else {
+                                "hello greeting feeling today".to_string()
+                            }
+                        } else {
+                            d.text.clone()
+                        }
+                    })
+                    .collect();
                 let gnd_slot_inputs: Vec<(&str, Option<&[Vec<f32>]>)> = ch_gnd
                     .iter()
-                    .map(|d| (d.text.as_str(), d.explicit_slots.as_deref()))
+                    .zip(gnd_cues.iter())
+                    .map(|(d, cue)| (cue.as_str(), d.explicit_slots.as_deref()))
                     .collect();
                 let raw_g = build_vocoder_slots_batch(
                     &gnd_slot_inputs,
@@ -4085,6 +4117,8 @@ fn train_text_vocoder_childhood(
                         .to_device(&infer_dev)
                         .save_checkpoint(&ckpt_path)
                         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+                    voc_cfg.val_response_ppl_x100 =
+                        Some((val_mdlm.min(12.0).exp() * 100.0).round() as u32);
                     voc_cfg
                         .save_meta_for_ckpt(&ckpt_path)
                         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -4097,6 +4131,7 @@ fn train_text_vocoder_childhood(
                     val_mdlm.min(12.0).exp()
                 );
             }
+            let ch_secs = ch_t0.elapsed().as_secs_f64();
             println!(
                 "  [M110 ep {} ch {}/{} ({}/{})] steps={} toks={} train={:.4} (mdlm={:.4}, copy={:.4}){val_note} ({:.1}s)",
                 ep + 1,
@@ -4109,8 +4144,20 @@ fn train_text_vocoder_childhood(
                 final_loss,
                 final_mdlm_loss,
                 final_copy_loss,
-                ch_t0.elapsed().as_secs_f64()
+                ch_secs
             );
+            if cfg.probe_only {
+                let warn = if bs < 128 {
+                    " [WARN: bs < 128 may under-utilize >= 24 GiB GPUs]"
+                } else {
+                    ""
+                };
+                println!(
+                    "[PROBE] chunk=1 elapsed={ch_secs:.1}s steps={step_cnt} ({:.2} steps/s) tok/s={:.0} bs={bs}{warn}",
+                    step_cnt as f64 / ch_secs.max(1e-6),
+                    total_bpe_tokens as f64 / ch_secs.max(1e-6)
+                );
+            }
         }
     }
 
@@ -4154,7 +4201,7 @@ fn train_text_vocoder_childhood(
 /// clauses across `en`/`pt`/`es`/`de` (all 7 conversational moves), programmatically verifying
 /// `0` overlap against `m108-open-v1` (`EMBEDDED_OPEN_DIALOGUE_SUITE_JSON`) and `M97`–`M107`.
 fn build_m111_disjoint_frame_docs(
-    dim: usize,
+    _dim: usize,
     per_lang_cap: usize,
     seed: u64,
 ) -> Result<Vec<RawVocoderDoc>, WorkspaceError> {
@@ -4179,6 +4226,12 @@ fn build_m111_disjoint_frame_docs(
                 ("sailboat", "canoe", "vessel", "winged", "breeze", "drift", "buoyant", "bay", "crossing"),
                 ("compass", "sextant", "gauge", "handheld", "drift", "offset", "reliable", "cabin", "charting"),
                 ("sweater", "scarf", "garment", "knitted", "cold", "shivering", "cozy", "closet", "warmth"),
+                ("hammer", "chisel", "tool", "steel", "impact", "dent", "solid", "workshop", "carving"),
+                ("cedar", "maple", "timber", "dense", "moisture", "swelling", "fragrant", "forest", "joinery"),
+                ("lantern", "candle", "lamp", "portable", "heat", "smoke", "bright", "porch", "lighting"),
+                ("sparrow", "finches", "songbird", "feathered", "autumn", "migration", "agile", "meadow", "singing"),
+                ("ceramic", "porcelain", "pottery", "glazed", "kiln", "hardening", "smooth", "shelf", "serving"),
+                ("bridge", "viaduct", "structure", "arched", "traffic", "vibration", "strong", "valley", "crossing"),
             ],
         ),
         (
@@ -4192,6 +4245,12 @@ fn build_m111_disjoint_frame_docs(
                 ("veleiro", "canoa", "barco", "alado", "brisa", "correnteza", "flutuante", "baia", "travessia"),
                 ("bussola", "sextante", "medidor", "manual", "desvio", "atraso", "confiavel", "cabine", "orientacao"),
                 ("sueter", "cachecol", "roupa", "tricotado", "frio", "arrepio", "aconchegante", "armario", "abrigo"),
+                ("martelo", "formao", "ferramenta", "aco", "impacto", "marca", "solido", "oficina", "entalhe"),
+                ("cedro", "carvalho", "madeira", "denso", "chuva", "inchaco", "perfumado", "floresta", "marcenaria"),
+                ("lanterna", "vela", "luz", "portatil", "calor", "fumaca", "claro", "varanda", "sinal"),
+                ("pardal", "canario", "ave", "penado", "outono", "viagem", "agil", "campo", "canto"),
+                ("ceramica", "porcelana", "louca", "esmaltado", "forno", "dureza", "liso", "estante", "mesa"),
+                ("ponte", "viaduto", "estrutura", "arqueado", "peso", "vibracao", "forte", "vale", "passagem"),
             ],
         ),
         (
@@ -4205,6 +4264,12 @@ fn build_m111_disjoint_frame_docs(
                 ("velero", "canoa", "barco", "alado", "brisa", "deriva", "flotante", "bahia", "travesia"),
                 ("brujula", "sextante", "medidor", "manual", "desvio", "demora", "fiable", "camarote", "rumbo"),
                 ("sueter", "bufanda", "prenda", "tejido", "frio", "escalofrio", "calido", "armario", "abrigo"),
+                ("martillo", "cincel", "herramienta", "acero", "golpe", "marca", "solido", "taller", "tallado"),
+                ("cedro", "roble", "madera", "denso", "lluvia", "hinchazon", "fragante", "bosque", "mueble"),
+                ("linterna", "vela", "lampara", "portatil", "calor", "humo", "claro", "porche", "senal"),
+                ("gorrion", "canario", "ave", "alado", "otono", "vuelo", "agil", "prado", "canto"),
+                ("ceramica", "porcelana", "vasija", "esmaltado", "horno", "dureza", "liso", "estante", "mesa"),
+                ("puente", "viaducto", "estructura", "arqueado", "carga", "vibracion", "fuerte", "valle", "cruce"),
             ],
         ),
         (
@@ -4217,7 +4282,13 @@ fn build_m111_disjoint_frame_docs(
                 ("heft", "tagebuch", "papierware", "liniert", "schreiben", "notiz", "handlich", "schreibtisch", "planen"),
                 ("segelboot", "kanu", "boot", "windig", "brise", "drift", "schwimmend", "bucht", "fahrt"),
                 ("kompass", "sextant", "messgerat", "tragbar", "abweichung", "verzug", "treu", "kajute", "kurs"),
-                ("pullover", "schal", "kleidung", "gestrickt", "kalte", "frösteln", "warm", "schrank", "schutz"),
+                ("pullover", "schal", "kleidung", "gestrickt", "kalte", "frost", "warm", "schrank", "schutz"),
+                ("hammer", "meissel", "werkzeug", "stahl", "schlag", "delle", "fest", "werkstatt", "schnitzen"),
+                ("zeder", "eiche", "holz", "dicht", "regen", "quellen", "duftend", "wald", "bau"),
+                ("laterne", "kerze", "lampe", "tragbar", "warme", "rauch", "hell", "terrasse", "licht"),
+                ("spatz", "fink", "vogel", "gefiedert", "herbst", "zug", "flink", "wiese", "gesang"),
+                ("keramik", "porzellan", "geschirr", "glasiert", "ofen", "harte", "glatt", "regal", "tisch"),
+                ("brucke", "viadukt", "bauwerk", "gewolbt", "verkehr", "schwingung", "stark", "tal", "querung"),
             ],
         ),
     ];
@@ -4305,75 +4376,85 @@ fn build_m111_disjoint_frame_docs(
         };
 
         while lang_docs.len() < per_lang_cap {
+            use crate::discourse_planner::CommunicativeMove;
+            use crate::vocoder_pipeline::vocoder_intent_for_move;
             let bucket = lang_docs.len() % 7;
             let (s1, s2, hyp, con, cau, eff, prop, loc, use_t) = items[next_u() % items.len()];
             let doc = match bucket {
                 0 => {
-                    // SocialGreeting / ExpressAffect
+                    // SocialGreeting / ExpressAffect (encoded from realistic cues via ctx_enc)
                     let steady = (next_u() % 3) != 0;
                     let text = if steady {
                         social_calm[next_u() % social_calm.len()].to_string()
                     } else {
                         social_strain[next_u() % social_strain.len()].to_string()
                     };
+                    let intent_id = vocoder_intent_for_move(
+                        CommunicativeMove::ExpressAffect,
+                        None,
+                        if steady { 0.45 } else { 0.05 },
+                        if steady { 0.0 } else { 0.45 },
+                    );
                     RawVocoderDoc {
                         text,
                         copy_spans: Vec::new(),
-                        explicit_slots: Some(vec![neuroaxis_core::deterministic_unit_vec(
-                            seed ^ ((lang_docs.len() as u64) * 97 + 1),
-                            dim,
-                        )]),
+                        explicit_slots: None,
                         cond: if steady {
-                            mk_cond(lang, VOCODER_INTENT_EXPRESS_JOY, 0.35, 0.45, 0.0)
+                            mk_cond(lang, intent_id, 0.35, 0.45, 0.0)
                         } else {
-                            mk_cond(lang, VOCODER_INTENT_EXPRESS_PAIN, -0.35, 0.05, 0.45)
+                            mk_cond(lang, intent_id, -0.35, 0.05, 0.45)
                         },
                         is_grounded: true,
                     }
                 }
                 1 => {
-                    // CompareEntities
+                    // CompareEntities Clause 1: 3-span shared-feature single clauses matching live pipeline
                     let text = match (lang, next_u() % 2) {
-                        ("pt", 0) => format!("{s1} e {s2} compartilham {hyp}; {s1} é {con}."),
-                        ("pt", _) => format!("Tanto {s1} quanto {s2} são {hyp}, mas {s1} é {con}."),
-                        ("es", 0) => format!("{s1} y {s2} comparten {hyp}; {s1} es {con}."),
-                        ("es", _) => format!("Tanto {s1} como {s2} son {hyp}, y {s1} es {con}."),
-                        ("de", 0) => format!("{s1} und {s2} teilen {hyp}; {s1} ist {con}."),
-                        ("de", _) => format!("Sowohl {s1} als auch {s2} sind {hyp}, und {s1} ist {con}."),
-                        (_, 0) => format!("Both {s1} and {s2} share {hyp}; {s1} is {con}."),
-                        (_, _) => format!("{s1} and {s2} are both {hyp}, while {s1} is {con}."),
+                        ("pt", 0) => format!("Tanto {s1} quanto {s2} compartilham {hyp}."),
+                        ("pt", _) => format!("{s1} e {s2} são ambos {hyp}."),
+                        ("es", 0) => format!("Tanto {s1} como {s2} comparten {hyp}."),
+                        ("es", _) => format!("{s1} y {s2} son ambos {hyp}."),
+                        ("de", 0) => format!("Sowohl {s1} als auch {s2} teilen {hyp}."),
+                        ("de", _) => format!("{s1} und {s2} sind beide {hyp}."),
+                        (_, 0) => format!("Both {s1} and {s2} share {hyp}."),
+                        (_, _) => format!("{s1} and {s2} are both {hyp}."),
                     };
+                    let intent_id =
+                        vocoder_intent_for_move(CommunicativeMove::CompareEntities, None, 0.2, 0.0);
                     RawVocoderDoc {
                         text,
-                        copy_spans: vec![s1.to_string(), s2.to_string(), hyp.to_string(), con.to_string()],
+                        copy_spans: vec![s1.to_string(), s2.to_string(), hyp.to_string()],
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.1, 0.2, 0.0),
                         is_grounded: true,
                     }
                 }
                 2 => {
-                    // ExplainCause
+                    // ExplainCause (orthogonal VOCODER_INTENT_FOLLOWUP; preserve `cau` -> `eff` order)
                     let text = match (lang, next_u() % 2) {
                         ("pt", 0) => format!("{cau} causa {eff}."),
-                        ("pt", _) => format!("{eff} é provocado por {cau}."),
+                        ("pt", _) => format!("{cau} provoca {eff}."),
                         ("es", 0) => format!("{cau} causa {eff}."),
-                        ("es", _) => format!("{eff} es provocado por {cau}."),
+                        ("es", _) => format!("{cau} provoca {eff}."),
                         ("de", 0) => format!("{cau} verursacht {eff}."),
-                        ("de", _) => format!("{eff} wird durch {cau} ausgelöst."),
+                        ("de", _) => format!("{cau} führt zu {eff}."),
                         (_, 0) => format!("{cau} causes {eff}."),
-                        (_, _) => format!("{eff} is triggered by {cau}."),
+                        (_, _) => format!("{cau} leads to {eff}."),
                     };
+                    let intent_id =
+                        vocoder_intent_for_move(CommunicativeMove::ExplainCause, None, 0.15, 0.0);
                     RawVocoderDoc {
                         text,
                         copy_spans: vec![cau.to_string(), eff.to_string()],
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.05, 0.15, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.05, 0.15, 0.0),
                         is_grounded: true,
                     }
                 }
                 3 => {
-                    // RecallEpisode
-                    let text = match (lang, next_u() % 2) {
+                    // RecallEpisode (orthogonal VOCODER_INTENT_NARRATIVE; strictly 1-span matching live recalls)
+                    let variant = next_u() % 2;
+                    let text = match (lang, variant) {
                         ("pt", 0) => format!("Vi recentemente {s1}."),
                         ("pt", _) => format!("Lembro de ter visto {s1} antes."),
                         ("es", 0) => format!("Antes vi {s1}."),
@@ -4383,17 +4464,20 @@ fn build_m111_disjoint_frame_docs(
                         (_, 0) => format!("Earlier I saw {s1}."),
                         (_, _) => format!("I remember seeing {s1} earlier."),
                     };
+                    let intent_id =
+                        vocoder_intent_for_move(CommunicativeMove::RecallEpisode, None, 0.2, 0.0);
                     RawVocoderDoc {
                         text,
                         copy_spans: vec![s1.to_string()],
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.1, 0.2, 0.0),
                         is_grounded: true,
                     }
                 }
                 4 => {
-                    // VerifyPolarity (affirmative & negative)
+                    // VerifyPolarity (split true -> ANSWER, false -> REFUSAL; strictly 3 spans matching live pipeline)
                     let pol = (next_u() % 2) == 0;
+                    let alt_neg = !pol && (next_u() % 2) == 0;
                     let pword = match (lang, pol) {
                         ("pt", true) => "Sim",
                         ("pt", false) => "Não",
@@ -4404,51 +4488,66 @@ fn build_m111_disjoint_frame_docs(
                         (_, true) => "Yes",
                         (_, false) => "No",
                     };
-                    let text = match (lang, pol) {
-                        ("pt", true) => format!("{pword}, {s1} é {hyp}."),
-                        ("pt", false) => format!("{pword}, {s1} é {hyp}, não {s2}."),
-                        ("es", true) => format!("{pword}, {s1} es {hyp}."),
-                        ("es", false) => format!("{pword}, {s1} es {hyp}, no {s2}."),
-                        ("de", true) => format!("{pword}, {s1} ist {hyp}."),
-                        ("de", false) => format!("{pword}, {s1} ist {hyp}, nicht {s2}."),
-                        (_, true) => format!("{pword}, {s1} is {hyp}."),
-                        (_, false) => format!("{pword}, {s1} is {hyp}, not {s2}."),
+                    let text = match (lang, pol, alt_neg) {
+                        ("pt", true, _) => format!("{pword}, {s1} é {hyp}."),
+                        ("pt", false, false) => format!("{pword}, {s1} não é {s2}."),
+                        ("pt", false, true) => format!("{pword}, {s1} não é um {s2}."),
+                        ("es", true, _) => format!("{pword}, {s1} es {hyp}."),
+                        ("es", false, false) => format!("{pword}, {s1} no es {s2}."),
+                        ("es", false, true) => format!("{pword}, {s1} no es un {s2}."),
+                        ("de", true, _) => format!("{pword}, {s1} ist {hyp}."),
+                        ("de", false, false) => format!("{pword}, {s1} ist kein {s2}."),
+                        ("de", false, true) => format!("{pword}, {s1} ist nicht {s2}."),
+                        (_, true, _) => format!("{pword}, {s1} is {hyp}."),
+                        (_, false, false) => format!("{pword}, {s1} is not {s2}."),
+                        (_, false, true) => format!("{pword}, {s1} is not a {s2}."),
                     };
                     let copy_spans = if pol {
                         vec![pword.to_string(), s1.to_string(), hyp.to_string()]
                     } else {
-                        vec![pword.to_string(), s1.to_string(), hyp.to_string(), s2.to_string()]
+                        vec![pword.to_string(), s1.to_string(), s2.to_string()]
                     };
+                    let intent_id = vocoder_intent_for_move(
+                        CommunicativeMove::VerifyPolarity,
+                        Some(pol),
+                        0.15,
+                        0.0,
+                    );
                     RawVocoderDoc {
                         text,
                         copy_spans,
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.15, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.1, 0.15, 0.0),
                         is_grounded: true,
                     }
                 }
                 5 => {
-                    // ExplainConcept (Hypernym / HasProperty / LocatedIn / UsedFor)
-                    let text = match (lang, next_u() % 4) {
+                    // ExplainConcept + Compare Clause 2 contrast (orthogonal VOCODER_INTENT_REPORT_FACT)
+                    let text = match (lang, next_u() % 5) {
                         ("pt", 0) => format!("{s1} é um tipo de {hyp}."),
-                        ("pt", 1) => format!("{s1} tem a característica de ser {prop}."),
-                        ("pt", 2) => format!("{s1} é encontrado em {loc}."),
+                        ("pt", 1) => format!("{s1} é {con}."),
+                        ("pt", 2) => format!("{s1} tem a característica de ser {prop}."),
+                        ("pt", 3) => format!("{s1} é encontrado em {loc}."),
                         ("pt", _) => format!("{s1} é usado para {use_t}."),
                         ("es", 0) => format!("{s1} es un tipo de {hyp}."),
-                        ("es", 1) => format!("{s1} suele ser {prop}."),
-                        ("es", 2) => format!("{s1} se encuentra en {loc}."),
+                        ("es", 1) => format!("{s1} es {con}."),
+                        ("es", 2) => format!("{s1} suele ser {prop}."),
+                        ("es", 3) => format!("{s1} se encuentra en {loc}."),
                         ("es", _) => format!("{s1} se usa para {use_t}."),
                         ("de", 0) => format!("{s1} ist eine Art von {hyp}."),
-                        ("de", 1) => format!("{s1} ist typischerweise {prop}."),
-                        ("de", 2) => format!("{s1} findet sich in {loc}."),
+                        ("de", 1) => format!("{s1} ist {con}."),
+                        ("de", 2) => format!("{s1} ist typischerweise {prop}."),
+                        ("de", 3) => format!("{s1} findet sich in {loc}."),
                         ("de", _) => format!("{s1} wird für {use_t} genutzt."),
                         (_, 0) => format!("{s1} is a kind of {hyp}."),
-                        (_, 1) => format!("{s1} is typically {prop}."),
-                        (_, 2) => format!("{s1} is found in {loc}."),
+                        (_, 1) => format!("{s1} is {con}."),
+                        (_, 2) => format!("{s1} is typically {prop}."),
+                        (_, 3) => format!("{s1} is found in {loc}."),
                         (_, _) => format!("{s1} is used for {use_t}."),
                     };
-                    // Align copy_spans precisely with the text emitted above:
-                    let second = if text.contains(hyp) {
+                    let second = if text.contains(con) {
+                        con
+                    } else if text.contains(hyp) {
                         hyp
                     } else if text.contains(prop) {
                         prop
@@ -4457,27 +4556,35 @@ fn build_m111_disjoint_frame_docs(
                     } else {
                         use_t
                     };
+                    let intent_id =
+                        vocoder_intent_for_move(CommunicativeMove::ExplainConcept, None, 0.2, 0.0);
                     RawVocoderDoc {
                         text,
                         copy_spans: vec![s1.to_string(), second.to_string()],
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.1, 0.2, 0.0),
                         is_grounded: true,
                     }
                 }
                 _ => {
-                    // AcknowledgeTeach
+                    // AcknowledgeTeach (orthogonal VOCODER_INTENT_REPAIR)
                     let text = match lang {
                         "pt" => format!("Entendido: {s1} está ligado a {hyp}."),
                         "es" => format!("Entendido: {s1} está relacionado con {hyp}."),
                         "de" => format!("Verstanden: {s1} gehört zu {hyp}."),
                         _ => format!("Got it: {s1} relates to {hyp}."),
                     };
+                    let intent_id = vocoder_intent_for_move(
+                        CommunicativeMove::AcknowledgeTeach,
+                        None,
+                        0.25,
+                        0.0,
+                    );
                     RawVocoderDoc {
                         text,
                         copy_spans: vec![s1.to_string(), hyp.to_string()],
                         explicit_slots: None,
-                        cond: mk_cond(lang, VOCODER_INTENT_ANSWER, 0.15, 0.25, 0.0),
+                        cond: mk_cond(lang, intent_id, 0.15, 0.25, 0.0),
                         is_grounded: true,
                     }
                 }
@@ -4488,6 +4595,26 @@ fn build_m111_disjoint_frame_docs(
     }
     deterministic_shuffle(&mut out, seed ^ 0x111E_5EED);
     Ok(out)
+}
+
+/// Rejects M111 frame calibration on an M57 autoencoder or catastrophically high-PPL (`> 500`) base.
+fn validate_m111_calib_base_meta(
+    meta: &neuroaxis_grounding::TextVocoderConfig,
+) -> Result<(), WorkspaceError> {
+    if meta.training_mode.as_deref() == Some("m57_autoencoder") {
+        return Err(WorkspaceError::Store(
+            "refusing --m111-frame-calibrate on m57_autoencoder base; retrain with --childhood-corpus data/train/childhood_m110 first".to_string(),
+        ));
+    }
+    if let Some(ppl_x100) = meta.val_response_ppl_x100 {
+        if ppl_x100 > 50_000 {
+            return Err(WorkspaceError::Store(format!(
+                "refusing --m111-frame-calibrate on high-PPL base (val_response_ppl={:.2} > 500.00)",
+                ppl_x100 as f64 / 100.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// M111 (`DIALOGUE-15`): Light `rocm-dev` BF16 frame-realization calibration warm-starting from
@@ -4520,13 +4647,13 @@ pub fn train_text_vocoder_m111_frame_calibrate(
     let bpe = ByteBpeTokenizer::load_json(&bpe_path)
         .map_err(|e| WorkspaceError::Store(format!("load BPE: {e}")))?;
 
-    // 1. 50% M110 anchor replay (1,000 clauses/lang).
-    let mut anchor_rows = Vec::with_capacity(4_000);
+    // 1. 50% M110 anchor replay (2,000 real prose clauses/lang = 8,000 total).
+    let mut anchor_rows = Vec::with_capacity(8_000);
     for lang in ["en", "pt", "es", "de"] {
         let tr_path = childhood_dir.join(format!("{lang}.jsonl"));
-        let mut tr = load_childhood_jsonl_rows(&tr_path, lang, 1_000);
+        let mut tr = load_childhood_jsonl_rows(&tr_path, lang, 2_000);
         deterministic_shuffle(&mut tr, cfg.seed ^ (childhood_lang_id(lang) as u64 * 4099));
-        anchor_rows.extend(tr.into_iter().take(1_000));
+        anchor_rows.extend(tr.into_iter().take(2_000));
     }
     let empty_lookup = |_w: &str| None::<&[f32]>;
     let mut slot_bank = build_inverted_comprehension_slots_batch(
@@ -4540,15 +4667,22 @@ pub fn train_text_vocoder_m111_frame_calibrate(
         &infer_dev,
     )?;
 
-    // 2. 50% strictly disjoint multilingual EventPragmaticFrame clauses (1,000/lang).
-    let frame_docs = build_m111_disjoint_frame_docs(dim, 1_000, cfg.seed ^ 0x111F_0001)?;
+    // 2. 50% strictly disjoint multilingual EventPragmaticFrame clauses (2,000/lang)
+    //    with orthogonal communicative-move intent IDs (`M124-4`).
+    let frame_docs = build_m111_disjoint_frame_docs(dim, 2_000, cfg.seed ^ 0x111F_0001)?;
     let frame_slot_items: Vec<(String, Option<Vec<Vec<f32>>>)> = frame_docs
         .iter()
         .map(|d| {
             let cue = if !d.copy_spans.is_empty() {
                 d.copy_spans.join(" ")
+            } else if d.cond[VOCODER_LANG_PT] > 0.5 {
+                "oi como voce esta hoje".to_string()
+            } else if d.cond[22] > 0.5 {
+                "hola como te sientes hoy".to_string()
+            } else if d.cond[23] > 0.5 {
+                "hallo wie geht es dir".to_string()
             } else {
-                String::new()
+                "hi how are you feeling".to_string()
             };
             (cue, d.explicit_slots.clone())
         })
@@ -4672,7 +4806,10 @@ pub fn train_text_vocoder_m111_frame_calibrate(
     }
 
     // Load warm-start base checkpoint.
-    let voc_cfg =
+    if let Some(existing) = neuroaxis_grounding::TextVocoderConfig::load_meta_for_ckpt(base_ckpt) {
+        validate_m111_calib_base_meta(&existing)?;
+    }
+    let mut voc_cfg =
         neuroaxis_grounding::TextVocoderConfig::load_or_default_for_ckpt(base_ckpt, dim, bpe.vocab_size());
     let mut vocoder = TextVocoder::new(&voc_cfg, &train_dev)
         .load_checkpoint(base_ckpt)
@@ -4980,6 +5117,7 @@ pub fn train_text_vocoder_m111_frame_calibrate(
         .to_device(&infer_dev)
         .save_checkpoint(out_ckpt)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+    voc_cfg.training_mode = Some("childhood_m110_m111_calibrated".to_string());
     voc_cfg
         .save_meta_for_ckpt(out_ckpt)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
@@ -5002,4 +5140,47 @@ pub fn train_text_vocoder_m111_frame_calibrate(
         best_val_ppl: final_mdlm_loss.min(12.0).exp(),
         elapsed_secs: t0.elapsed().as_secs_f64(),
     })
+}
+
+#[cfg(test)]
+mod m124_4_tests {
+    use super::*;
+
+    #[test]
+    fn m124_4_frame_docs_use_orthogonal_intents_matching_pipeline() {
+        let docs = build_m111_disjoint_frame_docs(512, 56, 42).expect("build frame docs");
+        assert_eq!(docs.len(), 56 * 4);
+        let mut distinct_intent_slots = std::collections::HashSet::new();
+        for d in &docs {
+            // Check one-hot intent bits in cond[4..12] | cond[19..22]
+            let active: Vec<usize> = (4..12)
+                .chain(19..22)
+                .filter(|&i| d.cond[i] > 0.5)
+                .collect();
+            assert_eq!(active.len(), 1, "expected exactly 1 intent bit for '{}': {:?}", d.text, active);
+            distinct_intent_slots.insert(active[0]);
+        }
+        assert!(
+            distinct_intent_slots.len() >= 7,
+            "expected >= 7 distinct orthogonal intent slots, got {:?}",
+            distinct_intent_slots
+        );
+    }
+
+    #[test]
+    fn m124_m111_calib_rejects_m57_autoencoder_or_high_ppl_base() {
+        let mut m57 = neuroaxis_grounding::TextVocoderConfig::desktop_60m(512);
+        m57.training_mode = Some("m57_autoencoder".to_string());
+        assert!(validate_m111_calib_base_meta(&m57).is_err());
+
+        let mut bad_ppl = neuroaxis_grounding::TextVocoderConfig::desktop_60m(512);
+        bad_ppl.training_mode = Some("childhood_m110".to_string());
+        bad_ppl.val_response_ppl_x100 = Some(1_033_961);
+        assert!(validate_m111_calib_base_meta(&bad_ppl).is_err());
+
+        let mut good = neuroaxis_grounding::TextVocoderConfig::desktop_60m(512);
+        good.training_mode = Some("childhood_m110".to_string());
+        good.val_response_ppl_x100 = Some(24_334);
+        assert!(validate_m111_calib_base_meta(&good).is_ok());
+    }
 }

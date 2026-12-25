@@ -165,6 +165,12 @@ pub struct TextVocoderConfig {
     pub max_slots: usize,
     pub cond_dim: usize,
     pub max_copy_slots: usize,
+    /// Optional training lineage tag (e.g., `"childhood_m110"`, `"code_m115_permissive"`, `"m57_autoencoder"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub training_mode: Option<String>,
+    /// Optional best held-out validation perplexity × 100 (integer for `Eq` compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub val_response_ppl_x100: Option<u32>,
 }
 
 impl TextVocoderConfig {
@@ -183,6 +189,8 @@ impl TextVocoderConfig {
             max_slots: VOCODER_MAX_SLOTS,
             cond_dim: VOCODER_COND_DIM,
             max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+            training_mode: None,
+            val_response_ppl_x100: None,
         }
     }
 
@@ -203,6 +211,8 @@ impl TextVocoderConfig {
             max_slots: VOCODER_MAX_SLOTS,
             cond_dim: VOCODER_COND_DIM,
             max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+            training_mode: None,
+            val_response_ppl_x100: None,
         }
     }
 
@@ -221,6 +231,8 @@ impl TextVocoderConfig {
             max_slots: VOCODER_MAX_SLOTS,
             cond_dim: VOCODER_COND_DIM,
             max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+            training_mode: None,
+            val_response_ppl_x100: None,
         }
     }
 
@@ -252,6 +264,46 @@ impl TextVocoderConfig {
             .map_err(|e| GroundingError::Store(format!("meta write failed: {e}")))?;
         std::fs::rename(&tmp, &meta_path)
             .map_err(|e| GroundingError::Store(format!("meta rename failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Loads `<stem>.meta.json` if present without falling back to defaults.
+    pub fn load_meta_for_ckpt(ckpt_path: &Path) -> Option<Self> {
+        let meta_path = Self::meta_path_for_ckpt(ckpt_path);
+        let bytes = std::fs::read(&meta_path).ok()?;
+        serde_json::from_slice::<Self>(&bytes).ok()
+    }
+
+    /// Fails closed when a `--warm-start` target architecture disagrees with an existing `.meta.json`.
+    pub fn validate_warm_start_compat(&self, existing: &Self) -> Result<(), GroundingError> {
+        let mut diffs = Vec::new();
+        if self.block_size != existing.block_size {
+            diffs.push(format!("block_size (cfg={} vs meta={})", self.block_size, existing.block_size));
+        }
+        if self.d_model != existing.d_model {
+            diffs.push(format!("d_model (cfg={} vs meta={})", self.d_model, existing.d_model));
+        }
+        if self.n_layers != existing.n_layers {
+            diffs.push(format!("n_layers (cfg={} vs meta={})", self.n_layers, existing.n_layers));
+        }
+        if self.n_heads != existing.n_heads {
+            diffs.push(format!("n_heads (cfg={} vs meta={})", self.n_heads, existing.n_heads));
+        }
+        if self.d_ff != existing.d_ff {
+            diffs.push(format!("d_ff (cfg={} vs meta={})", self.d_ff, existing.d_ff));
+        }
+        if self.vocab_size != existing.vocab_size {
+            diffs.push(format!("vocab_size (cfg={} vs meta={})", self.vocab_size, existing.vocab_size));
+        }
+        if self.cond_dim != existing.cond_dim {
+            diffs.push(format!("cond_dim (cfg={} vs meta={})", self.cond_dim, existing.cond_dim));
+        }
+        if !diffs.is_empty() {
+            return Err(GroundingError::Store(format!(
+                "warm-start metadata mismatch: {}; pass matching CLI flags or start fresh in a new --out-dir/--out-ckpt",
+                diffs.join(", ")
+            )));
+        }
         Ok(())
     }
 
@@ -291,6 +343,8 @@ impl TextVocoderConfig {
             max_slots: 8,
             cond_dim: VOCODER_COND_DIM,
             max_copy_slots: VOCODER_MAX_COPY_SLOTS,
+            training_mode: None,
+            val_response_ppl_x100: None,
         }
     }
 }
@@ -4522,6 +4576,8 @@ mod tests {
             max_seq_len: 16,
             max_slots: 2,
             max_copy_slots: 2,
+            training_mode: None,
+            val_response_ppl_x100: None,
         };
         let voc = TextVocoder::new(&cfg, &device);
         let slots = vec![vec![0.1f32; 16]; 2];
@@ -4782,5 +4838,35 @@ mod tests {
         let du = max_diff(seq_u, bat_u);
         assert!(dc < 1e-4, "batched cond diff too large: {dc}");
         assert!(du < 1e-4, "batched uncond diff too large: {du}");
+    }
+
+    #[test]
+    fn m124_vocoder_meta_warm_start_compat_and_backward_serde() {
+        let legacy_json = r#"{
+            "vocab_size": 16384,
+            "d_model": 512,
+            "n_heads": 8,
+            "d_ff": 2048,
+            "n_layers": 10,
+            "block_size": 8,
+            "max_seq_len": 256,
+            "slot_dim": 512,
+            "max_slots": 16,
+            "cond_dim": 24,
+            "max_copy_slots": 8
+        }"#;
+        let existing: TextVocoderConfig =
+            serde_json::from_str(legacy_json).expect("legacy meta json should deserialize");
+        assert_eq!(existing.training_mode, None);
+        assert_eq!(existing.val_response_ppl_x100, None);
+
+        let mut wrong = existing.clone();
+        wrong.block_size = 32;
+        let err = wrong
+            .validate_warm_start_compat(&existing)
+            .expect_err("block_size mismatch must fail closed");
+        assert!(err.to_string().contains("block_size"), "got: {err}");
+
+        assert!(existing.validate_warm_start_compat(&existing).is_ok());
     }
 }

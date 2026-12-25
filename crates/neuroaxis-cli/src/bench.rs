@@ -8211,7 +8211,7 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
     if calibrate_gate {
         if let (Some(env_ref), Some(env_path)) = (env_enc.as_ref(), active_env_path.as_ref()) {
             println!("=== Non-Eval Gate Calibration (SpeechCmd train/val + permissive FSD50K train/val; 0 ESC-50 train) ===");
-            let sc_tv = SpeechCommandsDataset::load_train_val(&train_dir, 12, 20)
+            let sc_tv = SpeechCommandsDataset::load_train_val(&train_dir, 60, 20)
                 .map_err(|e| format!("SpeechCmd train_val load failed: {e}"))?;
             if sc_tv.train.is_empty() {
                 return Err(format!(
@@ -8272,7 +8272,7 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
                     &fsd_audio_dir,
                     &tr_entries,
                     &vocab,
-                    400,
+                    2_000,
                     Some(&cache_path),
                 )
                 .map_err(|e| e.to_string())?;
@@ -8306,7 +8306,7 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
             let mut ov_cal_mels: Vec<Vec<f32>> = Vec::new();
             let _ = (&train_dir, &read_wav_mono, &resample_linear_16k, &mix_waveforms_0db, &waveform_to_log_mel_40x64);
             if ov_cal_mels.is_empty() {
-                let n_fb = sc_train_mels.len().min(env_train_mels.len()).min(300);
+                let n_fb = sc_train_mels.len().min(env_train_mels.len()).min(1_000);
                 ov_cal_mels = (0..n_fb)
                     .map(|k| {
                         neuroaxis_workspace::mix_log_mels_0db(
@@ -8433,9 +8433,21 @@ pub fn run_m117_bench_cli(args: &[String]) -> Result<(), String> {
             let mut best_esc_cos = base_esc_cos;
             let mut best_fsd = 0.0_f32;
             let mut best_sc = base_sc_t1;
-            for &env_only_w in &[0.10_f32, 0.15, 0.20, 0.25, 0.30, 0.35, 0.45, 0.55, 0.70, 0.85, 1.0]
-            {
-                for &ov_w in &[0.10_f32, 0.15, 0.20, 0.35, 0.45, 0.55] {
+            // M124-2b: When `esc_val_mels` is empty (permissive-only calibration with 0 ESC-50
+            // train clips), lock `env_only_weight = 1.0` so pure environmental clips are never
+            // diluted by speech-only BC-ResNet.
+            let env_only_candidates: &[f32] = if esc_val_mels.is_empty() {
+                &[1.0_f32]
+            } else {
+                &[0.10_f32, 0.15, 0.20, 0.25, 0.30, 0.35, 0.45, 0.55, 0.70, 0.85, 1.0]
+            };
+            let ov_candidates: &[f32] = if esc_val_mels.is_empty() {
+                &[0.15_f32, 0.25, 0.35, 0.45, 0.55]
+            } else {
+                &[0.10_f32, 0.15, 0.20, 0.35, 0.45, 0.55]
+            };
+            for &env_only_w in env_only_candidates {
+                for &ov_w in ov_candidates {
                     let cfg = AudioStreamGateConfig {
                         env_only_weight: env_only_w,
                         overlap_env_weight: ov_w,

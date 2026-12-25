@@ -800,6 +800,16 @@ impl LeveltSelfMonitor {
                 return true;
             }
         }
+        // M124-4: Language-agnostic duplicate-conjunction check ("aurora and aurora", "fjord und fjord").
+        for w in toks.windows(3) {
+            if w[0].len() >= 3
+                && w[0] == w[2]
+                && (1..=3).contains(&w[1].chars().count())
+                && w[1].chars().all(|c| c.is_alphabetic())
+            {
+                return true;
+            }
+        }
         // Repeated bigram check across the reply.
         if toks.len() >= 6 {
             let mut seen = std::collections::HashSet::new();
@@ -1103,6 +1113,30 @@ impl LeveltSelfMonitor {
         false
     }
 
+    /// M124-4: Language-agnostic rejection of verbless bare copy-span comma lists
+    /// (e.g. `"Quasar, galaxy."`, `"Gletscher, eismasse."`) when `required_spans.len() >= 2`.
+    pub fn is_bare_copy_list(text: &str, required_spans: &[String]) -> bool {
+        if required_spans.len() < 2 {
+            return false;
+        }
+        let span_words: std::collections::HashSet<String> = required_spans
+            .iter()
+            .flat_map(|s| s.split(|c: char| !c.is_alphabetic()))
+            .filter(|t| t.chars().count() >= 2)
+            .map(str::to_lowercase)
+            .collect();
+        if span_words.is_empty() {
+            return false;
+        }
+        let non_copy_words = text
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|t| t.chars().count() >= 2)
+            .map(str::to_lowercase)
+            .filter(|w| !span_words.contains(w))
+            .count();
+        non_copy_words == 0
+    }
+
     /// Returns `true` if any `forbidden_terms` appear as a word/substring in `text`.
     pub fn has_ungrounded_hallucination(text: &str, forbidden_terms: &[String]) -> bool {
         if forbidden_terms.is_empty() {
@@ -1207,7 +1241,9 @@ impl LeveltSelfMonitor {
         for (idx, text) in candidates.iter().enumerate() {
             let fidelity = Self::plane3_fidelity(text, copy_spans);
             let fluency = Self::fluency_score(text);
-            let cpu_reject = if Self::is_degenerate(text) {
+            let cpu_reject = if Self::is_degenerate(text)
+                || Self::is_bare_copy_list(text, copy_spans)
+            {
                 Some("degenerate")
             } else if Self::has_glued_copy_span(text, copy_spans) {
                 Some("gibberish_token")
@@ -1863,5 +1899,20 @@ mod tests {
             None,
         );
         assert_eq!(gib, vec!["enado".to_string()]);
+    }
+
+    #[test]
+    fn m124_4_rejects_verbless_bare_copy_list() {
+        let spans = vec!["Quasar".to_string(), "galaxy".to_string()];
+        assert!(LeveltSelfMonitor::is_bare_copy_list("Quasar, galaxy.", &spans));
+        assert!(LeveltSelfMonitor::is_bare_copy_list(
+            "Gletscher, eismasse.",
+            &["Gletscher".to_string(), "eismasse".to_string()]
+        ));
+        assert!(!LeveltSelfMonitor::is_bare_copy_list("Quasar is a galaxy.", &spans));
+        assert!(!LeveltSelfMonitor::is_bare_copy_list("Quasar.", &["Quasar".to_string()]));
+        assert!(LeveltSelfMonitor::is_degenerate("Earlier I saw aurora and aurora."));
+        assert!(LeveltSelfMonitor::is_degenerate("Vorhin habe ich fjord und fjord gesehen."));
+        assert!(!LeveltSelfMonitor::is_degenerate("Earlier I saw aurora."));
     }
 }

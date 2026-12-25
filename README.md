@@ -76,8 +76,8 @@ Measured on the final `M123` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM
 | **Planner (`H=3`)** | Mean detour planning latency | **`1.889 ms`** |
 | **Trigram view (`M118`)** | Footprint / query latency | `982 KiB` / `20 µs/query` |
 | **Discourse Director** | Params / step latency | `13.6 MiB` (`3.55M`) / `1.58 ms/step` |
-| **Open dialogue** | Turn latency (`mean` / `p95` / `clause`) | **`213.5 ms` / `470.6 ms` / `170.8 ms`** |
-| **Code generation** | `M85` / `M115` block latency | `21.2–35.7 ms/blk` / `32.0–379.2 ms/blk` |
+| **Open dialogue** | Turn latency (`mean` / `p95` / `clause`) | **`197.2 ms` / `574.7 ms` / `165.1 ms`** |
+| **Code generation** | `M85` / `M115` block latency | `22.0–37.0 ms/blk` / `23.8–92.9 ms/blk` |
 | **Video motion LoRA (`M94`)** | Footprint / rollout speed | `453 KiB` / `73.2–74.9 ms/frame` |
 | **Self-monitor (`M113`)** | Selective cycle-check latency | `68.5–125.7 ms` |
 | **NeuralVoice (`M64`)** | Real-time factor | `RTF 0.066` |
@@ -94,8 +94,8 @@ All scores below are from the **final `M123` permissive build** with strict leak
 | **Vision-Text** | `COCO val2017` (`eval`, `n=100` / `n=1,000`, `256×256`) | **`R@10 33.0%`** (`n=100`) / `R@10 8.9%` (`R@1 2.1%`, `R@5 5.7%`, `n=1,000`) | `41.1 MiB` (`10.77M`, `256×256` 2D-RoPE) |
 | **V-L Compositional** | `SugarCrepe` (`eval`, `n=1,424`, `256×256` `16×16`) | `53.3%` (`replace 51.9%`, `swap 51.3%`, `add 56.2%`) | `41.1 MiB` |
 | **Env. Audio** | `FSD50K val` (permissive, `n=500`) | **`Top-1 57.4%` / `Top-5 71.2%`** (`cos 0.288`) | `31.0 MiB` (`8.13M`, `HTS-AT-Tiny`) |
-| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | `13.3%` / `34.0%` standalone (**`11.5%` / `27.0%`** dual-stream) | `10s` (`bench m117`) |
-| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`89.3%` / `96.5%`** (`m117`: `88.4%` / `95.9%`; overlap dual-active `83.0%`) | `11.3 MiB` (`BC-ResNet`) |
+| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | `13.3%` / `34.0%` standalone (**`13.5%` / `30.5%`** dual-stream) | `10s` (`bench m117`) |
+| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`89.3%` / `96.5%`** (`m117`: `87.6%`; overlap dual-active `89.0%`) | `11.3 MiB` (`BC-ResNet`) |
 | **Intuitive Physics** | `IntPhys 2 Main` (`n=394` pairs, `5 fps`) | **`h=1: 52.0%`** (`copy_last 49.0%`, `inertia 48.5%`) | `10.9 MiB` (`2.86M` `SpatialTemporal`) |
 | **Lexical Similarity** | `SimLex-999 EN / PT` | `ρ = 0.492 / 0.471` | `45.87 MiB` VRAM index |
 | **Context WSD** | `WiC dev` (`n=638`) | **`54.7%`** (`pred_T 52.0%`, multi-sense `55.7%`) | `4.1 MiB` (`64d` `SenseHead`) |
@@ -108,10 +108,10 @@ All scores below are from the **final `M123` permissive build** with strict leak
 | **Frontier MCQ** | `PIQA` / `CSQA` / `WinoG` / `ARC-E` / `ARC-C` / `MMLU-Pro` (`n=19,906`) | `Macro 31.9%` (`53.9%` / `20.0%` / `50.1%` / `37.0%` / `19.5%` / `10.8%`) | `544.9s` |
 | **3D Physics** | `DMControl Suite H` (`500k`) | **`914.6 / 1000`** | optional `neuroaxis-mujoco` |
 | **Robotics** | Held-out `LIBERO` + `lerobot_tactile` | **`dt1 0.9456` / `qm 91.0%`** (`tactile_lang_cos 0.9948`) | `292 KiB` tactile adapter |
-| **Polyglot Code** | `bench m85` (`n=210`, `7` langs, zero Rosetta) | **`210/210` (`100.0%` Syntax / Pass@1 / Pass@3)** | `60.5s` (`21–36 ms/blk`) |
-| **Free Code** | `bench m115` (`Desktop60M`, `n=35`, `7` langs) | **`54.3% Pass@1` / `74.3% Syntax` / `99.3% CopyFid`** | `52.5s` |
-| **Deliberative Code** | `bench m116` (`JEPA-2` + `InnerVoice`) | `debug 66.7%` / `design 75.0%` / `transfer 75.0%` (`0` unverified, `0` leaks) | `54.7s` |
-| **Open Dialogue** | `bench dialogue --open-dialogue` (`n=36` turns) | **`move 100.0%` / `grounding 100.0%` / `0 hall` / `0 mint` / `all_free 69.4%` / `distinct_2 0.856`** | **`213.5 ms/turn` (`170.8 ms/clause`)** |
+| **Polyglot Code** | `bench m85` (`n=210`, `7` langs, zero Rosetta) | **`210/210` (`100.0%` Syntax / Pass@1 / Pass@3)** | `62.1s` (`22–37 ms/blk`) |
+| **Free Code** | `bench m115` (`Desktop60M`, `n=35`, `7` langs) | **`74.3% Pass@1` / `88.6% Syntax` / `100.0% CopyFid`** (`Python 40%`) | `38.6s` |
+| **Deliberative Code** | `bench m116` (`JEPA-2` + `InnerVoice`) | **`debug 83.3%` / `design 87.5%` / `transfer 87.5%`** (`0` unverified, `0` leaks) | `41.8s` |
+| **Open Dialogue** | `bench dialogue --open-dialogue` (`n=36` turns) | **`move 100.0%` / `grounding 100.0%` / `0 hall/mint/gib/contra` / `fluent_free 85.7%` / `all_free 80.6%`** | **`197.2 ms/turn` (`165.1 ms/clause`)** |
 | **Discourse Director** | `bench dialogue --director` (`n=477` transitions) | **`yield_F1 73.7%` / `cos 0.449`** (`bg_leaks=0`, beats `copy_last` on all 4 langs) | `1.58 ms/step` |
 | **Thought Learning** | `bench thought` | `derivation 81.7%` / `graduation 100%` / `gap recall 100%` / `0` leaks | `1.64s` |
 | **Self-Monitor (`M113`)** | `Mind's Eye/Ear` (`VisionDualTower`, `COCO`/`SimWorld`/`ESC-50`) | **`COCO k2 0.927` / `SimWorld k2 0.991` / `low_a 0.0%` / `caught 100%` / `recall[Visual] 100%`** | `68.5–125.7 ms` |
