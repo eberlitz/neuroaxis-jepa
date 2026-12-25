@@ -9,6 +9,7 @@ use neuroaxis_core::{
     InterventionAction, ProceduralSkillLibrary, SelfModel, SemanticRelationKind,
     select_best_intervention, update_causal_posterior,
 };
+pub use neuroaxis_core::unfold_grounded_step;
 use neuroaxis_memory::{AssociativeMemory, RelationSource};
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -338,14 +339,24 @@ pub fn plan_symbolic_task(
                 let next_g = cur.g_cost + (k as f32) + eta;
                 let h = goal_heuristic(&inst.next_state, goal_atoms);
                 let mut next_trace = cur.trace.clone();
-                for (act_k, act_args) in inst.grounded_steps {
+                if let Some(skill_cid) = inst.skill_concept_id {
                     next_trace.push(GroundedActionStep {
-                        action_kind: act_k,
-                        args: act_args,
-                        pre: Vec::new(),
-                        add: Vec::new(),
-                        del: Vec::new(),
+                        action_kind: skill_cid,
+                        args: inst.bindings,
+                        pre: inst.grounded_pre,
+                        add: inst.grounded_add,
+                        del: inst.grounded_del,
                     });
+                } else {
+                    for (act_k, act_args) in inst.grounded_steps {
+                        next_trace.push(GroundedActionStep {
+                            action_kind: act_k,
+                            args: act_args,
+                            pre: Vec::new(),
+                            add: Vec::new(),
+                            del: Vec::new(),
+                        });
+                    }
                 }
                 let mut next_skills = cur.skills_used.clone();
                 next_skills.push((inst.skill_id, k.saturating_sub(1)));
@@ -468,5 +479,137 @@ mod tests {
                 .any(|(r, t, _)| *r == SemanticRelationKind::Causes && *t == dict_t),
             "Dictionary foundation must stay protected"
         );
+    }
+
+    #[test]
+    fn m125_4_plan_symbolic_task_preserves_abstract_step_and_unfolds_to_valid_primitives() {
+        use neuroaxis_core::{
+            DEFAULT_UNFOLD_MAX_DEPTH, LanguageTag, PartOfSpeech, SemanticCategory, ThoughtIR,
+            deterministic_unit_vec, stable_hash, unfold_concept_for_listener,
+        };
+        use crate::discourse_planner::MemoryTomUnfoldResolver;
+
+        let mut mem = AssociativeMemory::new(16);
+        let lang = LanguageTag::new("en");
+        let mut insert_action = |name: &str, seed: &[u8]| -> ConceptId {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Action,
+                    PartOfSpeech::Verb,
+                    None,
+                    deterministic_unit_vec(stable_hash(seed), 16),
+                    None,
+                    1,
+                )
+                .expect("action");
+            mem.bind_lexeme_hebbian(name, lang.clone(), cid, 0.95);
+            cid
+        };
+        let fetch = insert_action("fetch", b"act:fetch");
+        let unlock = insert_action("unlock", b"act:unlock");
+
+        let p_locked = ConceptId(810);
+        let p_holding = ConceptId(811);
+        let p_open = ConceptId(812);
+        let door1 = ConceptId(901);
+        let door2 = ConceptId(902);
+
+        let train_trace = vec![
+            GroundedActionStep {
+                action_kind: fetch,
+                args: vec![door1],
+                pre: vec![GroundedAtom { predicate: p_locked, args: vec![door1] }],
+                add: vec![GroundedAtom { predicate: p_holding, args: vec![door1] }],
+                del: vec![],
+            },
+            GroundedActionStep {
+                action_kind: unlock,
+                args: vec![door1],
+                pre: vec![GroundedAtom { predicate: p_holding, args: vec![door1] }],
+                add: vec![GroundedAtom { predicate: p_open, args: vec![door1] }],
+                del: vec![GroundedAtom { predicate: p_locked, args: vec![door1] }],
+            },
+        ];
+        let sid = mem
+            .procedural_skills_mut()
+            .compile_trace_to_skill("open_door", &train_trace, 1)
+            .expect("skill");
+        let skill_cid = mem
+            .reify_procedural_skill(sid, None, 1)
+            .expect("reify")
+            .expect("some cid");
+
+        let ops = vec![
+            PrimitiveOp {
+                step: GroundedActionStep {
+                    action_kind: fetch,
+                    args: vec![door2],
+                    pre: vec![GroundedAtom { predicate: p_locked, args: vec![door2] }],
+                    add: vec![GroundedAtom { predicate: p_holding, args: vec![door2] }],
+                    del: vec![],
+                },
+            },
+            PrimitiveOp {
+                step: GroundedActionStep {
+                    action_kind: unlock,
+                    args: vec![door2],
+                    pre: vec![GroundedAtom { predicate: p_holding, args: vec![door2] }],
+                    add: vec![GroundedAtom { predicate: p_open, args: vec![door2] }],
+                    del: vec![GroundedAtom { predicate: p_locked, args: vec![door2] }],
+                },
+            },
+        ];
+        let mut init = BTreeSet::new();
+        init.insert(GroundedAtom { predicate: p_locked, args: vec![door2] });
+        let goal = vec![GroundedAtom { predicate: p_open, args: vec![door2] }];
+
+        let outcome = plan_symbolic_task(
+            &init,
+            &goal,
+            &ops,
+            Some(mem.procedural_skills_mut()),
+            50,
+            0.45,
+            2,
+        );
+        assert!(outcome.solved);
+        assert_eq!(outcome.actions.len(), 1, "reified skill must not be flattened");
+        assert_eq!(outcome.actions[0].action_kind, skill_cid);
+        assert!(!outcome.actions[0].pre.is_empty());
+        assert!(!outcome.actions[0].add.is_empty());
+
+        // Unfold abstract step into primitive sequence and execute it to reach the goal.
+        let unfolded = unfold_grounded_step(mem.procedural_skills(), &outcome.actions[0], 8);
+        assert_eq!(unfolded, vec![(fetch, vec![door2]), (unlock, vec![door2])]);
+        let mut state = init.clone();
+        for (act_k, act_args) in unfolded {
+            let op = ops
+                .iter()
+                .find(|o| o.step.action_kind == act_k && o.step.args == act_args)
+                .expect("matching primitive op");
+            assert!(op.step.pre.iter().all(|p| state.contains(p)));
+            for d in &op.step.del {
+                state.remove(d);
+            }
+            for a in &op.step.add {
+                state.insert(a.clone());
+            }
+        }
+        assert!(goal.iter().all(|g| state.contains(g)));
+
+        // ThoughtIR unfolds the nameless reified skill with zero raw unnamed ID leaks.
+        let resolver = MemoryTomUnfoldResolver::new(&mem);
+        let node = unfold_concept_for_listener(
+            skill_cid,
+            &lang,
+            None,
+            &resolver,
+            DEFAULT_UNFOLD_MAX_DEPTH,
+        );
+        let ir = ThoughtIR {
+            nodes: vec![node],
+            ..ThoughtIR::default()
+        };
+        assert!(!ir.has_raw_unnamed_id_leak(), "got: {}", ir.to_sexpr());
     }
 }

@@ -1365,6 +1365,123 @@ impl AssociativeMemory {
         &mut self.procedural_skills
     }
 
+    /// Mints a first-class nameless abstraction concept composing `child_concepts` (`M125-4`).
+    ///
+    /// Attaches `DependsOn` and `Holonym` edges (confirmed `RelationSource::HumanDirect`) plus
+    /// bidirectional associative synapses so the concept can unfold in `ThoughtIR` and later be
+    /// bound to any human-taught name via [`Self::bind_lexeme_hebbian`]. Not placed in quarantine
+    /// so sleep does not expire an MDL-verified abstraction.
+    pub fn mint_abstraction_concept(
+        &mut self,
+        child_concepts: &[ConceptId],
+        compositional_vec: Option<&[f32]>,
+        epoch: u64,
+    ) -> Result<ConceptId, MemoryError> {
+        let mut emb = if let Some(v) = compositional_vec {
+            if v.len() != self.dim {
+                return Err(MemoryError::DimensionMismatch {
+                    expected: self.dim,
+                    actual: v.len(),
+                });
+            }
+            l2_normalize(v)
+        } else {
+            vec![0.0; self.dim]
+        };
+
+        if l2_norm(&emb) <= 1e-4 {
+            let mut sum = vec![0.0f32; self.dim];
+            let mut seen_emb = HashSet::new();
+            let mut count = 0usize;
+            for &raw_child in child_concepts {
+                let child = self.canonical_id(raw_child);
+                if !seen_emb.insert(child) {
+                    continue;
+                }
+                if let Some(child_emb) = self.concept_embedding(child) {
+                    if child_emb.len() == self.dim {
+                        for (s, &v) in sum.iter_mut().zip(child_emb.iter()) {
+                            *s += v;
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            if count > 0 {
+                emb = l2_normalize(&sum);
+            }
+        }
+
+        if l2_norm(&emb) <= 1e-4 {
+            let mut seed = (self.concepts.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            for &c in child_concepts {
+                seed = seed.rotate_left(7) ^ (c.0 as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            }
+            emb = neuroaxis_core::deterministic_unit_vec(seed, self.dim);
+        }
+
+        let new_id = self.insert_concept(
+            SemanticCategory::Unknown,
+            PartOfSpeech::Unknown,
+            None,
+            emb,
+            None,
+            epoch,
+        )?;
+        if let Some(node) = self.concepts.get_mut(&new_id) {
+            node.nameless = true;
+        }
+        self.change_tracker.dirty_concepts.insert(new_id);
+
+        let mut seen = HashSet::new();
+        for &raw_child in child_concepts {
+            let child = self.canonical_id(raw_child);
+            if child == new_id || !self.concepts.contains_key(&child) || !seen.insert(child) {
+                continue;
+            }
+            self.learn_relation_with_source(
+                new_id,
+                SemanticRelationKind::DependsOn,
+                child,
+                0.0,
+                epoch,
+                RelationSource::HumanDirect,
+            );
+            self.learn_relation_with_source(
+                new_id,
+                SemanticRelationKind::Holonym,
+                child,
+                0.0,
+                epoch,
+                RelationSource::HumanDirect,
+            );
+            self.add_synapse(new_id, child, 0.45);
+            self.add_synapse(child, new_id, 0.35);
+        }
+        Ok(new_id)
+    }
+
+    /// Reifies a [`ProceduralSkill`] into a first-class nameless `ConceptId` in this memory
+    /// (`M125-4`), returning the existing `concept_id` if already bound.
+    pub fn reify_procedural_skill(
+        &mut self,
+        skill_id: u64,
+        compositional_vec: Option<&[f32]>,
+        epoch: u64,
+    ) -> Result<Option<ConceptId>, MemoryError> {
+        let Some(skill) = self.procedural_skills.skill_by_id(skill_id) else {
+            return Ok(None);
+        };
+        if let Some(existing) = skill.concept_id {
+            return Ok(Some(existing));
+        }
+        let children: Vec<ConceptId> = skill.steps.iter().map(|s| s.action_kind).collect();
+        let cid = self.mint_abstraction_concept(&children, compositional_vec, epoch)?;
+        let _ = self.procedural_skills.bind_skill_concept(skill_id, cid);
+        Ok(Some(cid))
+    }
+
     /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
     pub fn epistemic_state(&self) -> &EpistemicWorldState {
         &self.epistemic_state
@@ -14223,5 +14340,120 @@ mod m97_priming_tests {
             !mem.relations_for(a).iter().any(|r| r.1 == c),
             "2-hop deduction must retract when its intermediate concept expires"
         );
+    }
+
+    #[test]
+    fn m125_4_mint_abstraction_concept_and_cbor_v4_roundtrip() {
+        let mut mem = AssociativeMemory::new(16);
+        let lang = LanguageTag::new("en");
+        let a = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(101, 16),
+                None,
+                1,
+            )
+            .expect("a");
+        let b = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(102, 16),
+                None,
+                1,
+            )
+            .expect("b");
+        mem.bind_lexeme_hebbian("fetch", lang.clone(), a, 0.9);
+        mem.bind_lexeme_hebbian("unlock", lang.clone(), b, 0.9);
+
+        let cid = mem
+            .mint_abstraction_concept(&[a, b, a], None, 2)
+            .expect("mint");
+        assert!(mem.is_nameless(cid));
+        let emb = mem.concept_embedding(cid).expect("emb");
+        assert!((l2_norm(emb) - 1.0).abs() < 1e-4);
+
+        // Expect compositional average alignment with children.
+        let ea = mem.concept_embedding(a).expect("ea");
+        let eb = mem.concept_embedding(b).expect("eb");
+        let avg = l2_normalize(
+            &ea.iter()
+                .zip(eb.iter())
+                .map(|(x, y)| x + y)
+                .collect::<Vec<_>>(),
+        );
+        let cos: f32 = emb.iter().zip(avg.iter()).map(|(x, y)| x * y).sum();
+        assert!(cos > 0.99, "expected compositional avg cos~1 (quantized), got {cos}");
+
+        let rels = mem.all_relations_for(cid);
+        for child in [a, b] {
+            assert!(rels
+                .iter()
+                .any(|r| r.subject == cid && r.relation == SemanticRelationKind::DependsOn && r.target == child));
+            assert!(rels
+                .iter()
+                .any(|r| r.subject == cid && r.relation == SemanticRelationKind::Holonym && r.target == child));
+        }
+
+        // Reify a procedural skill and verify CBOR v4 snapshot round-trip preserves M125-4 fields.
+        let p_in = ConceptId(500);
+        let p_mid = ConceptId(501);
+        let p_out = ConceptId(502);
+        let x = ConceptId(600);
+        let sid = mem
+            .procedural_skills_mut()
+            .compile_trace_to_skill(
+                "abs_fetch_unlock",
+                &[
+                    neuroaxis_core::GroundedActionStep {
+                        action_kind: a,
+                        args: vec![x],
+                        pre: vec![neuroaxis_core::GroundedAtom { predicate: p_in, args: vec![x] }],
+                        add: vec![neuroaxis_core::GroundedAtom { predicate: p_mid, args: vec![x] }],
+                        del: vec![],
+                    },
+                    neuroaxis_core::GroundedActionStep {
+                        action_kind: b,
+                        args: vec![x],
+                        pre: vec![neuroaxis_core::GroundedAtom { predicate: p_mid, args: vec![x] }],
+                        add: vec![neuroaxis_core::GroundedAtom { predicate: p_out, args: vec![x] }],
+                        del: vec![],
+                    },
+                ],
+                2,
+            )
+            .expect("skill");
+        let skill_cid = mem
+            .reify_procedural_skill(sid, None, 2)
+            .expect("reify")
+            .expect("some cid");
+        assert!(mem.is_nameless(skill_cid));
+        if let Some(sk) = mem.procedural_skills_mut().skill_by_id_mut(sid) {
+            sk.mdl_gain = 4.25;
+        }
+        // Later naming clears nameless flag.
+        mem.bind_lexeme_hebbian("prepare_door", lang.clone(), cid, 0.95);
+        assert!(!mem.is_nameless(cid));
+
+        let path = std::env::temp_dir().join(format!(
+            "neuroaxis_m125_4_cbor_roundtrip_{}_{}.cbor",
+            std::process::id(),
+            skill_cid.0
+        ));
+        mem.save_cbor(&path).expect("save_cbor");
+        let restored = AssociativeMemory::load_cbor(&path).expect("load_cbor");
+        let _ = std::fs::remove_file(&path);
+        let r_sk = restored
+            .procedural_skills()
+            .skill_by_id(sid)
+            .expect("restored skill");
+        assert_eq!(r_sk.concept_id, Some(skill_cid));
+        assert_eq!(r_sk.abstraction_level, 1);
+        assert!((r_sk.mdl_gain - 4.25).abs() < 1e-6);
+        assert!(restored.is_nameless(skill_cid));
+        assert!(!restored.is_nameless(cid));
     }
 }

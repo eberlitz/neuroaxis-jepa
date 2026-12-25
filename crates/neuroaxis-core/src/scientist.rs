@@ -369,6 +369,15 @@ pub struct ProceduralSkill {
     /// Compiled from an imagined plan and not yet from a real trace (`M114`).
     #[serde(default)]
     pub rehearsed: bool,
+    /// First-class nameless/named `ConceptId` reifying this skill in `AssociativeMemory` (`M125-4`).
+    #[serde(default)]
+    pub concept_id: Option<ConceptId>,
+    /// Compositional abstraction level: `1` for skills over primitives, `1 + max(child)` above (`M125-4`).
+    #[serde(default)]
+    pub abstraction_level: u8,
+    /// Net Minimum Description Length gain recorded when this skill was admitted (`M125-4`/`M125-5`).
+    #[serde(default)]
+    pub mdl_gain: f32,
 }
 
 impl ProceduralSkill {
@@ -419,6 +428,16 @@ pub struct SkillInstantiation {
     pub next_state: BTreeSet<GroundedAtom>,
     pub primitive_steps: usize,
     pub grounded_steps: Vec<(ConceptId, Vec<ConceptId>)>,
+    /// Reified `ConceptId` of the instantiated skill, when attached (`M125-4`).
+    pub skill_concept_id: Option<ConceptId>,
+    /// Abstraction level of the instantiated skill (`M125-4`).
+    pub abstraction_level: u8,
+    /// Grounded preconditions for preserving an abstract step without flattening (`M125-4`).
+    pub grounded_pre: Vec<GroundedAtom>,
+    /// Grounded add effects for preserving an abstract step without flattening (`M125-4`).
+    pub grounded_add: Vec<GroundedAtom>,
+    /// Grounded delete effects for preserving an abstract step without flattening (`M125-4`).
+    pub grounded_del: Vec<GroundedAtom>,
 }
 
 /// Unforgeable witness attesting that a candidate code solution passed a real
@@ -518,6 +537,35 @@ impl ProceduralSkillLibrary {
         self.skills.len()
     }
 
+    pub fn skill_by_id(&self, id: u64) -> Option<&ProceduralSkill> {
+        self.skills.iter().find(|s| s.id == id)
+    }
+
+    pub fn skill_by_id_mut(&mut self, id: u64) -> Option<&mut ProceduralSkill> {
+        self.skills.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn skill_by_concept_id(&self, cid: ConceptId) -> Option<&ProceduralSkill> {
+        self.skills.iter().find(|s| s.concept_id == Some(cid))
+    }
+
+    pub fn bind_skill_concept(&mut self, skill_id: u64, concept_id: ConceptId) -> bool {
+        if let Some(sk) = self.skills.iter_mut().find(|s| s.id == skill_id) {
+            sk.concept_id = Some(concept_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn max_abstraction_level(&self) -> u8 {
+        self.skills
+            .iter()
+            .map(|s| s.abstraction_level)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Anti-unifies a verified concrete multi-step `trace` (`len >= 2`) into a reusable
     /// parameterized [`ProceduralSkill`] with exact minimal preconditions and net add/del effects
     /// (`Fikes et al. 1972`, `Konidaris et al. 2018` `R-128`).
@@ -606,6 +654,15 @@ impl ProceduralSkillLibrary {
             .collect();
 
         let num_params = var_map.len().min(u8::MAX as usize) as u8;
+        let max_child_level = trace
+            .iter()
+            .map(|st| {
+                self.skill_by_concept_id(st.action_kind)
+                    .map(|sk| sk.abstraction_level.max(1))
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
         let candidate = ProceduralSkill {
             id: self.next_skill_id,
             name: name.into(),
@@ -623,6 +680,9 @@ impl ProceduralSkillLibrary {
             },
             created_epoch: epoch,
             rehearsed: false,
+            concept_id: None,
+            abstraction_level: 1u8.saturating_add(max_child_level),
+            mdl_gain: 0.0,
         };
         let sig = candidate.structural_signature();
         if let Some(existing) = self.skills.iter_mut().find(|s| s.structural_signature() == sig) {
@@ -1011,12 +1071,32 @@ impl ProceduralSkillLibrary {
                         (st.action_kind, args)
                     })
                     .collect();
+                let grounded_pre: Vec<GroundedAtom> = sk
+                    .preconditions
+                    .iter()
+                    .filter_map(|p| ground_atom(p, &binding))
+                    .collect();
+                let grounded_add: Vec<GroundedAtom> = sk
+                    .add_effects
+                    .iter()
+                    .filter_map(|a| ground_atom(a, &binding))
+                    .collect();
+                let grounded_del: Vec<GroundedAtom> = sk
+                    .del_effects
+                    .iter()
+                    .filter_map(|d| ground_atom(d, &binding))
+                    .collect();
                 out.push(SkillInstantiation {
                     skill_id: sk.id,
                     bindings: binding,
                     next_state: next,
                     primitive_steps: sk.steps.len(),
                     grounded_steps,
+                    skill_concept_id: sk.concept_id,
+                    abstraction_level: sk.abstraction_level,
+                    grounded_pre,
+                    grounded_add,
+                    grounded_del,
                 });
             }
         }
@@ -1102,6 +1182,74 @@ fn unify_preconditions(
             break;
         }
     }
+}
+
+/// Cycle-safe recursive unfolding of a grounded action step through reified skills in `library`
+/// (`M125-4`). Uses an active recursion stack (not a global visited set) so DAGs that invoke the
+/// same sub-skill multiple times with different arguments unfold every occurrence while cycles
+/// (`A -> A`, `A -> B -> A`) terminate safely.
+pub fn unfold_grounded_step(
+    library: &ProceduralSkillLibrary,
+    step: &GroundedActionStep,
+    max_depth: usize,
+) -> Vec<(ConceptId, Vec<ConceptId>)> {
+    let mut out = Vec::new();
+    let mut active_stack = Vec::new();
+    unfold_grounded_step_inner(
+        library,
+        step.action_kind,
+        &step.args,
+        0,
+        max_depth,
+        &mut active_stack,
+        &mut out,
+    );
+    out
+}
+
+fn unfold_grounded_step_inner(
+    library: &ProceduralSkillLibrary,
+    action_kind: ConceptId,
+    args: &[ConceptId],
+    depth: usize,
+    max_depth: usize,
+    active_stack: &mut Vec<ConceptId>,
+    out: &mut Vec<(ConceptId, Vec<ConceptId>)>,
+) {
+    if depth >= max_depth || active_stack.contains(&action_kind) {
+        out.push((action_kind, args.to_vec()));
+        return;
+    }
+    let Some(skill) = library.skill_by_concept_id(action_kind) else {
+        out.push((action_kind, args.to_vec()));
+        return;
+    };
+    if skill.steps.is_empty() {
+        out.push((action_kind, args.to_vec()));
+        return;
+    }
+
+    active_stack.push(action_kind);
+    for sub in &skill.steps {
+        let sub_args: Vec<ConceptId> = sub
+            .args
+            .iter()
+            .filter_map(|arg| match arg {
+                SkillArg::Var(v) => args.get(*v as usize).copied(),
+                SkillArg::Const(c) => Some(*c),
+            })
+            .collect();
+        unfold_grounded_step_inner(
+            library,
+            sub.action_kind,
+            &sub_args,
+            depth + 1,
+            max_depth,
+            active_stack,
+            out,
+        );
+    }
+    active_stack.pop();
 }
 
 #[cfg(test)]
@@ -1221,6 +1369,9 @@ mod tests {
             },
             created_epoch: 1,
             rehearsed: false,
+            concept_id: None,
+            abstraction_level: 0,
+            mdl_gain: 0.0,
         });
         let pruned = lib.prune_low_utility_in_sleep(5, 100);
         assert_eq!(pruned, 1);
@@ -1352,5 +1503,170 @@ mod tests {
         lib.record_code_skill_outcome(id1, true, 2, 12);
         assert_eq!(lib.code_skills[0].stats.uses, 3);
         assert_eq!(lib.code_skills[0].stats.total_steps_saved, 3);
+    }
+
+    #[test]
+    fn m125_4_procedural_skill_additive_serde_and_cycle_safe_unfold() {
+        // 1. Legacy JSON without M125-4 fields must deserialize with safe defaults.
+        let legacy_json = r#"{
+            "id": 7,
+            "name": "legacy_skill",
+            "num_params": 1,
+            "preconditions": [],
+            "steps": [],
+            "add_effects": [],
+            "del_effects": []
+        }"#;
+        let legacy: ProceduralSkill = serde_json::from_str(legacy_json).expect("legacy serde");
+        assert_eq!(legacy.concept_id, None);
+        assert_eq!(legacy.abstraction_level, 0);
+        assert_eq!(legacy.mdl_gain, 0.0);
+
+        // 2. DAG unfolding: L2 invokes the same L1 skill twice with different args.
+        let prim_a = ConceptId(10);
+        let prim_b = ConceptId(11);
+        let l1_cid = ConceptId(100);
+        let l2_cid = ConceptId(200);
+        let x = ConceptId(1);
+        let y = ConceptId(2);
+        let p_in = ConceptId(50);
+        let p_out = ConceptId(51);
+
+        let mut lib = ProceduralSkillLibrary::default();
+        let l1_trace = vec![
+            GroundedActionStep {
+                action_kind: prim_a,
+                args: vec![x],
+                pre: vec![GroundedAtom { predicate: p_in, args: vec![x] }],
+                add: vec![GroundedAtom { predicate: ConceptId(52), args: vec![x] }],
+                del: vec![],
+            },
+            GroundedActionStep {
+                action_kind: prim_b,
+                args: vec![x],
+                pre: vec![GroundedAtom { predicate: ConceptId(52), args: vec![x] }],
+                add: vec![GroundedAtom { predicate: p_out, args: vec![x] }],
+                del: vec![],
+            },
+        ];
+        let l1_id = lib.compile_trace_to_skill("l1", &l1_trace, 1).expect("l1");
+        assert_eq!(lib.skill_by_id(l1_id).unwrap().abstraction_level, 1);
+        assert!(lib.bind_skill_concept(l1_id, l1_cid));
+
+        let l2_trace = vec![
+            GroundedActionStep {
+                action_kind: l1_cid,
+                args: vec![x],
+                pre: vec![GroundedAtom { predicate: p_in, args: vec![x] }],
+                add: vec![GroundedAtom { predicate: p_out, args: vec![x] }],
+                del: vec![],
+            },
+            GroundedActionStep {
+                action_kind: l1_cid,
+                args: vec![y],
+                pre: vec![GroundedAtom { predicate: p_in, args: vec![y] }],
+                add: vec![GroundedAtom { predicate: p_out, args: vec![y] }],
+                del: vec![],
+            },
+        ];
+        let l2_id = lib.compile_trace_to_skill("l2", &l2_trace, 2).expect("l2");
+        assert_eq!(lib.skill_by_id(l2_id).unwrap().abstraction_level, 2);
+        assert!(lib.bind_skill_concept(l2_id, l2_cid));
+        assert_eq!(lib.max_abstraction_level(), 2);
+
+        let l2_step = GroundedActionStep {
+            action_kind: l2_cid,
+            args: vec![ConceptId(9), ConceptId(8)],
+            pre: vec![],
+            add: vec![],
+            del: vec![],
+        };
+        let flat = unfold_grounded_step(&lib, &l2_step, 8);
+        assert_eq!(
+            flat,
+            vec![
+                (prim_a, vec![ConceptId(9)]),
+                (prim_b, vec![ConceptId(9)]),
+                (prim_a, vec![ConceptId(8)]),
+                (prim_b, vec![ConceptId(8)]),
+            ]
+        );
+
+        // 3. max_depth = 1 stops at L1 without flattening to primitives.
+        let d1 = unfold_grounded_step(&lib, &l2_step, 1);
+        assert_eq!(
+            d1,
+            vec![
+                (l1_cid, vec![ConceptId(9)]),
+                (l1_cid, vec![ConceptId(8)]),
+            ]
+        );
+
+        // 4. Self-cycle and mutual cycle terminate cleanly without stack overflow.
+        let cyc_a = ConceptId(300);
+        let cyc_b = ConceptId(301);
+        lib.skills.push(ProceduralSkill {
+            id: 300,
+            name: "cyc_self".to_string(),
+            num_params: 1,
+            preconditions: vec![],
+            steps: vec![SkillStep { action_kind: cyc_a, args: vec![SkillArg::Var(0)] }],
+            add_effects: vec![],
+            del_effects: vec![],
+            stats: SkillUtilityStats::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: Some(cyc_a),
+            abstraction_level: 1,
+            mdl_gain: 0.0,
+        });
+        let self_step = GroundedActionStep {
+            action_kind: cyc_a,
+            args: vec![ConceptId(1)],
+            pre: vec![],
+            add: vec![],
+            del: vec![],
+        };
+        assert_eq!(unfold_grounded_step(&lib, &self_step, 8), vec![(cyc_a, vec![ConceptId(1)])]);
+
+        let cyc_m1 = ConceptId(302);
+        lib.skills.push(ProceduralSkill {
+            id: 301,
+            name: "cyc_m1".to_string(),
+            num_params: 1,
+            preconditions: vec![],
+            steps: vec![SkillStep { action_kind: cyc_b, args: vec![SkillArg::Var(0)] }],
+            add_effects: vec![],
+            del_effects: vec![],
+            stats: SkillUtilityStats::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: Some(cyc_m1),
+            abstraction_level: 1,
+            mdl_gain: 0.0,
+        });
+        lib.skills.push(ProceduralSkill {
+            id: 302,
+            name: "cyc_m2".to_string(),
+            num_params: 1,
+            preconditions: vec![],
+            steps: vec![SkillStep { action_kind: cyc_m1, args: vec![SkillArg::Var(0)] }],
+            add_effects: vec![],
+            del_effects: vec![],
+            stats: SkillUtilityStats::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: Some(cyc_b),
+            abstraction_level: 1,
+            mdl_gain: 0.0,
+        });
+        let mut_step = GroundedActionStep {
+            action_kind: cyc_m1,
+            args: vec![ConceptId(7)],
+            pre: vec![],
+            add: vec![],
+            del: vec![],
+        };
+        assert_eq!(unfold_grounded_step(&lib, &mut_step, 8), vec![(cyc_m1, vec![ConceptId(7)])]);
     }
 }

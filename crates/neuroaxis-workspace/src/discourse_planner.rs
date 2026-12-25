@@ -949,6 +949,14 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
 
     fn has_compositional_definition(&self, cid: ConceptId, lang: &LanguageTag) -> bool {
         let canon = self.memory.canonical_id(cid);
+        if self
+            .memory
+            .procedural_skills()
+            .skill_by_concept_id(canon)
+            .is_some()
+        {
+            return true;
+        }
         if let Some(surface) = self.clean_surface_for(canon, lang) {
             let norm = surface.to_ascii_lowercase();
             if self
@@ -1012,21 +1020,25 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
         let mut definitional_relations = Vec::new();
         let mut abstraction_level = 0u8;
 
-        // 1. Check procedural skills by matching label (M125-4 will also attach direct concept_id).
-        if let Some(surface) = self.clean_surface_for(canon, lang) {
-            if let Some(skill) = self
-                .memory
-                .procedural_skills()
-                .skills
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&surface))
-            {
-                abstraction_level = 1;
-                for st in &skill.steps {
-                    let step_cid = self.memory.canonical_id(st.action_kind);
-                    if step_cid != canon {
-                        component_steps.push(step_cid);
-                    }
+        // 1. Check procedural skills by direct concept_id first (M125-4), then label fallback.
+        let matched_skill = self
+            .memory
+            .procedural_skills()
+            .skill_by_concept_id(canon)
+            .or_else(|| {
+                let surface = self.clean_surface_for(canon, lang)?;
+                self.memory
+                    .procedural_skills()
+                    .skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&surface))
+            });
+        if let Some(skill) = matched_skill {
+            abstraction_level = skill.abstraction_level.max(1);
+            for st in &skill.steps {
+                let step_cid = self.memory.canonical_id(st.action_kind);
+                if step_cid != canon {
+                    component_steps.push(step_cid);
                 }
             }
         }
