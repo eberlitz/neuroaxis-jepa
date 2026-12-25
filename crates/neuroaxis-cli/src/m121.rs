@@ -209,6 +209,7 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
     let lr = parse_f64_flag(args, "--lr", 3.0e-4)?;
     let vision_lr_scale = parse_f64_flag(args, "--vision-lr-scale", 0.0)?;
     let audio_lr_scale = parse_f64_flag(args, "--audio-lr-scale", 0.05)?;
+    let save_audio_env = args.iter().any(|a| a == "--save-audio-env");
     let w_temporal = parse_f64_flag(args, "--w-temporal", 8.0)? as f32;
     let text_dropout_p =
         parse_f64_flag(args, "--text-dropout", if static_only { 0.0 } else { 0.4 })? as f32;
@@ -456,26 +457,40 @@ pub(crate) fn run_train_trimodal(args: &[String]) -> Result<(), String> {
         .temporal
         .save_checkpoint(&out_dir.join(ckpt_name("temporal_vision", dim)))
         .map_err(|e| format!("save temporal_vision: {e}"))?;
-    let env_out = out_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
-    result
-        .audio_env
-        .save_checkpoint(&env_out)
-        .map_err(|e| format!("save audio_env: {e}"))?;
-    let gate_to_save = preserved_gate_meta
-        .as_ref()
-        .map(|m| m.gate.clone())
-        .unwrap_or_else(|| result.gate_config.clone());
-    let env_meta = build_m121_audio_env_meta(
-        &result.audio_env,
-        dim,
-        gate_to_save,
-        ds.train.len(),
-        ds.val.len(),
-    );
-    let _ = fs::write(
-        out_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.meta.json")),
-        serde_json::to_string_pretty(&env_meta).unwrap_or_default(),
-    );
+    if save_audio_env && audio_lr_scale > 0.0 {
+        let env_out = out_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.bpk"));
+        result
+            .audio_env
+            .save_checkpoint(&env_out)
+            .map_err(|e| format!("save audio_env: {e}"))?;
+        let gate_to_save = preserved_gate_meta
+            .as_ref()
+            .map(|m| m.gate.clone())
+            .unwrap_or_else(|| result.gate_config.clone());
+        let mut env_meta = build_m121_audio_env_meta(
+            &result.audio_env,
+            dim,
+            gate_to_save,
+            ds.train.len(),
+            ds.val.len(),
+        );
+        if let Some(prev) = preserved_gate_meta.as_ref() {
+            env_meta.best_val_top1 = prev.best_val_top1;
+            env_meta.best_val_top5 = prev.best_val_top5;
+            env_meta.fsd50k_train_clips = prev.fsd50k_train_clips;
+            env_meta.fsd50k_val_clips = prev.fsd50k_val_clips;
+            env_meta.shared_esc50_ids = prev.shared_esc50_ids;
+            env_meta.permissive_only = prev.permissive_only;
+        }
+        let _ = fs::write(
+            out_dir.join(format!("{AUDIO_ENV_CKPT_BASENAME}_{dim}d.meta.json")),
+            serde_json::to_string_pretty(&env_meta).unwrap_or_default(),
+        );
+    } else if audio_lr_scale > 0.0 {
+        println!(
+            "[m121] skipping standalone '{AUDIO_ENV_CKPT_BASENAME}_{dim}d' overwrite (pass --save-audio-env to persist)"
+        );
+    }
     let fh_out = out_dir.join(ckpt_name("fusion_hygiene", dim));
     result
         .fusion

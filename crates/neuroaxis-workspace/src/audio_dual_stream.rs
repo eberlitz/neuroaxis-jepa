@@ -992,8 +992,8 @@ impl AudioStreamGate {
             speech_threshold,
             env_threshold,
             pure_speech_margin: 0.0,
-            env_only_weight: 0.25,
-            overlap_env_weight: 0.20,
+            env_only_weight: 1.0,
+            overlap_env_weight: 0.25,
             speech_head: Some(speech_head),
             env_head: Some(env_head),
         }

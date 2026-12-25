@@ -21,7 +21,7 @@
 
 | Dataset | Licence (verified, URL) | Tier | Used by (train target / checkpoint) | Notes |
 |---|---|---|---|---|
-| **WordNet 3.0** | [WordNet Licence](https://wordnet.princeton.edu/license-and-commercial-use) (permissive BSD-like) | **Permissive** | `grounding_512d.bpk`, seed session, `conceptnet_commonsense_en.tsv` | Commercial redistribution allowed with copyright notice. |
+| **WordNet 3.0** | [WordNet Licence](https://wordnet.princeton.edu/license-and-commercial-use) (permissive BSD-like) | **Permissive** | `grounding_512d.bpk`, seed session, `permissive_commonsense_en.tsv` | Commercial redistribution allowed with copyright notice. |
 | **OpenWordNet-PT** | Upstream [`own-pt/openWordnet-PT`](https://github.com/own-pt/openWordnet-PT) **CC BY 4.0** | **Permissive** | Seed session, `language_learner_512d.json`, `train grounding`, `sense_head_64d.bpk` (default `--include-pt`) | **H5:** Verified `CC-BY-4.0` (`data/train/wordnet_pt/ATTRIBUTION.json`, 91,755 items). Old `omwn/omw-data` (`CC BY-SA 3.0`) removed. |
 | **OpenBookQA** (`train`) | [GitHub Apache 2.0](https://github.com/allenai/OpenBookQA); [HF card `unknown`](https://huggingface.co/datasets/allenai/openbookqa) | **PURGED (`H5`)** | Removed from code & disk | Excluded from training (`Unclear`). |
 | **Speech Commands v2** (`train`) | [CC BY 4.0](https://arxiv.org/abs/1804.03209) | **Permissive** | `audio_encoder_512d.bpk`, `speech_stream_512d.bpk`, `voice_cfm_16k.bpk`, `voice_vocos_16k.bpk`, `voice_expressive_{cfm,vocos}_16k.bpk` (`crates/neuroaxis-cli/src/train.rs:102-145`) | Val/test splits strictly held out. |
@@ -90,8 +90,7 @@
 | `imagination_arm_b_512d.bpk`, `imagination_arm_c_ref_512d.bpk`, `imagination_motion_lora_512d.bpk` | `SimWorld2D` / `MuJoCo` / `PD12M` permissive frames | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None |
 | `voice_{cfm,vocos,expressive_cfm,expressive_vocos,speaker_cfm}_16k.bpk`, `speaker_encoder_192d.bpk` | `LibriSpeech dev-clean` + Speech Commands v2 train (`CC BY 4.0`, reused as-is) | None | **Permissive** | None |
 | `frame_learner_512d.json`, `grammar_rules_512d.json`, `language_learner_512d.json` | WordNet 3.0 + OpenWordNet-PT `CC BY 4.0` + permissive corpora | `grounding_512d.bpk` | **Permissive** | None |
-| `conceptnet_commonsense_en.tsv` | ConceptNet 5 (**Share-alike**) | None | **Share-alike** | ConceptNet CC BY-SA 4.0 decision |
-| **Seed session** (`data/sessions/live`) | WordNet 3.0, OpenWordNet-PT, ConceptNet 5, SimpleWiki, TinyStories (+ SciQ if ingested) | All active checkpoints | **Synthetic-restricted** | TinyStories (+ SciQ / SA decision) |
+| **Seed session** (`data/sessions/live`) | WordNet 3.0 + `own-pt/openWordnet-PT` (`CC BY 4.0`) + `ATOMIC 2020` (`CC BY 4.0`) + `Visual Genome` graphs (`CC BY 4.0`) + `Common Pile` | All active checkpoints | **Permissive / Synthetic-distillable** | None |
 
 ---
 
