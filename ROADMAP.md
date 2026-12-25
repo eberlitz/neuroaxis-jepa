@@ -1,8 +1,14 @@
-# `neuroaxis` Roadmap — Active Milestones (Phase 13+)
+# `neuroaxis` Roadmap — Active Milestones (`M125+` North-Star & Phase 13+ Archive)
 
+> **Active North-Star Direction (`M125`–`M126`, post-`D-131`):** Following completion of `M124-1..7` and aborting the custom `60M` parallel-diffusion LM track (`D-131`), active development pivots to the core brain-like efficiency thesis in [`docs/PLAN_M125_RECURSIVE_ABSTRACTION.md`](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md):
+> 1. **Build `ThoughtIR` output FIRST (`M125` Phase 1):** Emit explicit, ToM-unfolded recursive concept trees and pair them with **Option 2** (a strictly decoupled, frozen local `1.5B–4B` dumb mouth: *"render this `ThoughtIR` into fluent prose; add nothing"*) so the brain is immediately debuggable.
+> 2. **Close the Recursive Concept & Abstraction Invention Loop (`M125` Phase 2):** Reify learned procedures/schemas as first-class `ConceptId`s, stop flattening traces, run wake-sleep MDL compression + trace rewriting to compose Level-`k+1` abstractions out of Level-`k` concepts, and add `512d` neural recognition guidance + predicate invention.
+> 3. **Swap to Dedicated Serial `ThoughtIR → Text` Realizer (`M126`, Target Option 1):** Replace the temporary Option 2 research bridge cleanly behind `ThoughtIrRealizer` with a compact `100M–300M` serial realizer (`~200–600 MiB` RAM, pure phrasing/grammar, zero trivia/reasoning).
+> 4. **Explicitly Rejected (Option 3):** Pure symbolic construction grammar will **not** be used as the natural-text output engine.
+>
 > **Token-Hygiene Policy:** Completed Phases 0–11 (`M0`–`M61` + `M60b`) are archived verbatim in [`docs/archive/ROADMAP_PHASES_0_11.md`](docs/archive/ROADMAP_PHASES_0_11.md). Phases 12–13 (`M62`–`M65c`) are summarised below; their full probe tables live in [`docs/JOURNAL.md`](docs/JOURNAL.md) (`D-056`–`D-061`). Roll finished phases into `docs/archive/` so this file stays compact.
 >
-> **Companion Roadmaps:** Native Grounded Dialogue Track (`M97`–`M112`, 100% LLM-free; live wiring closure verified in `D-115`) lives in [`docs/ROADMAP_DIALOGUE.md`](docs/ROADMAP_DIALOGUE.md).
+> **Companion Roadmaps:** Historical Native Grounded Dialogue Track (`M97`–`M112`, completed in `D-115`; superseded for new text work by `M125`–`M126` `ThoughtIR`) lives in [`docs/ROADMAP_DIALOGUE.md`](docs/ROADMAP_DIALOGUE.md).
 >
 > **Provenance of the M67+ plan:** `D-062` (2026-12-19) audited the notes in `docs/tmp/` and the five verified reviews in `docs/tmp/reviews/`. Placeholder IDs from those reviews (`AUDIO-n`, `VISION-n`, `CODE-n`, `IO-n`, `DATA-n`, `BRAIN-n`) are mapped to milestones in the table below. Milestone numbers in the raw notes (`M67`, `M69`, `M70`, `M71`) were **not authoritative** and are replaced.
 >
@@ -71,6 +77,10 @@
 | `M120` | Compact vision dual-tower (Spatial `I-JEPA` + Semantic `SigLIP` loss) & opt-in `swap-encoder` plug-in | `VISION-6` | Vision |
 | `M121` | Synchronized tri-modal pre-training (Video + Sound + Text shards, 4-loss sync, modality dropout) | `DATA-6` | Multimodal / Data |
 | `M122` | Unified v1.0 clean reboot (end-to-end permissive from-scratch retrain & fresh seed mind) | `REBOOT` | Deployment / Full Stack |
+| `M123` | Post-reboot remediation, architecture closure & legacy `vision_encoder_512d` retirement *(done, `D-128`)* | `REBOOT-2` | Full Stack |
+| `M124` | Honest fluency gate, 10-ch `OutputRouter`, live `SpatialTemporalPredictor` & Invariant 1 cleanup *(M124-1..7 done, `D-129`–`D-131`; custom 60M LM track aborted)* | `CLOSURE` | Full Stack |
+| `M125` | **`ThoughtIR`-first output + Option 2 local dumb-mouth debugger → Recursive Concept & Abstraction Invention Loop** *(Active North-Star)* | `BRAIN-9` | Brain / Output |
+| `M126` | **Option 1: Dedicated `100M–300M` serial `ThoughtIR → Text` neural realizer** *(Target standalone deployment, swaps out Option 2)* | `IO-2` | Output |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -105,6 +115,8 @@ flowchart TD
     M114["M114 source-monitored learning from thought"]
     M118["M118 64d ColBERT sense + sparse RRF"]
     M119["M119 fusion hygiene (RMSNorm, dropout, shared/private)"]
+    M125["M125 ThoughtIR + Option 2 debugger -> Recursive Concept/Abstraction Loop"]
+    M126["M126 Option 1: 100M-300M Serial ThoughtIR-to-Text Realizer"]
   end
   subgraph C["Code and I/O track"]
     M70["M70 CodeLang registry + ToolchainSpec"]
@@ -182,6 +194,10 @@ flowchart TD
   M93 --> M122
   M94 --> M122
   M122 --> M76c
+  M114 --> M125
+  M122 --> M125
+  M125 --> M126
+  M126 -.-> M76c
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -572,6 +588,22 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** Full `eval --full` (`Composite 100.0 / 100.0`, `0` regressions on memory/reasoning/ToM/Scientist/dialogue/code gates, matching or beating pre-reboot perceptual scores), `50k`-epoch soak (`0` NaN/Inf, `0` rollbacks), 100% permissive licence audit (`0` NC/copyleft/restricted weights), `clippy -D warnings`, `cargo nextest run --offline --workspace` + 4 invariant tests PASS, `README.md` leaderboard updated.
 - **Depends on:** `M121`, `M116`, `M93`, `M94`, `M111` *(replaces incremental `M76b`, feeds `M76c`)*. **Cost:** Full multi-stage `rocm-dev` BF16 reboot (~1–2 days total GPU compute; run **once** before v1.0 pack release).
 
+### Milestone 125 — `ThoughtIR`-First Output (Option 2 Local Dumb Mouth) & Recursive Concept / Abstraction Invention Loop *(Active North-Star — [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md))*
+- **Why:** Close the core scientific gap between a flat associative memory + 60M vocoder and a brain-like reasoning engine: humans scale efficiently on ~20W by **recursively compressing recurring patterns into newly minted concepts** and **separating non-verbal thought from a compact language serializer** (Fedorenko et al. 2024). Emitting `ThoughtIR` + Option 2 **first** makes the brain immediately inspectable and easy to debug while building the recursive abstraction loop.
+- **Step 0 (`M125-3`):** Lock a falsifiable 3-tier compositional benchmark (`neuroaxis-cli bench abstraction`, unseen entities, fixed `max_nodes = 250`) proving Flat fails Tier 2/3 and current L1-flattened search fails Tier 3, plus noise-rejection, `ThoughtIR` unfolding, and CBOR reload probes.
+- **Scope:**
+  - **Phase 1 (Built First — `M125-1..2`):** Versioned `ThoughtNode`/`ThoughtIR` schema in `neuroaxis-core`, recursive ToM-gated `unfold_for_listener` (`0` raw unnamed IDs leaked), compact S-expr/JSON debug inspection (`chat --thought-ir`, `ui`, `mcp`), and swappable `ThoughtIrRealizer` trait backed by **Option 2** (decoupled frozen local `1.5B–4B` dumb mouth: *"render `ThoughtIR` faithfully; add nothing"*, `0` core coupling, `0` memory writes).
+  - **Phase 2 (`M125-3..6`):** Reify `ProceduralSkill`s as first-class nameless `ConceptId`s with compositional `512d` embeddings & graph edges, fix the flattening bug in `plan_symbolic_task` (`scientist.rs:340-355`), wire MDL wake-sleep compression (`ΔMDL > 0`) + trace rewriting into `consolidate_procedural_skills_in_sleep` so Sleep 1 mints L1 and Sleep 2 mints L2+, and add `512d` goal-delta neural recognition guidance + MDL-gated relational predicate invention (`reasoning.rs:1749-1790`).
+- **Verification gate:** `bench abstraction` solves Tier 3 `>= 80%` at `max_nodes = 250` with `max_abstraction_level >= 2`, `0` junk concepts on random noise, `0` raw unnamed IDs in `ThoughtIR`, `>= 50%` `ThoughtIR` compression after naming `L2`, CBOR v4 reload PASS, `bench scientist >= 98.6%`, `eval --session data/sessions/live` `Composite 100.0`, `0` frozen `.bpk` writes, `clippy -D warnings` & `nextest` clean.
+- **Depends on:** `M62` *(done)*, `M63` *(done)*, `M114` *(done)*, `M124` *(done)*. **Cost:** 100% CPU (`$0`, zero `.bpk` retraining; optional local endpoint for Option 2).
+
+### Milestone 126 — Option 1: Dedicated Small Serial `ThoughtIR → Text` Neural Realizer (`100M–300M`) *(Planned Target — [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md))*
+- **Why:** Replace the temporary Option 2 (`1.5B–4B`) research bridge with a pure, self-contained Broca's Area (`100M–300M` params, `~200–600 MiB` RAM) running locally on cheap hardware with zero external LLM server. Thought stays parallel/hierarchical in concept space; only the 1D speech/writing motor sequence decodes serially for crisp grammar and zero hallucinations.
+- **Step 0:** Record Option 2 (`1.5B–4B`) faithfulness, polarity, fluency, and latency baseline over held-out `M125` `ThoughtIR` trees; pre-register target margins in `docs/JOURNAL.md`.
+- **Scope:** Train/distill a compact `100M–300M` serial (`burn`) `ThoughtIR → Text` realizer strictly on permissive/disclosed `(ThoughtIR → fluent prose)` pairs (zero trivia, zero reasoning) and hot-swap it behind `ThoughtIrRealizer` (Invariant 5).
+- **Verification gate:** `>= 95%` of Option 2's faithfulness & fluency on held-out `ThoughtIR` trees (`0` hallucinations, `0` polarity inversions, `0` gibberish tokens) inside `<= 600 MiB` RAM and `< 150 ms`/sentence, `0` license violations (`audit-licenses`), `eval` `Composite 100.0`, `clippy` & `nextest` clean.
+- **Depends on:** `M125`. **Cost:** Focused single-model GPU train (`ROCm`/`CUDA` BF16).
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -600,12 +632,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 | `ViT-FCG-JEPA` Stage-1 offline causal discovery (`R-216`) | Rejected | Offline batch ZCA + `16×` permutation RFF Ridge + Pass-2 conflicts with continuous online learning and breaks under uncalibrated moving-camera parallax (`DROID-100` `k=10 ΔXYZ R² = -0.373`); kurtosis weighting is neutral on strong patch features. Only deployed mechanisms are cherry-picked (`M95`, `M91`). |
 | Non-speech 24 kHz voice path | Deferred | Would change `VOICE_SAMPLE_RATE` and break frozen checkpoints. |
 | `108M` `ViT-S/16 + ViT-B/16` from-scratch dual vision tower (`~430 MiB`) | Rejected | `~8×` entire `54.3 MiB` encoder stack; severely underfits on local `PD12M` subsets (`M73` `D-087`); replaced by compact `10–20M` `I-JEPA + SigLIP` (`M120`) or opt-in `swap-encoder` plug-in. |
+| Pure Symbolic Construction Grammar as primary natural-prose writer (Option 3) | Rejected | Brittle and robotic on idioms, co-reference, and multi-paragraph nuance; replaced by explicit `ThoughtIR` + two-stage neural realization (`M125` Option 2 local dumb mouth → `M126` Option 1 dedicated `100M–300M` serial realizer). |
+| Scaling custom `60M` parallel `BD3-LM` `TextVocoder` into an open-ended general LM | Aborted (`D-131`) | Conditioning parallel block diffusion on blurry `512d` slots conflates thinking with 1D linguistic realization; superseded by `ThoughtIR` + serial `ThoughtIR → Text` realization (`M125`–`M126`). |
 
 ## Recommended Next 3 Steps
 
-1. **`M124` (`M124-1..7` Done; `M124-8` Skipped — [docs/PLAN_M124.md](docs/PLAN_M124.md), `D-129`–`D-131`):** Closed the `M123` open-dialogue BPE-soup gap (`fluent_free=85.71%`, `all_free=83.33%`), `AudioStreamGate` floor collapse, `SenseHead` split-brain, `M115` Python (`0% -> 40%`), 10-channel `OutputRouter` imagination channels + `ThinkMore` sketch hook, live `SpatialTemporalPredictor`, and remaining Invariant 1 phrase tables. **Custom `60M` LM track aborted per user decision (`D-131`).**
-2. **`M76c` (Starter-Pack Export):** Package and checksum the verified 100% permissive `data/checkpoints/` (`1.16 GiB`, `0` legacy `vision_encoder_512d.bpk`, `100%` `VisionDualTowerEncoder`) and clean seed session via `neuroaxis-cli pack` after `M124` gates pass and user signs off on `data/backup_pre_m122/`.
-3. **Optional Plane-3 Micro-OCR / Bridges (`M89`, `M77`, `M78`):** Detached `< 3M` pure-Rust synthetic-font CRNN-CTC Micro-OCR for pixel-level text reading, or edge/LLM-delegation follow-ups.
+1. **`M125` Phase 1 FIRST (`M125-1..2` — [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md)):** Implement `ThoughtIR` + ToM-gated recursive unfolding + CLI/cockpit/MCP debug inspection, and wire **Option 2** (decoupled frozen local `1.5B–4B` dumb mouth) behind `ThoughtIrRealizer` so the brain is immediately debuggable in fluent prose.
+2. **`M125` Phase 2 (`M125-3..6`):** Build the Step-0 3-tier compositional benchmark (`bench abstraction`), reify learned skills/schemas as first-class `ConceptId`s, fix trace flattening in `plan_symbolic_task`, close the wake-sleep MDL + trace-rewriting loop, and add `512d` recognition guidance + predicate invention.
+3. **`M126` (Target Option 1) & `M76c`:** Train the dedicated `100M–300M` serial `ThoughtIR → Text` realizer to cleanly swap out Option 2 for standalone cheap-hardware deployment, then cut the `M76c` permissive starter pack (`neuroaxis-cli pack`).
+   - *(Completed prior step: `M124-1..7` Done; `M124-8` Skipped — [docs/PLAN_M124.md](docs/PLAN_M124.md), `D-129`–`D-131`.)*
 
 ## Open Questions for the User
 

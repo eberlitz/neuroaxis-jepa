@@ -1,14 +1,16 @@
 # `neuroaxis-jepa`
 
-> A grounded, online-learning cognitive engine uniting fast System 1 reflexes, deliberate System 2 reasoning, and multimodal memory along one continuous axis.
+> A brain-like, local cognitive engine built in pure Rust — aiming for high capability on cheap hardware through **recursive concept/abstraction invention**, **persistent belief-revising memory**, and a clean split between **non-verbal thought (`ThoughtIR`)** and a compact **language serializer**.
 
-**`neuroaxis-jepa` is a small, local cognitive engine written in pure Rust (`burn` + `wgpu`/Vulkan, optional `rocm`/`cuda`).** It is **not** a next-token LLM: perception encoders project text, vision, audio, time, and tactile signals into one shared `512d` concept space, backed by dual-tier associative memory, a `50 Hz` read-only reflex plane, a deliberate JEPA world model, and non-AR output decoders.
+**`neuroaxis-jepa` is NOT a next-token LLM.** Instead of cramming internet trivia into massive static weights inside data centers, it models cognition the way biological brains scale on ~20 watts: perception projects multimodal signals into a language-agnostic `512d` concept space (`ConceptId`), backed by persistent associative & episodic memory, a `50 Hz` read-only System-1 reflex plane, a deliberate System-2 JEPA world model, causally isolated Affect, and a **recursive abstraction loop** that compresses experience into new reusable concepts and emits structured **`ThoughtIR`** trees for decoupled text realization.
 
-- **Status:** Research prototype (Linux + Vulkan/ROCm/CUDA tested; macOS Apple Silicon Metal shims wired, untested). No weights or datasets are shipped in git.
+- **Status:** Active research prototype (Linux + Vulkan/ROCm/CUDA tested; macOS Apple Silicon Metal shims wired, untested). No weights or datasets are shipped in git.
+- **Active North-Star Track (`M125`–`M126`):** `ThoughtIR`-first output & Option 2 local dumb-mouth debugger → Recursive Concept/Abstraction Invention Loop → Option 1 dedicated `100M–300M` serial `ThoughtIR → Text` realizer ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md)).
 - **Lineage:** `100%` permissive / disclosed synthetic-distillable training stack (`0` violations under `cargo xtask audit-licenses`; see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)).
 
 ## Contents
 
+- [Core Thesis & Output-Layer Strategy](#core-thesis--output-layer-strategy)
 - [How It Works](#how-it-works)
 - [Runtime Cost, Memory & Speed](#runtime-cost-memory--speed)
 - [Benchmarks & Eval Scorecard](#benchmarks--eval-scorecard)
@@ -17,6 +19,17 @@
 - [Repository Layout](#repository-layout)
 - [Data & Licenses](#data--licenses)
 - [Further Reading](#further-reading)
+
+---
+
+## Core Thesis & Output-Layer Strategy
+
+1. **Learn abstractions, mint concepts, compose recursively (`M125`):** Rather than memorizing every detail in dense parameters, the mind compresses recurring procedures, dynamics, and relational motifs during sleep under Minimum Description Length (MDL) into **new first-class `ConceptId`s**, then uses Level-`k` concepts as single primitives to invent Level-`k+1` abstractions.
+2. **Separate thought from language (`ThoughtIR`):** Following cognitive neuroscience (Fedorenko et al. 2024: language is a communication interface, not the reasoning engine), all reasoning, memory, planning, belief revision, and Theory of Mind happen non-verbally over `ConceptId`s. When communicating, the engine unfolds newly invented or listener-unknown concepts down to shared vocabulary and emits an explicit **`ThoughtIR`** tree.
+3. **Two-stage `ThoughtIR → Text` Broca roadmap (explicitly rejecting pure symbolic prose):**
+   - **Now (`M125` Phase 1 — Built First, Option 2):** Emit explicit `ThoughtIR` first and pair it with a strictly decoupled, frozen local small model (`1.5B–4B`, `~1–3 GiB`, zero cloud, zero core coupling, zero memory writes) acting strictly as a **dumb mouth** (*"render this `ThoughtIR` into fluent prose; add nothing"*). This makes the mind immediately inspectable and easy to debug while building the recursive abstraction loop.
+   - **Target (`M126` — Option 1):** Once the recursive abstraction engine and `ThoughtIR` are proven, hot-swap Option 2 for a **dedicated small serial `ThoughtIR → Text` neural realizer (`100M–300M` params, `~200–600 MiB` RAM)** trained strictly on `(ThoughtIR → fluent prose)` — zero trivia, zero reasoning, pure grammar & phrasing on cheap hardware. (Parallel/hierarchical thought in concept space; 1D serial motor realization in Broca's area.)
+   - **Rejected (Option 3):** Pure symbolic construction grammar is explicitly rejected as a primary natural-text writer. *(The earlier custom `60M` parallel `BD3-LM` `TextVocoder` track reached its `M124` ceiling and is retained as baseline/historical only; see `D-131`.)*
 
 ---
 
@@ -39,6 +52,7 @@
   │  • JEPA-2 Core v3 (16 slots, T∈[1..6])   │   │  • i8 IVF VRAM Index    │
   │  • SpatialTemporalPredictor (IntPhys 2)  │   │  • Hebbian + Typed Graph│
   │  • Affect, AGM Revision, ToM, Scientist  │   │  • Chapters + Cold Log  │
+  │  • Recursive Concept/MDL Loop (M125)     │   │  • Skill Library        │
   └─────────────────────┬────────────────────┘   └─────────────────────────┘
                         │ offline S2→S1 compile + NMI takeover
                         ▼
@@ -46,22 +60,26 @@
   │  System 1 — 50 Hz Read-Only CPU Reflexes │
   └─────────────────────┬────────────────────┘
                         ▼
-  Sparse OutputRouter ──► Desktop60M BD3-LM TextVocoder & CodeVocoder
-                      ──► Matcha-TTS + Vocos NeuralVoice | Visual/Sound Imagination
-                      ──► Motor / Electrical | Zero-GPU Web Cockpit | Visual Inspector
+  10-Channel OutputRouter
+    ├──► ThoughtIR (ToM-Unfolded Concept Tree, M125)
+    │      ├──► Option 2 (Active Research): Decoupled Local 1.5B–4B Dumb Mouth
+    │      └──► Option 1 (M126 Target): Dedicated 100M–300M Serial Realizer
+    ├──► Baseline BD3-LM TextVocoder & CodeVocoder (Desktop60M, M124)
+    ├──► Matcha-TTS + Vocos NeuralVoice | Visual/Video & Sound Imagination
+    └──► Motor / Electrical | Zero-GPU Web Cockpit | Visual Inspector | 14-Tool MCP
 ```
 
 - **Language-agnostic `512d` concept hub:** Internal cognition operates on `ConceptId`s (`81,680` concepts in the live mind), with surface lexicons (`en`, `pt`, `es`, `de`) kept in decoupled binding tables.
 - **3-plane perception:** Plane 1 projects lossy semantics into `512d` (`M119` `RMSNorm + α_k` fusion hygiene); Plane 2 runs active focus (multi-crop native-`16×16` foveated glimpses, audio beamforming, span focus); Plane 3 stores exact verbatim detail outside JEPA's autodiff graph.
 - **Two-plane System 1 / System 2:** Read-only compiled skills run at `50 Hz` on CPU and trigger NMIs on pain, overload, surprise, or safety bounds. System 2 handles online learning, AGM belief revision, Theory of Mind, causal experimentation, and sleep consolidation.
 - **Causally isolated Affect:** Learning-progress joy and objective pain live in `neuroaxis-core` with private state; excess joy inverts into overload pain to prevent reward hacking.
-- **Decoupled non-AR decoders:** `Desktop60M` block-diffusion (`BD3-LM`) `TextVocoder` and grammar-masked `CodeVocoder`, `FastConformer-CTC` streaming speech, `Matcha-TTS + Vocos` `NeuralVoice`, and detached visual/video motion-LoRA and sound imagination decoders.
+- **Swappable detached decoders:** `OutputRouter` dispatches across `10` channels (including `VisualImagination`, `SoundImagination`, `NeuralVoice`, `CodeVocoder`, `Motor`, and the `ThoughtIR` text realization pipeline) without disturbing core cognitive weights.
 
 ---
 
 ## Runtime Cost, Memory & Speed
 
-Measured on the final `M123` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM, `Vulkan`/`ROCm` + `Colab L4 CUDA BF16` training):
+Measured on the `M123`/`M124` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM, `Vulkan`/`ROCm` + `Colab L4 CUDA BF16` training):
 
 | Subsystem | Metric | Final Value |
 |---|---|---|
@@ -76,8 +94,8 @@ Measured on the final `M123` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM
 | **Planner (`H=3`)** | Mean detour planning latency | **`1.889 ms`** |
 | **Trigram view (`M118`)** | Footprint / query latency | `982 KiB` / `20 µs/query` |
 | **Discourse Director** | Params / step latency | `13.6 MiB` (`3.55M`) / `1.58 ms/step` |
-| **Open dialogue** | Turn latency (`mean` / `p95` / `clause`) | **`197.2 ms` / `574.7 ms` / `165.1 ms`** |
-| **Code generation** | `M85` / `M115` block latency | `22.0–37.0 ms/blk` / `23.8–92.9 ms/blk` |
+| **Open dialogue (`M124`)** | Turn latency (`mean` / `p95` / `clause`) | **`197.2 ms` / `574.7 ms` / `165.1 ms`** |
+| **Code generation (`M124`)** | `M85` / `M115` block latency | `22.0–37.0 ms/blk` / `23.8–92.9 ms/blk` |
 | **Video motion LoRA (`M94`)** | Footprint / rollout speed | `453 KiB` / `73.2–74.9 ms/frame` |
 | **Self-monitor (`M113`)** | Selective cycle-check latency | `68.5–125.7 ms` |
 | **NeuralVoice (`M64`)** | Real-time factor | `RTF 0.066` |
@@ -86,7 +104,7 @@ Measured on the final `M123` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM
 
 ## Benchmarks & Eval Scorecard
 
-All scores below are from the **final `M123` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training).
+All scores below are from the **`M123`/`M124` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training).
 
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
@@ -120,7 +138,7 @@ All scores below are from the **final `M123` permissive build** with strict leak
 | **Theory of Mind** | `tom-bench` | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | CPU/core |
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
 
-*\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual gaps reflect compact from-scratch permissive training budgets; `M115` Python and `all_free` dialogue rate are tracked in [docs/JOURNAL.md](docs/JOURNAL.md) (`D-128`).*
+*\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual and MCQ gaps reflect compact from-scratch permissive training budgets and flat (non-recursive) concept libraries — directly addressed by the `M125`–`M126` pivot ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md), `D-131`).*
 
 ---
 
@@ -149,7 +167,7 @@ Final runs only (excluding superseded experiments and rebuilds). Local jobs ran 
 | **Stage 2** | `wernicke` (`M98`) | Strix Halo `8060S` (`ROCm`) | `1m 30s` (`90s`) | `< 4 GiB` |
 | **Stage 2** | `discourse-director` (`M109`) | Strix Halo `8060S` (`ROCm`) | `1m 00s` (`60s`) | `< 4 GiB` |
 | **Stage 2** | `speech-stream` (`FastConformer-CTC`) | Strix Halo `8060S` (`ROCm BF16`) | `6m 21s` (`381s`) | `< 12 GiB` |
-| **Stage 2** | `router` (`OutputRouter`) | Strix Halo `8060S` (`ROCm`) | `40s` | `< 4 GiB` |
+| **Stage 2** | `router` (`OutputRouter`, 10-ch `M124-6`) | Strix Halo `8060S` (`ROCm`) | `40s` | `< 4 GiB` |
 | **Stage 2** | `language` (`en`/`pt`/`es`/`de` packs) | Strix Halo CPU (`flex`) | `7s` | `< 2 GiB` RAM |
 | **Stage 3** | `text-vocoder` (`Desktop60M`, `B=8`, `bs=128`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `55m 25s` (`3,325s`) | `78.7 GiB`* |
 | **Stage 3** | `text-vocoder --m111-frame-calibrate` (`M123-4` resync) | Strix Halo `8060S` (`ROCm BF16`) | `3m 48s` (`228s`) | `~22 GiB` |
@@ -206,7 +224,7 @@ On macOS Apple Silicon, prefix test runs with `TMPDIR=/tmp` and use `cargo test 
 
 | Crate | Role |
 |---|---|
-| `crates/neuroaxis-core` | Pure domain contracts (`ConceptId`, `512d` hub constants, modalities, affect, math). No `burn`/`image`. |
+| `crates/neuroaxis-core` | Pure domain contracts (`ConceptId`, `512d` hub constants, modalities, affect, skills, `ThoughtIR`, math). No `burn`/`image`. |
 | `crates/neuroaxis-memory` | Dual-tier associative memory (Hebbian graph, Hopfield bank, AGM revision, CRC32 WAL/CBOR). No `burn`/`image`. |
 | `crates/neuroaxis-ingest` | Streaming readers with held-out eval split isolation. No `burn`/`image`. |
 | `crates/neuroaxis-grounding` | `512d` contrastive grounding and 3-layer `ContextualTextEncoder`. |
@@ -220,14 +238,15 @@ On macOS Apple Silicon, prefix test runs with `TMPDIR=/tmp` and use `cargo test 
 
 ## Data & Licenses
 
-No dataset or weight is redistributed in git. Active `M123` checkpoints are trained solely on **Permissive** or disclosed **Synthetic-distillable** sources (`0` non-commercial, `0` share-alike, `0` unclear training blockers; verified by `cargo xtask audit-licenses`). Full per-dataset URLs, disclosures, and checkpoint lineage live in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
+No dataset or weight is redistributed in git. Active checkpoints are trained solely on **Permissive** or disclosed **Synthetic-distillable** sources (`0` non-commercial, `0` share-alike, `0` unclear training blockers; verified by `cargo xtask audit-licenses`). Full per-dataset URLs, disclosures, and checkpoint lineage live in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
 
 Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
 
 ## Further Reading
 
+- [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — Active north-star plan: `ThoughtIR`-first output (Option 2 local dumb mouth → Option 1 dedicated `100M–300M` realizer) + Recursive Concept/Abstraction Invention Loop.
+- [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and upcoming tracks (`M125`–`M126`, `M76c`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127` (`M122`), and `D-128` (`M123` full record).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127` (`M122`), `D-128` (`M123`), and `D-129`–`D-131` (`M124`).
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.
-- [ROADMAP.md](ROADMAP.md) — Milestone contracts and upcoming work (`M76c` / `M124+`).
