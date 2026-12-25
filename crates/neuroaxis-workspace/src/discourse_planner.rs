@@ -1198,6 +1198,34 @@ fn rel_label_for_lang(rel: SemanticRelationKind, lang: &LanguageTag) -> &'static
 }
 
 #[allow(clippy::too_many_arguments)]
+fn expected_relational_via_len(
+    memory: &AssociativeMemory,
+    pred_id: ConceptId,
+    depth: usize,
+    max_depth: usize,
+    visiting: &mut HashSet<ConceptId>,
+) -> Option<usize> {
+    if depth >= max_depth || !visiting.insert(pred_id) {
+        return None;
+    }
+    let res = match memory.relational_abstraction_by_concept_id(pred_id).map(|a| &a.motif) {
+        Some(RelationalMotif::Chain2Hop { .. }) => Some(1),
+        Some(RelationalMotif::PropertyBundle { .. }) => Some(0),
+        Some(RelationalMotif::ComposedChain {
+            first_predicate,
+            second_predicate,
+        }) => {
+            let l1 = expected_relational_via_len(memory, *first_predicate, depth + 1, max_depth, visiting)?;
+            let l2 = expected_relational_via_len(memory, *second_predicate, depth + 1, max_depth, visiting)?;
+            Some(l1 + 1 + l2)
+        }
+        None => None,
+    };
+    visiting.remove(&pred_id);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_relational_derivation_node(
     memory: &AssociativeMemory,
     pred_id: ConceptId,
@@ -1321,10 +1349,18 @@ fn expand_relational_derivation_node(
             first_predicate,
             second_predicate,
         } => {
-            if via.len() >= 2 {
-                let mid = via[1];
-                let first_via = &via[..1];
-                let second_via = &via[2..];
+            let mut visiting = HashSet::new();
+            let split = expected_relational_via_len(
+                memory,
+                *first_predicate,
+                depth + 1,
+                max_depth,
+                &mut visiting,
+            );
+            if let Some(l1) = split.filter(|&idx| idx < via.len()) {
+                let mid = via[l1];
+                let first_via = &via[..l1];
+                let second_via = &via[l1 + 1..];
                 children.push(expand_relational_derivation_node(
                     memory,
                     *first_predicate,
@@ -1805,6 +1841,26 @@ pub fn build_thought_ir_from_qa(
     let mut verbatim_spans = Vec::new();
 
     if !qa.grounded {
+        if let Some(best) = engine.last_relational_derivations().first() {
+            let matches_qa = qa
+                .target_concept
+                .map(|c| mem.canonical_id(c) == mem.canonical_id(best.subject))
+                .or_else(|| {
+                    qa.active_concepts
+                        .first()
+                        .map(|(c, _)| mem.canonical_id(*c) == mem.canonical_id(best.subject))
+                })
+                .unwrap_or(false);
+            if matches_qa {
+                return build_thought_ir_from_relational_derivation(
+                    mem,
+                    best,
+                    lang,
+                    listener_id,
+                    epoch,
+                );
+            }
+        }
         let gap = qa
             .target_concept
             .map(|c| mem.label_for(mem.canonical_id(c), lang).replace('_', " "))
@@ -1901,6 +1957,62 @@ pub fn build_thought_ir_from_qa(
                 left: Box::new(left),
                 right: Box::new(right),
             });
+            if let (Some(raw_a), Some(raw_b)) = (a, b) {
+                let ca = mem.canonical_id(*raw_a);
+                let cb = mem.canonical_id(*raw_b);
+                let is_shared_kind = |r: SemanticRelationKind| {
+                    matches!(
+                        r,
+                        SemanticRelationKind::Hypernym
+                            | SemanticRelationKind::HasProperty
+                            | SemanticRelationKind::LocatedIn
+                            | SemanticRelationKind::UsedFor
+                            | SemanticRelationKind::PartOf
+                    )
+                };
+                let rels_a: Vec<(SemanticRelationKind, ConceptId)> = mem
+                    .all_relations_for(ca)
+                    .into_iter()
+                    .filter(|r| r.is_confirmed() && mem.canonical_id(r.subject) == ca && is_shared_kind(r.relation))
+                    .map(|r| (r.relation, mem.canonical_id(r.target)))
+                    .filter(|&(_, tid)| tid != ca)
+                    .collect();
+                let rels_b: HashSet<(SemanticRelationKind, ConceptId)> = mem
+                    .all_relations_for(cb)
+                    .into_iter()
+                    .filter(|r| r.is_confirmed() && mem.canonical_id(r.subject) == cb && is_shared_kind(r.relation))
+                    .map(|r| (r.relation, mem.canonical_id(r.target)))
+                    .filter(|&(_, tid)| tid != cb)
+                    .collect();
+                let mut shared_added = 0usize;
+                for (rel, tid) in rels_a {
+                    if shared_added >= 3 {
+                        break;
+                    }
+                    if rels_b.contains(&(rel, tid)) {
+                        let t_lbl = mem.label_for(tid, lang).replace('_', " ");
+                        if !t_lbl.trim().is_empty() && !is_raw_unnamed_id_surface(&t_lbl) {
+                            let a_lbl = mem.label_for(ca, lang).replace('_', " ");
+                            push_verbatim_clean(&mut verbatim_spans, &t_lbl);
+                            nodes.push(ThoughtNode::Proposition {
+                                predicate: synthetic_relation_concept_id(rel),
+                                predicate_label: rel_label_for_lang(rel, lang).to_string(),
+                                subject: Box::new(ThoughtNode::NamedConcept {
+                                    id: ca,
+                                    surface: a_lbl,
+                                }),
+                                object: Box::new(ThoughtNode::NamedConcept {
+                                    id: tid,
+                                    surface: t_lbl,
+                                }),
+                                polarity: true,
+                                confidence: certainty,
+                            });
+                            shared_added += 1;
+                        }
+                    }
+                }
+            }
             ThoughtSpeechAct::Compare
         }
         crate::qa::MemoryQueryKind::RecallEpisodic { .. } => {
@@ -1918,8 +2030,68 @@ pub fn build_thought_ir_from_qa(
                     }
                 })
                 .collect();
-            nodes.push(ThoughtNode::Sequence(items));
+            if !items.is_empty() {
+                nodes.push(ThoughtNode::Sequence(items));
+            } else if let Some(cid) = qa.target_concept.map(|c| mem.canonical_id(c)) {
+                let lbl = mem.label_for(cid, lang).replace('_', " ");
+                push_verbatim_clean(&mut verbatim_spans, &lbl);
+                nodes.push(ThoughtNode::NamedConcept {
+                    id: cid,
+                    surface: lbl,
+                });
+            } else {
+                nodes.push(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: epistemic_dispersion.clamp(0.0, 1.0),
+                    gap: Some(qa.answer.clone()),
+                });
+            }
             ThoughtSpeechAct::RecallEpisode
+        }
+        crate::qa::MemoryQueryKind::VerifyYesNoRelation {
+            subject_surface,
+            subject,
+            target_surface,
+            target,
+        } if qa.polarity.is_some() => {
+            let pol = qa.polarity.unwrap_or(true);
+            let subj = subject
+                .map(|c| {
+                    let canon = mem.canonical_id(c);
+                    let lbl = mem.label_for(canon, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: canon,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    push_verbatim_clean(&mut verbatim_spans, subject_surface);
+                    node_from_surface(mem, lang, subject_surface)
+                });
+            let obj = target
+                .map(|c| {
+                    let canon = mem.canonical_id(c);
+                    let lbl = mem.label_for(canon, lang).replace('_', " ");
+                    push_verbatim_clean(&mut verbatim_spans, &lbl);
+                    ThoughtNode::NamedConcept {
+                        id: canon,
+                        surface: lbl,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    push_verbatim_clean(&mut verbatim_spans, target_surface);
+                    node_from_surface(mem, lang, target_surface)
+                });
+            nodes.push(ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                predicate_label: "is".to_string(),
+                subject: Box::new(subj),
+                object: Box::new(obj),
+                polarity: pol,
+                confidence: certainty,
+            });
+            ThoughtSpeechAct::VerifyPolarity
         }
         _ if qa.polarity.is_some() => {
             let pol = qa.polarity.unwrap_or(true);
@@ -1969,12 +2141,133 @@ pub fn build_thought_ir_from_qa(
         }
         _ => {
             if let Some(cid) = qa.target_concept.map(|c| mem.canonical_id(c)) {
-                let lbl = mem.label_for(cid, lang).replace('_', " ");
-                push_verbatim_clean(&mut verbatim_spans, &lbl);
-                nodes.push(ThoughtNode::NamedConcept {
-                    id: cid,
-                    surface: lbl,
-                });
+                if let Some(deriv) = engine
+                    .last_relational_derivations()
+                    .iter()
+                    .find(|d| mem.canonical_id(d.subject) == cid)
+                {
+                    let rel_ir = build_thought_ir_from_relational_derivation(
+                        mem,
+                        deriv,
+                        lang,
+                        listener_id,
+                        epoch,
+                    );
+                    for sp in rel_ir.verbatim_spans {
+                        push_verbatim_clean(&mut verbatim_spans, &sp);
+                    }
+                    nodes.extend(rel_ir.nodes);
+                }
+
+                let subj_lbl = mem.label_for(cid, lang).replace('_', " ");
+                let mut added_props = 0usize;
+                match &qa.kind {
+                    crate::qa::MemoryQueryKind::ExamplesOfCategory { .. } => {
+                        for r in mem.all_relations_for(cid) {
+                            if added_props >= 3 {
+                                break;
+                            }
+                            if r.is_confirmed()
+                                && r.relation == SemanticRelationKind::Hypernym
+                                && mem.canonical_id(r.target) == cid
+                            {
+                                let child = mem.canonical_id(r.subject);
+                                if child == cid {
+                                    continue;
+                                }
+                                let c_lbl = mem.label_for(child, lang).replace('_', " ");
+                                if c_lbl.trim().is_empty() || is_raw_unnamed_id_surface(&c_lbl) {
+                                    continue;
+                                }
+                                push_verbatim_clean(&mut verbatim_spans, &c_lbl);
+                                push_verbatim_clean(&mut verbatim_spans, &subj_lbl);
+                                nodes.push(ThoughtNode::Proposition {
+                                    predicate: synthetic_relation_concept_id(r.relation),
+                                    predicate_label: rel_label_for_lang(r.relation, lang).to_string(),
+                                    subject: Box::new(ThoughtNode::NamedConcept {
+                                        id: child,
+                                        surface: c_lbl,
+                                    }),
+                                    object: Box::new(ThoughtNode::NamedConcept {
+                                        id: cid,
+                                        surface: subj_lbl.clone(),
+                                    }),
+                                    polarity: true,
+                                    confidence: r.weight.clamp(0.1, 1.0),
+                                });
+                                added_props += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        for r in mem.all_relations_for(cid) {
+                            if added_props >= 3 {
+                                break;
+                            }
+                            if !r.is_confirmed() || mem.canonical_id(r.subject) != cid {
+                                continue;
+                            }
+                            let keep = match &qa.kind {
+                                crate::qa::MemoryQueryKind::WhereLocated { .. } => matches!(
+                                    r.relation,
+                                    SemanticRelationKind::LocatedIn
+                                        | SemanticRelationKind::PartOf
+                                        | SemanticRelationKind::Meronym
+                                ),
+                                crate::qa::MemoryQueryKind::WhatHas { .. } => {
+                                    r.relation == SemanticRelationKind::HasProperty
+                                }
+                                crate::qa::MemoryQueryKind::WhatUsedFor { .. } => {
+                                    r.relation == SemanticRelationKind::UsedFor
+                                }
+                                _ => matches!(
+                                    r.relation,
+                                    SemanticRelationKind::Hypernym
+                                        | SemanticRelationKind::HasProperty
+                                        | SemanticRelationKind::UsedFor
+                                        | SemanticRelationKind::LocatedIn
+                                        | SemanticRelationKind::PartOf
+                                        | SemanticRelationKind::Causes
+                                ),
+                            };
+                            if !keep {
+                                continue;
+                            }
+                            let tgt = mem.canonical_id(r.target);
+                            if tgt == cid {
+                                continue;
+                            }
+                            let t_lbl = mem.label_for(tgt, lang).replace('_', " ");
+                            if t_lbl.trim().is_empty() || is_raw_unnamed_id_surface(&t_lbl) {
+                                continue;
+                            }
+                            push_verbatim_clean(&mut verbatim_spans, &subj_lbl);
+                            push_verbatim_clean(&mut verbatim_spans, &t_lbl);
+                            nodes.push(ThoughtNode::Proposition {
+                                predicate: synthetic_relation_concept_id(r.relation),
+                                predicate_label: rel_label_for_lang(r.relation, lang).to_string(),
+                                subject: Box::new(ThoughtNode::NamedConcept {
+                                    id: cid,
+                                    surface: subj_lbl.clone(),
+                                }),
+                                object: Box::new(ThoughtNode::NamedConcept {
+                                    id: tgt,
+                                    surface: t_lbl,
+                                }),
+                                polarity: true,
+                                confidence: r.weight.clamp(0.1, 1.0),
+                            });
+                            added_props += 1;
+                        }
+                    }
+                }
+                if nodes.is_empty() {
+                    push_verbatim_clean(&mut verbatim_spans, &subj_lbl);
+                    nodes.push(ThoughtNode::NamedConcept {
+                        id: cid,
+                        surface: subj_lbl,
+                    });
+                }
             } else if !qa.active_concepts.is_empty() {
                 let items: Vec<ThoughtNode> = qa
                     .active_concepts
@@ -2089,6 +2382,40 @@ pub fn build_thought_ir_from_symbolic_plan(
 
 /// Top-level helper building a ToM-unfolded [`ThoughtIR`] from a [`ThoughtState`] and optional
 /// raw user text (`M125-1`).
+fn infer_dialogue_act_for_thought(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    raw_user_text: &str,
+) -> DialogueAct {
+    if let Some(turn) = engine
+        .discourse_memory()
+        .recent_turns()
+        .iter()
+        .rev()
+        .find(|t| !t.is_system && t.epoch == thought.epoch && t.parsed_act != DialogueAct::Unknown)
+    {
+        return turn.parsed_act;
+    }
+    if let Some(w_act) = engine.predict_dialogue_act_with_wernicke(&thought.preferred_lang, raw_user_text) {
+        return w_act;
+    }
+    if engine
+        .grammar_rules()
+        .is_social_or_greeting(&thought.preferred_lang, raw_user_text)
+    {
+        DialogueAct::Acknowledge
+    } else if engine
+        .grammar_rules()
+        .is_followup_elaborate(&thought.preferred_lang, raw_user_text)
+    {
+        DialogueAct::FollowUp
+    } else if raw_user_text.trim_end().ends_with('?') {
+        DialogueAct::Query
+    } else {
+        DialogueAct::Assert
+    }
+}
+
 pub fn build_thought_ir_for_thought(
     engine: &CognitiveEngine,
     thought: &ThoughtState,
@@ -2096,23 +2423,17 @@ pub fn build_thought_ir_for_thought(
     listener_id: Option<ConceptId>,
 ) -> ThoughtIR {
     if let Some(qa) = engine.last_qa_result() {
-        if !qa.grounded {
-            return build_thought_ir_from_qa(
-                engine,
-                qa,
-                &thought.preferred_lang,
-                listener_id,
-                &thought.telemetry.affect,
-                thought.telemetry.epistemic_dispersion,
-                thought.epoch,
-            );
-        }
+        return build_thought_ir_from_qa(
+            engine,
+            qa,
+            &thought.preferred_lang,
+            listener_id,
+            &thought.telemetry.affect,
+            thought.telemetry.epistemic_dispersion,
+            thought.epoch,
+        );
     }
-    let act = if raw_user_text.trim_end().ends_with('?') {
-        DialogueAct::Query
-    } else {
-        DialogueAct::Assert
-    };
+    let act = infer_dialogue_act_for_thought(engine, thought, raw_user_text);
     let frame = plan_event_pragmatic_frame(engine, thought, act, raw_user_text, 3);
     build_thought_ir_from_frame(engine, &frame, listener_id, thought.epoch)
 }
@@ -2793,5 +3114,136 @@ mod tests {
         assert_eq!(restored.agent_knows_concept(bob, l2_stack), Some(false));
 
         let _ = device;
+    }
+
+    #[test]
+    fn m125_live_thought_ir_routes_grounded_qa_and_uses_recorded_dialogue_act() {
+        let device = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add_word = |mem: &mut AssociativeMemory,
+                        word: &str,
+                        pos: PartOfSpeech,
+                        cat: SemanticCategory,
+                        seed: u64|
+         -> ConceptId {
+            let cid = mem
+                .insert_concept(cat, pos, None, deterministic_unit_vec(seed, dim), None, 0)
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, lang.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, lang.clone(), word);
+            cid
+        };
+        let granite = add_word(&mut mem, "granite", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, 201);
+        let rock = add_word(&mut mem, "rock", PartOfSpeech::Noun, SemanticCategory::PhysicalObject, 202);
+        mem.learn_relation_with_source(
+            granite,
+            SemanticRelationKind::Hypernym,
+            rock,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let wcfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, wcfg, device);
+        let aff = AffectSnapshot::default();
+        let make_thought = |epoch: u64| ThoughtState {
+            epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            telemetry: neuroaxis_core::EpochTelemetry {
+                epoch,
+                input_summary: String::new(),
+                active_concepts: Vec::new(),
+                recalled_associations: Vec::new(),
+                workspace_energy: 0.0,
+                slot_energies: Vec::new(),
+                prediction_surprise: 0.0,
+                active_specialists: Vec::new(),
+                active_dynamic_specialists: Vec::new(),
+                policy_probs: [
+                    (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.1),
+                    (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.1),
+                    (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.1),
+                    (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.7),
+                ],
+                free_energy: 0.0,
+                epistemic_dispersion: 0.1,
+                elapsed_dt_secs: 0.1,
+                subjective_time_density: 1.0,
+                timestamp_unix_secs: 0,
+                router_gates: Vec::new(),
+                is_inner_voice: false,
+                is_imagination: false,
+                affect: aff,
+                thought_ir: None,
+                actions: Vec::new(),
+            },
+            context_state: Vec::new(),
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+
+        // 1. Grounded DefineConcept QA routes through build_thought_ir_from_qa with Proposition node.
+        engine.set_last_qa_result_for_test(Some(crate::qa::MemoryQaResult {
+            kind: crate::qa::MemoryQueryKind::DefineConcept {
+                surface: "granite".to_string(),
+                target: Some(granite),
+            },
+            answer: "Granite is a rock.".to_string(),
+            active_concepts: vec![(granite, 0.9), (rock, 0.8)],
+            target_concept: Some(granite),
+            grounded: true,
+            polarity: None,
+        }));
+        let ir_def = build_thought_ir_for_thought(&engine, &make_thought(1), "what is granite", None);
+        assert_eq!(ir_def.speech_act, ThoughtSpeechAct::Answer);
+        assert!(ir_def.to_sexpr().contains("(prop"), "expected Proposition in {}", ir_def.to_sexpr());
+        assert!(ir_def.to_sexpr().contains("rock"));
+
+        // 2. Grounded VerifyYesNoRelation routes through build_thought_ir_from_qa as VerifyPolarity.
+        engine.set_last_qa_result_for_test(Some(crate::qa::MemoryQaResult {
+            kind: crate::qa::MemoryQueryKind::VerifyYesNoRelation {
+                subject_surface: "granite".to_string(),
+                subject: Some(granite),
+                target_surface: "rock".to_string(),
+                target: Some(rock),
+            },
+            answer: "Yes, granite is a rock.".to_string(),
+            active_concepts: vec![(granite, 0.9), (rock, 0.8)],
+            target_concept: Some(rock),
+            grounded: true,
+            polarity: Some(true),
+        }));
+        let ir_vp = build_thought_ir_for_thought(&engine, &make_thought(2), "is granite a rock", None);
+        assert_eq!(ir_vp.speech_act, ThoughtSpeechAct::VerifyPolarity);
+        assert_eq!(ir_vp.expected_polarity, Some(true));
+        assert!(ir_vp.to_sexpr().contains("\"granite\"") && ir_vp.to_sexpr().contains("\"rock\""));
+
+        // 3. Non-QA turn without '?' uses recorded Wernicke/turn DialogueAct instead of ends_with('?').
+        engine.set_last_qa_result_for_test(None);
+        engine.discourse_memory_mut().record_turn(crate::discourse::DialogueTurn {
+            epoch: 3,
+            speaker: None,
+            is_system: false,
+            lang: lang.clone(),
+            raw_text: "tell me more".to_string(),
+            parsed_act: DialogueAct::FollowUp,
+            active_concepts: vec![granite],
+            primed_surfaces: Vec::new(),
+            last_system_claim: None,
+        });
+        assert_eq!(
+            infer_dialogue_act_for_thought(&engine, &make_thought(3), "tell me more"),
+            DialogueAct::FollowUp
+        );
     }
 }

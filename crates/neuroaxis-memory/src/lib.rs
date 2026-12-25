@@ -918,6 +918,9 @@ struct MemoryChangeTracker {
     dirty_quarantine: HashSet<ConceptId>,
     chapters_cursor: usize,
     chapters_override_needed: bool,
+    procedural_skills_dirty: bool,
+    relational_abstractions_dirty: bool,
+    epistemic_dirty: bool,
     needs_compaction: bool,
 }
 
@@ -943,6 +946,9 @@ impl Default for MemoryChangeTracker {
             dirty_quarantine: HashSet::new(),
             chapters_cursor: 0,
             chapters_override_needed: false,
+            procedural_skills_dirty: false,
+            relational_abstractions_dirty: false,
+            epistemic_dirty: false,
             needs_compaction: false,
         }
     }
@@ -1368,6 +1374,7 @@ impl AssociativeMemory {
 
     /// Returns a mutable reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
     pub fn procedural_skills_mut(&mut self) -> &mut ProceduralSkillLibrary {
+        self.change_tracker.procedural_skills_dirty = true;
         &mut self.procedural_skills
     }
 
@@ -1391,6 +1398,8 @@ impl AssociativeMemory {
         }
         let pruned = lib.prune_low_utility_in_sleep(epoch, 200);
         self.procedural_skills = lib;
+        self.refresh_skill_effect_delta_vecs();
+        self.change_tracker.procedural_skills_dirty = true;
         (admitted, pruned)
     }
 
@@ -1528,6 +1537,7 @@ impl AssociativeMemory {
         {
             sk_mut.effect_delta_vec = effect_delta;
         }
+        self.change_tracker.procedural_skills_dirty = true;
         Ok(Some(cid))
     }
 
@@ -1586,10 +1596,14 @@ impl AssociativeMemory {
             .filter(|(_, sk)| sk.effect_delta_vec.len() != self.dim)
             .map(|(i, sk)| (i, self.compute_skill_effect_delta_vec(sk)))
             .collect();
+        let had_updates = !updates.is_empty();
         for (i, vec) in updates {
             if let Some(sk) = self.procedural_skills.skills.get_mut(i) {
                 sk.effect_delta_vec = vec;
             }
+        }
+        if had_updates {
+            self.change_tracker.procedural_skills_dirty = true;
         }
     }
 
@@ -1620,7 +1634,14 @@ impl AssociativeMemory {
             return false;
         }
         self.relational_abstractions.push(abs);
+        self.change_tracker.relational_abstractions_dirty = true;
         true
+    }
+
+    /// Replaces the full list of invented [`RelationalAbstraction`]s (used for atomic sleep rollback).
+    pub fn set_relational_abstractions(&mut self, abs: Vec<RelationalAbstraction>) {
+        self.relational_abstractions = abs;
+        self.change_tracker.relational_abstractions_dirty = true;
     }
 
     /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
@@ -1630,6 +1651,7 @@ impl AssociativeMemory {
 
     /// Returns a mutable reference to the multi-agent [`EpistemicWorldState`] (`M62`).
     pub fn epistemic_state_mut(&mut self) -> &mut EpistemicWorldState {
+        self.change_tracker.epistemic_dirty = true;
         &mut self.epistemic_state
     }
 
@@ -1722,6 +1744,7 @@ impl AssociativeMemory {
         if let Some(cid) = minted_id {
             if matches!(res, SpeakerMatchResult::Minted { concept_id, .. } if concept_id == cid) {
                 self.epistemic_state.register_agent(cid);
+                self.change_tracker.epistemic_dirty = true;
             }
         }
         res
@@ -5142,6 +5165,7 @@ impl AssociativeMemory {
         let speaker_merges = self.speaker_memory.consolidate_sleep_merges();
         for (absorbed, keep) in speaker_merges {
             self.epistemic_state.remap_agent_id(absorbed, keep);
+            self.change_tracker.epistemic_dirty = true;
             self.merged_into.insert(absorbed, keep);
             self.change_tracker.dirty_merged.insert(absorbed);
         }
@@ -5745,6 +5769,7 @@ impl AssociativeMemory {
             // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence.
             self.speaker_memory.remap_concept_id(absorbed, keep);
             self.epistemic_state.remap_agent_id(absorbed, keep);
+            self.change_tracker.epistemic_dirty = true;
             self.merged_into.insert(absorbed, keep);
             self.quarantine.remove(&absorbed);
             self.quarantine.remove(&keep);
@@ -8572,6 +8597,19 @@ impl AssociativeMemory {
             (None, self.episodic_chapters[start..].to_vec())
         };
 
+        let procedural_skills_override = self
+            .change_tracker
+            .procedural_skills_dirty
+            .then(|| self.procedural_skills.clone());
+        let relational_abstractions_override = self
+            .change_tracker
+            .relational_abstractions_dirty
+            .then(|| self.relational_abstractions.clone());
+        let epistemic_snapshot_override = self
+            .change_tracker
+            .epistemic_dirty
+            .then(|| self.epistemic_state.to_snapshot());
+
         MemoryDeltaFrame {
             seq,
             epoch,
@@ -8598,6 +8636,9 @@ impl AssociativeMemory {
             appended_chapters,
             chapters_override,
             total_evicted_episodes: self.total_evicted_episodes,
+            procedural_skills_override,
+            relational_abstractions_override,
+            epistemic_snapshot_override,
         }
     }
 
@@ -8801,6 +8842,16 @@ impl AssociativeMemory {
         self.total_evicted_episodes = self
             .total_evicted_episodes
             .max(frame.total_evicted_episodes);
+
+        if let Some(ref skills) = frame.procedural_skills_override {
+            self.procedural_skills = skills.clone();
+        }
+        if let Some(ref rel_abs) = frame.relational_abstractions_override {
+            self.relational_abstractions = rel_abs.clone();
+        }
+        if let Some(ref ep_snap) = frame.epistemic_snapshot_override {
+            self.epistemic_state = EpistemicWorldState::from_snapshot(ep_snap.clone());
+        }
 
         if frame.relations_override.is_some()
             || !frame.appended_relations.is_empty()
@@ -14702,5 +14753,99 @@ mod m97_priming_tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(loaded.procedural_skills().max_abstraction_level(), 2);
         assert_eq!(loaded.procedural_skills().wake_trace_buffer.len(), 1);
+        assert!(
+            loaded
+                .procedural_skills()
+                .skills
+                .iter()
+                .all(|s| s.effect_delta_vec.len() == loaded.dim()),
+            "MDL-invented skills must carry populated effect_delta_vec"
+        );
+    }
+
+    #[test]
+    fn wal_journals_procedural_skills_wake_traces_relational_abstractions_and_agent_known_concepts() {
+        let dir = std::env::temp_dir().join(format!(
+            "neuroaxis_wal_m125_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let agent = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(11, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        let target = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(22, dim),
+                None,
+                0,
+            )
+            .unwrap();
+        IncrementalMemoryStore::save_base(&dir, &mut mem).expect("save base");
+
+        // Mutate procedural_skills (with wake trace), relational_abstractions, and agent_known_concepts.
+        let step = |k: u32| neuroaxis_core::GroundedActionStep {
+            action_kind: ConceptId(k),
+            args: vec![ConceptId(1)],
+            pre: vec![neuroaxis_core::GroundedAtom {
+                predicate: ConceptId(50),
+                args: vec![ConceptId(1)],
+            }],
+            add: vec![neuroaxis_core::GroundedAtom {
+                predicate: ConceptId(51),
+                args: vec![ConceptId(1)],
+            }],
+            del: Vec::new(),
+        };
+        assert!(mem
+            .procedural_skills_mut()
+            .record_wake_trace(vec![step(10), step(11)], false));
+        let abs_cid = mem.mint_abstraction_concept(&[], None, 3).unwrap();
+        assert!(mem.register_relational_abstraction(RelationalAbstraction {
+            concept_id: abs_cid,
+            motif: neuroaxis_core::RelationalMotif::Chain2Hop {
+                rel1: SemanticRelationKind::LocatedIn,
+                rel2: SemanticRelationKind::PartOf,
+            },
+            abstraction_level: 1,
+            support: 4,
+            mdl_gain: 2.0,
+            created_epoch: 3,
+        }));
+        mem.epistemic_state_mut()
+            .record_agent_knows_concept(agent, target);
+
+        let stats = IncrementalMemoryStore::append_delta(
+            &dir,
+            &mut mem,
+            3,
+            &WalConfig::default(),
+        )
+        .expect("append delta");
+        assert!(!stats.compacted, "expected incremental WAL append, not compaction");
+
+        let (reloaded, report) = IncrementalMemoryStore::load_with_wal(&dir).expect("load wal");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(report.replayed_frames, 1);
+        assert_eq!(reloaded.procedural_skills().wake_trace_buffer.len(), 1);
+        assert_eq!(reloaded.relational_abstractions().len(), 1);
+        assert_eq!(reloaded.relational_abstractions()[0].concept_id, abs_cid);
+        assert_eq!(
+            reloaded
+                .epistemic_state()
+                .agent_knows_concept(agent, target),
+            Some(true)
+        );
     }
 }

@@ -376,7 +376,12 @@ fn probe_false_memory(r: &mut ThoughtBenchReport) -> Result<(), WorkspaceError> 
     let mut eng = engine(mem, WorkspaceConfig::compact(DIM), 114);
     let counts = |e: &CognitiveEngine| {
         let m = e.memory();
-        (m.episode_count(), m.concept_count(), m.total_synapse_count())
+        // Exclude sleep-invented RelationalAbstractions minted strictly from real confirmed chains
+        // (`M125-6`) so this probe specifically detects imagination/thought concept leaks.
+        let non_abs_concepts = m
+            .concept_count()
+            .saturating_sub(m.relational_abstractions().len());
+        (m.episode_count(), non_abs_concepts, m.total_synapse_count())
     };
     let before = counts(&eng);
     for step in 0..1000usize {

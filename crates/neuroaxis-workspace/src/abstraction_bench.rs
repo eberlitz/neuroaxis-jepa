@@ -1253,11 +1253,18 @@ fn run_recognition_probe(
     }
     lib.next_skill_id = next_id_start + 50;
 
-    // Populate 512d effect_delta_vec for every skill.
-    for sk in &mut lib.skills {
-        sk.effect_delta_vec = rec_mem.compute_skill_effect_delta_vec(sk);
-    }
-    *rec_mem.procedural_skills_mut() = lib.clone();
+    // Every organic skill from Wake-Sleep MDL must already have a populated effect_delta_vec.
+    debug_assert!(
+        base_mem
+            .procedural_skills()
+            .skills
+            .iter()
+            .all(|sk| sk.effect_delta_vec.len() == base_mem.dim()),
+        "organic MDL skills must already populate effect_delta_vec"
+    );
+    *rec_mem.procedural_skills_mut() = lib;
+    rec_mem.refresh_skill_effect_delta_vecs();
+    let lib = rec_mem.procedural_skills().clone();
 
     let skills_count = lib.skills.len();
     let top_k = 8usize;

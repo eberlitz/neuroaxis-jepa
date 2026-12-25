@@ -539,6 +539,56 @@ impl Default for ProceduralSkillLibrary {
     }
 }
 
+/// Returns the set of skill IDs referenced by any OTHER skill's `steps`.
+fn depended_on_ids(skills: &[ProceduralSkill]) -> HashSet<u64> {
+    let concept_to_id: HashMap<ConceptId, u64> = skills
+        .iter()
+        .filter_map(|sk| sk.concept_id.map(|cid| (cid, sk.id)))
+        .collect();
+    let mut deps = HashSet::new();
+    for sk in skills {
+        for step in &sk.steps {
+            if let Some(&dep_id) = concept_to_id.get(&step.action_kind) {
+                if dep_id != sk.id {
+                    deps.insert(dep_id);
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// Computes the transitive closure of skill IDs reachable from `root_ids` via `steps`.
+fn referenced_skill_ids_transitive(
+    skills: &[ProceduralSkill],
+    root_ids: &HashSet<u64>,
+) -> HashSet<u64> {
+    let concept_to_id: HashMap<ConceptId, u64> = skills
+        .iter()
+        .filter_map(|sk| sk.concept_id.map(|cid| (cid, sk.id)))
+        .collect();
+    let id_to_idx: HashMap<u64, usize> = skills
+        .iter()
+        .enumerate()
+        .map(|(i, sk)| (sk.id, i))
+        .collect();
+    let mut keep = root_ids.clone();
+    let mut worklist: VecDeque<u64> = root_ids.iter().copied().collect();
+    while let Some(sid) = worklist.pop_front() {
+        let Some(&idx) = id_to_idx.get(&sid) else {
+            continue;
+        };
+        for step in &skills[idx].steps {
+            if let Some(&dep_id) = concept_to_id.get(&step.action_kind) {
+                if keep.insert(dep_id) {
+                    worklist.push_back(dep_id);
+                }
+            }
+        }
+    }
+    keep
+}
+
 impl ProceduralSkillLibrary {
     pub fn is_empty(&self) -> bool {
         self.skills.is_empty()
@@ -929,58 +979,112 @@ impl ProceduralSkillLibrary {
     /// and trims beyond `max_skills` by lowest `net_utility_score()`.
     pub fn prune_low_utility_in_sleep(&mut self, now_epoch: u64, stale_window_epochs: u64) -> usize {
         let before = self.skills.len();
+        // Pass 1: dedup (preferring depended-on, reified, higher-use skills) + utility/staleness.
+        let all_depended = depended_on_ids(&self.skills);
+        let mut dedup_order: Vec<usize> = (0..self.skills.len()).collect();
+        dedup_order.sort_by(|&a, &b| {
+            let sa = &self.skills[a];
+            let sb = &self.skills[b];
+            all_depended
+                .contains(&sb.id)
+                .cmp(&all_depended.contains(&sa.id))
+                .then_with(|| sb.concept_id.is_some().cmp(&sa.concept_id.is_some()))
+                .then_with(|| sb.stats.uses.cmp(&sa.stats.uses))
+                .then_with(|| sa.id.cmp(&sb.id))
+        });
         let mut seen_sigs: HashSet<u64> = HashSet::new();
-        self.skills.retain(|sk| {
+        let mut base_keep: HashSet<u64> = HashSet::new();
+        for idx in dedup_order {
+            let sk = &self.skills[idx];
             let sig = sk.structural_signature();
             if !seen_sigs.insert(sig) {
-                return false;
+                continue;
             }
             if sk.stats.uses >= 2 && sk.stats.success_rate() < 0.50 {
-                return false;
+                continue;
             }
             if sk.stats.uses == 0 && sk.stats.match_attempts >= 6 {
-                return false;
+                continue;
             }
             if sk.stats.uses == 0
                 && now_epoch.saturating_sub(sk.created_epoch) > stale_window_epochs
             {
-                return false;
+                continue;
             }
             if sk.stats.net_utility_score() < -0.25 {
-                return false;
+                continue;
             }
-            true
+            base_keep.insert(sk.id);
+        }
+        // Shield transitive L1+ dependencies of any skill retained in Pass 1.
+        let protected = referenced_skill_ids_transitive(&self.skills, &base_keep);
+        self.skills.retain(|sk| protected.contains(&sk.id));
+
+        // Pass 2: cap eviction avoiding skills still depended on by higher-level skills.
+        let cap = self.max_skills.max(4);
+        while self.skills.len() > cap {
+            let depended = depended_on_ids(&self.skills);
+            let lowest_cmp = |a: &ProceduralSkill, b: &ProceduralSkill| {
+                a.stats
+                    .net_utility_score()
+                    .total_cmp(&b.stats.net_utility_score())
+                    .then_with(|| a.stats.uses.cmp(&b.stats.uses))
+                    .then_with(|| a.created_epoch.cmp(&b.created_epoch))
+                    .then_with(|| b.id.cmp(&a.id))
+            };
+            let drop_pos = self
+                .skills
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !depended.contains(&s.id))
+                .min_by(|(_, a), (_, b)| lowest_cmp(a, b))
+                .or_else(|| {
+                    self.skills
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| lowest_cmp(a, b))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = drop_pos {
+                self.skills.remove(idx);
+            } else {
+                break;
+            }
+        }
+        self.skills.sort_by(|a, b| {
+            b.stats
+                .net_utility_score()
+                .total_cmp(&a.stats.net_utility_score())
+                .then_with(|| b.stats.uses.cmp(&a.stats.uses))
         });
 
-        let cap = self.max_skills.max(4);
-        if self.skills.len() > cap {
-            self.skills.sort_by(|a, b| {
-                b.stats
-                    .net_utility_score()
-                    .partial_cmp(&a.stats.net_utility_score())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| b.stats.uses.cmp(&a.stats.uses))
-            });
-            self.skills.truncate(cap);
-        }
-        // Preserve the R-075 real-data floor: rehearsed skills never exceed real skills after pruning.
+        // Pass 3: Preserve the R-075 real-data floor, preferring non-depended rehearsed skills.
         let real_count = self.skills.iter().filter(|s| !s.rehearsed).count();
         loop {
             let rehearsed_count = self.skills.iter().filter(|s| s.rehearsed).count();
             if rehearsed_count <= real_count {
                 break;
             }
+            let depended = depended_on_ids(&self.skills);
+            let rehearsed_cmp = |a: &ProceduralSkill, b: &ProceduralSkill| {
+                a.stats
+                    .net_utility_score()
+                    .total_cmp(&b.stats.net_utility_score())
+                    .then_with(|| a.created_epoch.cmp(&b.created_epoch))
+                    .then_with(|| b.id.cmp(&a.id))
+            };
             let drop_pos = self
                 .skills
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.rehearsed)
-                .min_by(|(_, a), (_, b)| {
-                    a.stats
-                        .net_utility_score()
-                        .total_cmp(&b.stats.net_utility_score())
-                        .then_with(|| a.created_epoch.cmp(&b.created_epoch))
-                        .then_with(|| b.id.cmp(&a.id))
+                .filter(|(_, s)| s.rehearsed && !depended.contains(&s.id))
+                .min_by(|(_, a), (_, b)| rehearsed_cmp(a, b))
+                .or_else(|| {
+                    self.skills
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.rehearsed)
+                        .min_by(|(_, a), (_, b)| rehearsed_cmp(a, b))
                 })
                 .map(|(idx, _)| idx);
             if let Some(idx) = drop_pos {
@@ -2161,5 +2265,113 @@ mod tests {
             .collect();
         let mut noise_lib = ProceduralSkillLibrary::default();
         assert_eq!(noise_lib.extract_common_subskills_in_sleep(&noise, 1), 0);
+    }
+
+    #[test]
+    fn m125_prune_protects_l1_dependencies_of_retained_l2_and_retires_orphaned_l1() {
+        let mut lib = ProceduralSkillLibrary {
+            max_skills: 5,
+            ..Default::default()
+        };
+        let make_skill = |id: u64,
+                          cid: u32,
+                          action: u32,
+                          pred: u32,
+                          uses: u32,
+                          successes: u32,
+                          match_attempts: u32,
+                          created_epoch: u64,
+                          level: u8| ProceduralSkill {
+            id,
+            name: format!("sk_{id}"),
+            num_params: 1,
+            preconditions: vec![SymbolicAtom {
+                predicate: ConceptId(pred),
+                args: vec![SkillArg::Var(0)],
+            }],
+            steps: vec![SkillStep {
+                action_kind: ConceptId(action),
+                args: vec![SkillArg::Var(0)],
+            }],
+            add_effects: vec![SymbolicAtom {
+                predicate: ConceptId(pred + 1),
+                args: vec![SkillArg::Var(0)],
+            }],
+            del_effects: Vec::new(),
+            stats: SkillUtilityStats {
+                uses,
+                successes,
+                match_attempts: u64::from(match_attempts),
+                total_steps_saved: u64::from(uses),
+                last_used_epoch: created_epoch,
+            },
+            created_epoch,
+            rehearsed: false,
+            concept_id: Some(ConceptId(cid)),
+            abstraction_level: level,
+            mdl_gain: 1.0,
+            effect_delta_vec: Vec::new(),
+        };
+
+        // L1 children look completely stale / low-utility because planner prefers L2.
+        let l1_a = make_skill(1, 101, 10, 1000, 0, 0, 20, 0, 1);
+        let l1_b = make_skill(2, 102, 20, 1002, 0, 0, 20, 0, 1);
+        // L2 depends on both L1_a (101) and L1_b (102) and succeeds reliably with high step savings.
+        let mut l2 = make_skill(3, 201, 101, 1000, 5, 5, 5, 100, 2);
+        l2.stats.total_steps_saved = 20;
+        l2.add_effects = vec![SymbolicAtom {
+            predicate: ConceptId(1003),
+            args: vec![SkillArg::Var(0)],
+        }];
+        l2.steps = vec![
+            SkillStep {
+                action_kind: ConceptId(101),
+                args: vec![SkillArg::Var(0)],
+            },
+            SkillStep {
+                action_kind: ConceptId(102),
+                args: vec![SkillArg::Var(0)],
+            },
+        ];
+        lib.skills.push(l1_a);
+        lib.skills.push(l1_b);
+        lib.skills.push(l2);
+        // Add 6 distractors pushing total to 9 > max_skills (5).
+        for d in 0..6u64 {
+            let mut sk = make_skill(10 + d, 300 + d as u32, 50 + d as u32, 2000 + d as u32 * 4, 2, 2, 2, 50, 1);
+            sk.stats.total_steps_saved = d;
+            lib.skills.push(sk);
+        }
+
+        let _ = lib.prune_low_utility_in_sleep(1000, 200);
+        assert!(lib.skills.len() <= 5, "cap violated: {}", lib.skills.len());
+        assert!(lib.skill_by_id(3).is_some(), "L2 must survive");
+        assert!(lib.skill_by_id(1).is_some(), "L1_a dependency must survive");
+        assert!(lib.skill_by_id(2).is_some(), "L1_b dependency must survive");
+
+        let unfolded = unfold_grounded_step(
+            &lib,
+            &GroundedActionStep {
+                action_kind: ConceptId(201),
+                args: vec![ConceptId(7)],
+                pre: Vec::new(),
+                add: Vec::new(),
+                del: Vec::new(),
+            },
+            4,
+        );
+        assert_eq!(unfolded.len(), 2);
+        assert_eq!(unfolded[0].0, ConceptId(10));
+        assert_eq!(unfolded[1].0, ConceptId(20));
+
+        // Now fail L2 -> L2 AND its now-orphaned stale L1 children should all be pruned.
+        if let Some(sk) = lib.skill_by_id_mut(3) {
+            sk.stats.uses = 4;
+            sk.stats.successes = 1;
+        }
+        let _ = lib.prune_low_utility_in_sleep(1000, 200);
+        assert!(lib.skill_by_id(3).is_none(), "failing L2 should be pruned");
+        assert!(lib.skill_by_id(1).is_none(), "orphaned stale L1_a should be pruned");
+        assert!(lib.skill_by_id(2).is_none(), "orphaned stale L1_b should be pruned");
     }
 }

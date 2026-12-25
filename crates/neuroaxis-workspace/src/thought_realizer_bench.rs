@@ -1485,7 +1485,8 @@ pub fn run_realizer_bench(
                     && gibberish_words.is_empty()
                     && !degenerate
                     && !empty
-                    && !is_fallback;
+                    && !is_fallback
+                    && !is_debug_only;
                 if fluent_faithful {
                     fluent_faithful_count += 1;
                 }
@@ -1966,5 +1967,23 @@ mod tests {
         assert!(report.zero_memory_writes_verified);
         assert_eq!(report.brain_ir_audit.raw_unnamed_id_leaks, 0);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn debug_sexpr_bench_reports_zero_fluent_faithful() {
+        let cfg = RealizerBenchConfig {
+            seed: 126,
+            warmup_runs: 0,
+            model_id: "debug-sexpr".to_string(),
+            endpoint_or_ckpt: "offline".to_string(),
+            model_size_mib: None,
+            surface_lexicon_path: None,
+        };
+        let report = run_realizer_bench(&crate::thought_realizer::ThoughtIrDebugRealizer, None, &cfg);
+        assert_eq!(report.case_count, 40);
+        assert_eq!(report.faithful_count, 40);
+        assert_eq!(report.fluent_faithful_count, 0);
+        assert_eq!(report.fluent_faithful_rate, 0.0);
+        assert_eq!(report.distinct_2, 0.0);
     }
 }

@@ -14,6 +14,7 @@
 //!   [`verify_realization_faithfulness`], checking polarity, required verbatim spans, and
 //!   injected extra entities/numbers.
 
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
@@ -192,18 +193,18 @@ impl LocalBrocaEndpoint {
                 "/v1/chat/completions".to_string(),
             ),
         };
-        if !is_loopback_host_port(&addr) {
+        let Some(norm_addr) = normalize_loopback_host_port(&addr) else {
             return Err(WorkspaceError::InvalidConfig(format!(
-                "LocalBrocaRealizer only allows loopback hosts (127.0.0.1, localhost, [::1]); rejected '{addr}'"
+                "LocalBrocaRealizer only allows loopback hosts (127.0.0.1, localhost, [::1]) with valid port; rejected '{addr}'"
             )));
-        }
+        };
         let model_name = if model.trim().is_empty() {
             "local-broca".to_string()
         } else {
             model.trim().to_string()
         };
         Ok(Self::HttpOpenAiCompat {
-            addr,
+            addr: norm_addr,
             path,
             model: model_name,
         })
@@ -219,22 +220,43 @@ impl LocalBrocaEndpoint {
     }
 }
 
-fn is_loopback_host_port(addr: &str) -> bool {
+const MAX_BROCA_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn normalize_loopback_host_port(addr: &str) -> Option<String> {
     let trimmed = addr.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
-    let host = if let Some(rest) = trimmed.strip_prefix('[') {
-        match rest.split_once(']') {
-            Some((h, _)) => h,
-            None => return false,
+    let (host, port_opt) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        if after.is_empty() {
+            (h, None)
+        } else {
+            (h, Some(after.strip_prefix(':')?))
         }
-    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
-        h
+    } else if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        (h, Some(p_str))
     } else {
-        trimmed
+        (trimmed, None)
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return None;
+    }
+    let port: u16 = match port_opt {
+        None => 80,
+        Some(p_str) => {
+            let p: u16 = p_str.parse().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        }
+    };
+    if host == "::1" {
+        Some(format!("[{host}]:{port}"))
+    } else {
+        Some(format!("{host}:{port}"))
+    }
 }
 
 /// Configuration for [`LocalBrocaRealizer`].
@@ -392,14 +414,258 @@ fn has_declarative_negation_inversion(text: &str, lang: &str) -> bool {
     })
 }
 
+fn fold_diacritics_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'é' | 'è' | 'ê' | 'ë' => out.push('e'),
+            'í' | 'ì' | 'î' | 'ï' => out.push('i'),
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'ú' | 'ù' | 'û' | 'ü' => out.push('u'),
+            'ñ' => out.push('n'),
+            'ç' => out.push('c'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ß' => out.push_str("ss"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_epistemic_allowed_numbers(nodes: &[ThoughtNode], out: &mut HashSet<String>) {
+    for n in nodes {
+        match n {
+            ThoughtNode::EpistemicState { uncertainty, .. } => {
+                out.insert(format!("{uncertainty:.2}"));
+                out.insert(format!("{uncertainty:.2}").replace('.', ","));
+                let pct = (uncertainty * 100.0).round().clamp(0.0, 100.0) as u32;
+                out.insert(pct.to_string());
+            }
+            ThoughtNode::Sequence(items) => collect_epistemic_allowed_numbers(items, out),
+            ThoughtNode::Unfold { args, children, .. } => {
+                collect_epistemic_allowed_numbers(args, out);
+                collect_epistemic_allowed_numbers(children, out);
+            }
+            ThoughtNode::Proposition { subject, object, .. } => {
+                collect_epistemic_allowed_numbers(std::slice::from_ref(subject.as_ref()), out);
+                collect_epistemic_allowed_numbers(std::slice::from_ref(object.as_ref()), out);
+            }
+            ThoughtNode::Causal { cause, effect } => {
+                collect_epistemic_allowed_numbers(std::slice::from_ref(cause.as_ref()), out);
+                collect_epistemic_allowed_numbers(std::slice::from_ref(effect.as_ref()), out);
+            }
+            ThoughtNode::Contrast { left, right } => {
+                collect_epistemic_allowed_numbers(std::slice::from_ref(left.as_ref()), out);
+                collect_epistemic_allowed_numbers(std::slice::from_ref(right.as_ref()), out);
+            }
+            ThoughtNode::Conditional { cond, then_branch } => {
+                collect_epistemic_allowed_numbers(std::slice::from_ref(cond.as_ref()), out);
+                collect_epistemic_allowed_numbers(std::slice::from_ref(then_branch.as_ref()), out);
+            }
+            ThoughtNode::NamedConcept { .. } => {}
+        }
+    }
+}
+
+fn ir_has_conditional(nodes: &[ThoughtNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        ThoughtNode::Conditional { .. } => true,
+        ThoughtNode::Sequence(items) => ir_has_conditional(items),
+        ThoughtNode::Unfold { children, .. } => ir_has_conditional(children),
+        ThoughtNode::Causal { cause, effect } => {
+            ir_has_conditional(std::slice::from_ref(cause.as_ref()))
+                || ir_has_conditional(std::slice::from_ref(effect.as_ref()))
+        }
+        ThoughtNode::Contrast { left, right } => {
+            ir_has_conditional(std::slice::from_ref(left.as_ref()))
+                || ir_has_conditional(std::slice::from_ref(right.as_ref()))
+        }
+        _ => false,
+    })
+}
+
+fn ir_has_causal(nodes: &[ThoughtNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        ThoughtNode::Causal { .. } => true,
+        ThoughtNode::Sequence(items) => ir_has_causal(items),
+        ThoughtNode::Unfold { children, .. } => ir_has_causal(children),
+        ThoughtNode::Conditional { cond, then_branch } => {
+            ir_has_causal(std::slice::from_ref(cond.as_ref()))
+                || ir_has_causal(std::slice::from_ref(then_branch.as_ref()))
+        }
+        ThoughtNode::Contrast { left, right } => {
+            ir_has_causal(std::slice::from_ref(left.as_ref()))
+                || ir_has_causal(std::slice::from_ref(right.as_ref()))
+        }
+        _ => false,
+    })
+}
+
+fn find_leaked_ir_tag(trimmed: &str, ir: &ThoughtIR) -> Option<&'static str> {
+    const MARKERS: &[&str] = &[
+        "(thought ",
+        "(prop ",
+        "(unfold ",
+        "(causal ",
+        "(contrast ",
+        "(epistemic ",
+        ":act ",
+        ":verbatim ",
+        ":pol ",
+        ":conf ",
+        ":subj ",
+        ":obj ",
+        ":pred ",
+        "recall-episode",
+        "describe-plan",
+        "verify-polarity",
+        "explain-cause",
+        "reconcile-belief",
+        "ask-clarification",
+        "acknowledge-teach",
+        "express-affect",
+        "social-greeting",
+        "follow-up-elaborate",
+    ];
+    let lower = trimmed.to_lowercase();
+    let verbatim_lower: Vec<String> = ir.verbatim_spans.iter().map(|s| s.to_lowercase()).collect();
+    MARKERS
+        .iter()
+        .copied()
+        .find(|&marker| lower.contains(marker) && !verbatim_lower.iter().any(|v| v.contains(marker)))
+}
+
+fn word_matches_grounded_stem(tok_folded: &str, grounded_folded_words: &HashSet<String>) -> bool {
+    if grounded_folded_words.contains(tok_folded) {
+        return true;
+    }
+    grounded_folded_words.iter().any(|g| {
+        g.len() >= 4
+            && tok_folded.starts_with(g.as_str())
+            && tok_folded.len() <= g.len() + 3
+    })
+}
+
+fn is_german_common_noun_context(
+    prev_tok_lower: Option<&str>,
+    tok: &str,
+    tok_folded: &str,
+    grounded_folded_words: &HashSet<String>,
+) -> bool {
+    if tok.eq_ignore_ascii_case("Deutsch")
+        || word_matches_grounded_stem(tok_folded, grounded_folded_words)
+    {
+        return true;
+    }
+    if [
+        "ung", "heit", "keit", "nis", "schaft", "tät", "tat", "ismus", "lücke", "lucke",
+    ]
+    .iter()
+    .any(|suf| tok_folded.ends_with(suf) && tok_folded.len() > suf.len() + 2)
+    {
+        return true;
+    }
+    if let Some(prev) = prev_tok_lower {
+        if matches!(
+            prev,
+            "der"
+                | "die"
+                | "das"
+                | "den"
+                | "dem"
+                | "des"
+                | "ein"
+                | "eine"
+                | "einen"
+                | "einem"
+                | "einer"
+                | "eines"
+                | "kein"
+                | "keine"
+                | "keinen"
+                | "keinem"
+                | "keiner"
+                | "dieser"
+                | "diese"
+                | "dieses"
+                | "jeder"
+                | "jede"
+                | "jedes"
+                | "alle"
+                | "meine"
+                | "meiner"
+                | "seine"
+                | "ihre"
+        ) {
+            return true;
+        }
+        // Lowercase German inflected adjective before a noun (e.g. "ruhiger Tonlage", "genauen Ziels").
+        let is_preposition = matches!(
+            prev,
+            "laut" | "nach" | "uber" | "über" | "unter" | "gegen" | "durch" | "ohne"
+        );
+        if !is_preposition
+            && prev.chars().next().is_some_and(|c| c.is_lowercase())
+            && prev.chars().count() >= 4
+            && ["e", "en", "er", "es", "em"].iter().any(|s| prev.ends_with(s))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_discourse_scaffold_word(tok_folded: &str) -> bool {
+    matches!(
+        tok_folded,
+        "about" | "after" | "again" | "already" | "although" | "always" | "among" | "because"
+            | "before" | "being" | "between" | "cause" | "caused" | "causes" | "causing"
+            | "clearly" | "compared" | "comparing" | "confidence" | "confirmed" | "correct"
+            | "could" | "creates" | "doesn" | "doing" | "either" | "event" | "evidence"
+            | "exact" | "false" | "first" | "found" | "given" | "having" | "hence" | "however"
+            | "indeed" | "instead" | "known" | "leads" | "learned" | "level" | "makes" | "means"
+            | "memory" | "missing" | "neither" | "never" | "noted" | "other" | "perhaps"
+            | "produces" | "proposition" | "rather" | "recall" | "recalled" | "remember"
+            | "results" | "seems" | "shared" | "should" | "since" | "something" | "state"
+            | "stated" | "statement" | "steps" | "still" | "stored" | "their" | "there"
+            | "therefore" | "these" | "thing" | "things" | "think" | "those" | "though"
+            | "through" | "triggers" | "uncertainty" | "under" | "understood" | "unknown"
+            | "unless" | "until" | "using" | "value" | "versus" | "where" | "whereas" | "whether"
+            | "which" | "while" | "would"
+            // PT/ES/DE common grammar & discourse scaffolding
+            | "ainda" | "alguma" | "antes" | "apenas" | "aprendi" | "assim" | "causa" | "causou"
+            | "causam" | "certeza" | "claro" | "como" | "comparado" | "compara" | "conforme"
+            | "conhecimento" | "contra" | "depois" | "devido" | "disso" | "embora" | "enquanto"
+            | "entao" | "entendi" | "entre" | "estao" | "estava" | "evidencia" | "exato" | "falso"
+            | "incerteza" | "lembro" | "localizado" | "localizada" | "menos" | "mesmo" | "muito"
+            | "nesta" | "neste" | "nunca" | "outra" | "outro" | "parte" | "pelos" | "perda"
+            | "porque" | "portanto" | "primeiro" | "provoca" | "quando" | "reconheco" | "sobre"
+            | "tampouco" | "todos" | "verdade" | "verdadeiro"
+            | "ahora" | "aunque" | "causan" | "causo" | "cierto"
+            | "cuando" | "debido" | "desde" | "despues" | "donde" | "entonces"
+            | "estan" | "estos" | "hacia" | "mientras" | "mismo" | "mucho"
+            | "primero" | "recuerdo" | "segun" | "siempre" | "tambien"
+            | "verdad"
+            | "aussage" | "befand" | "befindet" | "betragt" | "bezuglich" | "daher" | "damit"
+            | "deshalb" | "durch" | "einem" | "einen" | "einer" | "eines" | "empfindung"
+            | "erkenntnis" | "falsch" | "fuhrt" | "genau" | "genaue" | "genauen" | "gibt"
+            | "jedoch" | "keine" | "keinen" | "klarstellung" | "nicht" | "ruhig" | "ruhiger"
+            | "schritt" | "schritte" | "sicher" | "sondern" | "tonlage" | "unsicherheit"
+            | "verursacht" | "wahrend" | "wegen" | "wenn" | "wissen" | "wissenslucke"
+    )
+}
+
 /// Checks whether `realized_text` faithfully reflects `ir`:
 /// 1. Polarity verification (`VerifyPolarity` enforces leading yes/no agreement via
 ///    `LeveltSelfMonitor::check_polarity_faithfulness`; declarative `Answer`/`Assert` nodes
 ///    with `expected_polarity: Some(true)` reject negation inversions without requiring a
 ///    leading `"Yes"`),
-/// 2. Required `ir.verbatim_spans` presence,
+/// 2. Required `ir.verbatim_spans` presence (diacritic-tolerant),
 /// 3. Detection of injected mid-sentence capitalized proper nouns or numeric literals absent
-///    from the `ThoughtIR`.
+///    from semantic grounding spans (German noun-context aware, without S-expr tag pollution),
+/// 4. Structural checks: leaked IR tags, dropped conditional/causal connectives,
+///    `AcknowledgeTeach` role inversions, and excessive ungrounded lowercase content.
 pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> FaithfulnessReport {
     let mut warnings = Vec::new();
     let trimmed = realized_text.trim();
@@ -444,13 +710,16 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
     }
 
     let lower_text = trimmed.to_lowercase();
+    let folded_text = fold_diacritics_lower(trimmed);
     let mut missing_spans = Vec::new();
     for sp in &ir.verbatim_spans {
         let s = sp.trim();
         if s.is_empty() {
             continue;
         }
-        if !lower_text.contains(&s.to_lowercase()) {
+        let s_lower = s.to_lowercase();
+        let s_folded = fold_diacritics_lower(s);
+        if !lower_text.contains(&s_lower) && !folded_text.contains(&s_folded) {
             missing_spans.push(s.to_string());
         }
     }
@@ -458,46 +727,86 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
         warnings.push(format!("missing verbatim spans: [{}]", missing_spans.join(", ")));
     }
 
-    let grounded_spans = ir.collect_grounding_spans();
-    let grounded_lower = format!(
-        "{} {}",
-        grounded_spans.join(" ").to_lowercase(),
-        ir.to_sexpr().to_lowercase()
-    );
+    // Build grounded word & number sets strictly from semantic grounding spans (NOT S-expr tags).
+    let mut grounded_spans = ir.collect_grounding_spans();
+    grounded_spans.extend(ir.verbatim_spans.iter().cloned());
+    let mut grounded_folded_words: HashSet<String> = HashSet::new();
+    let mut allowed_numbers: HashSet<String> = HashSet::new();
+    for sp in &grounded_spans {
+        for raw in sp.split(|c: char| !c.is_alphanumeric() && c != '.' && c != ',') {
+            let t = raw.trim_matches(|c: char| !c.is_alphanumeric());
+            if t.is_empty() {
+                continue;
+            }
+            if t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+                && t.chars().any(|c| c.is_ascii_digit())
+            {
+                allowed_numbers.insert(t.to_string());
+                allowed_numbers.insert(t.replace(',', "."));
+            } else {
+                grounded_folded_words.insert(fold_diacritics_lower(t));
+            }
+        }
+    }
+    collect_epistemic_allowed_numbers(&ir.nodes, &mut allowed_numbers);
+
+    let is_de = ir.target_lang.as_str().eq_ignore_ascii_case("de");
     let mut extra_entities = Vec::new();
     let mut at_sentence_start = true;
+    let mut prev_tok_lower: Option<String> = None;
     for raw_tok in trimmed.split_whitespace() {
-        let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
+        let tok = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'' && c != '.' && c != ',');
+        let tok_clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'');
         let ends_sentence = raw_tok.ends_with('.') || raw_tok.ends_with('!') || raw_tok.ends_with('?');
-        if tok.is_empty() {
+        if tok_clean.is_empty() {
             if ends_sentence {
                 at_sentence_start = true;
+                prev_tok_lower = None;
             }
             continue;
         }
-        let is_number = tok.chars().all(|c| c.is_ascii_digit());
+        let is_number = tok
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+            && tok.chars().any(|c| c.is_ascii_digit());
         if is_number {
-            if !grounded_lower.contains(tok)
-                && !extra_entities.iter().any(|e: &String| e == tok)
+            let norm_num = tok_clean.replace(',', ".");
+            if !allowed_numbers.contains(tok_clean)
+                && !allowed_numbers.contains(&norm_num)
+                && !extra_entities.iter().any(|e: &String| e == tok_clean)
             {
-                extra_entities.push(tok.to_string());
+                extra_entities.push(tok_clean.to_string());
             }
             at_sentence_start = ends_sentence;
+            prev_tok_lower = Some(tok_clean.to_lowercase());
             continue;
         }
-        let first_is_upper = tok.chars().next().is_some_and(|c| c.is_uppercase());
+        let tok_folded = fold_diacritics_lower(tok_clean);
+        let first_is_upper = tok_clean.chars().next().is_some_and(|c| c.is_uppercase());
         if first_is_upper
             && !at_sentence_start
-            && tok.chars().count() >= 2
-            && !is_allowed_capitalized_common_word(tok)
-            && !grounded_lower.contains(&tok.to_lowercase())
+            && tok_clean.chars().count() >= 2
+            && !is_allowed_capitalized_common_word(tok_clean)
+            && !word_matches_grounded_stem(&tok_folded, &grounded_folded_words)
+            && !(is_de
+                && is_german_common_noun_context(
+                    prev_tok_lower.as_deref(),
+                    tok_clean,
+                    &tok_folded,
+                    &grounded_folded_words,
+                ))
             && !extra_entities
                 .iter()
-                .any(|e: &String| e.eq_ignore_ascii_case(tok))
+                .any(|e: &String| e.eq_ignore_ascii_case(tok_clean))
         {
-            extra_entities.push(tok.to_string());
+            extra_entities.push(tok_clean.to_string());
         }
         at_sentence_start = ends_sentence;
+        prev_tok_lower = if ends_sentence {
+            None
+        } else {
+            Some(tok_clean.to_lowercase())
+        };
     }
     if !extra_entities.is_empty() {
         warnings.push(format!(
@@ -506,7 +815,115 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
         ));
     }
 
-    let faithful = polarity_ok && missing_spans.is_empty() && extra_entities.is_empty();
+    // Structural faithfulness checks.
+    let mut structural_ok = true;
+    if let Some(tag) = find_leaked_ir_tag(trimmed, ir) {
+        structural_ok = false;
+        warnings.push(format!("leaked ThoughtIR tag: '{tag}'"));
+    }
+
+    let text_folded_words: Vec<String> = folded_text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let lang = ir.target_lang.as_str();
+
+    if ir_has_conditional(&ir.nodes) {
+        let has_cond = text_folded_words.iter().any(|w| match lang {
+            "pt" => matches!(w.as_str(), "se" | "quando" | "caso" | "entao"),
+            "es" => matches!(w.as_str(), "si" | "cuando" | "caso" | "entonces"),
+            "de" => matches!(w.as_str(), "wenn" | "falls" | "sobald" | "dann" | "sofern"),
+            _ => matches!(w.as_str(), "if" | "when" | "whenever" | "should" | "then" | "once"),
+        });
+        if !has_cond {
+            structural_ok = false;
+            warnings.push("missing conditional connective".to_string());
+        }
+    }
+
+    if ir_has_causal(&ir.nodes) {
+        let has_causal = text_folded_words.iter().any(|w| match lang {
+            "pt" => matches!(
+                w.as_str(),
+                "causa" | "causou" | "causam" | "provoca" | "leva" | "resulta" | "porque" | "devido" | "gera" | "faz" | "portanto"
+            ),
+            "es" => matches!(
+                w.as_str(),
+                "causa" | "causo" | "causan" | "provoca" | "lleva" | "resulta" | "porque" | "debido" | "genera" | "hace"
+            ),
+            "de" => matches!(
+                w.as_str(),
+                "verursacht" | "fuhrt" | "bewirkt" | "ergibt" | "weil" | "durch" | "lost" | "erzeugt" | "daher" | "deshalb"
+            ),
+            _ => matches!(
+                w.as_str(),
+                "cause" | "causes" | "caused" | "leads" | "lead" | "led" | "results" | "result" | "makes" | "make" | "made" | "because" | "due" | "triggers" | "produces" | "creates" | "therefore"
+            ),
+        });
+        if !has_causal {
+            structural_ok = false;
+            warnings.push("missing causal connective".to_string());
+        }
+    }
+
+    if ir.speech_act == ThoughtSpeechAct::AcknowledgeTeach {
+        let has_teach_inversion = text_folded_words.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "teach"
+                    | "teaches"
+                    | "teaching"
+                    | "ensino"
+                    | "ensina"
+                    | "ensinar"
+                    | "enseno"
+                    | "ensena"
+                    | "ensenar"
+                    | "lehre"
+                    | "lehrt"
+                    | "lehren"
+                    | "unterrichten"
+            ) && !word_matches_grounded_stem(w, &grounded_folded_words)
+        });
+        if has_teach_inversion {
+            structural_ok = false;
+            warnings.push("speech-act role inversion (AcknowledgeTeach realized as teaching)".to_string());
+        }
+    }
+
+    if matches!(
+        ir.speech_act,
+        ThoughtSpeechAct::VerifyPolarity
+            | ThoughtSpeechAct::DescribePlan
+            | ThoughtSpeechAct::RecallEpisode
+            | ThoughtSpeechAct::ExplainCause
+            | ThoughtSpeechAct::AcknowledgeTeach
+            | ThoughtSpeechAct::Compare
+    ) {
+        let mut ungrounded_long: Vec<&str> = Vec::new();
+        for w in &text_folded_words {
+            if w.chars().count() < 5
+                || w.chars().all(|c| c.is_ascii_digit())
+                || word_matches_grounded_stem(w, &grounded_folded_words)
+                || is_discourse_scaffold_word(w)
+                || ungrounded_long.contains(&w.as_str())
+            {
+                continue;
+            }
+            ungrounded_long.push(w.as_str());
+        }
+        let grounded_cnt = grounded_folded_words.len().max(2);
+        if ungrounded_long.len() >= 5 && ungrounded_long.len() > grounded_cnt * 2 {
+            structural_ok = false;
+            warnings.push(format!(
+                "excess ungrounded content tokens: [{}]",
+                ungrounded_long.join(", ")
+            ));
+        }
+    }
+
+    let faithful = polarity_ok && missing_spans.is_empty() && extra_entities.is_empty() && structural_ok;
     FaithfulnessReport {
         faithful,
         polarity_ok,
@@ -652,12 +1069,27 @@ fn call_local_openai_broca(
 
     let mut raw_resp = Vec::new();
     stream
+        .take(MAX_BROCA_RESPONSE_BYTES + 1)
         .read_to_end(&mut raw_resp)
         .map_err(|e| format!("http read failed: {e}"))?;
+    if raw_resp.len() as u64 > MAX_BROCA_RESPONSE_BYTES {
+        return Err(format!(
+            "HTTP response exceeded {MAX_BROCA_RESPONSE_BYTES} byte limit"
+        ));
+    }
     let resp_str = String::from_utf8_lossy(&raw_resp);
     let (headers, raw_body) = resp_str
         .split_once("\r\n\r\n")
         .ok_or_else(|| "malformed HTTP response (missing header separator)".to_string())?;
+    let status_line = headers.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!("HTTP broca returned non-2xx status '{status_line}'"));
+    }
     let json_body = decode_http_response_body(headers, raw_body)?;
     let parsed: serde_json::Value = serde_json::from_str(json_body.trim())
         .map_err(|e| format!("invalid HTTP JSON response: {e}"))?;
@@ -698,11 +1130,16 @@ fn call_local_unix_broca(
     stream
         .flush()
         .map_err(|e| format!("unix flush failed: {e}"))?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(MAX_BROCA_RESPONSE_BYTES + 1));
     let mut resp_line = String::new();
     let n = reader
         .read_line(&mut resp_line)
         .map_err(|e| format!("unix read failed: {e}"))?;
+    if n as u64 > MAX_BROCA_RESPONSE_BYTES {
+        return Err(format!(
+            "unix response exceeded {MAX_BROCA_RESPONSE_BYTES} byte limit"
+        ));
+    }
     if n == 0 {
         return Err("unix broca closed connection".to_string());
     }
@@ -1168,5 +1605,239 @@ mod tests {
             );
             assert!(!sys.contains("Start with Yes/No"));
         }
+    }
+
+    #[test]
+    fn m126_portless_loopback_normalization_http_status_and_size_bounds() {
+        for (input, expected_addr) in [
+            ("http://127.0.0.1/v1", "127.0.0.1:80"),
+            ("http://localhost/v1", "localhost:80"),
+            ("http://[::1]/v1", "[::1]:80"),
+            ("http://127.0.0.1:13305/v1", "127.0.0.1:13305"),
+        ] {
+            let ep = LocalBrocaEndpoint::parse_local_spec(input, "m").unwrap();
+            match ep {
+                LocalBrocaEndpoint::HttpOpenAiCompat { addr, .. } => {
+                    assert_eq!(addr, expected_addr, "input={input}");
+                }
+                _ => panic!("expected HttpOpenAiCompat"),
+            }
+        }
+        for bad in [
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:abc/v1",
+            "http://127.0.0.1:/v1",
+            "http://[::1]junk/v1",
+        ] {
+            assert!(
+                LocalBrocaEndpoint::parse_local_spec(bad, "m").is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        // HTTP 500 error status must fail cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror";
+            let _ = s.write_all(resp.as_bytes());
+        });
+        let ep = LocalBrocaEndpoint::parse_local_spec(&format!("http://{addr}"), "m").unwrap();
+        let mut cfg = LocalBrocaConfig::for_endpoint(ep);
+        cfg.fallback_to_debug_sexpr = false;
+        let realizer = LocalBrocaRealizer::new(cfg);
+        let ir = ThoughtIR::default();
+        assert!(realizer.realize(&ir).is_err());
+        t.join().unwrap();
+
+        // Oversized HTTP response (> MAX_BROCA_RESPONSE_BYTES) must be rejected.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let t2 = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let body_len = (MAX_BROCA_RESPONSE_BYTES + 128) as usize;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes());
+            let chunk = vec![b'a'; 65536];
+            let mut sent = 0usize;
+            while sent < body_len {
+                let n = (body_len - sent).min(chunk.len());
+                if s.write_all(&chunk[..n]).is_err() {
+                    break;
+                }
+                sent += n;
+            }
+        });
+        let ep2 = LocalBrocaEndpoint::parse_local_spec(&format!("http://{addr2}"), "m").unwrap();
+        let mut cfg2 = LocalBrocaConfig::for_endpoint(ep2);
+        cfg2.fallback_to_debug_sexpr = false;
+        let realizer2 = LocalBrocaRealizer::new(cfg2);
+        let err = realizer2.realize(&ir).unwrap_err().to_string();
+        assert!(err.contains("byte limit"), "unexpected err: {err}");
+        t2.join().unwrap();
+    }
+
+    #[test]
+    fn m126_verifier_german_nouns_diacritics_ir_leaks_conditionals_and_role_inversions() {
+        // 1. German common nouns must not false-positive, while injected proper nouns still do.
+        let rec_de = ThoughtIR {
+            speech_act: ThoughtSpeechAct::ReconcileBelief,
+            target_lang: LanguageTag::new("de"),
+            nodes: vec![ThoughtNode::Contrast {
+                left: Box::new(ThoughtNode::Proposition {
+                    predicate: ConceptId(1),
+                    predicate_label: "ist".to_string(),
+                    subject: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "wal".to_string() }),
+                    object: Box::new(ThoughtNode::NamedConcept { id: ConceptId(3), surface: "fisch".to_string() }),
+                    polarity: false,
+                    confidence: 0.97,
+                }),
+                right: Box::new(ThoughtNode::Proposition {
+                    predicate: ConceptId(1),
+                    predicate_label: "ist".to_string(),
+                    subject: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "wal".to_string() }),
+                    object: Box::new(ThoughtNode::NamedConcept { id: ConceptId(4), surface: "tier".to_string() }),
+                    polarity: true,
+                    confidence: 0.98,
+                }),
+            }],
+            verbatim_spans: vec!["wal".to_string(), "fisch".to_string(), "tier".to_string()],
+            ..Default::default()
+        };
+        let r_de = verify_realization_faithfulness(
+            &rec_de,
+            "Die Aussage, dass ein Wal ein Fisch ist, ist nicht wahr. Die Aussage, dass ein Wal ein Tier ist, ist wahr.",
+        );
+        assert!(r_de.extra_entities.is_empty(), "false positive DE entities: {:?}", r_de.extra_entities);
+
+        let clr_de = ThoughtIR {
+            speech_act: ThoughtSpeechAct::AskClarification,
+            target_lang: LanguageTag::new("de"),
+            nodes: vec![ThoughtNode::EpistemicState {
+                known: false,
+                uncertainty: 0.72,
+                gap: Some("genaues ziel".to_string()),
+            }],
+            ..Default::default()
+        };
+        let r_clr = verify_realization_faithfulness(
+            &clr_de,
+            "Ich frage nach Klarstellung. Das genaue Ziel ist nicht bekannt. Die Unsicherheit beträgt 0,72. Es gibt eine Wissenslücke bezüglich des genauen Ziels.",
+        );
+        assert!(r_clr.extra_entities.is_empty(), "false positive DE clr entities: {:?}", r_clr.extra_entities);
+
+        let aff_de = ThoughtIR {
+            speech_act: ThoughtSpeechAct::ExpressAffect,
+            target_lang: LanguageTag::new("de"),
+            nodes: vec![ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.08,
+                gap: Some("calm".to_string()),
+            }],
+            ..Default::default()
+        };
+        let r_aff = verify_realization_faithfulness(
+            &aff_de,
+            "Ich äußere eine Empfindung auf Deutsch in ruhiger Tonlage. Die Erkenntnis ist wahr, mit einer Unsicherheit von 0,08, und der Ton ist ruhig.",
+        );
+        assert!(r_aff.extra_entities.is_empty(), "false positive DE aff entities: {:?}", r_aff.extra_entities);
+
+        // Injected proper noun in DE still flagged!
+        let bad_de = verify_realization_faithfulness(
+            &rec_de,
+            "Ein Wal ist kein Fisch laut Plato in Berlin.",
+        );
+        assert!(bad_de.extra_entities.iter().any(|e| e == "Plato"));
+        assert!(bad_de.extra_entities.iter().any(|e| e == "Berlin"));
+
+        // 2. Diacritic-tolerant verbatim span matching (cmp_es).
+        let cmp_es = ThoughtIR {
+            speech_act: ThoughtSpeechAct::Compare,
+            target_lang: LanguageTag::new("es"),
+            nodes: vec![ThoughtNode::Contrast {
+                left: Box::new(ThoughtNode::NamedConcept { id: ConceptId(1), surface: "cedro".to_string() }),
+                right: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "pino".to_string() }),
+            }],
+            verbatim_spans: vec!["cedro".to_string(), "pino".to_string(), "arbol".to_string()],
+            ..Default::default()
+        };
+        let r_es = verify_realization_faithfulness(&cmp_es, "cedro es un árbol, pino es un árbol.");
+        assert!(r_es.missing_spans.is_empty(), "missing={:?}", r_es.missing_spans);
+        assert!(r_es.faithful, "warnings={:?}", r_es.warnings);
+
+        // 3. Leaked IR tag detection (epi_en).
+        let epi_en = ThoughtIR {
+            speech_act: ThoughtSpeechAct::RecallEpisode,
+            target_lang: LanguageTag::en(),
+            nodes: vec![ThoughtNode::Sequence(vec![
+                ThoughtNode::NamedConcept { id: ConceptId(1), surface: "lantern".to_string() },
+                ThoughtNode::NamedConcept { id: ConceptId(2), surface: "harbor".to_string() },
+            ])],
+            verbatim_spans: vec!["lantern".to_string(), "harbor".to_string()],
+            ..Default::default()
+        };
+        assert!(!verify_realization_faithfulness(&epi_en, "recall-episode: lantern harbor").faithful);
+        assert!(verify_realization_faithfulness(&epi_en, "I remember lantern harbor.").faithful);
+
+        // 4. Dropped conditional connective (cond_en).
+        let cond_en = ThoughtIR {
+            speech_act: ThoughtSpeechAct::Assert,
+            target_lang: LanguageTag::en(),
+            nodes: vec![ThoughtNode::Conditional {
+                cond: Box::new(ThoughtNode::NamedConcept { id: ConceptId(1), surface: "pressure rises".to_string() }),
+                then_branch: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "open valve".to_string() }),
+            }],
+            verbatim_spans: vec!["pressure rises".to_string(), "open valve".to_string()],
+            ..Default::default()
+        };
+        assert!(!verify_realization_faithfulness(&cond_en, "pressure rises open valve").faithful);
+        assert!(verify_realization_faithfulness(&cond_en, "If pressure rises, open valve.").faithful);
+
+        // 5. AcknowledgeTeach role inversion (teach_pt).
+        let teach_pt = ThoughtIR {
+            speech_act: ThoughtSpeechAct::AcknowledgeTeach,
+            target_lang: LanguageTag::new("pt"),
+            nodes: vec![ThoughtNode::Proposition {
+                predicate: ConceptId(1),
+                predicate_label: "learned".to_string(),
+                subject: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "cobalto".to_string() }),
+                object: Box::new(ThoughtNode::NamedConcept { id: ConceptId(3), surface: "metal".to_string() }),
+                polarity: true,
+                confidence: 1.0,
+            }],
+            verbatim_spans: vec!["cobalto".to_string(), "metal".to_string()],
+            expected_polarity: Some(true),
+            ..Default::default()
+        };
+        assert!(!verify_realization_faithfulness(&teach_pt, "Eu reconheço e ensino o cobalto metal.").faithful);
+        assert!(verify_realization_faithfulness(&teach_pt, "Entendi que cobalto é metal.").faithful);
+
+        // 6. Excess lowercase hallucination on VerifyPolarity.
+        let vp_en = ThoughtIR {
+            speech_act: ThoughtSpeechAct::VerifyPolarity,
+            target_lang: LanguageTag::en(),
+            nodes: vec![ThoughtNode::Proposition {
+                predicate: ConceptId(1),
+                predicate_label: "is".to_string(),
+                subject: Box::new(ThoughtNode::NamedConcept { id: ConceptId(2), surface: "pyrite".to_string() }),
+                object: Box::new(ThoughtNode::NamedConcept { id: ConceptId(3), surface: "gold".to_string() }),
+                polarity: false,
+                confidence: 0.95,
+            }],
+            verbatim_spans: vec!["pyrite".to_string(), "gold".to_string()],
+            expected_polarity: Some(false),
+            ..Default::default()
+        };
+        assert!(!verify_realization_faithfulness(
+            &vp_en,
+            "No, pyrite is not gold because ancient medieval merchants forged shimmering counterfeit trinkets inside volcanic caverns.",
+        ).faithful);
     }
 }

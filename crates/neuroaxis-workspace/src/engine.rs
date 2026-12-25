@@ -114,6 +114,7 @@ pub struct EngineEvalSnapshot {
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
     last_qa_result: Option<crate::qa::MemoryQaResult>,
+    last_relational_derivations: Vec<neuroaxis_core::RelationalDerivation>,
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
@@ -255,6 +256,7 @@ pub struct CognitiveEngine {
     text_focus_activations: u64,
     pending_clarification: Option<PendingClarification>,
     last_qa_result: Option<crate::qa::MemoryQaResult>,
+    last_relational_derivations: Vec<neuroaxis_core::RelationalDerivation>,
     grammar_rules: GrammarRuleStore,
     deep_sleep_cycles: u64,
     distilled_rules_count: usize,
@@ -486,6 +488,7 @@ impl CognitiveEngine {
             text_focus_activations: 0,
             pending_clarification: None,
             last_qa_result: None,
+            last_relational_derivations: Vec::new(),
             grammar_rules: GrammarRuleStore::with_seeded_en_pt_defaults(),
             deep_sleep_cycles: 0,
             distilled_rules_count: 0,
@@ -1634,6 +1637,7 @@ impl CognitiveEngine {
             text_focus_activations: self.text_focus_activations,
             pending_clarification: self.pending_clarification.clone(),
             last_qa_result: self.last_qa_result.clone(),
+            last_relational_derivations: self.last_relational_derivations.clone(),
             grammar_rules: self.grammar_rules.clone(),
             deep_sleep_cycles: self.deep_sleep_cycles,
             distilled_rules_count: self.distilled_rules_count,
@@ -1802,6 +1806,73 @@ impl CognitiveEngine {
     /// Returns a mutable reference to the reusable [`neuroaxis_core::ProceduralSkillLibrary`] (`M63`).
     pub fn procedural_skills_mut(&mut self) -> &mut neuroaxis_core::ProceduralSkillLibrary {
         self.memory.procedural_skills_mut()
+    }
+
+    /// Solves a symbolic planning task using `512d` goal-delta neural recognition guidance
+    /// (`M125-6`), automatically recording real verified multi-step traces (`len >= 2`) into the
+    /// wake trace buffer for Sleep-time MDL abstraction invention (`M125-5`).
+    pub fn solve_symbolic_task_guided(
+        &mut self,
+        initial_state: &std::collections::BTreeSet<neuroaxis_core::GroundedAtom>,
+        goal_atoms: &[neuroaxis_core::GroundedAtom],
+        primitive_ops: &[crate::scientist::PrimitiveOp],
+        max_nodes: usize,
+        top_k_skills: usize,
+    ) -> crate::scientist::SymbolicPlanOutcome {
+        let mut lib = std::mem::take(self.memory.procedural_skills_mut());
+        let eta = lib.deliberation_cost_eta;
+        let outcome = crate::scientist::plan_symbolic_task_guided(
+            initial_state,
+            goal_atoms,
+            primitive_ops,
+            Some(&mut lib),
+            &self.memory,
+            max_nodes,
+            eta,
+            top_k_skills,
+            self.epoch,
+        );
+        *self.memory.procedural_skills_mut() = lib;
+        if outcome.solved && outcome.actions.len() >= 2 {
+            let _ = self.record_wake_plan_trace(outcome.actions.clone(), false);
+        }
+        outcome
+    }
+
+    /// Read-only access to the most recent relational derivations inferred during `step_internal` (`M125-6`).
+    pub fn last_relational_derivations(&self) -> &[neuroaxis_core::RelationalDerivation] {
+        &self.last_relational_derivations
+    }
+
+    /// Read-only gated `WernickeHead` dialogue-act prediction helper for `ThoughtIR` planning.
+    pub fn predict_dialogue_act_with_wernicke(
+        &self,
+        lang: &LanguageTag,
+        text: &str,
+    ) -> Option<DialogueAct> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let w = self.wernicke.as_ref()?;
+        let prev_turns: Vec<String> = self
+            .discourse_memory
+            .recent_turns()
+            .iter()
+            .rev()
+            .take(3)
+            .map(|t| t.raw_text.clone())
+            .collect();
+        let floor = self.dialogue_confidence_floor();
+        let pred = w
+            .predict_turn(
+                lang,
+                text,
+                &prev_turns,
+                self.contextual_text.as_ref(),
+                &self.device,
+            )
+            .ok()?;
+        (pred.calibrated_confidence >= floor && pred.act != DialogueAct::Unknown).then_some(pred.act)
     }
 
     /// Records a real verified wake planning trace into the skill library's bounded buffer
@@ -2259,6 +2330,7 @@ impl CognitiveEngine {
         self.text_focus_activations = snap.text_focus_activations;
         self.pending_clarification = snap.pending_clarification;
         self.last_qa_result = snap.last_qa_result;
+        self.last_relational_derivations = snap.last_relational_derivations;
         self.grammar_rules = snap.grammar_rules;
         self.deep_sleep_cycles = snap.deep_sleep_cycles;
         self.distilled_rules_count = snap.distilled_rules_count;
@@ -2675,6 +2747,11 @@ impl CognitiveEngine {
     #[cfg(test)]
     pub(crate) fn set_last_qa_result_for_test(&mut self, qa: Option<crate::qa::MemoryQaResult>) {
         self.last_qa_result = qa;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discourse_memory_mut(&mut self) -> &mut DiscourseMemory {
+        &mut self.discourse_memory
     }
 
     /// Registers stable dialogue agent concepts (`user_speaker`, `neuroaxis_self`) once and binds
@@ -3140,6 +3217,7 @@ impl CognitiveEngine {
     ) -> Result<EpochTelemetry, WorkspaceError> {
         let (now_unix_secs, dt_secs, is_restart_gap) = self.resolve_step_clock(override_dt_secs);
         self.memory.record_observed_unix_secs(now_unix_secs);
+        self.last_relational_derivations.clear();
 
         let is_pure_inner_voice = match &input {
             SensoryInput::PerceptualFrame(f) => f.modality == ModalityId::inner_voice(),
@@ -5057,7 +5135,6 @@ impl CognitiveEngine {
                 next_cycle,
                 self.epoch,
             );
-            let _ = self.consolidate_procedural_skills_in_sleep();
             self.vram_index.sync_modified_rows(&mut self.memory);
             self.sleep_cycles = next_cycle;
             actions.push(CognitiveAction::ConsolidateSleep {
@@ -5147,6 +5224,8 @@ impl CognitiveEngine {
                 let prev_rim_states = self.rim_states.clone();
                 let prev_construction_bank = self.construction_bank.clone();
                 let prev_style_recast_state = self.style_recast_state.clone();
+                let prev_procedural_skills = self.memory.procedural_skills().clone();
+                let prev_relational_abstractions = self.memory.relational_abstractions().to_vec();
                 let mut tracked_modalities = vec![
                     ModalityId::vision(),
                     ModalityId::audio(),
@@ -5206,6 +5285,11 @@ impl CognitiveEngine {
                     .construction_bank
                     .consolidate_in_sleep(&self.conversational_consolidation_config);
                 let _ = self.style_recast_state.consolidate_halting_in_sleep();
+                let (admitted_skills, _) = self.consolidate_procedural_skills_in_sleep_report();
+                let minted_rel_abs = self.invent_relational_abstractions_in_sleep();
+                if admitted_skills > 0 || !minted_rel_abs.is_empty() {
+                    self.vram_index.sync_modified_rows(&mut self.memory);
+                }
 
                 if self.retention_gate.take_synthetic_drift_armed() {
                     self.policy.invert_precision_for_drift_test();
@@ -5231,6 +5315,9 @@ impl CognitiveEngine {
                     self.style_recast_state = prev_style_recast_state;
                     self.style_recast_state.rollback_count =
                         self.style_recast_state.rollback_count.saturating_add(1);
+                    *self.memory.procedural_skills_mut() = prev_procedural_skills;
+                    self.memory
+                        .set_relational_abstractions(prev_relational_abstractions);
                     for (mod_id, protos) in prev_modality_protos {
                         for (cid, proto) in protos {
                             let _ = self.memory.update_perceptual_embedding(
@@ -6148,6 +6235,25 @@ impl CognitiveEngine {
             self.record_s2_demonstration(obs, best_pol_idx, [0.0, 0.0, 0.0]);
         }
 
+        if !self.memory.relational_abstractions().is_empty() {
+            if let Some(ref qa) = qa_answer {
+                let subj_opt = qa
+                    .target_concept
+                    .or_else(|| qa.active_concepts.first().map(|(c, _)| *c));
+                if let Some(subj_cid) = subj_opt {
+                    let mut derivs = crate::reasoning::AbstractReasoner::infer_relational_abstractions(
+                        &self.memory,
+                        subj_cid,
+                    );
+                    derivs.sort_by(|a, b| {
+                        b.abstraction_level
+                            .cmp(&a.abstraction_level)
+                            .then_with(|| b.confidence.total_cmp(&a.confidence))
+                    });
+                    self.last_relational_derivations = derivs;
+                }
+            }
+        }
         self.last_qa_result = qa_answer.clone();
         let mut telemetry = EpochTelemetry {
             epoch: self.epoch,
@@ -11053,6 +11159,124 @@ mod tests {
         assert_eq!(engine.construction_bank().entries.len(), base_count + 1);
         assert_eq!(engine.construction_bank().learned_entry_count(), 1);
         assert_eq!(engine.construction_bank().quarantine_len(), 0);
+    }
+
+    #[test]
+    fn m125_live_engine_guided_planning_sleep_invention_and_retention_rollback() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+        let add_named = |mem: &mut AssociativeMemory, name: &str| {
+            let emb = neuroaxis_core::deterministic_unit_vec(
+                neuroaxis_core::stable_hash(name.as_bytes()),
+                32,
+            );
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    None,
+                    emb,
+                    None,
+                    0,
+                )
+                .expect("concept");
+            mem.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, en.clone(), name);
+            cid
+        };
+        // Recurring 2-hop chains: LocatedIn -> PartOf x 4.
+        for i in 0..4 {
+            let x = add_named(&mut mem, &format!("part_x_{i}"));
+            let y = add_named(&mut mem, &format!("part_y_{i}"));
+            let z = add_named(&mut mem, &format!("part_z_{i}"));
+            mem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, y, 0.0, 0, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::PartOf, z, 0.0, 0, RelationSource::HumanDirect);
+        }
+        // Unseen entity matching the recurring motif.
+        let ux = add_named(&mut mem, "sensor_probe");
+        let uy = add_named(&mut mem, "conduit");
+        let uz = add_named(&mut mem, "chassis");
+        mem.learn_relation_with_source(ux, SemanticRelationKind::LocatedIn, uy, 0.0, 0, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(uy, SemanticRelationKind::PartOf, uz, 0.0, 0, RelationSource::HumanDirect);
+
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        // Solve 3 recurring 2-step tasks via live solve_symbolic_task_guided.
+        let p0 = ConceptId(7001);
+        let p1 = ConceptId(7002);
+        let p2 = ConceptId(7003);
+        let a1 = ConceptId(7010);
+        let a2 = ConceptId(7011);
+        for i in 0..3u32 {
+            let x = ConceptId(7100 + i);
+            let s0 = neuroaxis_core::GroundedAtom { predicate: p0, args: vec![x] };
+            let s1 = neuroaxis_core::GroundedAtom { predicate: p1, args: vec![x] };
+            let s2 = neuroaxis_core::GroundedAtom { predicate: p2, args: vec![x] };
+            let mut init = std::collections::BTreeSet::new();
+            init.insert(s0.clone());
+            let ops = vec![
+                crate::scientist::PrimitiveOp {
+                    step: neuroaxis_core::GroundedActionStep {
+                        action_kind: a1,
+                        args: vec![x],
+                        pre: vec![s0.clone()],
+                        add: vec![s1.clone()],
+                        del: vec![s0],
+                    },
+                },
+                crate::scientist::PrimitiveOp {
+                    step: neuroaxis_core::GroundedActionStep {
+                        action_kind: a2,
+                        args: vec![x],
+                        pre: vec![s1.clone()],
+                        add: vec![s2.clone()],
+                        del: vec![s1],
+                    },
+                },
+            ];
+            let out = engine.solve_symbolic_task_guided(&init, &[s2], &ops, 64, 4);
+            assert!(out.solved);
+        }
+        assert_eq!(engine.memory().procedural_skills().wake_trace_buffer.len(), 3);
+
+        // Drift rollback must revert both procedural_skills and relational_abstractions.
+        engine.inject_synthetic_sleep_drift_once();
+        let sleep_after = engine.sleep_config().idle_trigger_streak;
+        for _ in 0..sleep_after {
+            let _ = engine.step(SensoryInput::Idle).expect("drift sleep step");
+        }
+        assert!(engine.last_retention_report().is_some_and(|r| r.rolled_back));
+        assert!(engine.memory().procedural_skills().skills.is_empty());
+        assert!(engine.memory().relational_abstractions().is_empty());
+
+        // Clean sleep admits MDL skill (with populated effect_delta_vec) and relational abstraction.
+        let interval = engine.sleep_config().sleep_interval_ticks.max(1);
+        for _ in 0..interval {
+            let _ = engine.step(SensoryInput::Idle).expect("clean sleep step");
+        }
+        assert!(!engine.memory().procedural_skills().skills.is_empty());
+        assert!(engine
+            .memory()
+            .procedural_skills()
+            .skills
+            .iter()
+            .all(|s| s.effect_delta_vec.len() == 32));
+        assert!(!engine.memory().relational_abstractions().is_empty());
+
+        // Query unseen entity -> live step_internal runs infer_relational_abstractions and emits ThoughtIR.
+        let tel = engine
+            .step(SensoryInput::Utterance {
+                lang: en,
+                text: "where is sensor_probe?".to_string(),
+            })
+            .expect("query step");
+        assert!(!engine.last_relational_derivations().is_empty());
+        if let Some(ir) = tel.thought_ir {
+            assert!(!ir.has_raw_unnamed_id_leak(), "leak: {}", ir.to_sexpr());
+        }
     }
 
     #[test]

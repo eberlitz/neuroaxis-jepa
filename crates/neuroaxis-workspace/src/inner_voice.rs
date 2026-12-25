@@ -690,13 +690,23 @@ impl LeveltSelfMonitor {
             " é do ",
             " é da ",
             " es, ",
-            " ist, ",
             " un de ",
             " una de ",
             " ein von ",
             " eine von ",
         ];
         if BAD_GLUE.iter().any(|p| padded.contains(p)) {
+            return true;
+        }
+        // Reject broken `"ist,"` infill in main clauses while allowing German subordinate clauses
+        // (e.g. "Die Aussage, dass ein Wal ein Fisch ist, ist nicht wahr.").
+        if padded.contains(" ist, ")
+            && !padded.contains(" dass ")
+            && !padded.contains(" weil ")
+            && !padded.contains(" obwohl ")
+            && !padded.contains(" wenn ")
+            && !padded.contains(" da ")
+        {
             return true;
         }
         // Reject broken `"é,"` infill while allowing legitimate Portuguese discourse openers (`"isto é,"`).
@@ -794,28 +804,65 @@ impl LeveltSelfMonitor {
         if toks.is_empty() {
             return true;
         }
-        // Consecutive duplicate word check (allow rare punctuation-split names >= 2 chars only if not 3x).
-        for w in toks.windows(2) {
-            if w[0] == w[1] && w[0].len() >= 2 {
+        // Check consecutive duplicate words and A <short alpha> A per punctuation-delimited clause
+        // so cross-sentence chains ("...in Rohr. Rohr ist...") and German relative clauses ("..., ist, ist...")
+        // are not falsely flagged.
+        for clause in lower.split(['.', '!', '?', ';', ',', '\n']) {
+            let ctoks: Vec<&str> = clause
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            for w in ctoks.windows(2) {
+                if w[0] == w[1] && w[0].len() >= 2 {
+                    return true;
+                }
+            }
+            // M124-4: Language-agnostic duplicate-conjunction check ("aurora and aurora", "fjord und fjord").
+            // Require len >= 4 so short articles around 3-letter nouns (e.g. German "ein Wal ein") don't false-positive.
+            for w in ctoks.windows(3) {
+                if w[0].chars().count() >= 4
+                    && w[0] == w[2]
+                    && (1..=3).contains(&w[1].chars().count())
+                    && w[1].chars().all(|c| c.is_alphabetic())
+                {
+                    return true;
+                }
+            }
+        }
+        // Reject identical repeated sentences (with >= 3 tokens).
+        let sentences: Vec<Vec<&str>> = lower
+            .split(['.', '!', '?', '\n'])
+            .map(|s| {
+                s.split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| v.len() >= 3)
+            .collect();
+        let mut seen_sents: std::collections::HashSet<&[&str]> = std::collections::HashSet::new();
+        for s in &sentences {
+            if !seen_sents.insert(s.as_slice()) {
                 return true;
             }
         }
-        // M124-4: Language-agnostic duplicate-conjunction check ("aurora and aurora", "fjord und fjord").
-        for w in toks.windows(3) {
-            if w[0].len() >= 3
-                && w[0] == w[2]
-                && (1..=3).contains(&w[1].chars().count())
-                && w[1].chars().all(|c| c.is_alphabetic())
-            {
-                return true;
+        // Reject immediately repeated n-grams (k=2..=6, e.g. "fetch clean unlock fetch clean unlock").
+        for k in 2..=6 {
+            if toks.len() >= k * 2 {
+                for i in 0..=(toks.len() - k * 2) {
+                    if toks[i..i + k] == toks[i + k..i + k * 2] {
+                        return true;
+                    }
+                }
             }
         }
-        // Repeated bigram check across the reply.
+        // Reject any bigram repeated 3+ times across the reply (allows legitimate 2x parallel comparisons).
         if toks.len() >= 6 {
-            let mut seen = std::collections::HashSet::new();
+            let mut counts: std::collections::HashMap<(&str, &str), usize> =
+                std::collections::HashMap::new();
             for bg in toks.windows(2) {
-                let key = (bg[0], bg[1]);
-                if !seen.insert(key) {
+                let c = counts.entry((bg[0], bg[1])).or_insert(0);
+                *c += 1;
+                if *c >= 3 {
                     return true;
                 }
             }
@@ -1915,5 +1962,32 @@ mod tests {
         assert!(LeveltSelfMonitor::is_degenerate("Earlier I saw aurora and aurora."));
         assert!(LeveltSelfMonitor::is_degenerate("Vorhin habe ich fjord und fjord gesehen."));
         assert!(!LeveltSelfMonitor::is_degenerate("Earlier I saw aurora."));
+
+        // Legitimate parallel comparisons & cross-sentence chains must NOT be flagged degenerate.
+        for ok in [
+            "cedar is conifer compared to spruce is conifer.",
+            "cedro é arvore enquanto pinheiro é arvore",
+            "cedro es un árbol, pino es un árbol.",
+            "The proposition that \"whale is fish\" is not true. The proposition that \"whale is mammal\" is true.",
+            "Die Aussage, dass ein Wal ein Fisch ist, ist nicht wahr. Die Aussage, dass ein Wal ein Tier ist, ist wahr.",
+            "Ventil befand sich in Rohr. Rohr ist Teil von Gehäuse.",
+        ] {
+            assert!(
+                !LeveltSelfMonitor::is_degenerate(ok),
+                "legitimate parallel text falsely flagged degenerate: {ok}"
+            );
+        }
+        // Actual looping / repetition must still be rejected.
+        for bad in [
+            "fetch clean unlock fetch clean unlock",
+            "a b a b a b",
+            "the valve is open. the valve is open.",
+            "word word repeated here",
+        ] {
+            assert!(
+                LeveltSelfMonitor::is_degenerate(bad),
+                "degenerate text was not rejected: {bad}"
+            );
+        }
     }
 }

@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neuroaxis_core::{
-    ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId,
+    ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId, ProceduralSkillLibrary,
+    RelationalAbstraction,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AssociativeMemory, ConceptRelation, EpisodicChapter, EpisodicTrace, MemoryError,
-    QuarantineEntry, SavedFrameContext,
+    AssociativeMemory, ConceptRelation, EpisodicChapter, EpisodicTrace, EpistemicWorldSnapshot,
+    MemoryError, QuarantineEntry, SavedFrameContext,
 };
 
 const WAL_FRAME_MAGIC: &[u8; 4] = b"NMW1";
@@ -70,6 +71,12 @@ pub struct MemoryDeltaFrame {
     pub chapters_override: Option<Vec<EpisodicChapter>>,
     #[serde(default)]
     pub total_evicted_episodes: u64,
+    #[serde(default)]
+    pub procedural_skills_override: Option<ProceduralSkillLibrary>,
+    #[serde(default)]
+    pub relational_abstractions_override: Option<Vec<RelationalAbstraction>>,
+    #[serde(default)]
+    pub epistemic_snapshot_override: Option<EpistemicWorldSnapshot>,
 }
 
 /// Bounds controlling when `memory_delta.wal` automatically compacts back into `memory.cbor`.
