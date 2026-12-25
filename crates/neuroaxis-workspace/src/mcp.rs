@@ -365,6 +365,7 @@ pub struct NeuroaxisMcpProxy {
     session_dir: PathBuf,
     client: Option<IpcClient>,
     talker: Option<LlmTalkerBridge>,
+    broca_realizer: Option<crate::thought_realizer::LocalBrocaRealizer>,
 }
 
 impl NeuroaxisMcpProxy {
@@ -374,7 +375,20 @@ impl NeuroaxisMcpProxy {
             session_dir,
             client: None,
             talker: None,
+            broca_realizer: None,
         }
+    }
+
+    /// Attaches an optional local OpenAI-compatible Broca realizer endpoint so MCP `chat` can
+    /// transform `ThoughtIR` into fluid natural prose without mutating memory or core state.
+    pub fn with_broca_endpoint(
+        mut self,
+        endpoint: crate::thought_realizer::LocalBrocaEndpoint,
+    ) -> Self {
+        self.broca_realizer = Some(crate::thought_realizer::LocalBrocaRealizer::new(
+            crate::thought_realizer::LocalBrocaConfig::for_endpoint(endpoint),
+        ));
+        self
     }
 
     /// Attaches an optional external [`LlmTalkerEndpoint`] so MCP `chat` returns both native
@@ -808,6 +822,31 @@ impl NeuroaxisMcpProxy {
 
         let thought_ir_json = thought.telemetry.thought_ir.as_ref();
         let thought_ir_sexpr = thought_ir_json.map(|ir| ir.to_sexpr());
+        let (realized_text, realizer_json) = match (self.broca_realizer.as_ref(), thought_ir_json) {
+            (Some(realizer), Some(ir)) => {
+                use crate::thought_realizer::ThoughtIrRealizer;
+                match realizer.realize(ir) {
+                    Ok(ut) => (
+                        Some(ut.text.clone()),
+                        Some(json!({
+                            "backend": format!("{:?}", ut.backend),
+                            "text": ut.text,
+                            "latency_ms": ut.latency_ms,
+                            "faithful": ut.faithfulness.faithful,
+                            "warnings": ut.faithfulness.warnings,
+                            "fallback_reason": ut.fallback_reason,
+                        })),
+                    ),
+                    Err(err) => (
+                        None,
+                        Some(json!({
+                            "error": err.to_string(),
+                        })),
+                    ),
+                }
+            }
+            _ => (None, None),
+        };
 
         Ok(json!({
             "mode": if use_paragraph { "paragraph" } else { "utterance" },
@@ -815,6 +854,8 @@ impl NeuroaxisMcpProxy {
             "talker": talker_json,
             "thought_ir": thought_ir_json,
             "thought_ir_sexpr": thought_ir_sexpr,
+            "realized_text": realized_text,
+            "realizer": realizer_json,
             "thought": format_thought_summary(&thought)
         }))
     }

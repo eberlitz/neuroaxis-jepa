@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use neuroaxis_core::{
     ConceptId, DecoderChannelKind, DecoderId, LanguageTag, RoutedOutputPacket, TalkerOutput,
-    TalkerSource, ThoughtIR,
+    TalkerSource, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
 };
 
 use crate::decoders::decode_http_response_body;
@@ -132,6 +132,22 @@ pub enum LocalBrocaEndpoint {
 }
 
 impl LocalBrocaEndpoint {
+    /// Resolves an optional local OpenAI-compatible Broca endpoint from environment variables:
+    /// `NEUROAXIS_BROCA_URL` (+ optional `NEUROAXIS_BROCA_MODEL`, defaulting to `"local-broca"`).
+    pub fn from_env() -> Result<Option<Self>, WorkspaceError> {
+        let env_model = std::env::var("NEUROAXIS_BROCA_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if let Ok(url) = std::env::var("NEUROAXIS_BROCA_URL") {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                let model = env_model.as_deref().unwrap_or("local-broca");
+                return Self::parse_local_spec(trimmed, model).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// Parses a local endpoint URL/path, rejecting `https://` and non-loopback hosts.
     pub fn parse_local_spec(spec: &str, model: &str) -> Result<Self, WorkspaceError> {
         let trimmed = spec.trim();
@@ -164,10 +180,10 @@ impl LocalBrocaEndpoint {
             Some(idx) => {
                 let a = &without_scheme[..idx];
                 let p = &without_scheme[idx..];
-                let p = if p.is_empty() || p == "/" {
-                    "/v1/chat/completions"
-                } else {
-                    p
+                let p = match p {
+                    "" | "/" | "/v1" | "/v1/" => "/v1/chat/completions",
+                    "/api/v1" | "/api/v1/" => "/api/v1/chat/completions",
+                    other => other,
                 };
                 (a.to_string(), p.to_string())
             }
@@ -254,16 +270,78 @@ impl LocalBrocaConfig {
             fallback_to_debug_sexpr: true,
         }
     }
+
+    pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    pub fn with_max_tokens(mut self, max_tokens: usize) -> Self {
+        self.max_tokens = max_tokens;
+        self
+    }
+
+    pub fn with_fallback_to_debug_sexpr(mut self, enabled: bool) -> Self {
+        self.fallback_to_debug_sexpr = enabled;
+        self
+    }
 }
 
-/// Builds the rigid Option 2 dumb-mouth `(system, user)` prompt pair.
+/// Strips `<think>...</think>` reasoning blocks emitted by local reasoning-capable models.
+///
+/// If an unclosed `<think>` tag is present, returns any non-empty text preceding it (or empty
+/// if the model spent its entire budget inside `<think>`).
+pub fn strip_think_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<think>") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + "<think>".len()..];
+        if let Some(end) = after_start.find("</think>") {
+            rest = &after_start[end + "</think>".len()..];
+        } else {
+            // Unclosed <think>: drop the trailing reasoning fragment cleanly.
+            return out.trim().to_string();
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Builds the rigid Option 2 dumb-mouth `(system, user)` prompt pair, specialized per
+/// [`ThoughtSpeechAct`] to prevent yes/no prefix bleed onto declarative statements.
 pub fn build_dumb_mouth_prompts(ir: &ThoughtIR) -> (String, String) {
     let lang = ir.target_lang.as_str();
+    let act_instruction = match ir.speech_act {
+        ThoughtSpeechAct::VerifyPolarity => format!(
+            "Start with Yes/No (or the {lang} equivalent: Sim/Não, Sí/No, Ja/Nein) matching :polarity. \
+If :polarity is false, explicitly negate the predicate verb (e.g., 'is not', 'não é', 'no es', 'ist nicht')."
+        ),
+        ThoughtSpeechAct::Compare => format!(
+            "Write a concise, natural {lang} sentence comparing BOTH concepts in (contrast :left ... :right ...) \
+and stating any shared property. Do NOT start with Yes/No. You MUST include both compared concepts."
+        ),
+        ThoughtSpeechAct::ReconcileBelief => format!(
+            "Write a concise, natural {lang} correction stating that the (:pol false) proposition is NOT true \
+and the (:pol true) proposition IS true. Do NOT start with Yes/No."
+        ),
+        ThoughtSpeechAct::DescribePlan => format!(
+            "Write a concise, natural {lang} sentence listing the action steps in order once without duplicating \
+the sequence. Do NOT start with Yes/No."
+        ),
+        _ => format!(
+            "Write a concise, natural, fluid {lang} sentence faithfully expressing every node in the ThoughtIR. \
+Do NOT start with Yes/No. Preserve uncertainty or abstention when known is false."
+        ),
+    };
     let system = format!(
         "You are a faithful ThoughtIR-to-text serializer. \
 Translate the provided ThoughtIR into natural {lang} prose. \
-Express every node faithfully, preserve polarity and uncertainty, keep every verbatim span intact, \
-and add ZERO facts, entities, numbers, or reasoning not present in the ThoughtIR."
+{act_instruction} \
+Express every node faithfully, preserve polarity and uncertainty, keep every string in :verbatim \
+word-for-word (do not translate or drop them), and add ZERO facts, entities, numbers, or reasoning \
+not present in the ThoughtIR. \
+Output ONLY the final prose in {lang} with no preamble, labels, quotes, or markdown."
     );
     let sexpr = ir.to_sexpr();
     let user = format!(
@@ -273,8 +351,52 @@ and add ZERO facts, entities, numbers, or reasoning not present in the ThoughtIR
     (system, user)
 }
 
+fn node_allows_declarative_negation(node: &ThoughtNode) -> bool {
+    match node {
+        ThoughtNode::Contrast { .. } => true,
+        ThoughtNode::EpistemicState { known: false, .. } => true,
+        ThoughtNode::Proposition { polarity: false, .. } => true,
+        ThoughtNode::Sequence(items) => items.iter().any(node_allows_declarative_negation),
+        ThoughtNode::Unfold { children, .. } => {
+            children.iter().any(node_allows_declarative_negation)
+        }
+        ThoughtNode::Causal { cause, effect } => {
+            node_allows_declarative_negation(cause) || node_allows_declarative_negation(effect)
+        }
+        ThoughtNode::Conditional { cond, then_branch } => {
+            node_allows_declarative_negation(cond) || node_allows_declarative_negation(then_branch)
+        }
+        ThoughtNode::NamedConcept { .. } | ThoughtNode::Proposition { polarity: true, .. } | ThoughtNode::EpistemicState { known: true, .. } => false,
+    }
+}
+
+fn has_declarative_negation_inversion(text: &str, lang: &str) -> bool {
+    let toks: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    if toks.is_empty() {
+        return false;
+    }
+    let first = toks[0].as_str();
+    if matches!(first, "no" | "não" | "nao" | "nein") {
+        return true;
+    }
+    toks.iter().any(|t| match lang {
+        "pt" => matches!(t.as_str(), "não" | "nao" | "nunca"),
+        "es" => matches!(t.as_str(), "no" | "nunca"),
+        "de" => matches!(t.as_str(), "nicht" | "kein" | "keine" | "nie"),
+        _ => matches!(t.as_str(), "not" | "no" | "never"),
+    })
+}
+
 /// Checks whether `realized_text` faithfully reflects `ir`:
-/// 1. Polarity verification (`LeveltSelfMonitor::check_polarity_faithfulness`),
+/// 1. Polarity verification (`VerifyPolarity` enforces leading yes/no agreement via
+///    `LeveltSelfMonitor::check_polarity_faithfulness`; declarative `Answer`/`Assert` nodes
+///    with `expected_polarity: Some(true)` reject negation inversions without requiring a
+///    leading `"Yes"`),
 /// 2. Required `ir.verbatim_spans` presence,
 /// 3. Detection of injected mid-sentence capitalized proper nouns or numeric literals absent
 ///    from the `ThoughtIR`.
@@ -292,15 +414,31 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
         };
     }
 
-    let polarity_ok = LeveltSelfMonitor::check_polarity_faithfulness(
-        trimmed,
-        ir.effective_polarity(),
-        ir.target_lang.as_str(),
-    );
+    let eff_pol = ir.effective_polarity();
+    let polarity_ok = if ir.speech_act == ThoughtSpeechAct::VerifyPolarity {
+        LeveltSelfMonitor::check_polarity_faithfulness(
+            trimmed,
+            eff_pol,
+            ir.target_lang.as_str(),
+        )
+    } else {
+        match eff_pol {
+            Some(false) => LeveltSelfMonitor::check_polarity_faithfulness(
+                trimmed,
+                Some(false),
+                ir.target_lang.as_str(),
+            ),
+            Some(true) => {
+                ir.nodes.iter().any(node_allows_declarative_negation)
+                    || !has_declarative_negation_inversion(trimmed, ir.target_lang.as_str())
+            }
+            None => true,
+        }
+    };
     if !polarity_ok {
         warnings.push(format!(
             "polarity mismatch (expected={:?}, lang={})",
-            ir.effective_polarity(),
+            eff_pol,
             ir.target_lang.as_str()
         ));
     }
@@ -440,7 +578,7 @@ impl ThoughtIrRealizer for LocalBrocaRealizer {
         let t0 = Instant::now();
         match self.call_endpoint(ir) {
             Ok(raw_text) => {
-                let text = raw_text.trim().to_string();
+                let text = strip_think_tags(&raw_text);
                 let faithfulness = verify_realization_faithfulness(ir, &text);
                 Ok(RealizedUtterance {
                     text,
@@ -935,5 +1073,100 @@ mod tests {
         assert_eq!(u3.backend, ThoughtRealizerBackend::DebugSexpr);
         assert!(u3.fallback_reason.is_some());
         assert_eq!(u3.text, ir.to_sexpr());
+    }
+
+    #[test]
+    fn m126_step0_declarative_polarity_and_think_tag_stripping() {
+        assert_eq!(
+            strip_think_tags("<think>internal reasoning</think>\nValve connects to hub."),
+            "Valve connects to hub."
+        );
+        assert_eq!(
+            strip_think_tags("Before.<think>a</think> After."),
+            "Before. After."
+        );
+        assert_eq!(strip_think_tags("<think>unclosed reasoning"), "");
+        assert_eq!(
+            strip_think_tags("Prefix <think>unclosed"),
+            "Prefix"
+        );
+        assert_eq!(strip_think_tags("  Plain text.  "), "Plain text.");
+
+        // Declarative Answer with expected_polarity: Some(true) passes without leading "Yes".
+        let decl = ThoughtIR {
+            speech_act: ThoughtSpeechAct::Answer,
+            target_lang: LanguageTag::en(),
+            nodes: vec![ThoughtNode::Proposition {
+                predicate: ConceptId(1),
+                predicate_label: "located in".to_string(),
+                subject: Box::new(ThoughtNode::NamedConcept {
+                    id: ConceptId(2),
+                    surface: "valve".to_string(),
+                }),
+                object: Box::new(ThoughtNode::NamedConcept {
+                    id: ConceptId(3),
+                    surface: "hub".to_string(),
+                }),
+                polarity: true,
+                confidence: 0.95,
+            }],
+            verbatim_spans: vec!["valve".to_string(), "hub".to_string()],
+            expected_polarity: Some(true),
+            ..Default::default()
+        };
+        let ok = verify_realization_faithfulness(&decl, "The valve is located in the hub.");
+        assert!(ok.faithful, "warnings={:?}", ok.warnings);
+        let inv = verify_realization_faithfulness(&decl, "The valve is not located in the hub.");
+        assert!(!inv.faithful);
+        assert!(!inv.polarity_ok);
+
+        // VerifyPolarity still requires leading Yes/No.
+        let mut vp = decl.clone();
+        vp.speech_act = ThoughtSpeechAct::VerifyPolarity;
+        assert!(!verify_realization_faithfulness(&vp, "The valve is located in the hub.").polarity_ok);
+        assert!(verify_realization_faithfulness(&vp, "Yes, the valve is located in the hub.").faithful);
+    }
+
+    #[test]
+    fn m126_openai_base_url_normalization_and_per_act_prompt_no_yes_bleed() {
+        for (input, expected_path) in [
+            ("http://127.0.0.1:13305/v1", "/v1/chat/completions"),
+            ("http://127.0.0.1:13305/api/v1", "/api/v1/chat/completions"),
+            ("http://127.0.0.1:8080", "/v1/chat/completions"),
+            ("http://127.0.0.1:8080/v1/chat/completions", "/v1/chat/completions"),
+        ] {
+            let ep = LocalBrocaEndpoint::parse_local_spec(input, "test-model").unwrap();
+            match &ep {
+                LocalBrocaEndpoint::HttpOpenAiCompat { path, model, .. } => {
+                    assert_eq!(path, expected_path, "input={input}");
+                    assert_eq!(model, "test-model");
+                }
+                _ => panic!("expected HttpOpenAiCompat"),
+            }
+        }
+
+        let mut ir = ThoughtIR {
+            target_lang: LanguageTag::en(),
+            ..Default::default()
+        };
+        ir.speech_act = ThoughtSpeechAct::VerifyPolarity;
+        let (sys_vp, _) = build_dumb_mouth_prompts(&ir);
+        assert!(sys_vp.contains("Start with Yes/No"));
+
+        for act in [
+            ThoughtSpeechAct::ExplainCause,
+            ThoughtSpeechAct::Compare,
+            ThoughtSpeechAct::DescribePlan,
+            ThoughtSpeechAct::Answer,
+            ThoughtSpeechAct::ReconcileBelief,
+        ] {
+            ir.speech_act = act;
+            let (sys, _) = build_dumb_mouth_prompts(&ir);
+            assert!(
+                sys.contains("Do NOT start with Yes/No"),
+                "act {act:?} missing anti-bleed instruction: {sys}"
+            );
+            assert!(!sys.contains("Start with Yes/No"));
+        }
     }
 }

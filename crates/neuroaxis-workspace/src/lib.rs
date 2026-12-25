@@ -79,6 +79,7 @@ pub mod text_planes;
 pub mod text_train;
 pub mod thought_bench;
 pub mod thought_realizer;
+pub mod thought_realizer_bench;
 pub mod tom;
 pub mod tom_bench;
 pub mod trimodal_pretrain;
@@ -95,8 +96,14 @@ pub mod world_model;
 pub use thought_realizer::{
     FaithfulnessReport, LocalBrocaConfig, LocalBrocaEndpoint, LocalBrocaRealizer,
     RealizedUtterance, ThoughtIrDebugRealizer, ThoughtIrDecoderStats, ThoughtIrRealizer,
-    ThoughtIrRoutedDecoder, ThoughtRealizerBackend, build_dumb_mouth_prompts,
+    ThoughtIrRoutedDecoder, ThoughtRealizerBackend, build_dumb_mouth_prompts, strip_think_tags,
     verify_realization_faithfulness,
+};
+pub use thought_realizer_bench::{
+    BrainIrAudit, M126_REALIZER_SUITE_VERSION, RealizerBenchConfig, RealizerBenchReport,
+    RealizerCaseSample, RealizerCategoryStats, RealizerLangStats, ThoughtRealizerCase,
+    audit_brain_thought_irs, build_m126_heldout_thought_ir_suite, print_realizer_bench_comparison,
+    print_realizer_bench_report, run_realizer_bench,
 };
 pub use trimodal_pretrain::{
     StaticAudioAnchor, StaticVisionAnchor, TriModalEpochReport, TriModalPreparedClip,

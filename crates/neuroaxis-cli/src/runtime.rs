@@ -459,12 +459,13 @@ fn print_chat_help() {
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
     println!("  /stats                         Show memory graph, Core v3, StasisGate, SelfModel & plasticity stats");
     println!("  /vocoder                       Show native TextVocoder, CodeVocoder & Core v3 status/stats");
-    println!("  /thought-ir [on|off]           Toggle live ThoughtIR S-expr inspection readout (M125-1)");
+    println!("  /thought-ir [on|off]           Toggle live ThoughtIR S-expr readout (default: ON)");
+    println!("  /broca [off | <URL> [MODEL]]   Toggle local OpenAI-compatible ThoughtIR->text realizer");
     println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
     println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
     println!("  /save                          Persist live session (memory.cbor, WAL, neural state, learners)");
     println!("  /help                          Show this help");
-    println!("  Flags: [--lang TAG] [--thought-ir] [--thought-ir-json] [--broca-url LOCAL_URL] [--broca-model NAME] [--exec-mode deliberative|realtime] [--no-vocoder] [--no-code-vocoder] [--voice] [--concepts M]");
+    println!("  Flags: [--lang TAG] [--no-thought-ir] [--thought-ir-json] [--broca-url LOCAL_URL] [--broca-model NAME] [--no-broca] [--vocoder] [--exec-mode deliberative|realtime] [--no-code-vocoder] [--voice] [--concepts M]");
     println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
     println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
     println!("  /quit                          Save local session (or detach if --attach) and exit");
@@ -965,9 +966,13 @@ pub(crate) fn run_mcp(args: &[String]) -> Result<(), String> {
             .transpose()?,
     };
 
+    let broca_endpoint = parse_broca_endpoint_flags(args)?;
     let mut proxy = NeuroaxisMcpProxy::new(socket_path, session_dir);
     if let Some(ep) = talker_endpoint {
         proxy = proxy.with_talker_endpoint(ep);
+    }
+    if let Some(ep) = broca_endpoint {
+        proxy = proxy.with_broca_endpoint(ep);
     }
     proxy.serve_stdio()
 }
@@ -1038,7 +1043,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let broca_endpoint = parse_broca_endpoint_flags(args)?;
-    let mut show_thought_ir = args.iter().any(|a| a == "--thought-ir" || a == "--thought-ir-json");
+    let mut show_thought_ir = !args.iter().any(|a| a == "--no-thought-ir");
     let show_thought_ir_json = args.iter().any(|a| a == "--thought-ir-json");
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
     let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
@@ -1092,13 +1097,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
     });
-    let broca_realizer = broca_endpoint.clone().map(|ep| {
+    let mut broca_realizer = broca_endpoint.clone().map(|ep| {
         neuroaxis_workspace::LocalBrocaRealizer::new(
             neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
         )
     });
     let text_voc_exists = ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
-    let mut native_vocoder = if !disable_vocoder && (text_voc_exists || explicit_vocoder) {
+    let mut native_vocoder = if !disable_vocoder && explicit_vocoder && text_voc_exists {
         match neuroaxis_workspace::TextVocoderPipeline::load_from_dir(
             neuroaxis_workspace::TextVocoderPipelineConfig::default(),
             &ckpt_dir,
@@ -1192,6 +1197,14 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "none (Broca v2)".to_string()),
         session_dir.display()
     );
+    println!(
+        "ThoughtIR: {} | Broca realizer: {}",
+        if show_thought_ir { "ON" } else { "OFF" },
+        broca_realizer
+            .as_ref()
+            .map(|r| r.config().endpoint.describe())
+            .unwrap_or_else(|| "OFF (use --broca-url, NEUROAXIS_BROCA_URL, or /broca <URL> [MODEL])".to_string()),
+    );
     print_chat_help();
     println!();
 
@@ -1228,6 +1241,32 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 "ThoughtIR readout: {}",
                 if show_thought_ir { "ON" } else { "OFF" }
             );
+            continue;
+        }
+        if trimmed == "/broca" || trimmed.starts_with("/broca ") {
+            let rest = trimmed.strip_prefix("/broca").unwrap_or("").trim();
+            if rest.is_empty() {
+                match &broca_realizer {
+                    Some(r) => println!("Broca realizer: ON ({})", r.config().endpoint.describe()),
+                    None => println!("Broca realizer: OFF (ThoughtIR-only; use `/broca <LOCAL_URL> [MODEL]`)"),
+                }
+            } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "0" | "false") {
+                broca_realizer = None;
+                println!("Broca realizer: OFF (emitting ThoughtIR only)");
+            } else {
+                let mut parts = rest.split_whitespace();
+                let url = parts.next().unwrap_or("");
+                let model = parts.next().unwrap_or("local-broca");
+                match neuroaxis_workspace::LocalBrocaEndpoint::parse_local_spec(url, model) {
+                    Ok(ep) => {
+                        println!("Broca realizer: ON ({})", ep.describe());
+                        broca_realizer = Some(neuroaxis_workspace::LocalBrocaRealizer::new(
+                            neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+                        ));
+                    }
+                    Err(err) => println!("Broca realizer error: {err}"),
+                }
+            }
             continue;
         }
         if trimmed == "/talker" {
@@ -1955,7 +1994,7 @@ fn run_chat_attached(
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
     });
-    let broca_realizer = broca_endpoint.clone().map(|ep| {
+    let mut broca_realizer = broca_endpoint.clone().map(|ep| {
         neuroaxis_workspace::LocalBrocaRealizer::new(
             neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
         )
@@ -1985,6 +2024,14 @@ fn run_chat_attached(
             .unwrap_or_else(|| "none (Broca v2)".to_string()),
         status.rss_mib,
         status.engine.vram_mib,
+    );
+    println!(
+        "ThoughtIR: {} | Broca realizer: {}",
+        if show_thought_ir { "ON" } else { "OFF" },
+        broca_realizer
+            .as_ref()
+            .map(|r| r.config().endpoint.describe())
+            .unwrap_or_else(|| "OFF (use --broca-url, NEUROAXIS_BROCA_URL, or /broca <URL> [MODEL])".to_string()),
     );
     print_chat_help();
     println!();
@@ -2021,6 +2068,32 @@ fn run_chat_attached(
                 "ThoughtIR readout: {}",
                 if show_thought_ir { "ON" } else { "OFF" }
             );
+            continue;
+        }
+        if trimmed == "/broca" || trimmed.starts_with("/broca ") {
+            let rest = trimmed.strip_prefix("/broca").unwrap_or("").trim();
+            if rest.is_empty() {
+                match &broca_realizer {
+                    Some(r) => println!("Broca realizer: ON ({})", r.config().endpoint.describe()),
+                    None => println!("Broca realizer: OFF (ThoughtIR-only; use `/broca <LOCAL_URL> [MODEL]`)"),
+                }
+            } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "0" | "false") {
+                broca_realizer = None;
+                println!("Broca realizer: OFF (emitting ThoughtIR only)");
+            } else {
+                let mut parts = rest.split_whitespace();
+                let url = parts.next().unwrap_or("");
+                let model = parts.next().unwrap_or("local-broca");
+                match neuroaxis_workspace::LocalBrocaEndpoint::parse_local_spec(url, model) {
+                    Ok(ep) => {
+                        println!("Broca realizer: ON ({})", ep.describe());
+                        broca_realizer = Some(neuroaxis_workspace::LocalBrocaRealizer::new(
+                            neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+                        ));
+                    }
+                    Err(err) => println!("Broca realizer error: {err}"),
+                }
+            }
             continue;
         }
         if trimmed == "/talker" {

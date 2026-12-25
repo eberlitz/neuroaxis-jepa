@@ -567,9 +567,12 @@ pub(crate) fn parse_talker_endpoint_flags(args: &[String]) -> Result<Option<neur
     Ok(None)
 }
 
-pub(crate) fn parse_broca_endpoint_flags(
+pub(crate) fn parse_broca_endpoint_flags_explicit_only(
     args: &[String],
 ) -> Result<Option<neuroaxis_workspace::LocalBrocaEndpoint>, String> {
+    if args.iter().any(|a| a == "--no-broca") {
+        return Ok(None);
+    }
     let model = parse_string_flag(args, "--broca-model")?
         .unwrap_or_else(|| "local-broca".to_string());
     if let Some(url) = parse_string_flag(args, "--broca-url")? {
@@ -578,6 +581,18 @@ pub(crate) fn parse_broca_endpoint_flags(
             .map_err(|e| e.to_string());
     }
     Ok(None)
+}
+
+pub(crate) fn parse_broca_endpoint_flags(
+    args: &[String],
+) -> Result<Option<neuroaxis_workspace::LocalBrocaEndpoint>, String> {
+    if args.iter().any(|a| a == "--no-broca") {
+        return Ok(None);
+    }
+    if let Some(ep) = parse_broca_endpoint_flags_explicit_only(args)? {
+        return Ok(Some(ep));
+    }
+    neuroaxis_workspace::LocalBrocaEndpoint::from_env().map_err(|e| e.to_string())
 }
 
 

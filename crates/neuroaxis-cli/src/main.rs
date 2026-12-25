@@ -153,6 +153,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "abstraction" => bench::run_abstraction_bench_cli(rest),
+        "realizer" => bench::run_realizer_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "thought" => bench::run_thought_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
@@ -228,10 +229,10 @@ fn print_usage() {
     println!("  neuroaxis-cli <command> [args...]");
     println!();
     println!("RUNTIME & EVALUATION:");
-    println!("  chat         Interactive Core v3 REPL (--lang, --thought-ir, --broca-url, --exec-mode, --voice, --no-vocoder, --attach SOCK)");
-    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --broca-url, --socket, --cam, --mic, --voice)");
+    println!("  chat         Interactive Core v3 REPL (--lang, --no-thought-ir, --broca-url, --broca-model, --no-broca, --vocoder, --exec-mode, --voice, --attach SOCK)");
+    println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --broca-url, --broca-model, --socket, --cam, --mic, --voice)");
     println!("  ui           Zero-GPU web thinking-flow cockpit (--bind, --socket)");
-    println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio");
+    println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio (--broca-url, --broca-model / NEUROAXIS_BROCA_URL)");
     println!("  eval         Leak-free comparative cognitive scorecard (--session, --full, --mujoco, --compare)");
     println!("  soak         Autonomous stability soak (`soak live` [default] | `soak wal`)");
     println!("  body-bridge  Live UDP/JSON sensor-motor bridge for external hardware/simulators");
@@ -309,6 +310,7 @@ fn print_bench_usage() {
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
+    println!("  realizer      M126 ThoughtIR -> Text realizer bench [--broca-url URL] [--broca-model MODEL] [--no-broca] [--timeout-ms N] [--max-tokens N] [--warmup N] [--model-size-mib F] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");

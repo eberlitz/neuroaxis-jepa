@@ -3116,6 +3116,91 @@ pub(crate) fn run_abstraction_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let seed = parse_usize_flag(args, "--seed", 126)? as u64;
+    let warmup_runs = parse_usize_flag(args, "--warmup", 1)?;
+    let timeout_ms = parse_usize_flag(args, "--timeout-ms", 30_000)? as u64;
+    let max_tokens = parse_usize_flag(args, "--max-tokens", 192)?;
+    let broca_ep = parse_broca_endpoint_flags_explicit_only(args)?;
+    let model_size_mib = parse_string_flag(args, "--model-size-mib")?
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|e| format!("invalid --model-size-mib '{s}': {e}"))
+        })
+        .transpose()?;
+
+    let data_root = default_data_root();
+    let lex_path = data_root.join("checkpoints/surface_lexicon.tsv");
+    let surface_lexicon_path = lex_path.is_file().then_some(lex_path);
+
+    let report = if let Some(ep) = broca_ep {
+        let model = match &ep {
+            neuroaxis_workspace::LocalBrocaEndpoint::HttpOpenAiCompat { model, .. } => {
+                model.clone()
+            }
+            neuroaxis_workspace::LocalBrocaEndpoint::UnixSocket(_) => "local-unix".to_string(),
+        };
+        let ep_desc = ep.describe();
+        let bcfg = neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep)
+            .with_timeout_ms(timeout_ms)
+            .with_max_tokens(max_tokens);
+        let realizer = neuroaxis_workspace::LocalBrocaRealizer::new(bcfg.clone());
+        let iso = Box::new(neuroaxis_workspace::LocalBrocaRealizer::new(bcfg));
+        let cfg = neuroaxis_workspace::RealizerBenchConfig {
+            seed,
+            warmup_runs,
+            model_id: model,
+            endpoint_or_ckpt: ep_desc,
+            model_size_mib,
+            surface_lexicon_path,
+        };
+        neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &cfg)
+    } else {
+        let realizer = neuroaxis_workspace::ThoughtIrDebugRealizer;
+        let iso = Box::new(neuroaxis_workspace::ThoughtIrDebugRealizer);
+        let cfg = neuroaxis_workspace::RealizerBenchConfig {
+            seed,
+            warmup_runs,
+            model_id: "debug-sexpr".to_string(),
+            endpoint_or_ckpt: "offline".to_string(),
+            model_size_mib,
+            surface_lexicon_path,
+        };
+        neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &cfg)
+    };
+
+    neuroaxis_workspace::print_realizer_bench_report(&report, show_samples);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::RealizerBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        neuroaxis_workspace::print_realizer_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!(
+            "Wrote M126 Realizer benchmark JSON to {}",
+            out_path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_scientist_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

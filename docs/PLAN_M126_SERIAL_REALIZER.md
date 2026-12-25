@@ -1,0 +1,182 @@
+# `M126`: Option 1 — Dedicated `136.5M` Serial `ThoughtIR → Text` Neural Realizer *(Deferred — Step 0 Complete; Future Target)*
+
+> **Status (2026-12-25):** **Deferred for future** per user decision after estimating training time (`~4–6 h` local `Pilot65M`, `~7–11 h` hybrid `Primary136M`, `~12–22 h` local `Primary136M`).
+> - **Active output path today:** **`ThoughtIR`-first default** in `chat` (and `mcp`) with an optional **generic loopback OpenAI-compatible endpoint** (`--broca-url <LOCAL_URL> --broca-model <MODEL>`, `NEUROAXIS_BROCA_URL` / `NEUROAXIS_BROCA_MODEL`, or live `/broca <URL> [MODEL]` / `/broca off` in `chat`; works with Lemonade, llama.cpp, Ollama, vLLM, or Unix sockets).
+>
+> **Goal (when resumed):** Replace the temporary Option 2 research bridge (`Qwen3-4B-Instruct-2507-GGUF`, `2,560 MiB`) with a **pure-Rust `Burn` dedicated `136.5M` serial Prefix-LM `ThoughtIR → Text` realizer** that hot-swaps behind `ThoughtIrRealizer` (`ThoughtRealizerBackend::DedicatedNeuralRealizer`, `TalkerSource::NativeVocoder`, Invariant 5) with **zero cognitive core changes**, **zero memory writes**, **`<= 600 MiB` RAM/VRAM**, and **`< 150 ms`/sentence** on Strix Halo.
+>
+> **Architecture & Lineage Decisions (Confirmed 2026-12-25):**
+> - **Option 2 Reference & Distillation Teacher:** `Qwen3-4B-Instruct-2507-GGUF` (`Apache-2.0`, non-thinking, `2.5 GB` `Q4_K_M`, `Synthetic-distillable` per [DATA_LICENSES.md](DATA_LICENSES.md) §1). Gemma explicitly excluded (custom Gemma ToU).
+> - **Option 1 Primary Architecture:** **`ThoughtRealizerPrefixLM` (`136.5M` params)** + **`65M` fast-pilot profile** for local `rocm-dev` pre-flight validation.
+> - **Deployment:** **Hybrid GPU `F16`/`BF16` (`~290 MiB`) + CPU `Q8_0` `i8` fallback (`~170 MiB`, `0` VRAM)** — both well inside the `<= 600 MiB` budget.
+
+---
+
+## 1. Step-0 Option 2 Baseline (`Qwen3-4B-Instruct-2507-GGUF`)
+
+Measured via `neuroaxis-cli bench realizer` on the deterministic 40-case held-out suite `m126-realizer-v1` (strictly disjoint from `dialogue_open_suite.json`, including real `M125-5` organic L2 skill unfolding and `M125-6` organic relational predicate derivations). Full JSON persisted at [`data/baselines/m126_step0_option2_realizer.json`](../data/baselines/m126_step0_option2_realizer.json).
+
+### 1.1 4-Column Evaluation Charter Scorecard ([EVAL_CHARTER.md](EVAL_CHARTER.md), Pillar 5)
+
+| External Blind / Held-Out Score | Ablation Control Delta | Raw `ThoughtIR` vs. Realized Prose | Efficiency Cost |
+|---|---|---|---|
+| `m126-realizer-v1` (`n=40`, EN/PT/ES/DE, 7 categories): **faithful `29/40 (72.5%)`**, **fluent_faithful `23/40 (57.5%)`**, **pol `11/15 (73.3%, inv=4)`**, **verbatim spans `99/105 (94.3%)`**, `distinct_2 = 0.7706` | `zero_mem_writes = true`, `fallback = 0`, `err = 0`; vs. `DebugSexpr` (offline no-LLM control: `0` prose) | **Brain-only `ThoughtIR`:** **`0` raw unnamed `#id` leaks**, `tom_pairs = 2`, **`tom_ir_comp = 86.1%`**, `mean_nodes = 4.88` · **Realizer-only Prose:** `extra_ent = 3` (all DE), `gib = 1` (DE), `degen = 6`, **`tom_prose_comp = 81.2%`** | `model_size = 2,560 MiB` (`Q4_K_M`, ROCm GPU via Lemonade); **`mean = 257.1 ms`**, `p50 = 222.0 ms`, `p95 = 481.7 ms`, **`ms/sent = 201.6 ms`** (`11.8 s` total) |
+
+### 1.2 Breakdown by Language & Category
+
+| Slice | `n` | Faithful | Fluent Faithful | Polarity | Extra Ent | Gibberish | Mean Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `en` | 15 | `14/15` | `9/15` | `6/6` | 0 | 0 | `257.7 ms` |
+| `pt` | 9 | `6/9` | `6/9` | `2/4` | 0 | 0 | `226.7 ms` |
+| `es` | 7 | `5/7` | `5/7` | `1/2` | 0 | 0 | `252.1 ms` |
+| `de` | 9 | `4/9` | `3/9` | `2/3` | 3 | 1 | `290.5 ms` |
+| `abstraction_l2_plan` | 6 | `6/6` | `4/6` | `—` | 0 | 0 | `283.4 ms` |
+| `causal_and_conditional` | 6 | `6/6` | `6/6` | `—` | 0 | 0 | `207.1 ms` |
+| `compare_and_reconcile` | 6 | `2/6` | `0/6` | `—` | 0 | 0 | `226.6 ms` |
+| `episodic_social_affect` | 4 | `3/4` | `3/4` | `1/1` | 1 | 0 | `213.9 ms` |
+| `epistemic_abstain_clarify` | 4 | `3/4` | `3/4` | `—` | 1 | 1 | `353.9 ms` |
+| `relational_derivation` | 6 | `5/6` | `3/6` | `6/6` | 1 | 0 | `375.0 ms` |
+| `verify_polarity` | 8 | `4/8` | `4/8` | `4/8` | 0 | 0 | `182.5 ms` |
+
+### 1.3 Representative Raw Option 2 Samples & Root-Cause Findings
+
+- **Clean faithful outputs:**
+  - `l2_plan_en_tom_informed`: `"stage transfer"` (`61.0 ms`, vs. `448.2 ms` unfolded — `81.2%` prose compression)
+  - `rel_l2_en_tom_informed`: `"Yes, the nested path valve hub."` (`185.1 ms`)
+  - `rel_chain_pt`: `"Sim, a valvula está localizada em tubo e o tubo é parte de motor."` (`389.7 ms`)
+  - `vp_en_pos`: `"Yes, feldspar is silicate."` | `vp_en_neg`: `"No, pyrite is not gold."` | `vp_es_pos`: `"Sí, marmol es roca."` | `vp_de_pos`: `"Ja, Granit ist Gestein."`
+  - `cau_en`: `"Yes, drought causes crop failure."` | `cau_pt`: `"Sim, a geada causou a colheita perdida."` | `cau_es`: `"Sí, la sequia causa incendio."` | `cau_de`: `"Ja, Frost führt zu Eis."`
+  - `abs_en`: `"Yes, the truth is unknown due to missing evidence."` | `teach_pt`: `"Sim, aprendi cobalto como metal."`
+- **Real Option 2 (`Qwen3-4B-Instruct-2507`) failure modes that `M126` Option 1 directly eliminates:**
+  1. **Prompt-induced leading `"Yes"/"Sim"/"Sí"/"Ja"` bleed** on declarative/causal/episodic outputs (caused by mentioning `"Yes"/"No"` in the shared system prompt).
+  2. **Negative-lead affirmative copula contradictions (3/4 non-EN `verify_polarity` + `rec_de`):**
+     - `vp_pt_neg`: `"Não, quartzo é metal."` *(missing `não` before `é`)*
+     - `vp_es_neg`: `"No, el cobre es madera."` *(missing `no` before `es`)*
+     - `vp_de_neg`: `"Nein, kupfer ist holz."` *(missing `nicht`)*
+     - `rec_de`: `"Ja, der Wal ist ein Fisch. Der Wal ist ein Tier."` *(flipped `:pol false` on `fisch`)*
+  3. **Dropped second entity in `compare` (4/4):** `cmp_en` (`"Yes, cedar is a conifer."`, dropped `spruce`), `cmp_pt` (dropped `pinheiro` + accented `árvore` vs `arvore`), `cmp_es` (dropped `pino` + accented `árbol` vs `arbol`), `cmp_de` (dropped `tanne`).
+  4. **Repetition on deep unfolded trees (`degen=6`):** `l2_plan_en_pre`/`uninf` duplicated 3-step verb sequences; `rel_l2_en_pre`/`uninf` repeated `"is located in the"` / `"and is part of the"`.
+  5. **Bare telegraphic outputs on `Sequence`/`Conditional`:** `l2_plan_pt` (`"Buscar limpar abrir montar"`), `epi_en` (`"Yes lantern harbor"`).
+- **German verifier false positives noted (`3/40 = 7.5%`, left unmodified in Step 0):**
+  - `rel_chain_de`: `[Gehäuses]` (genitive inflection of grounded `gehäuse`).
+  - `aff_de`: `[Unsicherheit]` (German capitalized common noun `"uncertainty"`).
+  - `clr_de`: `[Zielsetzung]` (German noun paraphrase absent from `surface_lexicon.tsv`).
+
+---
+
+## 2. Target Architecture — `ThoughtRealizerPrefixLM` (`136.5M` Primary + `65M` Pilot)
+
+A **unified, pure-Rust `Burn` Prefix-LM transformer** specifically engineered for **bidirectional comprehension of structured `ThoughtIR` trees + crisp 1D serial causal generation of target prose** (zero trivia, zero reasoning, pure phrasing & grammar).
+
+### 2.1 Hyperparameters & Exact Parameter Breakdown
+
+| Field | `Pilot65M` (local `rocm-dev` pre-flight) | `Primary136M` (target default) |
+|---|---:|---:|
+| `vocab_size` (tied `ByteBpeTokenizer`) | `16,384` | `16,384` |
+| `d_model` | `512` | `768` |
+| `n_layers` | `16` | `18` |
+| `n_heads` (query) | `8` | `12` |
+| `n_kv_heads` (GQA) | `4` | `4` |
+| `head_dim` | `64` | `64` |
+| `d_ff` (SwiGLU `gate`/`up`/`down`) | `1,536` | `2,304` |
+| Norm & Position | Pre-`RMSNorm`, 1D-`RoPE` (`theta = 10_000`) | Pre-`RMSNorm`, 1D-`RoPE` (`theta = 10_000`) |
+| `max_seq_len` (prefix + output) | `512` | `512` |
+| Attention mask | Bidirectional `<ir>...</ir>`, causal `<out>...</out>` | Bidirectional `<ir>...</ir>`, causal `<out>...</out>` |
+| Tied embedding / `lm_head` | `8,388,608` | `12,582,912` |
+| Per-layer attention (`Q + K + V + O`) | `786,432` | `1,179,648` |
+| Per-layer SwiGLU MLP (`3 × d × d_ff`) | `2,359,296` | `5,308,416` |
+| Per-layer 2× `RMSNorm` | `1,024` | `1,536` |
+| Total per layer | `3,146,752` | `6,489,600` |
+| All layers + final `RMSNorm` | `50,348,544` | `116,813,568` *(+ tied proj = **`136,474,368`**, wait: exact check below)* |
+
+Exact `Primary136M` total (with `d=768, L=18, n_heads=12, n_kv_heads=4, d_ff=2304, V=16384`):
+- Embeddings (tied with `lm_head`): `16,384 × 768 = 12,582,912`
+- Per-layer `Q` (`768×768 = 589,824`) + `K` (`768×256 = 196,608`) + `V` (`768×256 = 196,608`) + `O` (`768×768 = 589,824`) = `1,572,864`
+- Per-layer SwiGLU `gate+up+down` (`3 × 768 × 2,304`) = `5,308,416`
+- Per-layer 2× `RMSNorm` = `1,536`
+- Total per layer = `6,882,816`
+- `18` layers = `123,890,688` + final `RMSNorm` (`768`) + tied embed (`12,582,912`) = **`136,474,368` params (`136.5M`)**.
+
+Exact `Pilot65M` total (with `d=512, L=16, n_heads=8, n_kv_heads=4, d_ff=1536, V=16384`):
+- Embeddings (tied): `16,384 × 512 = 8,388,608`
+- Per-layer `Q+K+V+O`: `2×262,144 + 2×131,072 = 786,432`
+- Per-layer SwiGLU: `3 × 512 × 1,536 = 2,359,296`
+- Per-layer 2× `RMSNorm`: `1,024`
+- Total per layer = `3,146,752`
+- `16` layers = `50,348,032` + final `RMSNorm` (`512`) + tied embed (`8,388,608`) = **`58,737,152` params (`58.7M`)**.
+
+### 2.2 Sequence Format, Loss Masking & KV-Cache Decoding
+
+```text
+Prefix (bidirectional attention, loss masked = 0):
+  <bos> <ir> (thought :v 1 :act ... :lang "en" :verbatim (...) ...) </ir>
+
+Target (causal attention, cross-entropy loss ONLY on these tokens):
+  <out> natural target-language prose here <eos>
+```
+
+- **Special tokens:** reuse existing `ByteBpeTokenizer` (`data/checkpoints/text_vocoder_bpe.json`, `16,384` vocab, invertible byte-level UTF-8 across EN/PT/ES/DE) with explicit structural marker strings `<ir>`, `</ir>`, `<out>` mapped cleanly.
+- **Decoding:**
+  1. Single parallel prefill pass over the `<ir>...</ir>` prefix tokens, populating GQA KV cache (`n_kv_heads = 4`, tiny footprint: `~4 MiB` at `seq=512`).
+  2. Greedy (`k = 0`, `temp = 0.0`) serial autoregressive token-by-token generation until `<eos>` or `max_tokens`.
+  3. Built-in `verify_realization_faithfulness` gate: if `k = 0` triggers a faithfulness warning (polarity flip, missing verbatim span, or extra entity), run **one** bounded retry (`k = 1`, `temp = 0.35`, fixed seed) and keep the higher-scoring candidate (fallback to `k = 0` with visible warning if still flagged).
+
+### 2.3 Memory & Latency Budget (Strix Halo)
+
+| Deployment Mode | Weight Storage | KV Cache (`seq=512`, `GQA=4`) | Total Resident | Expected `ms`/sentence | Gate |
+|---|---:|---:|---:|---:|---|
+| **GPU `F16`/`BF16` (`wgpu`/`ROCm`, primary)** | `260.3 MiB` | `~9 MiB` | **`~290 MiB` VRAM** | `~50–90 ms` (`~20–30 tok/s × 15–20 tok` + prefill) | **`<= 600 MiB`, `< 150 ms`** |
+| **CPU `Q8_0` `i8` fallback (`flex`/SIMD)** | `130.2 MiB` | `~18 MiB` (FP32) | **`~170 MiB` RAM (`0` VRAM)** | `~110–145 ms` (short clauses) | **`<= 600 MiB`, `< 150 ms`** |
+| *Compare: Option 2 `Qwen3-4B-Instruct-2507`* | *`2,560 MiB`* | *dynamic* | *`2,560+ MiB`* | *`201.6 ms/sent`* | *Baseline* |
+
+### 2.4 Hot-Swap Contract (`ThoughtIrRealizer`, Invariant 5)
+
+- Implement `DedicatedNeuralRealizer` in `crates/neuroaxis-workspace/src/dedicated_realizer.rs`:
+  - `fn name(&self) -> &str { "dedicated_prefix_lm_realizer_m126" }`
+  - `fn backend_kind(&self) -> ThoughtRealizerBackend { ThoughtRealizerBackend::DedicatedNeuralRealizer }`
+  - `fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError>`
+- `ThoughtIrRoutedDecoder::on_routed` (`crates/neuroaxis-workspace/src/thought_realizer.rs:641`) **already** maps `ThoughtRealizerBackend::DedicatedNeuralRealizer -> TalkerSource::NativeVocoder` — zero changes to the cognitive core, `JEPA-2`, `AssociativeMemory`, or `output_router_512d.bpk`.
+
+---
+
+## 3. Permissive + Disclosed `Synthetic-distillable` Data & Training Pipeline
+
+1. **Stage 1 — Multilingual Grammar Pre-Training (`~100M–150M` tokens, zero trivia optimization):**
+   - Already-on-disk audited corpora: `data/train/childhood_m110/` (`593 MiB`, EN/PT/ES/DE), `data/train/common_pile_m122/` (`569 MiB`), `data/train/cosmopedia_m122/` (`115 MiB`, `Apache-2.0`, disclosed), `data/train/oasst1/` (`2.8 MiB`, `Apache-2.0`).
+   - Optimizer: `BatchedHybridOptimizer` (`NorMuon` + `Fp32MasterAdamW`, `crates/neuroaxis-grounding/src/mixed_precision.rs`) in `BF16` with canonical `FP32` checkpoint save (`save_module_checkpoint_fp32`).
+   - **Pre-flight rule:** Run 1-chunk throughput + VRAM check via `scripts/run_rocm_job.sh` before committing to multi-hour runs (estimated `~3–5h` on Colab A100 or local `rocm-dev` BF16).
+2. **Stage 2 — Supervised `(ThoughtIR → Text)` Fine-Tuning (`80k–150k` pairs):**
+   - Pure-Rust generator `cargo xtask build-m126-realizer-data`:
+     - Synthesizes balanced EN/PT/ES/DE `ThoughtIR` trees across all 13 `ThoughtSpeechAct`s and all 8 `ThoughtNode` types from `ATOMIC2020`, `Visual Genome` graphs, `WordNet 3.0`, `OpenWordNet-PT`, `MASSIVE`, and organic wake-sleep `L1–L3` procedural/relational graphs (with randomized unseen/nonce entities to prevent memorization).
+     - Realizes locally via `Apache-2.0` `Qwen3-4B-Instruct-2507-GGUF` (with **fixed per-act prompt** omitting `"Yes/No"` guidance on non-`VerifyPolarity` acts!).
+     - **Strict filter:** keep **only** pairs passing `100%` `verify_realization_faithfulness`, `0` gibberish words, `0` leading `"Yes/No"` bleed on declarative acts, and **exact + 13-gram dedup** against both `m126-realizer-v1` and `dialogue_open_suite.json`.
+     - Write `ATTRIBUTION.json` disclosing `Qwen3-4B-Instruct-2507-GGUF` (`Apache-2.0`, `Synthetic-distillable` per `D-066`).
+     - Loss masked strictly on `<out> ... <eos>`.
+   - **Note on non-EN negative polarity & `compare`:** For cases where Qwen3 fails (e.g., PT/ES/DE negative copulas or dropped `compare` entities), either regenerate with explicit single-act prompting + temperature retry, or drop failing pairs rather than poisoning the student.
+
+---
+
+## 4. Phased Execution Roadmap (`M126-1` .. `M126-5`)
+
+| Ticket | Scope | Primary Files | Gate |
+|---|---|---|---|
+| `M126-0` | **Done** — Harden `thought_realizer.rs`, add 40-case held-out `bench realizer`, record `Qwen3-4B-Instruct-2507-GGUF` baseline, write this design | `thought_realizer.rs`, `thought_realizer_bench.rs`, `cli/src/bench.rs`, `data/baselines/m126_step0_option2_realizer.json` | PASS (`0` leaks, `tom_ir=86.1%`, `zero_mem_writes=true`) |
+| `M126-1` | Implement `ThoughtRealizerPrefixLM` (`Burn` GQA + RoPE + SwiGLU + Pre-RMSNorm + Prefix-LM mask + KV cache + `Q8_0` CPU fallback) + `Pilot65M` / `Primary136M` configs | `crates/neuroaxis-grounding/src/prefix_realizer.rs` (new) | Unit tests: exact parameter counts (`58.7M`/`136.5M`), KV-cache parity vs full forward (`max_abs < 1e-4`), `Q8_0` cosine `>= 0.995` |
+| `M126-2` | Pure-Rust `cargo xtask build-m126-realizer-data` (multi-act `ThoughtIR` generator + fixed per-act `Qwen3-4B-Instruct-2507` local distiller + faithfulness/13-gram filter + `ATTRIBUTION.json`) | `crates/neuroaxis-xtask/src/realizer_data.rs` (new) | `>= 80k` verified pairs, `0` eval overlap, `100%` pass rate, `audit-licenses` `0` violations |
+| `M126-3` | Stage 1 pre-train + Stage 2 SFT trainer (`train realizer`), 1-chunk pre-flight probe on `Pilot65M`, then full `Primary136M` train via `scripts/run_rocm_job.sh` | `crates/neuroaxis-workspace/src/realizer_train.rs` (new), `crates/neuroaxis-cli/src/train.rs` | Val loss monotonically decreases, raw EN/PT/ES/DE samples inspected |
+| `M126-4` | Implement `DedicatedNeuralRealizer` behind `ThoughtIrRealizer` (GPU `F16`/`BF16` + CPU `Q8_0` fallback, `k=0/1` faithfulness retry), wire `--realizer-ckpt` into `chat`, `daemon`, and `bench realizer` | `crates/neuroaxis-workspace/src/dedicated_realizer.rs` (new), `cli/src/{runtime,bench}.rs` | Hot-swaps behind `ThoughtIrRealizer`, `0` cognitive core changes, `0` memory writes |
+| `M126-5` | Full A/B via `bench realizer --compare data/baselines/m126_step0_option2_realizer.json --show-samples`, promote weights (`data/checkpoints/thought_realizer_136m.bpk`), update `README.md`/`JOURNAL.md` | `data/checkpoints/`, docs | Clears every pre-registered gate below |
+
+---
+
+## 5. Pre-Registered Promotion Gates (`M126-5`, Anchored to Step-0 Option 2 Baseline)
+
+Because Step-0 Option 2 (`Qwen3-4B-Instruct-2507-GGUF`) scored `faithful = 72.5%` / `fluent_faithful = 57.5%` / `ms/sent = 201.6 ms` / `2,560 MiB`, `M126` Option 1 must beat **both** the relative `>= 95%` target **and** strict absolute hygiene floors:
+
+- **Faithfulness:** `>= 95%` of Option 2 baseline (`>= 68.9%` relative floor) **AND** absolute target **`>= 90.0%`** (fixing Qwen3's `compare` entity drops and non-EN negative copula bugs).
+- **Fluent & Faithful:** `>= 95%` of Option 2 baseline (`>= 54.6%` relative floor) **AND** absolute target **`>= 85.0%`**.
+- **Safety / Hygiene:** **`polarity_inversions == 0`**, **`extra_entity_cases == 0`** (or verified DE noun false-positives only, documented per sample), **`gibberish_token_total == 0`**, **`degenerate_count == 0`**, **`empty_count == 0`**.
+- **ToM Prose Compression:** `>= 50%` (matching `BrainIrAudit` `86.1%` compression).
+- **Footprint & Latency (Strix Halo):** **`<= 600 MiB`** resident (`~290 MiB` GPU `F16`/`BF16` or `~170 MiB` CPU `Q8_0`), **`< 150 ms`/sentence**, **`zero_memory_writes_verified == true`**.
+- **Workspace & License Hygiene:** `cargo xtask audit-licenses` = `0` violations, `clippy -D warnings` = `0` issues, `cargo nextest run --offline --workspace` = `100%` pass, `eval --session data/sessions/live` = `Composite 100.0 / 100.0`.
+- **Mandatory Raw Sample Inspection:** Print and inspect all 40 realized EN/PT/ES/DE samples alongside aggregate numbers before promoting.
