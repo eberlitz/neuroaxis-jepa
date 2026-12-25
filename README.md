@@ -31,6 +31,39 @@
    - **Target (`M126` — Option 1):** Once the recursive abstraction engine and `ThoughtIR` are proven, hot-swap Option 2 for a **dedicated small serial `ThoughtIR → Text` neural realizer (`100M–300M` params, `~200–600 MiB` RAM)** trained strictly on `(ThoughtIR → fluent prose)` — zero trivia, zero reasoning, pure grammar & phrasing on cheap hardware. (Parallel/hierarchical thought in concept space; 1D serial motor realization in Broca's area.)
    - **Rejected (Option 3):** Pure symbolic construction grammar is explicitly rejected as a primary natural-text writer. *(The earlier custom `60M` parallel `BD3-LM` `TextVocoder` track reached its `M124` ceiling and is retained as baseline/historical only; see `D-131`.)*
 
+```mermaid
+flowchart TD
+  subgraph W1["Wake 1 — Solve Tier-1 Tasks"]
+    T1["Solve from primitives"] --> TR1["Abstract Trace: prim_a, prim_b, ..."]
+  end
+
+  subgraph S1["Sleep 1 — MDL Compression"]
+    M1["Find recurring patterns with delta-MDL > 0"] --> C1["Mint nameless ConceptId #L1_a in AssociativeMemory"]
+    C1 --> E1["Attach executable Skill/Schema + compositional 512d embedding"]
+    E1 --> RW1["Rewrite traces using #L1_a"]
+  end
+
+  subgraph W2["Wake 2 — Solve Tier-2 Tasks (intractable by flat search)"]
+    P2["Planner invokes #L1_a as a single step"] --> TR2["Emit abstract trace: #L1_a, #L1_b (no flattening)"]
+  end
+
+  subgraph S2["Sleep 2 — Recursive MDL Compression"]
+    M2["Compress #L1_a, #L1_b with delta-MDL > 0"] --> C2["Mint higher-order ConceptId #L2_a"]
+  end
+
+  subgraph OUT["Speech & Text Output — ThoughtIR Pipeline"]
+    UF["ToM-gated unfold: #L2_a -> #L1_a -> grounded concepts"] --> IR["Emit explicit ThoughtIR tree"]
+    IR -->|"Option 2 (Research)"| R2["Local 1.5B-4B Dumb Mouth (render faithfully, add nothing)"]
+    IR -->|"Option 1 (M126 Target)"| R1["Dedicated 100M-300M Serial ThoughtIR-to-Text Realizer"]
+  end
+
+  TR1 --> M1
+  RW1 --> P2
+  TR2 --> M2
+  C2 -.->|"compose further into L3+"| P2
+  C2 --> UF
+```
+
 ---
 
 ## How It Works

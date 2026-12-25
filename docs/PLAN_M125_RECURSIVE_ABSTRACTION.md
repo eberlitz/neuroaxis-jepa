@@ -12,6 +12,43 @@
 
 ---
 
+## Architecture — Recursive Concept/Abstraction & `ThoughtIR` Loop
+
+```mermaid
+flowchart TD
+  subgraph W1["Wake 1 — Solve Tier-1 Tasks"]
+    T1["Solve from primitives"] --> TR1["Abstract Trace: prim_a, prim_b, ..."]
+  end
+
+  subgraph S1["Sleep 1 — MDL Compression"]
+    M1["Find recurring patterns with delta-MDL > 0"] --> C1["Mint nameless ConceptId #L1_a in AssociativeMemory"]
+    C1 --> E1["Attach executable Skill/Schema + compositional 512d embedding"]
+    E1 --> RW1["Rewrite traces using #L1_a"]
+  end
+
+  subgraph W2["Wake 2 — Solve Tier-2 Tasks (intractable by flat search)"]
+    P2["Planner invokes #L1_a as a single step"] --> TR2["Emit abstract trace: #L1_a, #L1_b (no flattening)"]
+  end
+
+  subgraph S2["Sleep 2 — Recursive MDL Compression"]
+    M2["Compress #L1_a, #L1_b with delta-MDL > 0"] --> C2["Mint higher-order ConceptId #L2_a"]
+  end
+
+  subgraph OUT["Speech & Text Output — ThoughtIR Pipeline"]
+    UF["ToM-gated unfold: #L2_a -> #L1_a -> grounded concepts"] --> IR["Emit explicit ThoughtIR tree"]
+    IR -->|"Option 2 (Research)"| R2["Local 1.5B-4B Dumb Mouth (render faithfully, add nothing)"]
+    IR -->|"Option 1 (M126 Target)"| R1["Dedicated 100M-300M Serial ThoughtIR-to-Text Realizer"]
+  end
+
+  TR1 --> M1
+  RW1 --> P2
+  TR2 --> M2
+  C2 -.->|"compose further into L3+"| P2
+  C2 --> UF
+```
+
+---
+
 ## Architectural Diagnosis (Verified on `7b54dd6`)
 
 1. **No explicit `ThoughtIR` contract yet:** `discourse_planner.rs` selects 1–3 flat `(subject, relation, object)` triples and passes continuous `16 × 512d` slots to `TextVocoder`. Neither developers nor a realizer can inspect a clean recursive concept tree or watch nameless abstractions unfold.
