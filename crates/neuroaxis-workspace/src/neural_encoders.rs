@@ -1561,6 +1561,34 @@ impl NeuralPerceptualEncoders {
         &self.device
     }
 
+    /// Encodes a batch of flat `CHW` images at `(height, width)` returning
+    /// `(z [batch_n * dim], spatial_tokens [batch_n * gh * gw * 320], gh, gw)`
+    /// via [`VisionDualTowerEncoder`] when loaded, else legacy `8×8` [`NeuralVisionEncoder`], or `Ok(None)`.
+    #[allow(clippy::type_complexity)]
+    pub fn encode_chw_batch_with_spatial_hw(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        height: usize,
+        width: usize,
+    ) -> Result<Option<(Vec<f32>, Vec<f32>, usize, usize)>, WorkspaceError> {
+        if let Some(ref dual) = self.vision_dual {
+            return dual
+                .encode_chw_hw_batch_with_spatial(flat_chw, batch_n, height, width, &self.device)
+                .map(Some);
+        }
+        if let Some(ref vision) = self.vision {
+            if height != VISION_INPUT_SIZE || width != VISION_INPUT_SIZE {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "legacy NeuralVisionEncoder requires {VISION_INPUT_SIZE}x{VISION_INPUT_SIZE}, got {height}x{width}"
+                )));
+            }
+            let (z, tok) = vision.encode_chw_batch_with_spatial(flat_chw, batch_n, &self.device)?;
+            return Ok(Some((z, tok, 8, 8)));
+        }
+        Ok(None)
+    }
+
     /// Encodes a batch of flat `CHW` images returning `(z [batch_n * dim], spatial_tokens [batch_n * 64 * 320])`
     /// via [`VisionDualTowerEncoder`] when loaded, else [`NeuralVisionEncoder`], or `Ok(None)`.
     #[allow(clippy::type_complexity)]
@@ -1569,17 +1597,14 @@ impl NeuralPerceptualEncoders {
         flat_chw: &[f32],
         batch_n: usize,
     ) -> Result<Option<(Vec<f32>, Vec<f32>)>, WorkspaceError> {
-        if let Some(ref dual) = self.vision_dual {
-            return dual
-                .encode_chw_batch_with_spatial(flat_chw, batch_n, &self.device)
-                .map(Some);
-        }
-        if let Some(ref vision) = self.vision {
-            return vision
-                .encode_chw_batch_with_spatial(flat_chw, batch_n, &self.device)
-                .map(Some);
-        }
-        Ok(None)
+        Ok(self
+            .encode_chw_batch_with_spatial_hw(
+                flat_chw,
+                batch_n,
+                VISION_INPUT_SIZE,
+                VISION_INPUT_SIZE,
+            )?
+            .map(|(z, tok, _, _)| (z, tok)))
     }
 
     /// Encodes a single RGB frame via [`VisionDualTowerEncoder`] or [`NeuralVisionEncoder`]
@@ -1966,11 +1991,12 @@ impl NeuralPerceptualEncoders {
         Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
     }
 
-    /// Encodes a batch of precomputed `3 × VISION_INPUT_SIZE × VISION_INPUT_SIZE` CHW tensors
-    /// in one GPU forward pass when [`NeuralVisionEncoder`] is loaded.
-    pub fn encode_chw_batch(
+    /// Encodes a batch of precomputed `3 × height × width` CHW tensors in one GPU forward pass.
+    pub fn encode_chw_batch_hw(
         &self,
         chws: &[Vec<f32>],
+        height: usize,
+        width: usize,
     ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
         if self.vision_dual.is_none() && self.vision.is_none() {
             return Ok(None);
@@ -1978,20 +2004,25 @@ impl NeuralPerceptualEncoders {
         if chws.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let per_frame = 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE;
+        let per_frame = 3 * height * width;
         let mut flat = Vec::with_capacity(chws.len() * per_frame);
         for (idx, chw) in chws.iter().enumerate() {
             if chw.len() != per_frame {
                 return Err(WorkspaceError::InvalidConfig(format!(
-                    "encode_chw_batch item {idx} length {} != expected {per_frame}",
+                    "encode_chw_batch_hw item {idx} length {} != expected {per_frame} ({height}x{width})",
                     chw.len()
                 )));
             }
             flat.extend_from_slice(chw);
         }
         let out = if let Some(ref dual) = self.vision_dual {
-            dual.forward_chw_valid(&flat, chws.len(), &self.device)?
+            dual.forward_chw_hw_valid(&flat, chws.len(), height, width, &self.device)?
         } else if let Some(ref vision) = self.vision {
+            if height != VISION_INPUT_SIZE || width != VISION_INPUT_SIZE {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "legacy NeuralVisionEncoder requires {VISION_INPUT_SIZE}x{VISION_INPUT_SIZE}, got {height}x{width}"
+                )));
+            }
             vision.forward_chw_valid(&flat, chws.len(), &self.device)?
         } else {
             return Ok(None);
@@ -2005,6 +2036,15 @@ impl NeuralPerceptualEncoders {
             )));
         }
         Ok(Some(out.chunks(d).map(|c| c.to_vec()).collect()))
+    }
+
+    /// Encodes a batch of precomputed `3 × VISION_INPUT_SIZE × VISION_INPUT_SIZE` CHW tensors
+    /// in one GPU forward pass when [`NeuralVisionEncoder`] is loaded.
+    pub fn encode_chw_batch(
+        &self,
+        chws: &[Vec<f32>],
+    ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
+        self.encode_chw_batch_hw(chws, VISION_INPUT_SIZE, VISION_INPUT_SIZE)
     }
 
     /// Encodes a mono waveform via dual-stream Encoder A (speech) + optional Encoder B
@@ -2230,8 +2270,13 @@ impl CocoValDataset {
         Self::load_coco_dir(&dataset_root.join("coco2017"), max_images)
     }
 
-    /// Loads up to `max_images` decoded natural photos directly from a `coco2017` directory.
-    pub fn load_coco_dir(coco_dir: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
+    /// Loads up to `max_images` decoded natural photos directly from a `coco2017` directory at `(width, height)`.
+    pub fn load_coco_dir_sized(
+        coco_dir: &Path,
+        max_images: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, WorkspaceError> {
         let ann_path = coco_dir.join("annotations").join("captions_val2017.json");
         let img_dir = coco_dir.join("val2017");
         let json_str = fs::read_to_string(&ann_path).map_err(|e| {
@@ -2270,7 +2315,7 @@ impl CocoValDataset {
             let Ok(frame) = RgbImageFrame::from_file(&image_path) else {
                 continue;
             };
-            let chw = rgb_frame_to_chw(&frame);
+            let chw = rgb_frame_to_chw_sized(&frame, width, height);
             let raw_96 = l2_normalize(&extract_vision_descriptor_96(&frame));
             let rec = CocoImageRecord {
                 image_id: meta.id,
@@ -2293,6 +2338,11 @@ impl CocoValDataset {
             ));
         }
         Ok(Self { train, test })
+    }
+
+    /// Loads up to `max_images` decoded natural photos directly from a `coco2017` directory.
+    pub fn load_coco_dir(coco_dir: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
+        Self::load_coco_dir_sized(coco_dir, max_images, VISION_INPUT_SIZE, VISION_INPUT_SIZE)
     }
 }
 
@@ -6748,5 +6798,41 @@ mod tests {
         let decoded: neuroaxis_core::SensoryFrame =
             serde_json::from_str(legacy_json).expect("legacy SensoryFrame deserialize");
         assert!(decoded.slot_boxes.is_empty());
+    }
+
+    #[test]
+    fn m123_2_encode_chw_batch_with_spatial_hw_256_feeds_bind_slots_grid() {
+        let dev = Device::flex();
+        let dim = 64;
+        let dual = crate::vision_dual_tower::VisionDualTowerEncoder::new(dim, &dev).valid();
+        let vb = crate::vision_bind::VisionBindModule::new(dim, &dev).valid();
+        let mut encs = NeuralPerceptualEncoders::empty(dim, dev.clone());
+        encs.vision_dual = Some(Arc::new(dual));
+        encs.vision_input_hw = (256, 256);
+        let chw = vec![0.1f32; 3 * 256 * 256];
+        let (z, tok, gh, gw) = encs
+            .encode_chw_batch_with_spatial_hw(&chw, 1, 256, 256)
+            .expect("encode_chw_batch_with_spatial_hw ok")
+            .expect("Some");
+        assert_eq!(gh, 16);
+        assert_eq!(gw, 16);
+        assert_eq!(z.len(), dim);
+        assert_eq!(
+            tok.len(),
+            gh * gw * crate::vision_bind::SPATIAL_FEAT_DIM
+        );
+        let sp_t = Tensor::<3>::from_data(
+            TensorData::new(tok, [1, gh * gw, crate::vision_bind::SPATIAL_FEAT_DIM]),
+            &dev,
+        );
+        let bound = vb.binder.bind_slots_grid(sp_t, gh, gw);
+        let anchor = bound
+            .pooled_anchor
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("anchor vec");
+        assert_eq!(anchor.len(), dim);
+        assert!(anchor.iter().all(|v| v.is_finite()));
     }
 }

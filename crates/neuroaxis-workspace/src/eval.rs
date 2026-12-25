@@ -28,7 +28,7 @@ use crate::eval_frontier::{FrontierBenchmarksStats, run_frontier_benchmarks};
 use crate::inner_voice::InnerVoiceInputPipeline;
 use crate::model::{WorkspaceConfig, WorkspaceError};
 use crate::neural_encoders::{
-    CocoValDataset, Esc50ClipRecord, Esc50Dataset, NeuralPerceptualEncoders, rgb_frame_to_chw,
+    CocoValDataset, Esc50ClipRecord, Esc50Dataset, NeuralPerceptualEncoders,
 };
 use crate::output_router::{build_router_training_dataset, evaluate_router_counterfactual};
 use crate::perceptual::{RgbImageFrame, extract_vision_descriptor_96, project_perceptual_base};
@@ -1484,14 +1484,20 @@ pub fn run_cognitive_eval(
                 } else {
                     500
                 };
-                if let Ok(ds) = CocoValDataset::load_coco_dir(&eval_coco_dir, coco_load_cap) {
+                let (in_h, in_w) = enc_ref.vision_input_hw();
+                let coco_chunk = if in_h >= 256 || in_w >= 256 { 32 } else { 64 };
+                if let Ok(ds) =
+                    CocoValDataset::load_coco_dir_sized(&eval_coco_dir, coco_load_cap, in_w, in_h)
+                {
                     let test_recs: Vec<_> = ds.test.iter().take(cfg.max_coco_test).collect();
                     let chws: Vec<Vec<f32>> = test_recs.iter().map(|r| r.chw.clone()).collect();
                     let caps: Vec<String> = test_recs
                         .iter()
                         .map(|r| r.captions.first().cloned().unwrap_or_default())
                         .collect();
-                    if let Ok(Some(vis_embs)) = encode_chw_chunked(enc_ref, &chws, 64) {
+                    if let Ok(Some(vis_embs)) =
+                        encode_chw_chunked_hw(enc_ref, &chws, in_h, in_w, coco_chunk)
+                    {
                         let cap_embs_opt: Option<Vec<Vec<f32>>> =
                             if let Some((ref ctx_enc, ref ctx_meta)) = contextual_text {
                                 let wl = eval_word_lookup.as_ref();
@@ -1893,9 +1899,11 @@ pub fn run_cognitive_eval(
     Ok(report)
 }
 
-fn encode_chw_chunked(
+fn encode_chw_chunked_hw(
     encs: &NeuralPerceptualEncoders,
     chws: &[Vec<f32>],
+    height: usize,
+    width: usize,
     chunk_size: usize,
 ) -> Result<Option<Vec<Vec<f32>>>, WorkspaceError> {
     if !encs.has_vision() {
@@ -1903,7 +1911,7 @@ fn encode_chw_chunked(
     }
     let mut all = Vec::with_capacity(chws.len());
     for chunk in chws.chunks(chunk_size.max(1)) {
-        match encs.encode_chw_batch(chunk)? {
+        match encs.encode_chw_batch_hw(chunk, height, width)? {
             Some(embs) => all.extend(embs),
             None => return Ok(None),
         }
@@ -2545,7 +2553,9 @@ fn eval_sugarcrepe_benchmark(
         return None;
     }
 
-    // Parallel CPU decode -> 128x128 CHW (capped at 4 workers for Strix Halo RAM safety).
+    // Parallel CPU decode -> native vision encoder `(in_h, in_w)` CHW (capped at 4 workers).
+    let (in_h, in_w) = encs.vision_input_hw();
+    let img_chunk = if in_h >= 256 || in_w >= 256 { 32 } else { 64 };
     let num_workers = 4usize.min(ordered_paths.len()).max(1);
     let chunk_size = ordered_paths.len().div_ceil(num_workers);
     let decoded: Vec<Option<Vec<f32>>> = std::thread::scope(|scope| {
@@ -2554,7 +2564,11 @@ fn eval_sugarcrepe_benchmark(
             handles.push(scope.spawn(move || {
                 chunk
                     .iter()
-                    .map(|p| RgbImageFrame::from_file(p).ok().map(|rgb| rgb_frame_to_chw(&rgb)))
+                    .map(|p| {
+                        RgbImageFrame::from_file(p)
+                            .ok()
+                            .map(|rgb| crate::neural_encoders::rgb_frame_to_chw_sized(&rgb, in_w, in_h))
+                    })
                     .collect::<Vec<_>>()
             }));
         }
@@ -2590,27 +2604,27 @@ fn eval_sugarcrepe_benchmark(
     if vb_mod.is_some() {
         img_sp = vec![None; ordered_paths.len()];
     }
-    let mut batch_chws: Vec<Vec<f32>> = Vec::with_capacity(64);
-    let mut batch_idxs: Vec<usize> = Vec::with_capacity(64);
-    let sp_stride = crate::vision_bind::CANVAS_CELLS * crate::vision_bind::SPATIAL_FEAT_DIM;
+    let mut batch_chws: Vec<Vec<f32>> = Vec::with_capacity(img_chunk);
+    let mut batch_idxs: Vec<usize> = Vec::with_capacity(img_chunk);
+    let mut grid_hw = ((in_h / 16).max(1), (in_w / 16).max(1));
     let flush_img_batch = |chws: &mut Vec<Vec<f32>>,
                            idxs: &mut Vec<usize>,
                            out: &mut [Option<Vec<f32>>],
-                           out_sp: &mut [Option<Vec<f32>>]| {
+                           out_sp: &mut [Option<Vec<f32>>],
+                           grid_hw_out: &mut (usize, usize)| {
         if chws.is_empty() {
             return;
         }
         if !out_sp.is_empty() {
-            let mut flat = Vec::with_capacity(
-                chws.len()
-                    * 3
-                    * crate::neural_encoders::VISION_INPUT_SIZE
-                    * crate::neural_encoders::VISION_INPUT_SIZE,
-            );
+            let mut flat = Vec::with_capacity(chws.len() * 3 * in_h * in_w);
             for c in chws.iter() {
                 flat.extend_from_slice(c);
             }
-            if let Ok(Some((zf, sf))) = encs.encode_chw_batch_with_spatial(&flat, chws.len()) {
+            if let Ok(Some((zf, sf, gh, gw))) =
+                encs.encode_chw_batch_with_spatial_hw(&flat, chws.len(), in_h, in_w)
+            {
+                *grid_hw_out = (gh, gw);
+                let sp_stride = gh * gw * crate::vision_bind::SPATIAL_FEAT_DIM;
                 for (k, &idx) in idxs.iter().enumerate() {
                     if let Some(slot) = out.get_mut(idx) {
                         *slot = Some(l2_normalize(&zf[k * dim..(k + 1) * dim]));
@@ -2624,7 +2638,7 @@ fn eval_sugarcrepe_benchmark(
                 return;
             }
         }
-        if let Ok(Some(embs)) = encs.encode_chw_batch(chws) {
+        if let Ok(Some(embs)) = encs.encode_chw_batch_hw(chws, in_h, in_w) {
             for (idx, emb) in idxs.iter().copied().zip(embs) {
                 if let Some(slot) = out.get_mut(idx) {
                     *slot = Some(l2_normalize(&emb));
@@ -2638,12 +2652,24 @@ fn eval_sugarcrepe_benchmark(
         if let Some(chw) = opt_chw {
             batch_chws.push(chw);
             batch_idxs.push(idx);
-            if batch_chws.len() >= 64 {
-                flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs, &mut img_sp);
+            if batch_chws.len() >= img_chunk {
+                flush_img_batch(
+                    &mut batch_chws,
+                    &mut batch_idxs,
+                    &mut img_embs,
+                    &mut img_sp,
+                    &mut grid_hw,
+                );
             }
         }
     }
-    flush_img_batch(&mut batch_chws, &mut batch_idxs, &mut img_embs, &mut img_sp);
+    flush_img_batch(
+        &mut batch_chws,
+        &mut batch_idxs,
+        &mut img_embs,
+        &mut img_sp,
+        &mut grid_hw,
+    );
 
     let mut all_caps = Vec::with_capacity(items.len() * 2);
     for (_, _, pos, neg) in &items {
@@ -2790,18 +2816,19 @@ fn eval_sugarcrepe_benchmark(
                     continue;
                 }
                 let cn = valid_i.len();
+                let (gh, gw) = grid_hw;
                 let sp_t = Tensor::<3>::from_data(
                     TensorData::new(
                         sp_b,
                         [
                             cn,
-                            crate::vision_bind::CANVAS_CELLS,
+                            gh * gw,
                             crate::vision_bind::SPATIAL_FEAT_DIM,
                         ],
                     ),
                     device,
                 );
-                let slot_out = vb.binder.bind_slots(sp_t);
+                let slot_out = vb.binder.bind_slots_grid(sp_t, gh, gw);
                 for (is_neg, dst) in [(0usize, &mut sp_pos), (1usize, &mut sp_neg)] {
                     let mut cf = Vec::with_capacity(cn * dim);
                     let mut h1f = Vec::with_capacity(cn * dim);
