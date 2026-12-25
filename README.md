@@ -120,13 +120,13 @@ All scores below are from the **final `M123` permissive build** with strict leak
 | **Theory of Mind** | `tom-bench` | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | CPU/core |
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
 
-*\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual gaps reflect compact from-scratch permissive training budgets. `DiscourseDirector` standalone `yield_F1` is `5.48%` (`Core v3` open-loop `74.63%`); tracked alongside `M115` Python and `all_free` dialogue rate in [docs/JOURNAL.md](docs/JOURNAL.md) (`D-127`).*
+*\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual gaps reflect compact from-scratch permissive training budgets; `M115` Python and `all_free` dialogue rate are tracked in [docs/JOURNAL.md](docs/JOURNAL.md) (`D-128`).*
 
 ---
 
 ## Offline Pre-Training Cost & Time
 
-Final runs only (excluding superseded experiments and rebuilds). Local jobs ran on an AMD Strix Halo laptop APU (`AMD Radeon 8060S`, `32 GiB` VRAM, `$0` cloud cost); heavy vision/text jobs ran on Google Colab `A100-SXM4-80GB` (`CUDA`).
+Final runs only (excluding superseded experiments and rebuilds). Local jobs ran on an AMD Strix Halo laptop APU (`AMD Radeon 8060S`, `32 GiB` VRAM, `$0` cloud cost); heavy vision/text jobs ran on Google Colab `A100-SXM4-80GB` (`CUDA`) and `VisionDualTower` imagination retrains ran on Google Colab `L4` (`CUDA`).
 
 | Stage | Model / Job | Machine / GPU | Duration | Peak VRAM |
 |---|---|---|---:|---:|
@@ -135,6 +135,7 @@ Final runs only (excluding superseded experiments and rebuilds). Local jobs ran 
 | **Stage 1** | `audio-env` (`HTS-AT-Tiny`, `FSD50K`) | Strix Halo `8060S` (`ROCm BF16`) | `48m 32s` (`2,912s`) | `~10 GiB` |
 | **Stage 1** | `text-encoder` (Stage 1+2) | Colab `A100-SXM4-80GB` (`CUDA`) | `29m 08s` (`1,748s`) | `23.1 GiB` |
 | **Stage 1** | `text-encoder --long-context` (`M56`) | Colab `A100-SXM4-80GB` (`CUDA`) | `7m 01s` (`421s`) | `~18 GiB` |
+| **Stage 1** | `text-encoder --calibrate-only` (`M123-3`) | Strix Halo `8060S` (`Vulkan`) | `10s` | `< 2 GiB` |
 | **Stage 1** | `sense-head --include-pt` (`64d` ColBERT) | Colab `A100-SXM4-80GB` (`CUDA`) | `9m 26s` (`566s`) | `63.9 GiB`* |
 | **Stage 1** | `vision-dual` (`2D-RoPE 256×256 --multi-scale`, `bs=64`) | Colab `A100-SXM4-80GB` (`CUDA`) | `3h 29m 30s` (`12,570s`) | `18.7 GiB` |
 | **Stage 1** | `vision-bind` (native `16×16` fovea + `hub_proj`) | Colab `A100-SXM4-80GB` (`CUDA`) | `25m 28s` (`1,528s`) | `1.0 GiB` |
@@ -151,19 +152,20 @@ Final runs only (excluding superseded experiments and rebuilds). Local jobs ran 
 | **Stage 2** | `router` (`OutputRouter`) | Strix Halo `8060S` (`ROCm`) | `40s` | `< 4 GiB` |
 | **Stage 2** | `language` (`en`/`pt`/`es`/`de` packs) | Strix Halo CPU (`flex`) | `7s` | `< 2 GiB` RAM |
 | **Stage 3** | `text-vocoder` (`Desktop60M`, `B=8`, `bs=128`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `55m 25s` (`3,325s`) | `78.7 GiB`* |
-| **Stage 3** | `text-vocoder --m111-frame-calibrate` | Strix Halo `8060S` (`ROCm BF16`) | `4m 40s` (`280s`) | `~22 GiB` |
+| **Stage 3** | `text-vocoder --m111-frame-calibrate` (`M123-4` resync) | Strix Halo `8060S` (`ROCm BF16`) | `3m 48s` (`228s`) | `~22 GiB` |
 | **Stage 3** | `vocoder-adapters` (`en`/`pt`/`es`/`de`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `2m 09s` (`129s`) | `4.1 GiB` |
 | **Stage 3** | `code-vocoder` (`Desktop60M` `M115`, `B=8`, `bs=128`) | Strix Halo `8060S` (`ROCm BF16`) | `27m 11s` (`1,631s`) | `~24 GiB` |
 | **Stage 3** | `sound-imagination` (`M93`, `FSD50K`) | Strix Halo `8060S` (`ROCm`) | `6m 50s` (`410s`) | `< 8 GiB` |
-| **Stage 3** | `imagination --arm b` (`M66`) | Colab `A100-SXM4-80GB` (`CUDA`) | `9m 21s` (`561s`) | `12.5 GiB` |
-| **Stage 3** | `imagination --arm ref` (`M92`) | Colab `A100-SXM4-80GB` (`CUDA`) | `8m 51s` (`531s`) | `~12.5 GiB` |
-| **Stage 3** | `imagination-lora` (`M94`) | Colab `A100-SXM4-80GB` (`CUDA`) | `7m 59s` (`479s`) | `< 12 GiB` |
+| **Stage 3** | `imagination --arm b` (`M66`, `VisionDualTower`) | Colab `L4` (`CUDA`) | `23m 06s` (`1,386s`) | `11.2 GiB` |
+| **Stage 3** | `imagination --arm ref` (`M92`, `VisionDualTower`) | Colab `L4` (`CUDA`) | `24m 16s` (`1,456s`) | `10.9 GiB` |
+| **Stage 3** | `imagination-lora` (`M94`, `VisionDualTower`) | Colab `L4` (`CUDA`) | `12m 19s` (`739s`) | `6.5 GiB` |
 
 ### Totals (Final Runs Only)
 
-- **Colab `A100-SXM4-80GB` (`CUDA`, `80 GiB` VRAM / `167 GiB` RAM):** **`6h 04m 18s`** (`21,858s`) — `10` jobs, peak VRAM **`78.7 GiB`***, host CPU RAM `< 6 GiB`.
-- **Local Strix Halo (`AMD Radeon 8060S`, `ROCm/HIP`, `32 GiB` VRAM / `30 GiB` RAM, `$0`):** **`2h 36m 23s`** (`9,383s`) — `18` jobs, peak VRAM **`~24 GiB`**.
-- **Combined GPU/CPU Compute:** **`8h 40m 41s`** (`31,241s`, **`~6h 15m`** effective parallel wall-clock) producing **`1.14 GiB`** of 100% permissive checkpoints.
+- **Colab `A100-SXM4-80GB` (`CUDA`, `80 GiB` VRAM / `167 GiB` RAM):** **`5h 38m 07s`** (`20,287s`) — `7` jobs, peak VRAM **`78.7 GiB`***, host CPU RAM `< 6 GiB`.
+- **Colab `L4` (`CUDA`, `23 GiB` VRAM, `VisionDualTower` `imagination`):** **`59m 41s`** (`3,581s`) — `3` jobs, peak VRAM **`11.2 GiB`**.
+- **Local Strix Halo (`AMD Radeon 8060S`, `ROCm/HIP` + `Vulkan`, `32 GiB` VRAM / `30 GiB` RAM, `$0`):** **`2h 35m 41s`** (`9,341s`) — `19` jobs, peak VRAM **`~24 GiB`**.
+- **Combined GPU/CPU Compute:** **`9h 13m 29s`** (`33,209s`) producing **`1.16 GiB`** (`1,183 MiB`) of 100% permissive checkpoints.
 
 *\*CubeCL's CUDA allocator retains freed VRAM pools across shapes/steps, so `nvidia-smi` peaks (`63.9 GiB` / `78.7 GiB`) reflect allocator high-water marks rather than minimum required VRAM — the same `Desktop60M` `bs=128` BF16 vocoder ran cleanly inside `32 GiB` VRAM locally on Strix Halo.*
 
@@ -218,14 +220,14 @@ On macOS Apple Silicon, prefix test runs with `TMPDIR=/tmp` and use `cargo test 
 
 ## Data & Licenses
 
-No dataset or weight is redistributed in git. Active `M122` checkpoints are trained solely on **Permissive** or disclosed **Synthetic-distillable** sources (`0` non-commercial, `0` share-alike, `0` unclear training blockers; verified by `cargo xtask audit-licenses`). Full per-dataset URLs, disclosures, and checkpoint lineage live in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
+No dataset or weight is redistributed in git. Active `M123` checkpoints are trained solely on **Permissive** or disclosed **Synthetic-distillable** sources (`0` non-commercial, `0` share-alike, `0` unclear training blockers; verified by `cargo xtask audit-licenses`). Full per-dataset URLs, disclosures, and checkpoint lineage live in [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md).
 
 Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
 
 ## Further Reading
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, and `D-127` (`M122` full record).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127` (`M122`), and `D-128` (`M123` full record).
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.
-- [ROADMAP.md](ROADMAP.md) — Milestone contracts and upcoming work (`M76c` / `M123+`).
+- [ROADMAP.md](ROADMAP.md) — Milestone contracts and upcoming work (`M76c` / `M124+`).
