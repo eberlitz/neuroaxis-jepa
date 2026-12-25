@@ -1,4 +1,6 @@
-# `M123` Post-Reboot Remediation & Architecture Closure Plan (`main` @ `e6a65bb`)
+# `M123` Post-Reboot Remediation & Architecture Closure Plan *(Completed — `D-128`, 2026-12-25)*
+
+> **Status:** **COMPLETE** (see `D-128` in `docs/JOURNAL.md`). All Phase A/B remediations and full `VisionDualTowerEncoder` migration landed (`M123-1..8` + `8c2a008`), legacy `vision_encoder_512d.bpk` is permanently retired (`data/checkpoints/` = `1,183 MiB`), `M123-9` (`811b653`, `50b29ed`) fixed the Burn autodiff VRAM leak, and Phase C candidates (`M123-9`/`10`/`11`) were strictly A/B-gated with stronger baselines preserved. Ready for **`M76c` (`neuroaxis-cli pack`)**.
 
 > **Goal:** Close every verified regression from the `M122` permissive reboot (`D-127`), fix the 4 remaining architectural drifts against our unified cognitive design, clean up the last pre-pack hygiene items, and prepare `data/checkpoints/` for **`M76c` (`neuroaxis-cli pack`)**.
 >

@@ -2187,3 +2187,36 @@
   4. `sense-head --joint-backbone`: pad batches to fixed length to eliminate CubeCL variable-shape stalls on A100.
   5. Retire legacy `vision_encoder_512d.bpk` (`10.1 MiB`) fallback from `data/checkpoints/` once all remaining indirect benches confirm dual-tower parity.
   6. Optional Plane-3 pure-Rust synthetic-font CRNN-CTC Micro-OCR for pixel-level text reading.
+
+### D-128 — Milestone `M123` Post-Reboot Remediation, Architecture Closure & Legacy `vision_encoder_512d.bpk` Retirement *(2026-12-25 — Completed)*
+
+- **Scope:** Executed `docs/PLAN_M123.md` (`M123-1..11`) plus full migration/retraining of `M66`/`M92`/`M94`/`M113` imagination pipelines onto `VisionDualTowerEncoder` (`8c2a008`), retiring `vision_encoder_512d.bpk` permanently.
+- **Key Code & Architecture Wins:**
+  - `M123-1` (`1789d71`): Raised `AudioStreamGate::calibrate` defaults (`env_only_weight 0.25 -> 1.0`, `overlap_env_weight 0.20 -> 0.25`), guarded `train trimodal` audio saves behind `--save-audio-env`, cleaned `DATA_LICENSES.md`, deleted `stage1_ijepa.bpk`.
+  - `M123-2` (`4497481`): Evaluated `VisionDualTowerEncoder` & `VisionBind` at native `256×256` / `16×16` in `eval.rs` (`COCO n=1000 8.0% -> 8.9%`, `n=100 -> 33.0%`).
+  - `M123-3` (`2a27e29`): Calibrated `WiC` on permissive multi-paragraph prose (`libretexts` + `openstax`, `calib_pairs=1200`, `wiki_calib=61.25%`, `thr=0.1765`, `WiC dev 52.98% -> 54.70%`).
+  - `M123-4/5` (`8b3b470`): Added `core_v3_sha256` drift guard on `DiscourseDirector`, resynced Stage 2/3 dependents (`yield_F1 5.48% -> 73.71%`), rebuilt all 4 permissive lang packs, eliminated `spurious_concept_mint_count 28 -> 0`.
+  - `M123-6` (`03ee456`): Replaced hardcoded 4-lang greeting cues with language-agnostic semantic/Wernicke validation and replaced `0.5/0.5` clause slot averaging with a quarantined read-only `Core v3` forward step (`all_free 58.33% -> 69.44%`, `grounding 96.43% -> 100.00%`, `distinct_2 0.8556`, `mean_clause 170.79ms`).
+  - `M123-7` (`6beee7d`): Wired `OutputRouter`-gated System-2 `MentalSketchpad` (`select_deliberative_sketch_modality`, `TryDeliberativeMentalSketch`, `think_while_idle`; `bench m113` `0` leaks).
+  - `M123-8` (`ade3938`): Wired failure-gated read-only `InnerVoice` diagnosis + `deliberated_slots` Strategy C conditioning into `code_deliberation.rs` (`code_deliberation 8/8`, `m116 66.7%/75.0%/75.0%`, `unverified_grad=0`, `ep_leaks=0`).
+  - `M123-9` (`811b653`, `50b29ed`): Fixed **Burn autodiff VRAM leak** in `ContextualTextEncoder::encode_tokens_joint_top2` (running frozen embeddings + `block1` strictly under `without_autodiff()` via `.valid()` instead of `.detach()`, cutting L4 VRAM from `23 GiB` OOM to flat `1,998–2,004 MiB` @ `20.3 steps/s`) and added fixed `32`-token / `2B`-doc shape padding.
+  - `M123-11` (`8c2a008` + Colab L4 retrain): Added `VisualMonitorEncoder::load_preferred`, migrated `train imagination`, `train imagination-lora`, `bench m66/m92/m94/m113`, and `bench live-inference` to `VisionDualTowerEncoder` (`[B, 320, 8, 8]` exact spatial match), retrained `arm_b` (`1386.0s`), `arm_c_ref` (`1455.8s`), and `imagination_motion_lora` (`739.4s`, `453 KiB`, `best_val 0.0573`), and permanently deleted `data/checkpoints/vision_encoder_512d.bpk` (`data/checkpoints/` = `1,183 MiB`).
+- **Honest A/B Rejections (Kept Stronger Baselines):**
+  - `M123-9` joint `SenseHead` (Colab L4 `814.7s`, internal `sense_head 64d R@1=48.2% sib=83.5%`, `COCO n=100 33.0% -> 36.0%`, `SugarCrepe n=740 51.62% -> 53.92%`): **rejected** because `WiC dev` slipped `54.70% -> 53.76%` (`-0.94 pp`) / `53.29%` (`+sense-head`) and `flickr_val R@10` dropped `78.9% -> 57.8%`.
+  - `M123-10` `CodeVocoder` warm-start (Colab L4 `1057.5s`, `ppl 12.54 -> 7.19`): **rejected** because `m85` slipped `210/210 -> 209/210`, `m115` dropped `54.3% -> 28.6%` (`python 0.0%`), and `m116` slipped `66.7/75/75 -> 66.7/62.5/50.0`.
+  - `M123-11` `TextVocoder` warm-start (`blk=8`, Colab L4 `1870.9s + 142.9s`, `ppl 678.09 -> 655.74`, `distinct_2 0.8556 -> 0.9056`): **rejected** because `all_free` slipped `69.44% -> 66.67%`, `move/grounding` dropped `100% -> 96.43%`, and `mean_clause` rose `170.79 -> 219.22ms`.
+- **Final Verified Scorecard (`M123`):**
+  - `audit-licenses`: **0 violations** | `clippy -D warnings`: **0 issues** | `cargo nextest run --offline --workspace`: **PASS**
+  - `eval --full`: `Composite 100.0/100.0` (`1,565.1s`, `RSS 4,628.6 MiB`, `VRAM_idx 45.87 MiB`), `COCO(n=1000) R@10 8.90%` (`n=100 33.0%`), `ESC-50(n=400) 11.50%/27.00%`, `SpeechCmd(n=11005) 89.29%/96.52%`, `WiC 54.70%`, `SugarCrepe(n=1424) 53.30%`, `bAbI all-20 99.71%`, `LongMemEval R@5 79.8%`, `LoCoMo R@5 57.0%`, `FrontierMCQ Macro 31.9%`.
+  - `bench dialogue --open-dialogue`: `move=100.00%`, `grounding=100.00%`, `hall=0`, `mint=0`, `all_free=69.44%`, `per_clause=70.73%`, `distinct_2=0.8556`, `mean=213.49ms`, `p95=470.61ms`, `mean_clause=170.79ms`.
+  - `bench dialogue --director`: `yield_F1=73.71%`, `cos=0.4494`, `1.58ms/step`, `bg_leaks=0`.
+  - `bench dialogue --soak`: `mint=0`, `mean_turn=29.03ms`.
+  - `bench m85`: `210/210 (100.0%)` | `bench m115`: `54.3% Pass@1 / 74.3% Syntax / 99.3% CopyFid` | `bench m116 --deliberative-only`: `66.7% / 75.0% / 75.0%`, `unverified_grad=0`, `ep_leaks=0`.
+  - `bench m117`: `FSD50K 57.40%/71.20%`, `ESC-50 11.50%/27.00%` (standalone `13.25%/34.00%`), `SpeechCmd 88.36%/95.93%`, `Overlap both_active 83.00%`.
+  - `bench m91 --split Main --fps 5`: `spatial_pred_max 52.0%` (`copy_last 49.0%`, `inertia 48.5%`).
+  - `bench m93`: `oracle_vocos cycle_cos=0.9430`, `eval_fold_ingested=0`.
+  - `bench m94` (`VisionDualTower`): `simworld2d_detour flick_l1=0.01725 dyn_err=0.09082 cyc_cos=0.5784` (`73.2 ms/fr`), `pushblock_heldout flick_l1=0.02535 dyn_err=0.25111 cyc_cos=0.6194` (`74.9 ms/fr`), `lora_bytes=463872`, `frozen_hashes_unchanged=true`.
+  - `bench m113` (`VisionDualTower`): **`coco_k2 mean=0.9266` (`+8.04 pp`), `simworld_k2 mean=0.9909` (`+1.25 pp`), `coco_sel 68.6ms`, `low_a=0.0%`, `caught=100.0%`, `recall[Visual]=100%`, `mut=0`, `rollout_decodes=0`, `frozen_hashes_unchanged=true`**.
+  - `bench thought`: `derivation=81.7%`, `graduation=100%/100%`, `gap_recall=100%`, `leaked=0` (`1.64s`).
+- **Next Step:** **`M76c` (`neuroaxis-cli pack`)** after user sign-off on `data/backup_pre_m122/`. Follow-up research items: clean curated Python multi-line corpus for `M115`, stronger conversational `TextVocoder` mix to push `all_free 69.4% -> >= 80%`, and `WiC` contrastive sense separation without hurting `flickr_val`.
+

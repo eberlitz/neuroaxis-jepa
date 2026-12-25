@@ -61,61 +61,61 @@
 
 ## Runtime Cost, Memory & Speed
 
-Measured on the final `M122` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM, `ROCm/HIP` unless noted):
+Measured on the final `M123` permissive build (`AMD Radeon 8060S`, `32 GiB` VRAM, `Vulkan`/`ROCm` + `Colab L4 CUDA BF16` training):
 
 | Subsystem | Metric | Final Value |
 |---|---|---|
-| **Checkpoints on disk** | Total top-level `data/checkpoints/` | **`1.14 GiB`** (`1,163.9 MiB`) |
+| **Checkpoints on disk** | Total top-level `data/checkpoints/` | **`1.16 GiB`** (`1,183 MiB`, `0` legacy `vision_encoder`) |
 | **Sensory encoders** | `VisionDualTower` / `HTS-AT-Tiny` / `BC-ResNet` / `Text` / `SenseHead` | `41.1` / `31.0` / `11.3` / `33.0` / `4.1 MiB` |
 | **Core & physics** | `JEPA-2 Core v3` / `SpatialTemporalPredictor` / `FusionHygiene` / `VisionBind` | `49.3` / `10.9` / `1.5` / `4.4 MiB` |
 | **Decoders** | `TextVocoder 60M` / `CodeVocoder 60M` / `4× lang adapters` / `SoundImag.` | `229.2` / `229.2` / `64.4` / `56.4 MiB` |
 | **Memory index** | Quantized VRAM index (`81,680` concepts) | **`45.87 MiB`** (`589 B/concept`) |
-| **Eval process RAM** | Resident set size (`eval --full`) | `3,011.9 MiB` |
+| **Eval process RAM** | Resident set size (`eval --full`) | `4,628.6 MiB` |
 | **Web Cockpit** | Zero-GPU `ui` extra VRAM | `0.0 MiB` |
 | **Reflex loop (`JEPA-1`)** | CPU tick latency | `0.36–0.56 ms/tick` |
-| **Planner (`H=3`)** | Mean detour planning latency | **`1.844 ms`** |
+| **Planner (`H=3`)** | Mean detour planning latency | **`1.889 ms`** |
 | **Trigram view (`M118`)** | Footprint / query latency | `982 KiB` / `20 µs/query` |
-| **Discourse Director** | Params / step latency | `13.6 MiB` (`3.55M`) / `4.84 ms/step` |
-| **Open dialogue** | Turn latency (`mean` / `p95` / `clause`) | `256.4 ms` / `844.9 ms` / `192.3 ms` |
+| **Discourse Director** | Params / step latency | `13.6 MiB` (`3.55M`) / `1.58 ms/step` |
+| **Open dialogue** | Turn latency (`mean` / `p95` / `clause`) | **`213.5 ms` / `470.6 ms` / `170.8 ms`** |
 | **Code generation** | `M85` / `M115` block latency | `21.2–35.7 ms/blk` / `32.0–379.2 ms/blk` |
-| **Video motion LoRA (`M94`)** | Footprint / rollout speed | `453 KiB` / `63.9–175.2 ms/frame` |
-| **Self-monitor (`M113`)** | Selective cycle-check latency | `55.6–122.3 ms` |
+| **Video motion LoRA (`M94`)** | Footprint / rollout speed | `453 KiB` / `73.2–74.9 ms/frame` |
+| **Self-monitor (`M113`)** | Selective cycle-check latency | `68.5–125.7 ms` |
 | **NeuralVoice (`M64`)** | Real-time factor | `RTF 0.066` |
 
 ---
 
 ## Benchmarks & Eval Scorecard
 
-All scores below are from the **final `M122` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training).
+All scores below are from the **final `M123` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training).
 
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
-| **Core Health** | `eval --full` (`Composite`) | **`100.0 / 100.0`** (`0` quar/prov leaks, `642/642` tests, `0` license violations) | `1,564.6s` (`RSS 3,011.9 MiB`) |
-| **Vision-Text** | `COCO val2017` (`bench m120`, `n=100`) | **`R@10 43.0%`** (`R@1 7.0%`, `R@5 27.0%`) | `41.1 MiB` (`10.77M`, `256×256` 2D-RoPE) |
-| **Vision-Text** | `COCO val2017` (`eval --full`, `n=1,000`) | `R@10 8.0%` (`R@1 1.7%`, `R@5 4.2%`) | `45.87 MiB` VRAM index |
-| **V-L Compositional** | `SugarCrepe` (`bench m120`, `n=166` / `eval`, `n=1,424`) | `54.8%` / `53.6%` | `41.1 MiB` |
+| **Core Health** | `eval --full` (`Composite`) | **`100.0 / 100.0`** (`0` quar/prov leaks, `0` license violations) | `1,565.1s` (`RSS 4,628.6 MiB`) |
+| **Vision-Text** | `COCO val2017` (`eval`, `n=100` / `n=1,000`, `256×256`) | **`R@10 33.0%`** (`n=100`) / `R@10 8.9%` (`R@1 2.1%`, `R@5 5.7%`, `n=1,000`) | `41.1 MiB` (`10.77M`, `256×256` 2D-RoPE) |
+| **V-L Compositional** | `SugarCrepe` (`eval`, `n=1,424`, `256×256` `16×16`) | `53.3%` (`replace 51.9%`, `swap 51.3%`, `add 56.2%`) | `41.1 MiB` |
 | **Env. Audio** | `FSD50K val` (permissive, `n=500`) | **`Top-1 57.4%` / `Top-5 71.2%`** (`cos 0.288`) | `31.0 MiB` (`8.13M`, `HTS-AT-Tiny`) |
-| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | `13.3%` / `34.0%` standalone (`9.8%` / `24.5%` dual-stream) | `10s` (`bench m117`) |
-| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`89.5%` / `96.8%`** (`m117`: `88.4%` / `95.9%`; overlap dual-active `83.0%`) | `11.3 MiB` (`BC-ResNet`) |
-| **Intuitive Physics** | `IntPhys 2 Main` (`n=394` pairs, `5 fps`) | **`h=1: 52.0%`** (`copy_last 49.0%`, `inertia 48.5%`) · **`h=2: 52.5%`** (`copy_last 50.8%`, `inertia 49.5%`) | `10.9 MiB` (`2.86M` `SpatialTemporal`) |
+| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | `13.3%` / `34.0%` standalone (**`11.5%` / `27.0%`** dual-stream) | `10s` (`bench m117`) |
+| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`89.3%` / `96.5%`** (`m117`: `88.4%` / `95.9%`; overlap dual-active `83.0%`) | `11.3 MiB` (`BC-ResNet`) |
+| **Intuitive Physics** | `IntPhys 2 Main` (`n=394` pairs, `5 fps`) | **`h=1: 52.0%`** (`copy_last 49.0%`, `inertia 48.5%`) | `10.9 MiB` (`2.86M` `SpatialTemporal`) |
 | **Lexical Similarity** | `SimLex-999 EN / PT` | `ρ = 0.492 / 0.471` | `45.87 MiB` VRAM index |
-| **Context WSD** | `WiC dev` (`n=638`) | `53.0%` (multi-sense `55.9%`) | `4.1 MiB` (`64d` `SenseHead`) |
+| **Context WSD** | `WiC dev` (`n=638`) | **`54.7%`** (`pred_T 52.0%`, multi-sense `55.7%`) | `4.1 MiB` (`64d` `SenseHead`) |
 | **Episodic QA** | `FAIR bAbI All-20` (`n=20,000`) | **`99.71%`** (`Core-4 100.0%`, live `92.5%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LongMemEval` (`n=500`) | **`R@5 79.8%`** (`Ans@5 80.4%`, `KU 76.4%`, `TR 72.4%`, `ABS 53.3%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LoCoMo` (`n=1,982`, LLM-free `R@k`*) | **`R@5 57.0%`** (`R@1 34.6%`, `R@10 66.1%`, `Full@5 46.0%`) | `982 KiB` trigram (`20 µs/q`) |
 | **Belief Revision** | `Ripple-Revision` (edit / ripple / loc / prot) | **`100% / 100% / 100% / 100%`** | `45.87 MiB` VRAM index |
 | **Continual Learning** | Seq-Domain Retention / BWT | **`100%` (`BWT +0.0%`, `0` rollbacks)** | `45.87 MiB` VRAM index |
 | **Relational Schema** | Unseen 2-hop / 3-hop / `do()` | **`100% / 100% / 100%`** | `45.87 MiB` VRAM index |
-| **Frontier MCQ** | `PIQA` / `CSQA` / `WinoG` / `ARC-E` / `ARC-C` / `MMLU-Pro` (`n=19,906`) | `Macro 31.9%` (`53.9%` / `20.0%` / `50.1%` / `37.0%` / `19.5%` / `10.8%`) | `537.8s` |
+| **Frontier MCQ** | `PIQA` / `CSQA` / `WinoG` / `ARC-E` / `ARC-C` / `MMLU-Pro` (`n=19,906`) | `Macro 31.9%` (`53.9%` / `20.0%` / `50.1%` / `37.0%` / `19.5%` / `10.8%`) | `544.9s` |
 | **3D Physics** | `DMControl Suite H` (`500k`) | **`914.6 / 1000`** | optional `neuroaxis-mujoco` |
-| **Robotics** | Held-out `LIBERO` + `lerobot_tactile` | **`dt1 0.9595` / `qm 91.5%`** | `292 KiB` tactile adapter |
-| **Polyglot Code** | `bench m85` (`n=210`, `7` langs, zero Rosetta) | **`210/210` (`100.0%` Syntax / Pass@1 / Pass@3)** | `61.1s` (`21–36 ms/blk`) |
-| **Free Code** | `bench m115` (`Desktop60M`, `n=35`, `7` langs) | **`54.3% Pass@1` / `74.3% Syntax` / `99.3% CopyFid`** (`python 0%`) | `91.8s` (`32–379 ms/blk`) |
-| **Deliberative Code** | `bench m116` (`JEPA-2` + `InnerVoice`) | `debug 66.7%` / `design 75.0%` / `transfer 75.0%` (`0` unverified, `0` leaks) | `58.8s` |
-| **Open Dialogue** | `bench dialogue --open-dialogue` (`n=36` turns) | `move 100.0%` / `grounding 96.4%` / `0 hall` / `all_free 63.9%` / `distinct_2 0.827` | `256.4 ms/turn` (`192.3 ms/clause`) |
-| **Thought Learning** | `bench thought` | `derivation 81.7%` / `graduation 100%` / `gap recall 100%` / `0` leaks | `1.92s` |
-| **Self-Monitor (`M113`)** | `Mind's Eye/Ear` (`COCO` / `SimWorld` / `ESC-50`) | `low_a 0.0%` / `caught 100%` / `recall[Visual] 100%` | `55.6–122.3 ms` |
-| **Video LoRA (`M94`)** | `simworld2d_detour` / `pushblock_heldout` | `flick_l1 0.0192 / 0.0264` · `cyc_cos 0.675 / 0.672` | `453 KiB` (`64–175 ms/frame`) |
+| **Robotics** | Held-out `LIBERO` + `lerobot_tactile` | **`dt1 0.9456` / `qm 91.0%`** (`tactile_lang_cos 0.9948`) | `292 KiB` tactile adapter |
+| **Polyglot Code** | `bench m85` (`n=210`, `7` langs, zero Rosetta) | **`210/210` (`100.0%` Syntax / Pass@1 / Pass@3)** | `60.5s` (`21–36 ms/blk`) |
+| **Free Code** | `bench m115` (`Desktop60M`, `n=35`, `7` langs) | **`54.3% Pass@1` / `74.3% Syntax` / `99.3% CopyFid`** | `52.5s` |
+| **Deliberative Code** | `bench m116` (`JEPA-2` + `InnerVoice`) | `debug 66.7%` / `design 75.0%` / `transfer 75.0%` (`0` unverified, `0` leaks) | `54.7s` |
+| **Open Dialogue** | `bench dialogue --open-dialogue` (`n=36` turns) | **`move 100.0%` / `grounding 100.0%` / `0 hall` / `0 mint` / `all_free 69.4%` / `distinct_2 0.856`** | **`213.5 ms/turn` (`170.8 ms/clause`)** |
+| **Discourse Director** | `bench dialogue --director` (`n=477` transitions) | **`yield_F1 73.7%` / `cos 0.449`** (`bg_leaks=0`, beats `copy_last` on all 4 langs) | `1.58 ms/step` |
+| **Thought Learning** | `bench thought` | `derivation 81.7%` / `graduation 100%` / `gap recall 100%` / `0` leaks | `1.64s` |
+| **Self-Monitor (`M113`)** | `Mind's Eye/Ear` (`VisionDualTower`, `COCO`/`SimWorld`/`ESC-50`) | **`COCO k2 0.927` / `SimWorld k2 0.991` / `low_a 0.0%` / `caught 100%` / `recall[Visual] 100%`** | `68.5–125.7 ms` |
+| **Video LoRA (`M94`)** | `simworld2d_detour` / `pushblock_heldout` (`VisionDualTower`) | **`flick_l1 0.0173 / 0.0254` · `dyn_err 0.0908 / 0.2511`** (beats `copy_prev`) | `453 KiB` (`73.2–74.9 ms/frame`) |
 | **Sound Imag. (`M93`)** | `ESC-50 Fold-5` (`n=400`, zero-shot) | `oracle_vocos cycle_cos 0.943` · `seam_naive click_ratio 0.801` | `20s` (`56.4 MiB`) |
 | **Theory of Mind** | `tom-bench` | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | CPU/core |
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
