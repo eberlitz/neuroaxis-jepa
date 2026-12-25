@@ -688,44 +688,61 @@ impl ContextualTextEncoder {
     /// Forward pass returning unit-normalized token states `[B, L, dim]` with autodiff detached
     /// after `block1`, so gradients flow ONLY into the top 2 transformer blocks (`block2`, `block3`),
     /// `final_norm`, and `tok_proj` (`P0-D` / `M122` joint `SenseHead` training hook).
+    ///
+    /// Runs frozen embeddings and `block1` strictly on `without_autodiff()` (via `.valid()`) so
+    /// zero orphaned forward autodiff tape nodes leak across steps (`M123-9` — `.detach()` alone
+    /// kept the detached `block1` tape alive until OOM on both Strix Halo and Colab L4).
     pub fn encode_tokens_joint_top2(&self, batch: &ContextualTextBatch) -> Tensor<3> {
         let [b, l] = batch.word_ids.dims();
         let device = batch.word_ids.device();
+        let infer_dev = device.clone().without_autodiff();
 
-        let w_emb = self.token_embed.forward(batch.word_ids.clone());
-        let s_mask = batch
-            .stem_ids
+        let word_ids_i = batch.word_ids.clone().to_device(&infer_dev);
+        let stem_ids_i = batch.stem_ids.clone().to_device(&infer_dev);
+        let suf_ids_i = batch.suf_ids.clone().to_device(&infer_dev);
+        let mask_i = batch.mask.clone().to_device(&infer_dev);
+
+        let token_embed_v = self.token_embed.valid();
+        let w_emb = token_embed_v.forward(word_ids_i);
+        let s_mask = stem_ids_i
             .clone()
             .greater_elem(0)
             .float()
             .reshape([b, l, 1]);
-        let s_emb = self.token_embed.forward(batch.stem_ids.clone()) * s_mask.mul_scalar(0.40);
-        let f_mask = batch
-            .suf_ids
+        let s_emb = token_embed_v.forward(stem_ids_i) * s_mask.mul_scalar(0.40);
+        let f_mask = suf_ids_i
             .clone()
             .greater_elem(0)
             .float()
             .reshape([b, l, 1]);
-        let f_emb = self.token_embed.forward(batch.suf_ids.clone()) * f_mask.mul_scalar(0.30);
+        let f_emb = token_embed_v.forward(suf_ids_i) * f_mask.mul_scalar(0.30);
 
         let pos_idx: Vec<i32> = (0..l as i32).collect();
-        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, l]), &device);
-        let p_emb = self.pos_embed.forward(pos_t);
+        let pos_t = Tensor::<2, Int>::from_data(TensorData::new(pos_idx, [1, l]), &infer_dev);
+        let p_emb = self.pos_embed.valid().forward(pos_t);
 
-        let mask_3d = batch.mask.clone().reshape([b, l, 1]);
+        let mask_3d_i = mask_i.clone().reshape([b, l, 1]);
         let base_emb = w_emb + s_emb + f_emb + p_emb;
         let x0 = if let Some(ref lv) = batch.lex_vecs {
-            let l_emb = self.lex_norm.forward(self.lex_proj.forward(lv.clone()));
-            (base_emb + l_emb) * mask_3d.clone()
+            let lv_i = lv.clone().to_device(&infer_dev);
+            let l_emb = self
+                .lex_norm
+                .valid()
+                .forward(self.lex_proj.valid().forward(lv_i));
+            (base_emb + l_emb) * mask_3d_i.clone()
         } else {
-            base_emb * mask_3d.clone()
+            base_emb * mask_3d_i.clone()
         };
 
-        let inv_mask = Tensor::<2>::ones([b, l], &device) - batch.mask.clone();
-        let attn_bias_4d = inv_mask.mul_scalar(-1.0e4).reshape([b, 1, 1, l]);
+        let inv_mask = Tensor::<2>::ones([b, l], &infer_dev) - mask_i;
+        let attn_bias_i = inv_mask.mul_scalar(-1.0e4).reshape([b, 1, 1, l]);
 
-        // Detach after block1 so embeddings and block1 stay frozen during joint SenseHead tuning.
-        let h1 = (self.block1.forward(x0, &attn_bias_4d) * mask_3d.clone()).detach();
+        // Run frozen block1 with zero autodiff nodes, then lift outputs onto `device`.
+        let h1_i = self.block1.valid().forward(x0, &attn_bias_i) * mask_3d_i.clone();
+        let h1 = h1_i.to_device(&device);
+        let mask_3d = mask_3d_i.to_device(&device);
+        let attn_bias_4d = attn_bias_i.to_device(&device);
+
         let h2 = self.block2.forward(h1, &attn_bias_4d) * mask_3d.clone();
         let h3 = self.block3.forward(h2, &attn_bias_4d) * mask_3d.clone();
         let h_out = self.final_norm.forward(h3) * mask_3d;
