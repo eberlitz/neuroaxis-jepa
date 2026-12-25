@@ -1929,6 +1929,10 @@ fn main() -> Result<(), XtaskError> {
             trimodal::build_trimodal_shards(&data_root, &out_dir, max_videos, clips_per_video, fps)
         }
         "fetch-coco-eval" => fetch_coco_eval(&data_root),
+        "fetch-concept-arc" => {
+            let force = rest.iter().any(|a| a == "--force");
+            downloaders::fetch_concept_arc(&data_root, force)
+        }
         "fetch-speech-commands" => fetch_speech_commands(&data_root),
         "fetch-vg-graphs" => fetch_vg_graphs(&data_root),
         "fetch-atomic2020" => {

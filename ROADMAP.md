@@ -607,6 +607,23 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification gate:** `>= 95%` of Option 2's faithfulness & fluency (abs targets `>= 90%` / `>= 85%`, `0` polarity inversions, `0` gibberish tokens, `0` degenerate outputs) inside `<= 600 MiB` RAM and `< 150 ms`/sentence, `0` license violations (`audit-licenses`), `eval` `Composite 100.0`, `clippy` & `nextest` clean.
 - **Depends on:** `M125`. **Cost:** Focused single-model GPU train (`ROCm`/`CUDA` BF16).
 
+### Milestone 127 — Pillar 1 External Fluid Abstraction: `ConceptARC` Sleep-Transfer Benchmark *(Step 0 Complete — Frozen Baseline; `M127-1..4` Folded into `M128`, `D-134` — [docs/PLAN_M127_CONCEPT_ARC.md](docs/PLAN_M127_CONCEPT_ARC.md))*
+- **Status (2026-12-26):** **Step 0 done (`D-134`, 100% CPU, `$0` GPU).** Audited upstream `ConceptARC` (**MIT**, pinned `0e67da6a`, `160` tasks / `480` test grids, `MinimalTasks` excluded), added pure-Rust `cargo xtask fetch-concept-arc` (`audit-licenses`: `0` violations), and saved frozen Step-0 baseline [`data/baselines/m127_step0_concept_arc.json`](data/baselines/m127_step0_concept_arc.json).
+- **Step-0 Measured Baseline (`stratified-50-50`, `80`/`80`, `240` unseen test grids, `32`-op DSL):** `flat_zero_sleep` `Grid@1 17.5% (42/240)` / `Grid@2 17.9% (43/240)` / `Nodes 223.1` vs. `wake_sleep_mdl` (`8` skills, **`max_lvl=2`**) `Grid@1 17.5% (42/240)` / `Grid@2 18.3% (44/240, +0.42 pp)` / `Nodes 214.6 (-3.8%)`; `cross-group-12v4`: `21.7% -> 19.2% (-2.50 pp)`. Hero organic L2 transfer (`ExtractObjects9` 3/3 in `4` nodes; `InsideOutside` `3/15 -> 5/15`, `-38.2%` nodes). All 4 hygiene probes PASS (`overlap=0`, `noise=0/20`, `raw_id_leaks=0`, `ToM comp=83.3%`, `CBOR v4 PASS`).
+- **Next:** **`M127-1..4` folded into `M128`** ([docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md)) with all four numeric `ConceptARC` gates carried forward intact as `M128` Domain-A gates.
+- **Depends on:** `M125`. **Cost:** `100%` CPU (`$0` GPU).
+
+### Milestone 128 — Unified `ConceptExpr` Thought-Programs, Stitch-MDL Compression, Self-Healing Repair & Closed-Loop `JEPA-2` Execution *(Active Next — [docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md))*
+- **Why:** Solves all three `M127` Step-0 bottlenecks once in `neuroaxis-core` instead of grid-only hacks: replaces straight-line macros and fixed Level-2 relational caps with a single typed, terminating **`ConceptExpr` AST** (`Map`, `Filter`, `Fold`, `Lambda`, `If`, `RepeatUntil`, `Fallback`, `RelMatch`), pure-Rust **`Stitch`-style subtree MDL compression** with a 4-check semantic admission guard, **5-layer self-healing** (counterexamples, contrastive repair, refuted tombstones, cascade demotion, atomic `SleepRetentionGate` rollback), and **closed-loop `JEPA-2` Propose / Simulate / Monitor** execution.
+- **Scope (`M128-0..5`, 100% CPU, `$0` GPU):**
+  - `M128-0`: Literature & counterpoint audit + Step-0 baselines for List/String synthesis & Living Workspace personal-agent sandbox (reuses frozen `data/baselines/m127_step0_concept_arc.json` for `ConceptARC`).
+  - `M128-1`: `ConceptExpr` / `ConceptProgram` / `ProgramHost` trait in `neuroaxis-core`, bounded evaluator, `ThoughtIR` unfolding, CBOR v4 persistence.
+  - `M128-2`: Pure-Rust `Stitch` top-down subtree anti-unification (`ΔMDL > 0`, `L1 -> L2 -> L3+`) + 4-check semantic non-degeneracy guard (`0` empty-grid/no-op macros).
+  - `M128-3`: 5-layer self-healing repair, refuted tombstones, dependency-safe cascade demotion, `SleepRetentionGate` rollback, `HumanDirect` correction.
+  - `M128-4`: Closed-loop `JEPA-2 ↔ ConceptExpr` runtime (Propose / Simulate / Monitor, `M67` quarantine) + live sleep & System-1 distillation.
+  - `M128-5`: 4-column Charter validation across **`ConceptARC`** (carried-forward `M127` gates: `0` degenerate macros, `Nodes <= 160`, `stratified TrainFit >= 30/80` / `Grid@1 >= 30.0%` / `Grid@2 >= 35.0%` / `ws >= flat + 3.0 pp`, `cross-group ws >= flat + 2.0 pp`), **List/String synthesis**, and **Living Workspace personal agent (Pillar 4)**.
+- **Depends on:** `M125` *(done, `db25876`)*, `M127` Step 0 *(done, `D-134`)*. **Cost:** `100%` CPU (`$0` GPU).
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -640,10 +657,10 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M125` Phase 1 FIRST (`M125-1..2` — [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md)):** Implement `ThoughtIR` + ToM-gated recursive unfolding + CLI/cockpit/MCP debug inspection, and wire **Option 2** (decoupled frozen local `1.5B–4B` dumb mouth) behind `ThoughtIrRealizer` so the brain is immediately debuggable in fluent prose.
-2. **`M125` Phase 2 (`M125-3..6`):** Build the Step-0 3-tier compositional benchmark (`bench abstraction`), reify learned skills/schemas as first-class `ConceptId`s, fix trace flattening in `plan_symbolic_task`, close the wake-sleep MDL + trace-rewriting loop, and add `512d` recognition guidance + predicate invention.
-3. **`M126` (Target Option 1) & `M76c`:** Train the dedicated `100M–300M` serial `ThoughtIR → Text` realizer to cleanly swap out Option 2 for standalone cheap-hardware deployment, then cut the `M76c` permissive starter pack (`neuroaxis-cli pack`).
-   - *(Completed prior step: `M124-1..7` Done; `M124-8` Skipped — [docs/PLAN_M124.md](docs/PLAN_M124.md), `D-129`–`D-131`.)*
+1. **`M128-0`..`M128-2` ([docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md), 100% CPU, `$0` GPU):** Lock Step-0 baselines for List/String synthesis & Living Workspace Personal Agent (reusing frozen `data/baselines/m127_step0_concept_arc.json`), implement unified `ConceptExpr` AST + bounded typed evaluator + `ProgramHost` + `ThoughtIR` unfolding, and build pure-Rust `Stitch` subtree MDL compression + 4-check semantic admission guard.
+2. **`M128-3`..`M128-5`:** Add 5-layer self-healing repair / tombstones / cascade eviction, wire closed-loop `JEPA-2` Propose / Simulate / Monitor into `CognitiveEngine`, and validate in 4-column Charter format across `ConceptARC` (carried-forward `M127` gates), List/String synthesis, and Living Workspace Personal Agent (Pillar 4).
+3. **`M126` (Deferred Option 1 realizer) & `M76c`:** When ready for GPU training, train the dedicated `136.5M` serial `ThoughtIR → Text` realizer to swap out Option 2, then cut the `M76c` permissive starter pack (`neuroaxis-cli pack`).
+   - *(Completed prior steps: `M124-1..7`, `M125-1..6` + `db25876` bug fixes, `M126` Step 0, `M127` Step 0 `D-134`.)*
 
 ## Open Questions for the User
 

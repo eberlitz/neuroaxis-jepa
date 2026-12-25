@@ -5,6 +5,7 @@ pub mod audio_dual_stream;
 pub mod audio_spatial;
 pub mod camera;
 pub mod code_deliberation;
+pub mod concept_arc_bench;
 pub mod code_vocoder_pipeline;
 pub mod code_vocoder_polyglot;
 pub mod code_vocoder_train;
@@ -104,6 +105,17 @@ pub use thought_realizer_bench::{
     RealizerCaseSample, RealizerCategoryStats, RealizerLangStats, ThoughtRealizerCase,
     audit_brain_thought_irs, build_m126_heldout_thought_ir_suite, print_realizer_bench_comparison,
     print_realizer_bench_report, run_realizer_bench,
+};
+pub use concept_arc_bench::{
+    ConceptArcArmMetrics, ConceptArcBenchConfig, ConceptArcBenchReport, ConceptArcCborProbe,
+    ConceptArcContaminationAudit, ConceptArcGroupStats, ConceptArcNoiseProbe,
+    ConceptArcSampleOutput, ConceptArcSplit, ConceptArcTask, ConceptArcThoughtIrAudit,
+    DEFAULT_CONCEPT_ARC_CORPUS_DIR, Grid, GridOp, GridPair, GridPrimitiveRegistry, GridState,
+    InventedConceptSummary, MAX_GRID_DIM, MacroAction, SynthesisResult, SynthesizedProgram,
+    compile_macro_actions, encode_dataflow_trace, load_concept_arc_corpus,
+    print_concept_arc_bench_comparison, print_concept_arc_bench_report,
+    resolve_concept_to_ops, run_concept_arc_bench, run_concept_arc_bench_on_tasks,
+    run_concept_arc_noise_probe, split_concept_arc_tasks, synthesize_grid_program,
 };
 pub use trimodal_pretrain::{
     StaticAudioAnchor, StaticVisionAnchor, TriModalEpochReport, TriModalPreparedClip,

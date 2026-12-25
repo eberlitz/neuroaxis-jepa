@@ -5192,9 +5192,11 @@ dependencies = [
 name = "neuroaxis-xtask"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "neuroaxis-ingest",
  "serde",
  "serde_json",
+ "tar",
  "thiserror 2.0.21",
  "ureq",
 ]

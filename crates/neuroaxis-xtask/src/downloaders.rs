@@ -5,16 +5,25 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration;
 
+use flate2::read::GzDecoder;
 use serde_json::{Value, json};
+use tar::Archive;
 
 use crate::{
-    AttributionMeta, XtaskError, download_url_atomic, fetch_json_with_retry, is_permissive_spdx,
-    write_attribution,
+    AttributionMeta, USER_AGENT, XtaskError, download_url_atomic, fetch_json_with_retry,
+    is_permissive_spdx, write_attribution,
 };
+
+const CONCEPT_ARC_COMMIT: &str = "0e67da6af879e4bad3d7cd3c196e8d551b445725";
+const CONCEPT_ARC_TARBALL_URL: &str = "https://github.com/victorvikram/ConceptARC/archive/0e67da6af879e4bad3d7cd3c196e8d551b445725.tar.gz";
+const CONCEPT_ARC_EXPECTED_TASKS: usize = 160;
+const CONCEPT_ARC_MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn run_cmd(prog: &str, args: &[&str]) -> Result<(), XtaskError> {
     let status = Command::new(prog).args(args).status().map_err(|e| XtaskError::Cmd {
@@ -566,12 +575,254 @@ pub(crate) fn fetch_robotics(data_root: &Path, libero_eps: usize, tactile_eps: u
     Ok(())
 }
 
+fn is_valid_arc_grid(val: &Value) -> bool {
+    let Some(rows) = val.as_array() else {
+        return false;
+    };
+    if rows.is_empty() || rows.len() > 30 {
+        return false;
+    }
+    let Some(first_row) = rows[0].as_array() else {
+        return false;
+    };
+    let width = first_row.len();
+    if width == 0 || width > 30 {
+        return false;
+    }
+    for row in rows {
+        let Some(cells) = row.as_array() else {
+            return false;
+        };
+        if cells.len() != width {
+            return false;
+        }
+        for cell in cells {
+            let Some(color) = cell.as_u64() else {
+                return false;
+            };
+            if color > 9 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_valid_arc_task_json(bytes: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    for split in ["train", "test"] {
+        let Some(pairs) = val.get(split).and_then(|v| v.as_array()) else {
+            return false;
+        };
+        if pairs.is_empty() {
+            return false;
+        }
+        for pair in pairs {
+            let Some(inp) = pair.get("input") else {
+                return false;
+            };
+            let Some(out) = pair.get("output") else {
+                return false;
+            };
+            if !is_valid_arc_grid(inp) || !is_valid_arc_grid(out) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), XtaskError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        dest.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("concept_arc")
+    );
+    let tmp = dest.with_file_name(tmp_name);
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn count_concept_arc_json_files(corpus_dir: &Path) -> usize {
+    let Ok(groups) = fs::read_dir(corpus_dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for g in groups.flatten() {
+        let gp = g.path();
+        if !gp.is_dir() {
+            continue;
+        }
+        if let Ok(files) = fs::read_dir(&gp) {
+            for f in files.flatten() {
+                let fp = f.path();
+                if fp.is_file() && fp.extension().and_then(|e| e.to_str()) == Some("json") {
+                    total += 1;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn extract_concept_arc_tar_gz(tar_gz_bytes: &[u8], out_root: &Path) -> Result<usize, XtaskError> {
+    let decoder = GzDecoder::new(Cursor::new(tar_gz_bytes));
+    let mut archive = Archive::new(decoder);
+    let mut extracted_tasks = 0usize;
+
+    for entry_res in archive.entries()? {
+        let mut entry = entry_res?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let raw_path = entry.path()?.into_owned();
+        let mut parts: Vec<String> = Vec::new();
+        let mut unsafe_path = false;
+        for comp in raw_path.components() {
+            match comp {
+                Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    unsafe_path = true;
+                    break;
+                }
+            }
+        }
+        if unsafe_path || parts.len() < 2 {
+            continue;
+        }
+        // Strip single top-level GitHub archive prefix directory (e.g. ConceptARC-<sha>/).
+        let rel = &parts[1..];
+        let dest = if rel.len() == 1 && (rel[0] == "LICENSE" || rel[0] == "README.md") {
+            out_root.join(&rel[0])
+        } else if rel.len() == 3 && rel[0] == "corpus" && rel[2].ends_with(".json") {
+            out_root.join("corpus").join(&rel[1]).join(&rel[2])
+        } else {
+            // Explicitly ignore MinimalTasks/, editor/, data.xlsx, .gitmodules, etc.
+            continue;
+        };
+
+        let mut buf = Vec::new();
+        entry
+            .by_ref()
+            .take(4 * 1024 * 1024)
+            .read_to_end(&mut buf)?;
+        if rel.len() == 3 && !is_valid_arc_task_json(&buf) {
+            return Err(XtaskError::Cli(format!(
+                "invalid ConceptARC task JSON in archive entry '{}'",
+                raw_path.display()
+            )));
+        }
+        write_file_atomic(&dest, &buf)?;
+        if rel.len() == 3 {
+            extracted_tasks += 1;
+        }
+    }
+    Ok(extracted_tasks)
+}
+
+pub(crate) fn fetch_concept_arc(data_root: &Path, force: bool) -> Result<(), XtaskError> {
+    let dest_dir = data_root.join("eval").join("concept_arc");
+    let corpus_dir = dest_dir.join("corpus");
+    let attr_path = dest_dir.join("ATTRIBUTION.json");
+    let license_path = dest_dir.join("LICENSE");
+
+    if !force && attr_path.is_file() && license_path.is_file() {
+        let existing = count_concept_arc_json_files(&corpus_dir);
+        if existing >= CONCEPT_ARC_EXPECTED_TASKS {
+            println!(
+                "[xtask] skip existing {} ({existing} tasks)",
+                dest_dir.display()
+            );
+            return Ok(());
+        }
+    }
+
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .user_agent(USER_AGENT)
+        .build()
+        .new_agent();
+    let mut last_err = String::new();
+    let mut archive_bytes: Option<Vec<u8>> = None;
+    for attempt in 0..3usize {
+        match agent.get(CONCEPT_ARC_TARBALL_URL).call() {
+            Ok(mut resp) => match resp
+                .body_mut()
+                .with_config()
+                .limit(CONCEPT_ARC_MAX_ARCHIVE_BYTES)
+                .read_to_vec()
+            {
+                Ok(bytes) => {
+                    archive_bytes = Some(bytes);
+                    break;
+                }
+                Err(e) => last_err = format!("read body failed: {e}"),
+            },
+            Err(e) => last_err = e.to_string(),
+        }
+        if attempt < 2 {
+            thread::sleep(Duration::from_millis(1200 * (attempt as u64 + 1)));
+        }
+    }
+    let Some(bytes) = archive_bytes else {
+        return Err(XtaskError::Http {
+            url: CONCEPT_ARC_TARBALL_URL.to_string(),
+            msg: last_err,
+        });
+    };
+
+    if force && corpus_dir.exists() {
+        fs::remove_dir_all(&corpus_dir)?;
+    }
+    fs::create_dir_all(&dest_dir)?;
+    let count = extract_concept_arc_tar_gz(&bytes, &dest_dir)?;
+    if count != CONCEPT_ARC_EXPECTED_TASKS {
+        return Err(XtaskError::Cli(format!(
+            "ConceptARC expected {CONCEPT_ARC_EXPECTED_TASKS} tasks, extracted {count}"
+        )));
+    }
+    let disclosure = format!(
+        "Moskvichev, Odouard & Mitchell (TMLR 2023), ConceptARC corpus pinned at {} (16 concept groups x 10 tasks = 160 tasks, 480 test grids; MinimalTasks excluded). Strictly eval-only; never ingested into training corpora.",
+        &CONCEPT_ARC_COMMIT[..8]
+    );
+    write_attribution(
+        &attr_path,
+        &AttributionMeta {
+            dataset: "ConceptARC",
+            source_url: CONCEPT_ARC_TARBALL_URL,
+            license: "MIT",
+            tier: "Permissive (eval-only)",
+            synthetic_model: None,
+            disclosure: &disclosure,
+            item_count: count,
+        },
+    )?;
+    println!(
+        "[xtask] fetched ConceptARC ({count} tasks, {} bytes archive) -> {}",
+        bytes.len(),
+        dest_dir.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use tar::{Builder, Header};
 
     const ALL_FETCH_SUBCOMMANDS: &[&str] = &[
         "fetch-coco-eval",
+        "fetch-concept-arc",
         "fetch-speech-commands",
         "fetch-vg-graphs",
         "fetch-atomic2020",
@@ -597,6 +848,56 @@ mod tests {
             assert!(cmd.starts_with("fetch-"), "expected fetch- prefix: {cmd}");
             assert!(set.insert(cmd), "duplicate subcommand: {cmd}");
         }
-        assert_eq!(ALL_FETCH_SUBCOMMANDS.len(), 17);
+        assert_eq!(ALL_FETCH_SUBCOMMANDS.len(), 18);
+    }
+
+    #[test]
+    fn extract_concept_arc_tar_gz_extracts_corpus_and_rejects_minimal_and_traversal() {
+        let mut gz_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut gz_buf, Compression::default());
+            let mut tar = Builder::new(enc);
+            let add_file = |tar: &mut Builder<_>, path: &str, data: &[u8]| {
+                let mut hdr = Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                let _ = tar.append_data(&mut hdr, path, data);
+            };
+            let task_json =
+                br#"{"train":[{"input":[[0,1]],"output":[[1,0]]}],"test":[{"input":[[2,0]],"output":[[0,2]]}]}"#;
+            add_file(&mut tar, "ConceptARC-test/LICENSE", b"MIT License\n");
+            add_file(
+                &mut tar,
+                "ConceptARC-test/corpus/Center/Center1.json",
+                task_json,
+            );
+            add_file(
+                &mut tar,
+                "ConceptARC-test/MinimalTasks/CenterMinimal.json",
+                task_json,
+            );
+            let mut bad_hdr = Header::new_gnu();
+            bad_hdr.set_size(task_json.len() as u64);
+            bad_hdr.set_mode(0o644);
+            let _ = bad_hdr.set_path("ConceptARC-test/corpus/../../evil.json");
+            bad_hdr.set_cksum();
+            let _ = tar.append(&bad_hdr, &task_json[..]);
+            let enc = tar.into_inner().expect("tar finish");
+            enc.finish().expect("gzip finish");
+        }
+
+        let tmp_root = std::env::temp_dir().join(format!(
+            "neuroaxis_xtask_concept_arc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let count = extract_concept_arc_tar_gz(&gz_buf, &tmp_root).expect("extract succeeds");
+        assert_eq!(count, 1);
+        assert!(tmp_root.join("LICENSE").is_file());
+        assert!(tmp_root.join("corpus/Center/Center1.json").is_file());
+        assert!(!tmp_root.join("MinimalTasks").exists());
+        assert!(!tmp_root.join("evil.json").exists());
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 }

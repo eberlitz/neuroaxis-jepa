@@ -3116,6 +3116,68 @@ pub(crate) fn run_abstraction_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
+    let corpus_dir = parse_optional_path_flag(args, "--corpus-dir")?
+        .unwrap_or_else(|| PathBuf::from(neuroaxis_workspace::DEFAULT_CONCEPT_ARC_CORPUS_DIR));
+    let split = match parse_string_flag(args, "--split")?
+        .as_deref()
+        .unwrap_or("stratified")
+    {
+        "stratified" | "stratified-50-50" => neuroaxis_workspace::ConceptArcSplit::Stratified5050,
+        "cross-group" | "cross-group-12v4" => neuroaxis_workspace::ConceptArcSplit::CrossGroup12v4,
+        other => {
+            return Err(format!(
+                "invalid --split '{other}' (expected stratified|cross-group)"
+            ));
+        }
+    };
+    let wake_max_nodes = parse_usize_flag(args, "--wake-max-nodes", 500)?;
+    let eval_max_nodes = parse_usize_flag(args, "--eval-max-nodes", 250)?;
+    let max_depth = parse_usize_flag(args, "--max-depth", 4)?;
+    let seed = parse_usize_flag(args, "--seed", 127)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let cfg = neuroaxis_workspace::ConceptArcBenchConfig {
+        corpus_dir,
+        split,
+        wake_max_nodes,
+        eval_max_nodes,
+        max_depth,
+        seed,
+        show_samples,
+    };
+    let report = neuroaxis_workspace::run_concept_arc_bench(&cfg)?;
+    neuroaxis_workspace::print_concept_arc_bench_report(&report, show_samples);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::ConceptArcBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        neuroaxis_workspace::print_concept_arc_bench_comparison(&base, &report);
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!(
+            "Wrote M127 ConceptARC benchmark JSON to {}",
+            out_path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

@@ -153,6 +153,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "abstraction" => bench::run_abstraction_bench_cli(rest),
+        "concept-arc" => bench::run_concept_arc_bench_cli(rest),
         "realizer" => bench::run_realizer_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "thought" => bench::run_thought_bench_cli(rest),
@@ -310,6 +311,7 @@ fn print_bench_usage() {
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
+    println!("  concept-arc   M127 ConceptARC external sleep-transfer bench [--corpus-dir PATH] [--split stratified|cross-group] [--wake-max-nodes N] [--eval-max-nodes N] [--max-depth N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  realizer      M126 ThoughtIR -> Text realizer bench [--broca-url URL] [--broca-model MODEL] [--no-broca] [--timeout-ms N] [--max-tokens N] [--warmup N] [--model-size-mib F] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");
