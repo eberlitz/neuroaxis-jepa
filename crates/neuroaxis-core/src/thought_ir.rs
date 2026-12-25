@@ -309,7 +309,7 @@ impl ThoughtNode {
         }
     }
 
-    fn collect_grounding_spans(&self, out: &mut Vec<String>) {
+    pub fn collect_grounding_spans(&self, out: &mut Vec<String>) {
         match self {
             Self::NamedConcept { surface, .. } => {
                 let trimmed = surface.trim();

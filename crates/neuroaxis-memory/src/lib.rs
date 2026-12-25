@@ -32,9 +32,10 @@ pub use tom::{
 
 use neuroaxis_core::{
     CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,
-    PartOfSpeech, ProceduralSkillLibrary, SemanticCategory, SemanticRelationKind, blend_unit_vecs,
-    cosine_similarity, deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm,
-    l2_normalize, normalize_token, portuguese_lemma_candidates_with_pos, stable_hash,
+    PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, RelationalAbstraction, SemanticCategory,
+    SemanticRelationKind, blend_unit_vecs, cosine_similarity, deterministic_unit_vec,
+    english_lemma_candidates_with_pos, l2_norm, l2_normalize, normalize_token,
+    portuguese_lemma_candidates_with_pos, stable_hash,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -892,6 +893,8 @@ struct AssociativeMemorySnapshot {
     learned_morphology_suffixes: Option<HashMap<LanguageTag, Vec<String>>>,
     #[serde(default)]
     speaker_memory: Option<SpeakerMemory>,
+    #[serde(default)]
+    relational_abstractions: Vec<RelationalAbstraction>,
 }
 
 #[derive(Debug, Clone)]
@@ -1219,6 +1222,8 @@ pub struct AssociativeMemory {
     learned_morphology_suffixes: HashMap<LanguageTag, Vec<String>>,
     /// Detached Plane-3 speaker identity memory (`M79`, `AUDIO-1`).
     speaker_memory: SpeakerMemory,
+    /// MDL-gated invented relational predicates and property bundles (`M125-6`).
+    relational_abstractions: Vec<RelationalAbstraction>,
 }
 
 impl AssociativeMemory {
@@ -1274,6 +1279,7 @@ impl AssociativeMemory {
             procedural_skills: ProceduralSkillLibrary::default(),
             learned_morphology_suffixes: HashMap::new(),
             speaker_memory: SpeakerMemory::default(),
+            relational_abstractions: Vec::new(),
         }
     }
 
@@ -1487,22 +1493,134 @@ impl AssociativeMemory {
 
     /// Reifies a [`ProceduralSkill`] into a first-class nameless `ConceptId` in this memory
     /// (`M125-4`), returning the existing `concept_id` if already bound.
+    /// Also computes and stores the skill's `512d` effect-delta recognition vector (`M125-6`).
     pub fn reify_procedural_skill(
         &mut self,
         skill_id: u64,
         compositional_vec: Option<&[f32]>,
         epoch: u64,
     ) -> Result<Option<ConceptId>, MemoryError> {
-        let Some(skill) = self.procedural_skills.skill_by_id(skill_id) else {
+        let Some(skill) = self.procedural_skills.skill_by_id(skill_id).cloned() else {
             return Ok(None);
         };
+        let effect_delta = self.compute_skill_effect_delta_vec(&skill);
         if let Some(existing) = skill.concept_id {
+            if let Some(sk_mut) = self
+                .procedural_skills
+                .skills
+                .iter_mut()
+                .find(|s| s.id == skill_id)
+            {
+                if sk_mut.effect_delta_vec.len() != self.dim {
+                    sk_mut.effect_delta_vec = effect_delta;
+                }
+            }
             return Ok(Some(existing));
         }
         let children: Vec<ConceptId> = skill.steps.iter().map(|s| s.action_kind).collect();
         let cid = self.mint_abstraction_concept(&children, compositional_vec, epoch)?;
         let _ = self.procedural_skills.bind_skill_concept(skill_id, cid);
+        if let Some(sk_mut) = self
+            .procedural_skills
+            .skills
+            .iter_mut()
+            .find(|s| s.id == skill_id)
+        {
+            sk_mut.effect_delta_vec = effect_delta;
+        }
         Ok(Some(cid))
+    }
+
+    /// Computes a `dim`-dimensional normalized effect-delta embedding for a [`ProceduralSkill`]
+    /// from its `add_effects`, `del_effects`, and precondition-only predicates (`M125-6`).
+    /// Uses `AssociativeMemory`'s concept embeddings (quantized `i8` slab when active) and
+    /// falls back to a deterministic unit vector for unregistered predicate IDs.
+    pub fn compute_skill_effect_delta_vec(&self, skill: &ProceduralSkill) -> Vec<f32> {
+        let mut acc = vec![0.0f32; self.dim];
+        let mut seen_add = HashSet::new();
+        let mut seen_del = HashSet::new();
+        let mut seen_pre = HashSet::new();
+
+        let add_scaled = |acc: &mut [f32], pred: ConceptId, scale: f32| {
+            let canon = self.canonical_id(pred);
+            if let Some(emb) = self.concept_embedding(canon) {
+                if emb.len() == self.dim {
+                    for (a, &e) in acc.iter_mut().zip(emb.iter()) {
+                        *a += e * scale;
+                    }
+                    return;
+                }
+            }
+            let fallback = deterministic_unit_vec((pred.0 as u64) ^ 0x51A7_E125_0001, self.dim);
+            for (a, &e) in acc.iter_mut().zip(fallback.iter()) {
+                *a += e * scale;
+            }
+        };
+
+        for atom in &skill.add_effects {
+            if seen_add.insert(atom.predicate) {
+                add_scaled(&mut acc, atom.predicate, 1.0);
+            }
+        }
+        for atom in &skill.del_effects {
+            if seen_del.insert(atom.predicate) {
+                add_scaled(&mut acc, atom.predicate, -1.0);
+            }
+        }
+        for atom in &skill.preconditions {
+            if !seen_del.contains(&atom.predicate) && seen_pre.insert(atom.predicate) {
+                add_scaled(&mut acc, atom.predicate, -0.5);
+            }
+        }
+
+        l2_normalize(&acc)
+    }
+
+    /// Refreshes `effect_delta_vec` for every skill whose vector is missing or wrong dimension (`M125-6`).
+    pub fn refresh_skill_effect_delta_vecs(&mut self) {
+        let updates: Vec<(usize, Vec<f32>)> = self
+            .procedural_skills
+            .skills
+            .iter()
+            .enumerate()
+            .filter(|(_, sk)| sk.effect_delta_vec.len() != self.dim)
+            .map(|(i, sk)| (i, self.compute_skill_effect_delta_vec(sk)))
+            .collect();
+        for (i, vec) in updates {
+            if let Some(sk) = self.procedural_skills.skills.get_mut(i) {
+                sk.effect_delta_vec = vec;
+            }
+        }
+    }
+
+    /// Returns all invented [`RelationalAbstraction`]s (`M125-6`).
+    pub fn relational_abstractions(&self) -> &[RelationalAbstraction] {
+        &self.relational_abstractions
+    }
+
+    /// Finds an invented [`RelationalAbstraction`] by its minted `ConceptId` (`M125-6`).
+    pub fn relational_abstraction_by_concept_id(
+        &self,
+        cid: ConceptId,
+    ) -> Option<&RelationalAbstraction> {
+        let canon = self.canonical_id(cid);
+        self.relational_abstractions
+            .iter()
+            .find(|a| self.canonical_id(a.concept_id) == canon)
+    }
+
+    /// Registers a newly invented [`RelationalAbstraction`], deduplicating by `motif` and `concept_id` (`M125-6`).
+    pub fn register_relational_abstraction(&mut self, abs: RelationalAbstraction) -> bool {
+        let canon = self.canonical_id(abs.concept_id);
+        let duplicate = self
+            .relational_abstractions
+            .iter()
+            .any(|existing| existing.motif == abs.motif || self.canonical_id(existing.concept_id) == canon);
+        if duplicate {
+            return false;
+        }
+        self.relational_abstractions.push(abs);
+        true
     }
 
     /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
@@ -7743,6 +7861,7 @@ impl AssociativeMemory {
             } else {
                 Some(self.speaker_memory.clone())
             },
+            relational_abstractions: self.relational_abstractions.clone(),
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -7969,6 +8088,7 @@ impl AssociativeMemory {
             procedural_skills: snap.procedural_skills.unwrap_or_default(),
             learned_morphology_suffixes: snap.learned_morphology_suffixes.unwrap_or_default(),
             speaker_memory: snap.speaker_memory.unwrap_or_default(),
+            relational_abstractions: snap.relational_abstractions,
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();

@@ -17,7 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use neuroaxis_core::{
-    CognitiveAction, ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech, SemanticCategory,
+    CognitiveAction, ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech,
+    RelationalAbstraction, RelationalDerivation, RelationalMotif, SemanticCategory,
     SemanticRelationKind, SpatialRelationCue, cosine_similarity, l2_norm, l2_normalize,
     tokenize_words,
 };
@@ -1921,6 +1922,514 @@ impl AbstractReasoner {
         rules
     }
 
+    /// MDL-gated relational predicate invention (`M125-6`).
+    ///
+    /// Mines real-evidence confirmed edges (never `ThoughtHypothesis`, never quarantined,
+    /// excluding internal `DependsOn`/`Holonym` bookkeeping edges from nameless abstraction concepts)
+    /// across three passes:
+    /// 1. Recurring 2-hop chains (`Chain2Hop { rel1, rel2 }`) with `ΔMDL = occ - 2 > 0`,
+    ///    `distinct_subjects >= 3`, and `distinct_intermediates >= 2`.
+    /// 2. Recurring multi-property bundles (`PropertyBundle { properties }`, `len >= 2`) with
+    ///    `ΔMDL = occ * (L - 1) - L > 0` (keeping maximal bundles per supporting subject set).
+    /// 3. Higher-order Level-2+ chain composition (`ComposedChain { first, second }`) over
+    ///    binary `Chain2Hop` abstractions with `ΔMDL = occ - 2 > 0`, `distinct_subjects >= 3`,
+    ///    and `distinct_intermediates >= 2`.
+    pub fn invent_relational_abstractions(
+        memory: &mut AssociativeMemory,
+        epoch: u64,
+    ) -> Vec<RelationalAbstraction> {
+        let nameless_abs_ids: HashSet<ConceptId> = memory
+            .relational_abstractions()
+            .iter()
+            .map(|a| memory.canonical_id(a.concept_id))
+            .collect();
+
+        let mut outgoing: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId)>> =
+            HashMap::new();
+        let mut direct_set: HashSet<(ConceptId, SemanticRelationKind, ConceptId)> = HashSet::new();
+        let mut all_rels: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
+        let mut entity_props: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId)>> =
+            HashMap::new();
+
+        for rel in memory.relations() {
+            if !rel.is_confirmed()
+                || rel.weight < 0.25
+                || rel.source == RelationSource::ThoughtHypothesis
+            {
+                continue;
+            }
+            let s = memory.canonical_id(rel.subject);
+            let o = memory.canonical_id(rel.target);
+            if s == o || memory.is_quarantined(s) || memory.is_quarantined(o) {
+                continue;
+            }
+            // Skip internal bookkeeping edges linking minted abstraction concepts to children.
+            if matches!(
+                rel.relation,
+                SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
+            ) && (memory.is_nameless(s)
+                || memory
+                    .procedural_skills()
+                    .skill_by_concept_id(s)
+                    .is_some()
+                || nameless_abs_ids.contains(&s))
+            {
+                continue;
+            }
+            if direct_set.insert((s, rel.relation, o)) {
+                outgoing.entry(s).or_default().push((rel.relation, o));
+                all_rels.push((s, rel.relation, o));
+                if matches!(
+                    rel.relation,
+                    SemanticRelationKind::HasProperty
+                        | SemanticRelationKind::Hypernym
+                        | SemanticRelationKind::UsedFor
+                        | SemanticRelationKind::LocatedIn
+                        | SemanticRelationKind::PartOf
+                        | SemanticRelationKind::Causes
+                ) {
+                    entity_props.entry(s).or_default().push((rel.relation, o));
+                }
+            }
+        }
+
+        let mut newly_minted = Vec::new();
+
+        // Pass 1: Recurring 2-hop relational chains.
+        type ChainPair = (SemanticRelationKind, SemanticRelationKind);
+        type ChainAccum = (
+            HashSet<(ConceptId, ConceptId)>,
+            HashSet<ConceptId>,
+            HashSet<ConceptId>,
+        );
+        let mut chain_stats: HashMap<ChainPair, ChainAccum> = HashMap::new();
+        for &(x, rel1, y) in &all_rels {
+            if let Some(y_edges) = outgoing.get(&y) {
+                for &(rel2, z) in y_edges {
+                    if z == x || z == y {
+                        continue;
+                    }
+                    let entry = chain_stats.entry((rel1, rel2)).or_default();
+                    entry.0.insert((x, z));
+                    entry.1.insert(x);
+                    entry.2.insert(y);
+                }
+            }
+        }
+        let mut chain_candidates: Vec<(
+            (SemanticRelationKind, SemanticRelationKind),
+            usize,
+            f32,
+        )> = chain_stats
+            .into_iter()
+            .filter_map(|(pair, (xz, subjects, mids))| {
+                let occ = xz.len();
+                let delta_mdl = occ as f32 - 2.0;
+                if delta_mdl > 0.0 && subjects.len() >= 3 && mids.len() >= 2 {
+                    Some((pair, occ, delta_mdl))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        chain_candidates.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0.0 as u8).cmp(&(b.0.0 as u8)))
+                .then_with(|| (a.0.1 as u8).cmp(&(b.0.1 as u8)))
+        });
+
+        for ((rel1, rel2), support, mdl_gain) in chain_candidates {
+            let motif = RelationalMotif::Chain2Hop { rel1, rel2 };
+            if memory
+                .relational_abstractions()
+                .iter()
+                .any(|a| a.motif == motif)
+            {
+                continue;
+            }
+            if let Ok(cid) = memory.mint_abstraction_concept(&[], None, epoch) {
+                let abs = RelationalAbstraction {
+                    concept_id: cid,
+                    motif,
+                    abstraction_level: 1,
+                    support,
+                    mdl_gain,
+                    created_epoch: epoch,
+                };
+                if memory.register_relational_abstraction(abs.clone()) {
+                    newly_minted.push(abs);
+                }
+            }
+        }
+
+        // Pass 2: Recurring multi-property bundles (maximal per supporting subject set).
+        let mut bundle_subjects: HashMap<
+            Vec<(SemanticRelationKind, ConceptId)>,
+            HashSet<ConceptId>,
+        > = HashMap::new();
+        for (&subj, props) in &entity_props {
+            let mut sorted = props.clone();
+            sorted.sort_by_key(|&(r, t)| (r as u8, t.0));
+            sorted.dedup();
+            if sorted.len() < 2 {
+                continue;
+            }
+            let capped = sorted.len().min(10);
+            let slice = &sorted[..capped];
+            // Enumerate pairs and triples (bounded combinatorial cost).
+            for i in 0..slice.len() {
+                for j in (i + 1)..slice.len() {
+                    bundle_subjects
+                        .entry(vec![slice[i], slice[j]])
+                        .or_default()
+                        .insert(subj);
+                    for k in (j + 1)..slice.len() {
+                        bundle_subjects
+                            .entry(vec![slice[i], slice[j], slice[k]])
+                            .or_default()
+                            .insert(subj);
+                    }
+                }
+            }
+        }
+
+        type PropertyVec = Vec<(SemanticRelationKind, ConceptId)>;
+        type BundleEntry = (PropertyVec, HashSet<ConceptId>, f32);
+
+        let mut raw_bundles: Vec<BundleEntry> = bundle_subjects
+            .into_iter()
+            .filter_map(|(props, subjs)| {
+                let l = props.len();
+                let occ = subjs.len();
+                let min_occ = if l == 2 { 3 } else { 2 };
+                let delta_mdl = (occ * (l - 1)) as f32 - l as f32;
+                if occ >= min_occ && delta_mdl > 0.0 {
+                    Some((props, subjs, delta_mdl))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        raw_bundles.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| b.0.len().cmp(&a.0.len()))
+                .then_with(|| {
+                    a.0.iter()
+                        .map(|&(r, c)| (r as u8, c.0))
+                        .cmp(b.0.iter().map(|&(r, c)| (r as u8, c.0)))
+                })
+        });
+
+        let mut maximal_bundles: Vec<BundleEntry> = Vec::new();
+        for (props, subjs, mdl_gain) in raw_bundles {
+            let subsumed = maximal_bundles.iter().any(|(kept_props, kept_subjs, kept_gain)| {
+                kept_props.len() > props.len()
+                    && *kept_subjs == subjs
+                    && *kept_gain >= mdl_gain
+                    && props.iter().all(|p| kept_props.contains(p))
+            });
+            if !subsumed {
+                maximal_bundles.push((props, subjs, mdl_gain));
+            }
+        }
+
+        for (properties, subjs, mdl_gain) in maximal_bundles {
+            let motif = RelationalMotif::PropertyBundle {
+                properties: properties.clone(),
+            };
+            if memory
+                .relational_abstractions()
+                .iter()
+                .any(|a| a.motif == motif)
+            {
+                continue;
+            }
+            let child_concepts: Vec<ConceptId> = properties.iter().map(|&(_, t)| t).collect();
+            if let Ok(cid) = memory.mint_abstraction_concept(&child_concepts, None, epoch) {
+                let abs = RelationalAbstraction {
+                    concept_id: cid,
+                    motif,
+                    abstraction_level: 1,
+                    support: subjs.len(),
+                    mdl_gain,
+                    created_epoch: epoch,
+                };
+                if memory.register_relational_abstraction(abs.clone()) {
+                    newly_minted.push(abs);
+                }
+            }
+        }
+
+        // Pass 3: Higher-order Level-2+ composition over binary Chain2Hop abstractions.
+        let binary_abs: Vec<(ConceptId, u8, SemanticRelationKind, SemanticRelationKind)> = memory
+            .relational_abstractions()
+            .iter()
+            .filter_map(|a| match a.motif {
+                RelationalMotif::Chain2Hop { rel1, rel2 } => {
+                    Some((a.concept_id, a.abstraction_level, rel1, rel2))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if !binary_abs.is_empty() {
+            let mut pairs_by_pred: HashMap<ConceptId, Vec<(ConceptId, ConceptId)>> = HashMap::new();
+            let mut out_by_pred: HashMap<(ConceptId, ConceptId), Vec<ConceptId>> = HashMap::new();
+            for &(pred_id, _, rel1, rel2) in &binary_abs {
+                let mut seen_xz = HashSet::new();
+                for &(x, r1, y) in &all_rels {
+                    if r1 != rel1 {
+                        continue;
+                    }
+                    if let Some(y_edges) = outgoing.get(&y) {
+                        for &(r2, z) in y_edges {
+                            if r2 != rel2 || z == x || z == y {
+                                continue;
+                            }
+                            if seen_xz.insert((x, z)) {
+                                pairs_by_pred.entry(pred_id).or_default().push((x, z));
+                                out_by_pred.entry((pred_id, x)).or_default().push(z);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut comp_candidates: Vec<(ConceptId, ConceptId, u8, usize, f32)> = Vec::new();
+            for &(p1, lvl1, _, _) in &binary_abs {
+                let Some(p1_pairs) = pairs_by_pred.get(&p1) else {
+                    continue;
+                };
+                for &(p2, lvl2, _, _) in &binary_abs {
+                    let mut xz = HashSet::new();
+                    let mut subjects = HashSet::new();
+                    let mut mids = HashSet::new();
+                    for &(x, y) in p1_pairs {
+                        if let Some(zs) = out_by_pred.get(&(p2, y)) {
+                            for &z in zs {
+                                if z == x || z == y {
+                                    continue;
+                                }
+                                xz.insert((x, z));
+                                subjects.insert(x);
+                                mids.insert(y);
+                            }
+                        }
+                    }
+                    let occ = xz.len();
+                    let delta_mdl = occ as f32 - 2.0;
+                    if delta_mdl > 0.0 && subjects.len() >= 3 && mids.len() >= 2 {
+                        comp_candidates.push((p1, p2, 1 + lvl1.max(lvl2), occ, delta_mdl));
+                    }
+                }
+            }
+            comp_candidates.sort_by(|a, b| {
+                b.4.total_cmp(&a.4)
+                    .then_with(|| a.0.0.cmp(&b.0.0))
+                    .then_with(|| a.1.0.cmp(&b.1.0))
+            });
+
+            for (first_predicate, second_predicate, level, support, mdl_gain) in comp_candidates {
+                let motif = RelationalMotif::ComposedChain {
+                    first_predicate,
+                    second_predicate,
+                };
+                if memory
+                    .relational_abstractions()
+                    .iter()
+                    .any(|a| a.motif == motif)
+                {
+                    continue;
+                }
+                if let Ok(cid) =
+                    memory.mint_abstraction_concept(&[first_predicate, second_predicate], None, epoch)
+                {
+                    let abs = RelationalAbstraction {
+                        concept_id: cid,
+                        motif,
+                        abstraction_level: level,
+                        support,
+                        mdl_gain,
+                        created_epoch: epoch,
+                    };
+                    if memory.register_relational_abstraction(abs.clone()) {
+                        newly_minted.push(abs);
+                    }
+                }
+            }
+        }
+
+        newly_minted
+    }
+
+    /// Evaluates all invented [`RelationalAbstraction`]s on `subject` (including unseen entities
+    /// added after invention), resolving `ComposedChain` recursively with cycle/depth guards (`M125-6`).
+    pub fn infer_relational_abstractions(
+        memory: &AssociativeMemory,
+        subject: ConceptId,
+    ) -> Vec<RelationalDerivation> {
+        let s = memory.canonical_id(subject);
+        if memory.is_quarantined(s) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for abs in memory.relational_abstractions() {
+            let mut visiting = HashSet::new();
+            let matches = Self::eval_relational_abstraction(
+                memory,
+                abs,
+                s,
+                0,
+                6,
+                &mut visiting,
+            );
+            for (obj, via, conf) in matches {
+                out.push(RelationalDerivation {
+                    predicate_concept: abs.concept_id,
+                    subject: s,
+                    object: obj,
+                    abstraction_level: abs.abstraction_level,
+                    via_intermediates: via,
+                    confidence: conf,
+                });
+            }
+        }
+        out
+    }
+
+    fn eval_relational_abstraction(
+        memory: &AssociativeMemory,
+        abs: &RelationalAbstraction,
+        subject: ConceptId,
+        depth: usize,
+        max_depth: usize,
+        visiting: &mut HashSet<ConceptId>,
+    ) -> Vec<(Option<ConceptId>, Vec<ConceptId>, f32)> {
+        if depth >= max_depth || !visiting.insert(abs.concept_id) {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        let mut seen_targets: HashSet<Option<ConceptId>> = HashSet::new();
+
+        match &abs.motif {
+            RelationalMotif::Chain2Hop { rel1, rel2 } => {
+                for e1 in memory.all_relations_for(subject) {
+                    if !e1.is_confirmed()
+                        || e1.source == RelationSource::ThoughtHypothesis
+                        || e1.weight < 0.25
+                        || memory.canonical_id(e1.subject) != subject
+                        || e1.relation != *rel1
+                    {
+                        continue;
+                    }
+                    let y = memory.canonical_id(e1.target);
+                    if y == subject || memory.is_quarantined(y) {
+                        continue;
+                    }
+                    for e2 in memory.all_relations_for(y) {
+                        if !e2.is_confirmed()
+                            || e2.source == RelationSource::ThoughtHypothesis
+                            || e2.weight < 0.25
+                            || memory.canonical_id(e2.subject) != y
+                            || e2.relation != *rel2
+                        {
+                            continue;
+                        }
+                        let z = memory.canonical_id(e2.target);
+                        if z == subject || z == y || memory.is_quarantined(z) {
+                            continue;
+                        }
+                        if seen_targets.insert(Some(z)) {
+                            let conf = (e1.weight.clamp(0.1, 1.0) * e2.weight.clamp(0.1, 1.0))
+                                .clamp(0.0, 1.0);
+                            results.push((Some(z), vec![y], conf));
+                        }
+                    }
+                }
+            }
+            RelationalMotif::PropertyBundle { properties } => {
+                if properties.is_empty() {
+                    visiting.remove(&abs.concept_id);
+                    return results;
+                }
+                let mut min_weight = 1.0f32;
+                let mut all_present = true;
+                let rels = memory.all_relations_for(subject);
+                for &(rel, target) in properties {
+                    let target_c = memory.canonical_id(target);
+                    let found = rels.iter().find(|r| {
+                        r.is_confirmed()
+                            && r.source != RelationSource::ThoughtHypothesis
+                            && r.weight >= 0.25
+                            && memory.canonical_id(r.subject) == subject
+                            && r.relation == rel
+                            && memory.canonical_id(r.target) == target_c
+                    });
+                    if let Some(r) = found {
+                        min_weight = min_weight.min(r.weight.clamp(0.1, 1.0));
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    results.push((None, Vec::new(), min_weight));
+                }
+            }
+            RelationalMotif::ComposedChain {
+                first_predicate,
+                second_predicate,
+            } => {
+                if let (Some(first_abs), Some(second_abs)) = (
+                    memory.relational_abstraction_by_concept_id(*first_predicate),
+                    memory.relational_abstraction_by_concept_id(*second_predicate),
+                ) {
+                    let first_hits = Self::eval_relational_abstraction(
+                        memory,
+                        first_abs,
+                        subject,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    );
+                    for (mid_opt, via1, conf1) in first_hits {
+                        let Some(y) = mid_opt else {
+                            continue;
+                        };
+                        if y == subject || memory.is_quarantined(y) {
+                            continue;
+                        }
+                        let second_hits = Self::eval_relational_abstraction(
+                            memory,
+                            second_abs,
+                            y,
+                            depth + 1,
+                            max_depth,
+                            visiting,
+                        );
+                        for (z_opt, via2, conf2) in second_hits {
+                            let Some(z) = z_opt else {
+                                continue;
+                            };
+                            if z == subject || z == y || memory.is_quarantined(z) {
+                                continue;
+                            }
+                            if seen_targets.insert(Some(z)) {
+                                let mut via = via1.clone();
+                                via.push(y);
+                                via.extend(via2);
+                                results.push((Some(z), via, (conf1 * conf2).clamp(0.0, 1.0)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        visiting.remove(&abs.concept_id);
+        results
+    }
+
     /// Relation entailed or suggested by `X --a--> Y --b--> Z`, and whether it is deductively
     /// valid. Part-whole, causal and inherited links often fail to carry over, so those need an
     /// outside oracle (`M114`).
@@ -3457,5 +3966,114 @@ mod tests {
         assert!(conclude(&[(c(1), K::Causes, c(2)), located[1]]).is_empty());
         assert!(conclude(&[located[0], located[2]]).is_empty(), "links must connect");
         assert!(conclude(&[]).is_empty());
+    }
+
+    #[test]
+    fn m125_6_mdl_predicate_invention_discovers_chain_and_bundle_composes_and_unfolds_zero_noise() {
+        use neuroaxis_core::{DEFAULT_CONCEPT_DIM, LanguageTag, RelationalMotif};
+        use crate::discourse_planner::build_thought_ir_from_relational_derivation;
+
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let en = LanguageTag::new("en");
+        let add_named = |mem: &mut AssociativeMemory, name: &str| {
+            let emb = neuroaxis_core::deterministic_unit_vec(
+                neuroaxis_core::stable_hash(name.as_bytes()),
+                DEFAULT_CONCEPT_DIM,
+            );
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Abstract,
+                    PartOfSpeech::Noun,
+                    None,
+                    emb,
+                    None,
+                    1,
+                )
+                .unwrap();
+            mem.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+            cid
+        };
+
+        // 1. Create a recurring 2-hop chain (LocatedIn -> PartOf) x 4 instances + Level-2 composition.
+        let mut chain_xs = Vec::new();
+        for i in 0..4 {
+            let x = add_named(&mut mem, &format!("node_x_{i}"));
+            let y = add_named(&mut mem, &format!("node_y_{i}"));
+            let z = add_named(&mut mem, &format!("node_z_{i}"));
+            let w = add_named(&mut mem, &format!("node_w_{i}"));
+            let u = add_named(&mut mem, &format!("node_u_{i}"));
+            mem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, y, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::PartOf, z, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(z, SemanticRelationKind::LocatedIn, w, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(w, SemanticRelationKind::PartOf, u, 0.0, 1, RelationSource::HumanDirect);
+            chain_xs.push(x);
+        }
+
+        // 2. Create a recurring multi-property bundle (HasProperty warm + Hypernym mammal) x 3.
+        let p_warm = add_named(&mut mem, "warm_blooded");
+        let p_mammal = add_named(&mut mem, "mammal");
+        for name in ["wolf", "fox", "lynx"] {
+            let e = add_named(&mut mem, name);
+            mem.learn_relation_with_source(e, SemanticRelationKind::HasProperty, p_warm, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(e, SemanticRelationKind::Hypernym, p_mammal, 0.0, 1, RelationSource::HumanDirect);
+        }
+        // Partial entity (must NOT match the bundle).
+        let lizard = add_named(&mut mem, "lizard");
+        mem.learn_relation_with_source(lizard, SemanticRelationKind::HasProperty, p_warm, 0.0, 1, RelationSource::HumanDirect);
+
+        let invented = AbstractReasoner::invent_relational_abstractions(&mut mem, 2);
+        assert!(
+            invented.iter().any(|a| matches!(a.motif, RelationalMotif::Chain2Hop { rel1: SemanticRelationKind::LocatedIn, rel2: SemanticRelationKind::PartOf })),
+            "expected Chain2Hop(LocatedIn, PartOf)"
+        );
+        assert!(
+            invented.iter().any(|a| matches!(a.motif, RelationalMotif::PropertyBundle { .. })),
+            "expected PropertyBundle"
+        );
+        let l2 = invented
+            .iter()
+            .find(|a| matches!(a.motif, RelationalMotif::ComposedChain { .. }))
+            .expect("expected Level-2 ComposedChain");
+        assert!(l2.abstraction_level >= 2);
+
+        // Unseen entity gets Level-2 derivation; partial entity gets zero bundle derivations.
+        let unseen_x = add_named(&mut mem, "unseen_x");
+        let unseen_y = add_named(&mut mem, "unseen_y");
+        let unseen_z = add_named(&mut mem, "unseen_z");
+        let unseen_w = add_named(&mut mem, "unseen_w");
+        let unseen_u = add_named(&mut mem, "unseen_u");
+        mem.learn_relation_with_source(unseen_x, SemanticRelationKind::LocatedIn, unseen_y, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(unseen_y, SemanticRelationKind::PartOf, unseen_z, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(unseen_z, SemanticRelationKind::LocatedIn, unseen_w, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(unseen_w, SemanticRelationKind::PartOf, unseen_u, 0.0, 3, RelationSource::HumanDirect);
+
+        let derivs = AbstractReasoner::infer_relational_abstractions(&mem, unseen_x);
+        let l2_deriv = derivs
+            .iter()
+            .find(|d| d.predicate_concept == l2.concept_id)
+            .expect("expected unseen L2 derivation");
+        assert_eq!(l2_deriv.object, Some(unseen_u));
+
+        let ir_pre = build_thought_ir_from_relational_derivation(&mem, l2_deriv, &en, None, 3);
+        assert!(!ir_pre.has_raw_unnamed_id_leak(), "pre-naming leak: {}", ir_pre.to_sexpr());
+
+        // Partial entity produces zero derivations.
+        assert!(AbstractReasoner::infer_relational_abstractions(&mem, lizard).is_empty());
+
+        // Noise memory yields zero invented predicates.
+        let mut noise_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let kinds = [
+            SemanticRelationKind::Hypernym,
+            SemanticRelationKind::Causes,
+            SemanticRelationKind::UsedFor,
+            SemanticRelationKind::Similar,
+            SemanticRelationKind::Antonym,
+        ];
+        for i in 0..20usize {
+            let a = add_named(&mut noise_mem, &format!("noise_a_{i}"));
+            let b = add_named(&mut noise_mem, &format!("noise_b_{i}"));
+            noise_mem.learn_relation_with_source(a, kinds[i % kinds.len()], b, 0.0, 1, RelationSource::HumanDirect);
+        }
+        assert!(AbstractReasoner::invent_relational_abstractions(&mut noise_mem, 2).is_empty());
     }
 }

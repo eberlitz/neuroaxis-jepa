@@ -563,6 +563,7 @@ pub fn run_scientist_bench(cfg: &ScientistBenchConfig) -> ScientistBenchReport {
             concept_id: None,
             abstraction_level: 0,
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         });
     }
 

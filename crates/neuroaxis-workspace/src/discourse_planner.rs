@@ -9,9 +9,9 @@ use std::collections::HashSet;
 
 use neuroaxis_core::{
     AffectSnapshot, AffectToneHint, ConceptId, ConceptUnfoldDefinition, ConceptUnfoldResolver,
-    DEFAULT_UNFOLD_MAX_DEPTH, LanguageTag, PartOfSpeech, SemanticRelationKind,
-    THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct, ThoughtState,
-    cosine_similarity, is_raw_unnamed_id_surface, l2_norm, unfold_for_listener,
+    DEFAULT_UNFOLD_MAX_DEPTH, LanguageTag, PartOfSpeech, RelationalDerivation, RelationalMotif,
+    SemanticRelationKind, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
+    ThoughtState, cosine_similarity, is_raw_unnamed_id_surface, l2_norm, unfold_for_listener,
 };
 use neuroaxis_memory::{AssociativeMemory, RelationSource};
 
@@ -969,6 +969,13 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
                 return true;
             }
         }
+        if self
+            .memory
+            .relational_abstraction_by_concept_id(canon)
+            .is_some()
+        {
+            return true;
+        }
         self.memory.all_relations_for(canon).iter().any(|r| {
             r.is_confirmed()
                 && self.memory.canonical_id(r.subject) == canon
@@ -1039,6 +1046,67 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
                 let step_cid = self.memory.canonical_id(st.action_kind);
                 if step_cid != canon {
                     component_steps.push(step_cid);
+                }
+            }
+        }
+
+        // 1b. Check invented relational abstractions (M125-6).
+        if let Some(rel_abs) = self.memory.relational_abstraction_by_concept_id(canon) {
+            abstraction_level = abstraction_level.max(rel_abs.abstraction_level.max(1));
+            match &rel_abs.motif {
+                RelationalMotif::PropertyBundle { properties } => {
+                    for &(rel, target) in properties {
+                        let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+                            rel.label_pt()
+                        } else {
+                            rel.label_en()
+                        };
+                        definitional_relations.push((
+                            synthetic_relation_concept_id(rel),
+                            pred_lbl.to_string(),
+                            self.memory.canonical_id(target),
+                        ));
+                    }
+                    return Some(ConceptUnfoldDefinition {
+                        abstraction_level,
+                        args: Vec::new(),
+                        component_steps,
+                        definitional_relations,
+                        fallback_descriptor: Some("shared property concept".to_string()),
+                    });
+                }
+                RelationalMotif::Chain2Hop { rel1, rel2 } => {
+                    let l1 = if lang.as_str().eq_ignore_ascii_case("pt") {
+                        rel1.label_pt()
+                    } else {
+                        rel1.label_en()
+                    };
+                    let l2 = if lang.as_str().eq_ignore_ascii_case("pt") {
+                        rel2.label_pt()
+                    } else {
+                        rel2.label_en()
+                    };
+                    return Some(ConceptUnfoldDefinition {
+                        abstraction_level,
+                        args: Vec::new(),
+                        component_steps,
+                        definitional_relations,
+                        fallback_descriptor: Some(format!("{l1} then {l2}")),
+                    });
+                }
+                RelationalMotif::ComposedChain {
+                    first_predicate,
+                    second_predicate,
+                } => {
+                    component_steps.push(self.memory.canonical_id(*first_predicate));
+                    component_steps.push(self.memory.canonical_id(*second_predicate));
+                    return Some(ConceptUnfoldDefinition {
+                        abstraction_level,
+                        args: Vec::new(),
+                        component_steps,
+                        definitional_relations,
+                        fallback_descriptor: Some("composed relational concept".to_string()),
+                    });
                 }
             }
         }
@@ -1118,6 +1186,234 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
                 fallback_descriptor,
             })
         }
+    }
+}
+
+fn rel_label_for_lang(rel: SemanticRelationKind, lang: &LanguageTag) -> &'static str {
+    if lang.as_str().eq_ignore_ascii_case("pt") {
+        rel.label_pt()
+    } else {
+        rel.label_en()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_relational_derivation_node(
+    memory: &AssociativeMemory,
+    pred_id: ConceptId,
+    subject: ConceptId,
+    object: Option<ConceptId>,
+    via: &[ConceptId],
+    confidence: f32,
+    lang: &LanguageTag,
+    listener_id: Option<ConceptId>,
+    resolver: &MemoryTomUnfoldResolver<'_>,
+    depth: usize,
+    max_depth: usize,
+) -> ThoughtNode {
+    if let Some(surface) = resolver.listener_known_surface(pred_id, lang, listener_id) {
+        let subj_node =
+            neuroaxis_core::unfold_concept_for_listener(subject, lang, listener_id, resolver, 2);
+        let obj_node = match object {
+            Some(obj) => {
+                neuroaxis_core::unfold_concept_for_listener(obj, lang, listener_id, resolver, 2)
+            }
+            None => ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.0,
+                gap: Some("category".to_string()),
+            },
+        };
+        return ThoughtNode::Proposition {
+            predicate: pred_id,
+            predicate_label: surface,
+            subject: Box::new(subj_node),
+            object: Box::new(obj_node),
+            polarity: true,
+            confidence,
+        };
+    }
+
+    let Some(abs) = memory.relational_abstraction_by_concept_id(pred_id) else {
+        return neuroaxis_core::unfold_concept_for_listener(
+            pred_id,
+            lang,
+            listener_id,
+            resolver,
+            max_depth.saturating_sub(depth),
+        );
+    };
+
+    if depth >= max_depth {
+        return ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: 0.7,
+            gap: Some("relational concept".to_string()),
+        };
+    }
+
+    let subj_node =
+        neuroaxis_core::unfold_concept_for_listener(subject, lang, listener_id, resolver, 2);
+    let mut children = Vec::new();
+    match &abs.motif {
+        RelationalMotif::Chain2Hop { rel1, rel2 } => {
+            if let (Some(&mid), Some(obj)) = (via.first(), object) {
+                let mid_node = neuroaxis_core::unfold_concept_for_listener(
+                    mid,
+                    lang,
+                    listener_id,
+                    resolver,
+                    2,
+                );
+                let obj_node = neuroaxis_core::unfold_concept_for_listener(
+                    obj,
+                    lang,
+                    listener_id,
+                    resolver,
+                    2,
+                );
+                children.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(*rel1),
+                    predicate_label: rel_label_for_lang(*rel1, lang).to_string(),
+                    subject: Box::new(subj_node.clone()),
+                    object: Box::new(mid_node.clone()),
+                    polarity: true,
+                    confidence,
+                });
+                children.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(*rel2),
+                    predicate_label: rel_label_for_lang(*rel2, lang).to_string(),
+                    subject: Box::new(mid_node),
+                    object: Box::new(obj_node),
+                    polarity: true,
+                    confidence,
+                });
+            } else {
+                let l1 = rel_label_for_lang(*rel1, lang);
+                let l2 = rel_label_for_lang(*rel2, lang);
+                children.push(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.2,
+                    gap: Some(format!("{l1} then {l2}")),
+                });
+            }
+        }
+        RelationalMotif::PropertyBundle { properties } => {
+            for &(rel, target) in properties {
+                let target_node = neuroaxis_core::unfold_concept_for_listener(
+                    target,
+                    lang,
+                    listener_id,
+                    resolver,
+                    2,
+                );
+                children.push(ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(rel),
+                    predicate_label: rel_label_for_lang(rel, lang).to_string(),
+                    subject: Box::new(subj_node.clone()),
+                    object: Box::new(target_node),
+                    polarity: true,
+                    confidence,
+                });
+            }
+        }
+        RelationalMotif::ComposedChain {
+            first_predicate,
+            second_predicate,
+        } => {
+            if via.len() >= 2 {
+                let mid = via[1];
+                let first_via = &via[..1];
+                let second_via = &via[2..];
+                children.push(expand_relational_derivation_node(
+                    memory,
+                    *first_predicate,
+                    subject,
+                    Some(mid),
+                    first_via,
+                    confidence,
+                    lang,
+                    listener_id,
+                    resolver,
+                    depth + 1,
+                    max_depth,
+                ));
+                children.push(expand_relational_derivation_node(
+                    memory,
+                    *second_predicate,
+                    mid,
+                    object,
+                    second_via,
+                    confidence,
+                    lang,
+                    listener_id,
+                    resolver,
+                    depth + 1,
+                    max_depth,
+                ));
+            } else {
+                children.push(neuroaxis_core::unfold_concept_for_listener(
+                    *first_predicate,
+                    lang,
+                    listener_id,
+                    resolver,
+                    max_depth.saturating_sub(depth + 1),
+                ));
+                children.push(neuroaxis_core::unfold_concept_for_listener(
+                    *second_predicate,
+                    lang,
+                    listener_id,
+                    resolver,
+                    max_depth.saturating_sub(depth + 1),
+                ));
+            }
+        }
+    }
+
+    ThoughtNode::Unfold {
+        id: pred_id,
+        level: abs.abstraction_level.max(1),
+        args: vec![subj_node],
+        children,
+    }
+}
+
+/// Builds a ToM-unfolded [`ThoughtIR`] from an inferred [`RelationalDerivation`] (`M125-6`).
+/// Guarantees zero raw unnamed `#id` leaks before naming and differentiates informed vs.
+/// uninformed listeners via `EpistemicWorldState`.
+pub fn build_thought_ir_from_relational_derivation(
+    memory: &AssociativeMemory,
+    derivation: &RelationalDerivation,
+    lang: &LanguageTag,
+    listener_id: Option<ConceptId>,
+    epoch: u64,
+) -> ThoughtIR {
+    let resolver = MemoryTomUnfoldResolver::new(memory);
+    let node = expand_relational_derivation_node(
+        memory,
+        derivation.predicate_concept,
+        derivation.subject,
+        derivation.object,
+        &derivation.via_intermediates,
+        derivation.confidence,
+        lang,
+        listener_id,
+        &resolver,
+        0,
+        DEFAULT_UNFOLD_MAX_DEPTH,
+    );
+    let mut verbatim_spans = Vec::new();
+    node.collect_grounding_spans(&mut verbatim_spans);
+    ThoughtIR {
+        schema_version: THOUGHT_IR_SCHEMA_VERSION,
+        speech_act: ThoughtSpeechAct::Answer,
+        target_lang: lang.clone(),
+        listener_id,
+        nodes: vec![node],
+        verbatim_spans,
+        affect_tone_hint: AffectToneHint::default(),
+        expected_polarity: Some(true),
+        epoch,
     }
 }
 

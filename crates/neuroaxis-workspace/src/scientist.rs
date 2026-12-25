@@ -7,7 +7,8 @@ use std::collections::{BTreeSet, BinaryHeap, HashSet};
 use neuroaxis_core::{
     CausalHypothesis, CausalPosterior, ConceptId, GroundedActionStep, GroundedAtom,
     InterventionAction, ProceduralSkillLibrary, SelfModel, SemanticRelationKind,
-    select_best_intervention, update_causal_posterior,
+    cosine_similarity, deterministic_unit_vec, l2_normalize, select_best_intervention,
+    update_causal_posterior,
 };
 pub use neuroaxis_core::unfold_grounded_step;
 use neuroaxis_memory::{AssociativeMemory, RelationSource};
@@ -272,6 +273,67 @@ fn goal_heuristic(state: &BTreeSet<GroundedAtom>, goal: &[GroundedAtom]) -> f32 
     goal.iter().filter(|g| !state.contains(*g)).count() as f32
 }
 
+/// Encodes a set of grounded atoms into a normalized `dim`-d predicate vector using
+/// `AssociativeMemory`'s concept embeddings (quantized `i8` slab when active), falling back
+/// to the same deterministic unit vector used by `AssociativeMemory::compute_skill_effect_delta_vec`
+/// for unregistered predicate IDs (`M125-6`).
+pub fn encode_atoms_512d<'a>(
+    atoms: impl IntoIterator<Item = &'a GroundedAtom>,
+    memory: &AssociativeMemory,
+) -> Vec<f32> {
+    let dim = memory.dim();
+    let mut acc = vec![0.0f32; dim];
+    let mut seen = HashSet::new();
+    for atom in atoms {
+        if !seen.insert(atom.predicate) {
+            continue;
+        }
+        let canon = memory.canonical_id(atom.predicate);
+        if let Some(emb) = memory.concept_embedding(canon) {
+            if emb.len() == dim {
+                for (a, &e) in acc.iter_mut().zip(emb.iter()) {
+                    *a += e;
+                }
+                continue;
+            }
+        }
+        let fallback = deterministic_unit_vec((atom.predicate.0 as u64) ^ 0x51A7_E125_0001, dim);
+        for (a, &e) in acc.iter_mut().zip(fallback.iter()) {
+            *a += e;
+        }
+    }
+    l2_normalize(&acc)
+}
+
+/// Computes the normalized `dim`-d goal-delta vector `Δz = l2_norm(encode(goal) - encode(state))`
+/// for DreamCoder-style neural recognition ranking of candidate skills (`M125-6`).
+pub fn compute_goal_delta_512d(
+    current_state: &BTreeSet<GroundedAtom>,
+    goal_atoms: &[GroundedAtom],
+    memory: &AssociativeMemory,
+) -> Vec<f32> {
+    let unsatisfied: Vec<&GroundedAtom> = goal_atoms
+        .iter()
+        .filter(|g| !current_state.contains(*g))
+        .collect();
+    let z_goal = if unsatisfied.is_empty() {
+        encode_atoms_512d(goal_atoms.iter(), memory)
+    } else {
+        encode_atoms_512d(unsatisfied, memory)
+    };
+    let goal_set: HashSet<&GroundedAtom> = goal_atoms.iter().collect();
+    let z_state = encode_atoms_512d(
+        current_state.iter().filter(|a| !goal_set.contains(a)),
+        memory,
+    );
+    let diff: Vec<f32> = z_goal
+        .into_iter()
+        .zip(z_state)
+        .map(|(g, s)| g - s)
+        .collect();
+    l2_normalize(&diff)
+}
+
 /// Best-first hierarchical planner combining primitive operators with compiled reusable skills
 /// from [`ProceduralSkillLibrary`] under explicit deliberation cost `η > 0` (`Harb 2018`, `R-131`).
 ///
@@ -281,7 +343,111 @@ pub fn plan_symbolic_task(
     initial_state: &BTreeSet<GroundedAtom>,
     goal_atoms: &[GroundedAtom],
     primitive_ops: &[PrimitiveOp],
+    skill_lib: Option<&mut ProceduralSkillLibrary>,
+    max_nodes: usize,
+    deliberation_cost_eta: f32,
+    epoch: u64,
+) -> SymbolicPlanOutcome {
+    plan_symbolic_task_inner(
+        initial_state,
+        goal_atoms,
+        primitive_ops,
+        skill_lib,
+        None,
+        None,
+        max_nodes,
+        deliberation_cost_eta,
+        epoch,
+    )
+}
+
+/// DreamCoder-style `512d` goal-delta neural recognition guided planner (`M125-6`).
+///
+/// Ranks candidate skills by cosine similarity between `Δz = l2_norm(encode(goal) - encode(state))`
+/// and each skill's learned `effect_delta_vec`, expanding only the Top-`K` skills per node.
+/// On stall (if the Top-`K` pass fails to solve), automatically falls back to a full-scan pass
+/// and sums both passes' `match_checks` and `nodes_expanded` for honest accounting.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_symbolic_task_guided(
+    initial_state: &BTreeSet<GroundedAtom>,
+    goal_atoms: &[GroundedAtom],
+    primitive_ops: &[PrimitiveOp],
     mut skill_lib: Option<&mut ProceduralSkillLibrary>,
+    memory: &AssociativeMemory,
+    max_nodes: usize,
+    deliberation_cost_eta: f32,
+    top_k_skills: usize,
+    epoch: u64,
+) -> SymbolicPlanOutcome {
+    let k = top_k_skills.max(1);
+    let lib_len = skill_lib.as_deref().map(|l| l.skills.len()).unwrap_or(0);
+    if lib_len <= k {
+        return plan_symbolic_task(
+            initial_state,
+            goal_atoms,
+            primitive_ops,
+            skill_lib,
+            max_nodes,
+            deliberation_cost_eta,
+            epoch,
+        );
+    }
+
+    let dim = memory.dim();
+    let skill_vecs: Vec<Vec<f32>> = skill_lib
+        .as_deref()
+        .map(|lib| {
+            lib.skills
+                .iter()
+                .map(|sk| {
+                    if sk.effect_delta_vec.len() == dim {
+                        sk.effect_delta_vec.clone()
+                    } else {
+                        memory.compute_skill_effect_delta_vec(sk)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let guided = plan_symbolic_task_inner(
+        initial_state,
+        goal_atoms,
+        primitive_ops,
+        skill_lib.as_deref_mut(),
+        Some(memory),
+        Some((skill_vecs.as_slice(), k)),
+        max_nodes,
+        deliberation_cost_eta,
+        epoch,
+    );
+    if guided.solved {
+        return guided;
+    }
+
+    // Fallback to full scan on stall so solve rate never drops below unguided search.
+    let mut fallback = plan_symbolic_task(
+        initial_state,
+        goal_atoms,
+        primitive_ops,
+        skill_lib,
+        max_nodes,
+        deliberation_cost_eta,
+        epoch,
+    );
+    fallback.nodes_expanded = fallback.nodes_expanded.saturating_add(guided.nodes_expanded);
+    fallback.match_checks = fallback.match_checks.saturating_add(guided.match_checks);
+    fallback
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_symbolic_task_inner(
+    initial_state: &BTreeSet<GroundedAtom>,
+    goal_atoms: &[GroundedAtom],
+    primitive_ops: &[PrimitiveOp],
+    mut skill_lib: Option<&mut ProceduralSkillLibrary>,
+    guidance_mem: Option<&AssociativeMemory>,
+    guidance_vecs: Option<(&[Vec<f32>], usize)>,
     max_nodes: usize,
     deliberation_cost_eta: f32,
     epoch: u64,
@@ -328,7 +494,33 @@ pub fn plan_symbolic_task(
 
         // 1. Expand compiled reusable skills FIRST (each jumps k primitive steps in 1 decision!).
         if let Some(lib) = skill_lib.as_deref_mut() {
-            let (insts, checks) = lib.instantiate_applicable_skills(&cur.state, 16);
+            let (insts, checks) = if let (Some(mem), Some((vecs, top_k))) =
+                (guidance_mem, guidance_vecs)
+            {
+                let delta_z = compute_goal_delta_512d(&cur.state, goal_atoms, mem);
+                let mut scored: Vec<(usize, f32, u8, u64)> = lib
+                    .skills
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sk)| {
+                        let sim = vecs
+                            .get(i)
+                            .map(|v| cosine_similarity(&delta_z, v))
+                            .unwrap_or(0.0);
+                        (i, sim, sk.abstraction_level, sk.id)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| a.3.cmp(&b.3))
+                });
+                let top_indices: Vec<usize> =
+                    scored.into_iter().take(top_k).map(|(i, _, _, _)| i).collect();
+                lib.instantiate_ranked_skills(&cur.state, &top_indices, 16)
+            } else {
+                lib.instantiate_applicable_skills(&cur.state, 16)
+            };
             total_match_checks += checks;
             for inst in insts {
                 if visited.contains(&inst.next_state) {
@@ -611,5 +803,110 @@ mod tests {
             ..ThoughtIR::default()
         };
         assert!(!ir.has_raw_unnamed_id_leak(), "got: {}", ir.to_sexpr());
+    }
+
+    #[test]
+    fn m125_6_neural_recognition_guidance_cuts_match_checks_over_30pct_with_zero_solve_drop() {
+        use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ProceduralSkill, SkillArg, SkillStep, SymbolicAtom};
+
+        let dim = DEFAULT_CONCEPT_DIM;
+        let mem = AssociativeMemory::new(dim);
+        let mut lib = ProceduralSkillLibrary {
+            max_skills: 128,
+            ..ProceduralSkillLibrary::default()
+        };
+
+        let p_start = ConceptId(20_000);
+        let p_mid = ConceptId(20_001);
+        let p_goal = ConceptId(20_002);
+        let ent = ConceptId(20_100);
+        let a_step1 = ConceptId(20_200);
+        let a_step2 = ConceptId(20_201);
+
+        // Two relevant skills forming a 2-step skill chain p_start -> p_mid -> p_goal.
+        lib.skills.push(ProceduralSkill {
+            id: 1,
+            name: "s_rel_1".into(),
+            num_params: 1,
+            preconditions: vec![SymbolicAtom { predicate: p_start, args: vec![SkillArg::Var(0)] }],
+            steps: vec![SkillStep { action_kind: a_step1, args: vec![SkillArg::Var(0)] }],
+            add_effects: vec![SymbolicAtom { predicate: p_mid, args: vec![SkillArg::Var(0)] }],
+            del_effects: vec![SymbolicAtom { predicate: p_start, args: vec![SkillArg::Var(0)] }],
+            stats: Default::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: None,
+            abstraction_level: 1,
+            mdl_gain: 1.0,
+            effect_delta_vec: Vec::new(),
+        });
+        lib.skills.push(ProceduralSkill {
+            id: 2,
+            name: "s_rel_2".into(),
+            num_params: 1,
+            preconditions: vec![SymbolicAtom { predicate: p_mid, args: vec![SkillArg::Var(0)] }],
+            steps: vec![SkillStep { action_kind: a_step2, args: vec![SkillArg::Var(0)] }],
+            add_effects: vec![SymbolicAtom { predicate: p_goal, args: vec![SkillArg::Var(0)] }],
+            del_effects: vec![SymbolicAtom { predicate: p_mid, args: vec![SkillArg::Var(0)] }],
+            stats: Default::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: None,
+            abstraction_level: 1,
+            mdl_gain: 1.0,
+            effect_delta_vec: Vec::new(),
+        });
+
+        // 50 distractor skills with orthogonal deterministic predicate embeddings.
+        for d in 0..50u32 {
+            let dp_pre = ConceptId(21_000 + d * 2);
+            let dp_add = ConceptId(21_001 + d * 2);
+            lib.skills.push(ProceduralSkill {
+                id: 10 + d as u64,
+                name: format!("distractor_{d}"),
+                num_params: 1,
+                preconditions: vec![SymbolicAtom { predicate: dp_pre, args: vec![SkillArg::Var(0)] }],
+                steps: vec![SkillStep { action_kind: ConceptId(22_000 + d), args: vec![SkillArg::Var(0)] }],
+                add_effects: vec![SymbolicAtom { predicate: dp_add, args: vec![SkillArg::Var(0)] }],
+                del_effects: vec![SymbolicAtom { predicate: dp_pre, args: vec![SkillArg::Var(0)] }],
+                stats: Default::default(),
+                created_epoch: 1,
+                rehearsed: false,
+                concept_id: None,
+                abstraction_level: 1,
+                mdl_gain: 1.0,
+                effect_delta_vec: Vec::new(),
+            });
+        }
+
+        // Pre-populate effect_delta_vec via AssociativeMemory.
+        for sk in &mut lib.skills {
+            sk.effect_delta_vec = mem.compute_skill_effect_delta_vec(sk);
+        }
+        let mut init = BTreeSet::new();
+        init.insert(GroundedAtom { predicate: p_start, args: vec![ent] });
+        let goal = vec![GroundedAtom { predicate: p_goal, args: vec![ent] }];
+
+        let mut lib_unguided = lib.clone();
+        let unguided = plan_symbolic_task(&init, &goal, &[], Some(&mut lib_unguided), 100, 0.45, 2);
+        assert!(unguided.solved);
+
+        let mut lib_guided = lib.clone();
+        let guided = plan_symbolic_task_guided(&init, &goal, &[], Some(&mut lib_guided), &mem, 100, 0.45, 8, 2);
+        assert!(guided.solved);
+
+        let reduction = 1.0 - (guided.match_checks as f32 / unguided.match_checks.max(1) as f32);
+        assert!(
+            reduction >= 0.30,
+            "expected >= 30% fewer match_checks, got {:.1}% (unguided={}, guided={})",
+            reduction * 100.0,
+            unguided.match_checks,
+            guided.match_checks
+        );
+
+        // Stall-fallback check: even with top_k = 1, solve rate never drops.
+        let mut lib_k1 = lib;
+        let fallback = plan_symbolic_task_guided(&init, &goal, &[], Some(&mut lib_k1), &mem, 100, 0.45, 1, 2);
+        assert!(fallback.solved);
     }
 }

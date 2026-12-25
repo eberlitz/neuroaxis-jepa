@@ -1830,6 +1830,16 @@ impl CognitiveEngine {
         self.consolidate_procedural_skills_in_sleep_report().1
     }
 
+    /// Runs sleep-time MDL-gated relational predicate invention (`M125-6`).
+    pub fn invent_relational_abstractions_in_sleep(
+        &mut self,
+    ) -> Vec<neuroaxis_core::RelationalAbstraction> {
+        crate::reasoning::AbstractReasoner::invent_relational_abstractions(
+            &mut self.memory,
+            self.epoch,
+        )
+    }
+
     /// Runs up to `max_rollouts` bounded, quarantined `M114` multi-step mental rehearsal rollouts (`P1-B`).
     ///
     /// Pool 1 walks confirmed, non-thought 2-hop relational chains (`a --r1--> b --r2--> c`) seeded

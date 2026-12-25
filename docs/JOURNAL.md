@@ -2367,3 +2367,24 @@
   - `cargo nextest run --offline --workspace`: **`673/674`** passed on full run + `m81_meta_params_bounds_directionality_and_policy_isolation` passed (`1/1`, `0.075s`, transient `6e-8` 1-ULP float diff).
   - `bench scientist`: **`98.6%`** (`0.075s`, `0` regressions).
   - Ready for `M125-6` (`512d` goal-delta neural recognition guidance & relational predicate invention).
+
+### D-132 (`M125-6`) — `512d` Goal-Delta Neural Recognition Guidance & MDL Relational Predicate Invention *(2026-12-25)*
+
+- **Scope:** Completed `M125` Phase 2 (`M125-6`, pure-Rust, `100%` CPU, `0` `.bpk` writes, `0` changes to `data/baselines/m125_step0_abstraction.json` or `data/backup_pre_m122/`). `M125-5` committed and pushed prior as `9890f0b`.
+- **Changes Landed:**
+  1. **Core & Memory (`crates/neuroaxis-core/src/{scientist.rs,lib.rs,thought_ir.rs}`, `crates/neuroaxis-memory/src/lib.rs`):** Added `#[serde(default)] effect_delta_vec: Vec<f32>` to `ProceduralSkill`; added `instantiate_ranked_skills` sharing `instantiate_skill_at`; added `RelationalMotif` (`Chain2Hop`, `PropertyBundle`, `ComposedChain`), `RelationalAbstraction`, and `RelationalDerivation`; added `#[serde(default)] relational_abstractions` on `AssociativeMemory` + `AssociativeMemorySnapshot` (CBOR v4 round-trip); added `compute_skill_effect_delta_vec` / `refresh_skill_effect_delta_vecs` (invoked on `reify_procedural_skill`); made `ThoughtNode::collect_grounding_spans` `pub`.
+  2. **`512d` Neural Recognition Guidance (`crates/neuroaxis-workspace/src/scientist.rs`):** Added `encode_atoms_512d`, `compute_goal_delta_512d`, and `plan_symbolic_task_guided` (ranks skills by cosine similarity between `Δz = l2_norm(encode(goal) - encode(state))` and `effect_delta_vec`, expands Top-`K` first, falls back to full scan on stall with summed `match_checks`/`nodes_expanded`).
+  3. **MDL-Gated Relational Predicate Invention & `ThoughtIR` Unfolding (`crates/neuroaxis-workspace/src/{reasoning.rs,discourse_planner.rs,engine.rs}`):** Added `AbstractReasoner::invent_relational_abstractions` (Pass 1 `Chain2Hop`, Pass 2 maximal `PropertyBundle`, Pass 3 Level-2+ `ComposedChain`; real confirmed non-quarantined evidence only), `AbstractReasoner::infer_relational_abstractions` (cycle/depth-guarded recursive evaluation), `MemoryTomUnfoldResolver` relational abstraction unfolding, `build_thought_ir_from_relational_derivation`, and `CognitiveEngine::invent_relational_abstractions_in_sleep`.
+  4. **Benchmark Probes (`crates/neuroaxis-workspace/src/abstraction_bench.rs`):** Added `#[serde(default)]` `RecognitionGuidanceProbeReport`, `PredicateInventionProbeReport`, and `m125_6_gate_passed` (preserving `--compare data/baselines/m125_step0_abstraction.json` compatibility).
+- **Measured Results:**
+  - `bench abstraction --compare data/baselines/m125_step0_abstraction.json --show-thought-ir` (`64.7 ms`):
+    - `wake_sleep_mdl`: `skills=6`, `max_lvl=2`, T1 **`100.0%`** (`1.0` node), T2 **`100.0%`** (`1.0` node vs `48.0`), T3 **`100.0% (+100.0 pp)`** (`9.0` nodes vs `251.0`), noise `0/20`, `ThoughtIR` `0` leaks / `88.9%` compression / ToM PASS, CBOR v4 `6 -> 6` / T2 `100%` / T3 `100%`.
+    - **`Recognition probe`: PASS** (`skills=56, top_k=8, solve=100.0% -> 100.0%, match_checks=56760 -> 12864,` **`reduction=77.3%`** vs `>= 30%` gate).
+    - **`Predicate probe`: PASS** (`chain2=true, bundle=true, l2=true, unseen=true, leaks=0, tom=true, cbor=true, noise_junk=0, false_deriv=0`).
+    - **`m125_5_gate=PASS | m125_6_gate=PASS`**.
+  - `bench scientist`: **`98.6%`** (`0.075s`, `0` regressions).
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`92.81s`, `RSS=1895.4 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **100% PASS** (exit `0`).
+  - `codebase-memory-mcp`: re-indexed (`203` files, `15,886` nodes, `91,272` edges).
+- **Status:** `M125` Phases 1 & 2 complete; ready for `M126` (dedicated `100M–300M` serial `ThoughtIR -> Text` realizer replacing Option 2).

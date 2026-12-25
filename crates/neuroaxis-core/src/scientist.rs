@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConceptId, SelfModel, stable_hash};
+use crate::{ConceptId, SelfModel, SemanticRelationKind, stable_hash};
 
 // =============================================================================
 // Part 1: Active Bayesian Causal Experimental Design (R-123..R-127)
@@ -378,6 +378,9 @@ pub struct ProceduralSkill {
     /// Net Minimum Description Length gain recorded when this skill was admitted (`M125-4`/`M125-5`).
     #[serde(default)]
     pub mdl_gain: f32,
+    /// Learned `512d` effect-delta embedding for DreamCoder-style neural recognition ranking (`M125-6`).
+    #[serde(default)]
+    pub effect_delta_vec: Vec<f32>,
 }
 
 impl ProceduralSkill {
@@ -708,6 +711,7 @@ impl ProceduralSkillLibrary {
             concept_id: None,
             abstraction_level: 1u8.saturating_add(max_child_level),
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         };
         let sig = candidate.structural_signature();
         if let Some(existing) = self.skills.iter_mut().find(|s| s.structural_signature() == sig) {
@@ -1175,77 +1179,122 @@ impl ProceduralSkillLibrary {
         let mut total_checks = 0usize;
         let state_vec: Vec<&GroundedAtom> = state.iter().collect();
 
-        for sk in &mut self.skills {
-            sk.stats.match_attempts = sk.stats.match_attempts.saturating_add(1);
-            let mut found_bindings: Vec<Vec<ConceptId>> = Vec::new();
-            let mut env = vec![None; sk.num_params as usize];
-            unify_preconditions(
-                &sk.preconditions,
-                0,
+        for idx in 0..self.skills.len() {
+            Self::instantiate_skill_at(
+                &mut self.skills[idx],
+                state,
                 &state_vec,
-                &mut env,
-                &mut found_bindings,
-                max_bindings_per_skill.max(1),
+                max_bindings_per_skill,
+                &mut out,
                 &mut total_checks,
             );
+        }
+        (out, total_checks)
+    }
 
-            for binding in found_bindings {
-                let mut next = state.clone();
-                for d in &sk.del_effects {
-                    if let Some(gd) = ground_atom(d, &binding) {
-                        next.remove(&gd);
-                    }
-                }
-                for a in &sk.add_effects {
-                    if let Some(ga) = ground_atom(a, &binding) {
-                        next.insert(ga);
-                    }
-                }
-                let grounded_steps: Vec<(ConceptId, Vec<ConceptId>)> = sk
-                    .steps
-                    .iter()
-                    .map(|st| {
-                        let args = st
-                            .args
-                            .iter()
-                            .filter_map(|arg| match arg {
-                                SkillArg::Var(v) => binding.get(*v as usize).copied(),
-                                SkillArg::Const(c) => Some(*c),
-                            })
-                            .collect();
-                        (st.action_kind, args)
-                    })
-                    .collect();
-                let grounded_pre: Vec<GroundedAtom> = sk
-                    .preconditions
-                    .iter()
-                    .filter_map(|p| ground_atom(p, &binding))
-                    .collect();
-                let grounded_add: Vec<GroundedAtom> = sk
-                    .add_effects
-                    .iter()
-                    .filter_map(|a| ground_atom(a, &binding))
-                    .collect();
-                let grounded_del: Vec<GroundedAtom> = sk
-                    .del_effects
-                    .iter()
-                    .filter_map(|d| ground_atom(d, &binding))
-                    .collect();
-                out.push(SkillInstantiation {
-                    skill_id: sk.id,
-                    bindings: binding,
-                    next_state: next,
-                    primitive_steps: sk.steps.len(),
-                    grounded_steps,
-                    skill_concept_id: sk.concept_id,
-                    abstraction_level: sk.abstraction_level,
-                    grounded_pre,
-                    grounded_add,
-                    grounded_del,
-                });
+    /// Instantiates only the specified ranked subset of skill indices (`M125-6` neural recognition
+    /// guidance), returning `(instantiations, total_match_checks)` with exact accounting.
+    pub fn instantiate_ranked_skills(
+        &mut self,
+        state: &BTreeSet<GroundedAtom>,
+        skill_indices: &[usize],
+        max_bindings_per_skill: usize,
+    ) -> (Vec<SkillInstantiation>, usize) {
+        let mut out = Vec::new();
+        let mut total_checks = 0usize;
+        let state_vec: Vec<&GroundedAtom> = state.iter().collect();
+
+        for &idx in skill_indices {
+            if let Some(sk) = self.skills.get_mut(idx) {
+                Self::instantiate_skill_at(
+                    sk,
+                    state,
+                    &state_vec,
+                    max_bindings_per_skill,
+                    &mut out,
+                    &mut total_checks,
+                );
             }
         }
         (out, total_checks)
+    }
+
+    fn instantiate_skill_at(
+        sk: &mut ProceduralSkill,
+        state: &BTreeSet<GroundedAtom>,
+        state_vec: &[&GroundedAtom],
+        max_bindings_per_skill: usize,
+        out: &mut Vec<SkillInstantiation>,
+        total_checks: &mut usize,
+    ) {
+        sk.stats.match_attempts = sk.stats.match_attempts.saturating_add(1);
+        let mut found_bindings: Vec<Vec<ConceptId>> = Vec::new();
+        let mut env = vec![None; sk.num_params as usize];
+        unify_preconditions(
+            &sk.preconditions,
+            0,
+            state_vec,
+            &mut env,
+            &mut found_bindings,
+            max_bindings_per_skill.max(1),
+            total_checks,
+        );
+
+        for binding in found_bindings {
+            let mut next = state.clone();
+            for d in &sk.del_effects {
+                if let Some(gd) = ground_atom(d, &binding) {
+                    next.remove(&gd);
+                }
+            }
+            for a in &sk.add_effects {
+                if let Some(ga) = ground_atom(a, &binding) {
+                    next.insert(ga);
+                }
+            }
+            let grounded_steps: Vec<(ConceptId, Vec<ConceptId>)> = sk
+                .steps
+                .iter()
+                .map(|st| {
+                    let args = st
+                        .args
+                        .iter()
+                        .filter_map(|arg| match arg {
+                            SkillArg::Var(v) => binding.get(*v as usize).copied(),
+                            SkillArg::Const(c) => Some(*c),
+                        })
+                        .collect();
+                    (st.action_kind, args)
+                })
+                .collect();
+            let grounded_pre: Vec<GroundedAtom> = sk
+                .preconditions
+                .iter()
+                .filter_map(|p| ground_atom(p, &binding))
+                .collect();
+            let grounded_add: Vec<GroundedAtom> = sk
+                .add_effects
+                .iter()
+                .filter_map(|a| ground_atom(a, &binding))
+                .collect();
+            let grounded_del: Vec<GroundedAtom> = sk
+                .del_effects
+                .iter()
+                .filter_map(|d| ground_atom(d, &binding))
+                .collect();
+            out.push(SkillInstantiation {
+                skill_id: sk.id,
+                bindings: binding,
+                next_state: next,
+                primitive_steps: sk.steps.len(),
+                grounded_steps,
+                skill_concept_id: sk.concept_id,
+                abstraction_level: sk.abstraction_level,
+                grounded_pre,
+                grounded_add,
+                grounded_del,
+            });
+        }
     }
 }
 
@@ -1527,6 +1576,60 @@ fn unfold_grounded_step_inner(
     active_stack.pop();
 }
 
+// =============================================================================
+// Part 3: MDL-Gated Relational Predicate Invention (`M125-6`)
+// =============================================================================
+
+fn default_rel_abstraction_level() -> u8 {
+    1
+}
+
+/// Compositional relational motif compressed into a newly invented `ConceptId` (`M125-6`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RelationalMotif {
+    /// Recurring 2-hop chain `?X --[rel1]--> ?Y  ∧  ?Y --[rel2]--> ?Z`.
+    Chain2Hop {
+        rel1: SemanticRelationKind,
+        rel2: SemanticRelationKind,
+    },
+    /// Recurring multi-property conjunction shared by multiple entities (sorted, deduped, `len >= 2`).
+    PropertyBundle {
+        properties: Vec<(SemanticRelationKind, ConceptId)>,
+    },
+    /// Higher-order composition `?X --[first_predicate]--> ?Y  ∧  ?Y --[second_predicate]--> ?Z`.
+    ComposedChain {
+        first_predicate: ConceptId,
+        second_predicate: ConceptId,
+    },
+}
+
+/// Newly minted relational predicate / property-bundle abstraction (`M125-6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationalAbstraction {
+    pub concept_id: ConceptId,
+    pub motif: RelationalMotif,
+    #[serde(default = "default_rel_abstraction_level")]
+    pub abstraction_level: u8,
+    #[serde(default)]
+    pub support: usize,
+    #[serde(default)]
+    pub mdl_gain: f32,
+    #[serde(default)]
+    pub created_epoch: u64,
+}
+
+/// Concrete inference emitted by applying an invented [`RelationalAbstraction`] to an entity (`M125-6`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationalDerivation {
+    pub predicate_concept: ConceptId,
+    pub subject: ConceptId,
+    /// `Some(z)` for binary `Chain2Hop`/`ComposedChain`; `None` for unary `PropertyBundle`.
+    pub object: Option<ConceptId>,
+    pub abstraction_level: u8,
+    pub via_intermediates: Vec<ConceptId>,
+    pub confidence: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1647,6 +1750,7 @@ mod tests {
             concept_id: None,
             abstraction_level: 0,
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         });
         let pruned = lib.prune_low_utility_in_sleep(5, 100);
         assert_eq!(pruned, 1);
@@ -1894,6 +1998,7 @@ mod tests {
             concept_id: Some(cyc_a),
             abstraction_level: 1,
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         });
         let self_step = GroundedActionStep {
             action_kind: cyc_a,
@@ -1919,6 +2024,7 @@ mod tests {
             concept_id: Some(cyc_m1),
             abstraction_level: 1,
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         });
         lib.skills.push(ProceduralSkill {
             id: 302,
@@ -1934,6 +2040,7 @@ mod tests {
             concept_id: Some(cyc_b),
             abstraction_level: 1,
             mdl_gain: 0.0,
+            effect_delta_vec: Vec::new(),
         });
         let mut_step = GroundedActionStep {
             action_kind: cyc_m1,

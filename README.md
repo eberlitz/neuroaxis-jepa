@@ -170,6 +170,7 @@ All scores below are from the **`M123`/`M124` permissive build** with strict lea
 | **Sound Imag. (`M93`)** | `ESC-50 Fold-5` (`n=400`, zero-shot) | `oracle_vocos cycle_cos 0.943` · `seam_naive click_ratio 0.801` | `20s` (`56.4 MiB`) |
 | **Theory of Mind** | `tom-bench` | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | CPU/core |
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
+| **Recursive Abstr. (`M125`)** | `bench abstraction` (3-tier, `56` skills) | **`T1/T2/T3 100%` (`max_lvl=2`) · `rec -77.3%` · `pred PASS` (`0` noise)** | CPU/core (`64.7 ms`) |
 
 *\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual and MCQ gaps reflect compact from-scratch permissive training budgets and flat (non-recursive) concept libraries — directly addressed by the `M125`–`M126` pivot ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md), `D-131`).*
 

@@ -233,6 +233,32 @@ pub struct CborPersistenceProbeReport {
     pub passed: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RecognitionGuidanceProbeReport {
+    pub skills_count: usize,
+    pub top_k: usize,
+    pub unguided_solve_rate: f32,
+    pub guided_solve_rate: f32,
+    pub unguided_match_checks: usize,
+    pub guided_match_checks: usize,
+    pub match_check_reduction_pct: f32,
+    pub passed: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PredicateInventionProbeReport {
+    pub chain_2hop_invented: bool,
+    pub property_bundle_invented: bool,
+    pub composed_l2_invented: bool,
+    pub unseen_inferred: bool,
+    pub raw_id_leaks: usize,
+    pub tom_differentiated: bool,
+    pub cbor_roundtrip_ok: bool,
+    pub noise_junk_minted: usize,
+    pub noise_false_derivations: usize,
+    pub passed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AbstractionBenchReport {
     pub seed: u64,
@@ -245,6 +271,12 @@ pub struct AbstractionBenchReport {
     pub cbor_probe: CborPersistenceProbeReport,
     pub step0_separation_verified: bool,
     pub m125_5_gate_passed: bool,
+    #[serde(default)]
+    pub recognition_probe: RecognitionGuidanceProbeReport,
+    #[serde(default)]
+    pub predicate_invention_probe: PredicateInventionProbeReport,
+    #[serde(default)]
+    pub m125_6_gate_passed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1150,6 +1182,10 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
         && thought_ir_probe.passed
         && cbor_probe.passed;
 
+    let recognition_probe = run_recognition_probe(&ws_mem, &eval_t2, &eval_t3, cfg.max_nodes, eta);
+    let predicate_invention_probe = run_predicate_invention_probe(cfg.seed);
+    let m125_6_gate_passed = recognition_probe.passed && predicate_invention_probe.passed;
+
     AbstractionBenchReport {
         seed: cfg.seed,
         max_nodes: cfg.max_nodes,
@@ -1161,6 +1197,321 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
         cbor_probe,
         step0_separation_verified,
         m125_5_gate_passed,
+        recognition_probe,
+        predicate_invention_probe,
+        m125_6_gate_passed,
+    }
+}
+
+fn run_recognition_probe(
+    base_mem: &AssociativeMemory,
+    eval_t2: &[TaskInstance],
+    eval_t3: &[TaskInstance],
+    max_nodes: usize,
+    eta: f32,
+) -> RecognitionGuidanceProbeReport {
+    use crate::scientist::plan_symbolic_task_guided;
+    use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ProceduralSkill, SkillArg, SkillStep, SymbolicAtom};
+
+    let mut rec_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+    let mut lib = base_mem.procedural_skills().clone();
+    lib.max_skills = 128;
+
+    // Add 50 distractor skills with distinct predicates so the library has >= 50 skills.
+    let next_id_start = lib.next_skill_id.max(100);
+    for d in 0..50u32 {
+        let dp_pre = ConceptId(500_000 + d * 2);
+        let dp_add = ConceptId(500_001 + d * 2);
+        lib.skills.push(ProceduralSkill {
+            id: next_id_start + d as u64,
+            name: format!("m125_6_distractor_{d}"),
+            num_params: 1,
+            preconditions: vec![SymbolicAtom {
+                predicate: dp_pre,
+                args: vec![SkillArg::Var(0)],
+            }],
+            steps: vec![SkillStep {
+                action_kind: ConceptId(510_000 + d),
+                args: vec![SkillArg::Var(0)],
+            }],
+            add_effects: vec![SymbolicAtom {
+                predicate: dp_add,
+                args: vec![SkillArg::Var(0)],
+            }],
+            del_effects: vec![SymbolicAtom {
+                predicate: dp_pre,
+                args: vec![SkillArg::Var(0)],
+            }],
+            stats: Default::default(),
+            created_epoch: 1,
+            rehearsed: false,
+            concept_id: None,
+            abstraction_level: 1,
+            mdl_gain: 1.0,
+            effect_delta_vec: Vec::new(),
+        });
+    }
+    lib.next_skill_id = next_id_start + 50;
+
+    // Populate 512d effect_delta_vec for every skill.
+    for sk in &mut lib.skills {
+        sk.effect_delta_vec = rec_mem.compute_skill_effect_delta_vec(sk);
+    }
+    *rec_mem.procedural_skills_mut() = lib.clone();
+
+    let skills_count = lib.skills.len();
+    let top_k = 8usize;
+    let total_tasks = eval_t2.len() + eval_t3.len();
+
+    let mut lib_u = lib.clone();
+    let mut u_solved = 0usize;
+    let mut u_checks = 0usize;
+    for task in eval_t2.iter().chain(eval_t3.iter()) {
+        let out = plan_symbolic_task(&task.init, &task.goal, &task.ops, Some(&mut lib_u), max_nodes, eta, 4);
+        if out.solved {
+            u_solved += 1;
+        }
+        u_checks += out.match_checks;
+    }
+
+    let mut lib_g = lib;
+    let mut g_solved = 0usize;
+    let mut g_checks = 0usize;
+    for task in eval_t2.iter().chain(eval_t3.iter()) {
+        let out = plan_symbolic_task_guided(
+            &task.init,
+            &task.goal,
+            &task.ops,
+            Some(&mut lib_g),
+            &rec_mem,
+            max_nodes,
+            eta,
+            top_k,
+            4,
+        );
+        if out.solved {
+            g_solved += 1;
+        }
+        g_checks += out.match_checks;
+    }
+
+    let unguided_solve_rate = u_solved as f32 / total_tasks.max(1) as f32;
+    let guided_solve_rate = g_solved as f32 / total_tasks.max(1) as f32;
+    let match_check_reduction_pct = if u_checks > 0 {
+        (1.0 - (g_checks as f32 / u_checks as f32)) * 100.0
+    } else {
+        0.0
+    };
+    let passed = skills_count >= 50
+        && match_check_reduction_pct >= 30.0
+        && guided_solve_rate >= unguided_solve_rate;
+
+    RecognitionGuidanceProbeReport {
+        skills_count,
+        top_k,
+        unguided_solve_rate,
+        guided_solve_rate,
+        unguided_match_checks: u_checks,
+        guided_match_checks: g_checks,
+        match_check_reduction_pct,
+        passed,
+    }
+}
+
+fn run_predicate_invention_probe(seed: u64) -> PredicateInventionProbeReport {
+    use crate::discourse_planner::build_thought_ir_from_relational_derivation;
+    use crate::reasoning::AbstractReasoner;
+    use neuroaxis_core::{
+        DEFAULT_CONCEPT_DIM, LanguageTag, PartOfSpeech, RelationalMotif, SemanticCategory,
+        SemanticRelationKind,
+    };
+    use neuroaxis_memory::RelationSource;
+
+    let en = LanguageTag::new("en");
+    let add_named = |mem: &mut AssociativeMemory, name: &str| -> Option<ConceptId> {
+        let emb = neuroaxis_core::deterministic_unit_vec(
+            neuroaxis_core::stable_hash(name.as_bytes()) ^ seed,
+            DEFAULT_CONCEPT_DIM,
+        );
+        let cid = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                emb,
+                None,
+                1,
+            )
+            .ok()?;
+        mem.bind_lexeme_hebbian(name, en.clone(), cid, 0.95);
+        Some(cid)
+    };
+
+    let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+    for i in 0..4 {
+        if let (Some(x), Some(y), Some(z), Some(w), Some(u)) = (
+            add_named(&mut mem, &format!("px_{i}")),
+            add_named(&mut mem, &format!("py_{i}")),
+            add_named(&mut mem, &format!("pz_{i}")),
+            add_named(&mut mem, &format!("pw_{i}")),
+            add_named(&mut mem, &format!("pu_{i}")),
+        ) {
+            mem.learn_relation_with_source(x, SemanticRelationKind::LocatedIn, y, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::PartOf, z, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(z, SemanticRelationKind::LocatedIn, w, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(w, SemanticRelationKind::PartOf, u, 0.0, 1, RelationSource::HumanDirect);
+        }
+    }
+    let mut lizard_id_opt = None;
+    if let (Some(warm), Some(mammal), Some(lizard)) = (
+        add_named(&mut mem, "warm"),
+        add_named(&mut mem, "mammal"),
+        add_named(&mut mem, "lizard"),
+    ) {
+        lizard_id_opt = Some(lizard);
+        for name in ["wolf", "fox", "lynx"] {
+            if let Some(e) = add_named(&mut mem, name) {
+                mem.learn_relation_with_source(e, SemanticRelationKind::HasProperty, warm, 0.0, 1, RelationSource::HumanDirect);
+                mem.learn_relation_with_source(e, SemanticRelationKind::Hypernym, mammal, 0.0, 1, RelationSource::HumanDirect);
+            }
+        }
+        mem.learn_relation_with_source(lizard, SemanticRelationKind::HasProperty, warm, 0.0, 1, RelationSource::HumanDirect);
+    }
+
+    let invented = AbstractReasoner::invent_relational_abstractions(&mut mem, 2);
+    let chain_2hop_invented = invented.iter().any(|a| {
+        matches!(
+            a.motif,
+            RelationalMotif::Chain2Hop {
+                rel1: SemanticRelationKind::LocatedIn,
+                rel2: SemanticRelationKind::PartOf
+            }
+        )
+    });
+    let property_bundle_invented = invented
+        .iter()
+        .any(|a| matches!(a.motif, RelationalMotif::PropertyBundle { .. }));
+    let l2_abs = invented
+        .iter()
+        .find(|a| matches!(a.motif, RelationalMotif::ComposedChain { .. }))
+        .cloned();
+    let composed_l2_invented = l2_abs.as_ref().is_some_and(|a| a.abstraction_level >= 2);
+
+    // Test CBOR v4 persistence of relational abstractions before mutating names for ToM.
+    let cbor_path = std::env::temp_dir().join(format!(
+        "neuroaxis_m125_6_rel_cbor_{}_{}.cbor",
+        std::process::id(),
+        seed
+    ));
+    let cbor_roundtrip_ok = if mem.save_cbor(&cbor_path).is_ok() {
+        let loaded = AssociativeMemory::load_cbor(&cbor_path);
+        let _ = std::fs::remove_file(&cbor_path);
+        loaded.is_ok_and(|lm| lm.relational_abstractions().len() == mem.relational_abstractions().len())
+    } else {
+        let _ = std::fs::remove_file(&cbor_path);
+        false
+    };
+
+    // Unseen entity inference + ThoughtIR pre/post-naming ToM unfolding.
+    let mut unseen_inferred = false;
+    let mut raw_id_leaks = 0usize;
+    let mut tom_differentiated = false;
+    if let (Some(l2), Some(ux), Some(uy), Some(uz), Some(uw), Some(uu)) = (
+        l2_abs,
+        add_named(&mut mem, "unseen_rx"),
+        add_named(&mut mem, "unseen_ry"),
+        add_named(&mut mem, "unseen_rz"),
+        add_named(&mut mem, "unseen_rw"),
+        add_named(&mut mem, "unseen_ru"),
+    ) {
+        mem.learn_relation_with_source(ux, SemanticRelationKind::LocatedIn, uy, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(uy, SemanticRelationKind::PartOf, uz, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(uz, SemanticRelationKind::LocatedIn, uw, 0.0, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(uw, SemanticRelationKind::PartOf, uu, 0.0, 3, RelationSource::HumanDirect);
+        let derivs = AbstractReasoner::infer_relational_abstractions(&mem, ux);
+        if let Some(d) = derivs.iter().find(|d| d.predicate_concept == l2.concept_id) {
+            unseen_inferred = d.object == Some(uu);
+            let ir_pre = build_thought_ir_from_relational_derivation(&mem, d, &en, None, 3);
+            raw_id_leaks += usize::from(ir_pre.has_raw_unnamed_id_leak());
+
+            mem.bind_lexeme_hebbian("deep_nested_in", en.clone(), l2.concept_id, 0.95);
+            if let (Some(inf), Some(uninf)) = (
+                add_named(&mut mem, "rel_listener_informed"),
+                add_named(&mut mem, "rel_listener_uninformed"),
+            ) {
+                mem.epistemic_state_mut()
+                    .record_agent_knows_concept(inf, l2.concept_id);
+                mem.epistemic_state_mut()
+                    .record_agent_lacks_concept(uninf, l2.concept_id);
+                let ir_inf = build_thought_ir_from_relational_derivation(&mem, d, &en, Some(inf), 3);
+                let ir_uninf =
+                    build_thought_ir_from_relational_derivation(&mem, d, &en, Some(uninf), 3);
+                raw_id_leaks += usize::from(ir_inf.has_raw_unnamed_id_leak());
+                raw_id_leaks += usize::from(ir_uninf.has_raw_unnamed_id_leak());
+                tom_differentiated = ir_uninf.node_count() > ir_inf.node_count();
+            }
+        }
+    }
+
+    // Noise graph control: 0 junk predicates and 0 false derivations.
+    let mut noise_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+    let kinds = [
+        SemanticRelationKind::Hypernym,
+        SemanticRelationKind::Causes,
+        SemanticRelationKind::UsedFor,
+        SemanticRelationKind::Similar,
+        SemanticRelationKind::Antonym,
+    ];
+    let mut noise_subjects = Vec::new();
+    for i in 0..20usize {
+        if let (Some(a), Some(b)) = (
+            add_named(&mut noise_mem, &format!("rn_a_{i}")),
+            add_named(&mut noise_mem, &format!("rn_b_{i}")),
+        ) {
+            noise_mem.learn_relation_with_source(
+                a,
+                kinds[i % kinds.len()],
+                b,
+                0.0,
+                1,
+                RelationSource::HumanDirect,
+            );
+            noise_subjects.push(a);
+        }
+    }
+    let noise_junk_minted = AbstractReasoner::invent_relational_abstractions(&mut noise_mem, 2).len();
+    let mut noise_false_derivations = 0usize;
+    for s in noise_subjects {
+        noise_false_derivations += AbstractReasoner::infer_relational_abstractions(&noise_mem, s).len();
+    }
+
+    // Check partial entity on main memory yields 0 false derivations.
+    if let Some(lizard_id) = lizard_id_opt {
+        noise_false_derivations +=
+            AbstractReasoner::infer_relational_abstractions(&mem, lizard_id).len();
+    }
+
+    let passed = chain_2hop_invented
+        && property_bundle_invented
+        && composed_l2_invented
+        && unseen_inferred
+        && raw_id_leaks == 0
+        && tom_differentiated
+        && cbor_roundtrip_ok
+        && noise_junk_minted == 0
+        && noise_false_derivations == 0;
+
+    PredicateInventionProbeReport {
+        chain_2hop_invented,
+        property_bundle_invented,
+        composed_l2_invented,
+        unseen_inferred,
+        raw_id_leaks,
+        tom_differentiated,
+        cbor_roundtrip_ok,
+        noise_junk_minted,
+        noise_false_derivations,
+        passed,
     }
 }
 
@@ -1228,9 +1579,34 @@ pub fn print_abstraction_bench_report(report: &AbstractionBenchReport, show_thou
         if report.cbor_probe.passed { "PASS" } else { "PENDING" }
     );
     println!(
-        "  Step-0 separation: {} | M125-5 target gate: {}",
+        "  Recognition probe: {} (skills={}, top_k={}, solve={:.1}% -> {:.1}%, match_checks={} -> {}, reduction={:.1}%)",
+        if report.recognition_probe.passed { "PASS" } else { "FAIL" },
+        report.recognition_probe.skills_count,
+        report.recognition_probe.top_k,
+        report.recognition_probe.unguided_solve_rate * 100.0,
+        report.recognition_probe.guided_solve_rate * 100.0,
+        report.recognition_probe.unguided_match_checks,
+        report.recognition_probe.guided_match_checks,
+        report.recognition_probe.match_check_reduction_pct
+    );
+    println!(
+        "  Predicate probe:   {} (chain2={}, bundle={}, l2={}, unseen={}, leaks={}, tom={}, cbor={}, noise_junk={}, false_deriv={})",
+        if report.predicate_invention_probe.passed { "PASS" } else { "FAIL" },
+        report.predicate_invention_probe.chain_2hop_invented,
+        report.predicate_invention_probe.property_bundle_invented,
+        report.predicate_invention_probe.composed_l2_invented,
+        report.predicate_invention_probe.unseen_inferred,
+        report.predicate_invention_probe.raw_id_leaks,
+        report.predicate_invention_probe.tom_differentiated,
+        report.predicate_invention_probe.cbor_roundtrip_ok,
+        report.predicate_invention_probe.noise_junk_minted,
+        report.predicate_invention_probe.noise_false_derivations
+    );
+    println!(
+        "  Step-0 separation: {} | M125-5 target gate: {} | M125-6 target gate: {}",
         if report.step0_separation_verified { "VERIFIED" } else { "FAILED" },
-        if report.m125_5_gate_passed { "PASS" } else { "PENDING" }
+        if report.m125_5_gate_passed { "PASS" } else { "PENDING" },
+        if report.m125_6_gate_passed { "PASS" } else { "PENDING" }
     );
 }
 
@@ -1323,6 +1699,18 @@ mod tests {
             m3.solved,
             m3.tasks,
             m3.mean_nodes_expanded
+        );
+    }
+
+    #[test]
+    fn m125_6_full_abstraction_bench_clears_recognition_and_predicate_gates() {
+        let cfg = AbstractionBenchConfig::default();
+        let report = run_abstraction_bench(&cfg);
+        assert!(
+            report.m125_6_gate_passed,
+            "M125-6 gate failed: recognition={:?} predicate={:?}",
+            report.recognition_probe,
+            report.predicate_invention_probe
         );
     }
 }
