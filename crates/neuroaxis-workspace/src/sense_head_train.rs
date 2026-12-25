@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -29,7 +29,8 @@ use neuroaxis_core::{LanguageTag, cosine_similarity, stable_hash};
 use neuroaxis_grounding::features::tokenize_ordered_words;
 use neuroaxis_grounding::{
     ContextualTextConfig, ContextualTextEncoder, SENSE_DIM, SENSE_LOGIT_SCALE, SenseHead,
-    build_contextual_text_batch_trimmed_with_lex, lookup_with_morph, maxsim, maxsim_matrix,
+    build_contextual_text_batch_fixed_with_lex, build_contextual_text_batch_trimmed_with_lex,
+    lookup_with_morph, maxsim, maxsim_matrix,
 };
 use neuroaxis_ingest::{OpenWordNetPt, SynsetKey, WordNetCorpus, WordNetSynset};
 use neuroaxis_memory::AssociativeMemory;
@@ -40,6 +41,10 @@ use crate::text_train::{build_word_embedding_lookup_for, deterministic_shuffle};
 
 /// Checkpoint file name. Opt-in until all pre-registered `M118` gates pass.
 pub const SENSE_HEAD_CKPT: &str = "sense_head_64d.bpk";
+/// Fixed total sequence length (`[CLS]` + 31 content tokens) for `--joint-backbone` minibatches
+/// (`M123-9`). Covers all `MAX_VIEW_TOKENS = 24` with zero truncation and `4x` less compute/VRAM
+/// than `64`, eliminating variable-shape CubeCL recompilation/allocator stalls.
+pub const SENSE_JOINT_FIXED_LEN: usize = 32;
 const MAX_VIEW_TOKENS: usize = 24;
 const MAX_VAL_PAIRS: usize = 512;
 const MAX_DIALOGUE_PAIRS: usize = 20_000;
@@ -1172,8 +1177,9 @@ fn joint_tokens(
 ) -> (Tensor<3>, Tensor<2>) {
     let items: Vec<_> = views.iter().map(|v| ((*v).clone(), None)).collect();
     let dim = encoder.dim();
+    let fixed_len = SENSE_JOINT_FIXED_LEN.min(encoder.max_seq_len() + 1);
     let lookup = |w: &str| words.get(w).map(Vec::as_slice);
-    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let batch = build_contextual_text_batch_fixed_with_lex(&items, fixed_len, dim, lookup, train_dev);
     let [n, len] = batch.mask.dims();
     let tokens = encoder.encode_tokens_joint_top2(&batch);
     (
@@ -1191,8 +1197,9 @@ fn joint_content_tokens(
 ) -> (Tensor<3>, Tensor<2>) {
     let items: Vec<_> = views.iter().map(|(v, m)| ((*v).clone(), *m)).collect();
     let dim = encoder.dim();
+    let fixed_len = SENSE_JOINT_FIXED_LEN.min(encoder.max_seq_len() + 1);
     let lookup = |w: &str| words.get(w).map(Vec::as_slice);
-    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let batch = build_contextual_text_batch_fixed_with_lex(&items, fixed_len, dim, lookup, train_dev);
     let [n, len] = batch.mask.dims();
     let seq = len.saturating_sub(1);
     let tokens = encoder.encode_tokens_joint_top2(&batch);
@@ -1209,8 +1216,9 @@ fn joint_masked_and_content_tokens(
 ) -> (Tensor<3>, Tensor<2>, Tensor<3>) {
     let items: Vec<_> = views.iter().map(|(v, m)| ((*v).clone(), Some(*m))).collect();
     let dim = encoder.dim();
+    let fixed_len = SENSE_JOINT_FIXED_LEN.min(encoder.max_seq_len() + 1);
     let lookup = |w: &str| words.get(w).map(Vec::as_slice);
-    let batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, train_dev);
+    let batch = build_contextual_text_batch_fixed_with_lex(&items, fixed_len, dim, lookup, train_dev);
     let [n, len] = batch.mask.dims();
     let seq = len.saturating_sub(1);
     let tokens = encoder.encode_tokens_joint_top2(&batch);
@@ -1241,6 +1249,16 @@ fn joint_masked_and_content_tokens(
     let sel = Tensor::<3>::from_data(TensorData::new(flat_sel, [n, seq, 1]), train_dev);
     let mask_vec = (tok_body.clone() * sel).sum_dim(1).reshape([n, 1, dim]);
     (tok_body, content_mask, mask_vec)
+}
+
+/// Builds a `[1, padded_docs]` additive mask (`0.0` for valid docs, `-1e4` for padded slots)
+/// so `--joint-backbone` batches always have fixed doc count `2 * B` without altering softmax loss.
+fn pad_doc_logits_bias(valid_docs: usize, padded_docs: usize, device: &Device) -> Tensor<2> {
+    let mut bias = vec![0.0_f32; padded_docs];
+    for slot in bias.iter_mut().skip(valid_docs) {
+        *slot = -1.0e4;
+    }
+    Tensor::<2>::from_data(TensorData::new(bias, [1, padded_docs]), device)
 }
 
 /// Trains [`SENSE_HEAD_CKPT`] over `ckpt_dir/contextual_text_{dim}d.bpk` (frozen by default, or
@@ -1337,6 +1355,7 @@ pub fn train_sense_head(
         collected.dropped_wic_exact,
         collected.dropped_wic_5gram,
     );
+    let _ = std::io::stdout().flush();
 
     let val_mean_pooled = validate_mean_pooled(&collected.val_gloss, &frozen)?;
     let val_raw_maxsim = validate(None, &collected.val_gloss, &frozen)?;
@@ -1398,6 +1417,10 @@ pub fn train_sense_head(
         let mut cg_it = collected.train_ctx_gloss.chunks_exact(cfg.batch_size);
         let mut cs_it = ctx_sent_epoch.chunks_exact(cfg.batch_size);
         let mut dlg_it = dialogue_pairs.chunks_exact(cfg.batch_size);
+        let empty_toks: Vec<String> = Vec::new();
+        let padded_n = cfg.batch_size * 2;
+        let epoch_t0 = Instant::now();
+        let mut step_idx = 0usize;
 
         // Interleave batches round-robin across all sources so no tail source overwrites `[MASK]` WSD.
         loop {
@@ -1405,17 +1428,27 @@ pub fn train_sense_head(
 
             if let Some(batch) = gloss_it.next() {
                 stepped = true;
+                step_idx += 1;
                 let glosses: Vec<(&Vec<String>, Option<usize>)> =
                     batch.iter().map(|p| (&p.gloss, None)).collect();
-                let docs: Vec<&Vec<String>> = batch
+                let mut docs: Vec<&Vec<String>> = batch
                     .iter()
                     .map(|p| &p.relational)
                     .chain(batch.iter().filter_map(|p| p.sibling.as_ref()))
                     .collect();
-                let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                let valid_docs = docs.len();
+                let (q, q_mask, d, d_mask, logits_bias) = if let Some(ref enc) = joint_enc {
+                    while docs.len() < padded_n {
+                        docs.push(&empty_toks);
+                    }
                     let (q, qm) = joint_content_tokens(enc, &glosses, &frozen.words, &train_dev);
                     let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
-                    (q, qm, d, dm)
+                    let bias = if valid_docs < padded_n {
+                        Some(pad_doc_logits_bias(valid_docs, padded_n, &train_dev))
+                    } else {
+                        None
+                    };
+                    (q, qm, d, dm, bias)
                 } else {
                     let (q, qm) = frozen.content_tokens(&glosses);
                     let (d, dm) = frozen.tokens(&docs);
@@ -1424,15 +1457,19 @@ pub fn train_sense_head(
                         Tensor::from_inner(qm),
                         Tensor::from_inner(d),
                         Tensor::from_inner(dm),
+                        None,
                     )
                 };
-                let logits = maxsim_matrix(
+                let mut logits = maxsim_matrix(
                     head.forward(q),
                     q_mask,
                     head.forward(d),
                     d_mask,
                 )
                 .mul_scalar(SENSE_LOGIT_SCALE);
+                if let Some(bias) = logits_bias {
+                    logits = logits + bias;
+                }
                 let labels: Vec<i32> = (0..batch.len() as i32).collect();
                 let labels =
                     Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
@@ -1449,6 +1486,7 @@ pub fn train_sense_head(
 
             if let Some(idx_batch) = pt_it.next() {
                 stepped = true;
+                step_idx += 1;
                 let glosses: Vec<(&Vec<String>, Option<usize>)> = idx_batch
                     .iter()
                     .map(|&i| (&collected.train_gloss[i].gloss, None))
@@ -1498,19 +1536,29 @@ pub fn train_sense_head(
 
             if let Some(batch) = cg_it.next() {
                 stepped = true;
+                step_idx += 1;
                 let qs: Vec<(&Vec<String>, Option<usize>)> = batch
                     .iter()
                     .map(|p| (&p.ex_tokens, Some(p.ex_mpos)))
                     .collect();
-                let docs: Vec<&Vec<String>> = batch
+                let mut docs: Vec<&Vec<String>> = batch
                     .iter()
                     .map(|p| &p.profile)
                     .chain(batch.iter().filter_map(|p| p.sibling.as_ref()))
                     .collect();
-                let (q, q_mask, d, d_mask) = if let Some(ref enc) = joint_enc {
+                let valid_docs = docs.len();
+                let (q, q_mask, d, d_mask, logits_bias) = if let Some(ref enc) = joint_enc {
+                    while docs.len() < padded_n {
+                        docs.push(&empty_toks);
+                    }
                     let (q, qm) = joint_content_tokens(enc, &qs, &frozen.words, &train_dev);
                     let (d, dm) = joint_tokens(enc, &docs, &frozen.words, &train_dev);
-                    (q, qm, d, dm)
+                    let bias = if valid_docs < padded_n {
+                        Some(pad_doc_logits_bias(valid_docs, padded_n, &train_dev))
+                    } else {
+                        None
+                    };
+                    (q, qm, d, dm, bias)
                 } else {
                     let (q, qm) = frozen.content_tokens(&qs);
                     let (d, dm) = frozen.tokens(&docs);
@@ -1519,15 +1567,19 @@ pub fn train_sense_head(
                         Tensor::from_inner(qm),
                         Tensor::from_inner(d),
                         Tensor::from_inner(dm),
+                        None,
                     )
                 };
-                let logits = maxsim_matrix(
+                let mut logits = maxsim_matrix(
                     head.forward(q),
                     q_mask,
                     head.forward(d),
                     d_mask,
                 )
                 .mul_scalar(SENSE_LOGIT_SCALE);
+                if let Some(bias) = logits_bias {
+                    logits = logits + bias;
+                }
                 let labels: Vec<i32> = (0..batch.len() as i32).collect();
                 let labels =
                     Tensor::<1, Int>::from_data(TensorData::new(labels, [batch.len()]), &train_dev);
@@ -1544,11 +1596,12 @@ pub fn train_sense_head(
 
             if let Some(idx_batch) = cs_it.next() {
                 stepped = true;
+                step_idx += 1;
                 let a_views: Vec<(&Vec<String>, usize)> = idx_batch
                     .iter()
                     .map(|&i| (&collected.train_ctx_sent[i].a_tokens, collected.train_ctx_sent[i].a_mpos))
                     .collect();
-                let b_views: Vec<(&Vec<String>, usize)> = idx_batch
+                let mut b_views: Vec<(&Vec<String>, usize)> = idx_batch
                     .iter()
                     .map(|&i| (&collected.train_ctx_sent[i].b_tokens, collected.train_ctx_sent[i].b_mpos))
                     .chain(idx_batch.iter().filter_map(|&i| {
@@ -1556,12 +1609,21 @@ pub fn train_sense_head(
                         Some((p.sib_tokens.as_ref()?, p.sib_mpos?))
                     }))
                     .collect();
-                let (qa, qa_mask, ma, db, db_mask, mb) = if let Some(ref enc) = joint_enc {
+                let valid_b = b_views.len();
+                let (qa, qa_mask, ma, db, db_mask, mb, logits_bias) = if let Some(ref enc) = joint_enc {
+                    while b_views.len() < padded_n {
+                        b_views.push((&empty_toks, 0));
+                    }
                     let (qa, qam, ma) =
                         joint_masked_and_content_tokens(enc, &a_views, &frozen.words, &train_dev);
                     let (db, dbm, mb) =
                         joint_masked_and_content_tokens(enc, &b_views, &frozen.words, &train_dev);
-                    (qa, qam, ma, db, dbm, mb)
+                    let bias = if valid_b < padded_n {
+                        Some(pad_doc_logits_bias(valid_b, padded_n, &train_dev))
+                    } else {
+                        None
+                    };
+                    (qa, qam, ma, db, dbm, mb, bias)
                 } else {
                     let (qa, qam, ma) = frozen.masked_and_content_tokens(&a_views);
                     let (db, dbm, mb) = frozen.masked_and_content_tokens(&b_views);
@@ -1572,17 +1634,22 @@ pub fn train_sense_head(
                         Tensor::from_inner(db),
                         Tensor::from_inner(dbm),
                         Tensor::from_inner(mb),
+                        None,
                     )
                 };
                 let q_proj = head.forward(qa);
                 let d_proj = head.forward(db);
-                let logits_ms = maxsim_matrix(q_proj, qa_mask, d_proj, db_mask)
+                let mut logits_ms = maxsim_matrix(q_proj, qa_mask, d_proj, db_mask)
                     .mul_scalar(SENSE_LOGIT_SCALE);
 
                 let ha = head.forward(ma).reshape([idx_batch.len(), SENSE_DIM]);
                 let n_b = b_views.len();
                 let hb = head.forward(mb).reshape([n_b, SENSE_DIM]);
-                let logits_mask = ha.matmul(hb.transpose()).mul_scalar(SENSE_LOGIT_SCALE);
+                let mut logits_mask = ha.matmul(hb.transpose()).mul_scalar(SENSE_LOGIT_SCALE);
+                if let Some(bias) = logits_bias {
+                    logits_ms = logits_ms + bias.clone();
+                    logits_mask = logits_mask + bias;
+                }
 
                 let labels: Vec<i32> = (0..idx_batch.len() as i32).collect();
                 let labels = Tensor::<1, Int>::from_data(
@@ -1604,6 +1671,7 @@ pub fn train_sense_head(
 
             if let Some(batch) = dlg_it.next() {
                 stepped = true;
+                step_idx += 1;
                 let qs: Vec<(&Vec<String>, Option<usize>)> =
                     batch.iter().map(|p| (&p.query, None)).collect();
                 let docs: Vec<&Vec<String>> = batch.iter().map(|p| &p.target).collect();
@@ -1640,6 +1708,20 @@ pub fn train_sense_head(
                     let enc_grads = GradientsParams::from_module(&mut raw_grads, &enc);
                     joint_enc = Some(optim_enc.step(lr_backbone, enc, enc_grads));
                 }
+            }
+
+            if stepped && step_idx.is_multiple_of(500) {
+                let elapsed = epoch_t0.elapsed().as_secs_f32().max(1e-3);
+                println!(
+                    "    ep {}/{} step {}/{} ({:.1} steps/s) | loss_so_far={:.4}",
+                    epoch + 1,
+                    cfg.epochs,
+                    step_idx,
+                    total_batches,
+                    step_idx as f32 / elapsed,
+                    mean_loss * denom / step_idx.max(1) as f32,
+                );
+                let _ = std::io::stdout().flush();
             }
 
             if !stepped {
@@ -1686,6 +1768,7 @@ pub fn train_sense_head(
             ctx_align.best_alpha,
             epoch_score,
         );
+        let _ = std::io::stdout().flush();
     }
 
     let head = best_head;
@@ -1788,7 +1871,7 @@ mod tests {
             d_model: 32,
             n_heads: 2,
             d_ff: 64,
-            vocab_buckets: 128,
+            vocab_buckets: neuroaxis_grounding::CTX_VOCAB_BUCKETS,
             max_seq_len: 16,
         };
         let enc = ContextualTextEncoder::new(&cfg, &dev);
@@ -1822,5 +1905,66 @@ mod tests {
         let out = head2.forward(q2) * qm2.reshape([2, qm_len, 1]);
         let s = out.sum().into_scalar::<f32>();
         assert!(s.is_finite(), "post-step joint output must be finite");
+    }
+
+    #[test]
+    fn joint_backbone_fixed_len_padding_matches_trimmed_unpadded_tokens() {
+        let dev = Device::flex();
+        dev.seed(1239);
+        let dim = 64;
+        let cfg = ContextualTextConfig {
+            dim,
+            d_model: 32,
+            n_heads: 2,
+            d_ff: 64,
+            vocab_buckets: neuroaxis_grounding::CTX_VOCAB_BUCKETS,
+            max_seq_len: SENSE_JOINT_FIXED_LEN,
+        };
+        let enc = ContextualTextEncoder::new(&cfg, &dev);
+        let words: HashMap<String, Vec<f32>> = HashMap::new();
+        let lookup = |w: &str| words.get(w).map(Vec::as_slice);
+
+        let v0 = vec!["river".to_string(), "bank".to_string(), "water".to_string()];
+        let v1 = vec!["money".to_string(), "bank".to_string()];
+        let items = vec![(v0.clone(), None), (v1.clone(), None)];
+
+        let (tok_fixed, mask_fixed) = joint_tokens(&enc, &[&v0, &v1], &words, &dev);
+        assert_eq!(tok_fixed.dims(), [2, SENSE_JOINT_FIXED_LEN - 1, dim]);
+        assert_eq!(mask_fixed.dims(), [2, SENSE_JOINT_FIXED_LEN - 1]);
+
+        let trim_batch = build_contextual_text_batch_trimmed_with_lex(&items, dim, lookup, &dev);
+        let [_, trim_len] = trim_batch.mask.dims();
+        let tok_trim = enc
+            .encode_tokens_joint_top2(&trim_batch)
+            .slice([0..2, 1..trim_len, 0..dim]);
+
+        let fixed_v = tok_fixed
+            .slice([0..2, 0..(trim_len - 1), 0..dim])
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("fixed vec");
+        let trim_v = tok_trim
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("trim vec");
+
+        let mut max_diff = 0.0_f32;
+        for (row, toks) in [&v0, &v1].iter().enumerate() {
+            for pos in 0..toks.len() {
+                let off = (row * (trim_len - 1) + pos) * dim;
+                for d in 0..dim {
+                    let diff = (fixed_v[off + d] - trim_v[off + d]).abs();
+                    if diff > max_diff {
+                        max_diff = diff;
+                    }
+                }
+            }
+        }
+        assert!(
+            max_diff < 1e-4,
+            "fixed-len padding perturbed valid tokens: max_diff={max_diff}"
+        );
     }
 }

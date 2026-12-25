@@ -432,6 +432,66 @@ where
     }
 }
 
+/// Builds a fixed-length padded [`ContextualTextBatch`] with grounded `dim`-d lexical token
+/// embeddings (`seq = fixed_total_len.saturating_sub(1).clamp(1, CTX_MAX_SEQ_LEN) + 1`, `M123-9`).
+/// Longer sequences are truncated cleanly and shorter ones are zero-padded with `mask = 0.0` so
+/// every GPU minibatch has identical `[B, seq]` shape.
+pub fn build_contextual_text_batch_fixed_with_lex<'a, F>(
+    items: &[(Vec<String>, Option<usize>)],
+    fixed_total_len: usize,
+    dim: usize,
+    lookup: F,
+    device: &Device,
+) -> ContextualTextBatch
+where
+    F: Fn(&str) -> Option<&'a [f32]>,
+{
+    let b = items.len();
+    let max_toks = fixed_total_len.saturating_sub(1).clamp(1, CTX_MAX_SEQ_LEN);
+    let seq = max_toks + 1;
+    let mut flat_w = Vec::with_capacity(b * seq);
+    let mut flat_s = Vec::with_capacity(b * seq);
+    let mut flat_f = Vec::with_capacity(b * seq);
+    let mut flat_m = Vec::with_capacity(b * seq);
+    let mut flat_lex = vec![0.0f32; b * seq * dim];
+
+    for (row_idx, (toks, mpos)) in items.iter().enumerate() {
+        let (w, s, f, m) = encode_contextual_tokens(toks, *mpos);
+        flat_w.extend_from_slice(&w[..seq]);
+        flat_s.extend_from_slice(&s[..seq]);
+        flat_f.extend_from_slice(&f[..seq]);
+        flat_m.extend_from_slice(&m[..seq]);
+
+        for (i, tok) in toks.iter().take(max_toks).enumerate() {
+            if *mpos == Some(i) {
+                continue;
+            }
+            let low = tok.trim().to_lowercase();
+            if low.is_empty() {
+                continue;
+            }
+            if let Some(v) = lookup_with_morph(&low, &lookup) {
+                if v.len() == dim {
+                    let pos = i + 1;
+                    let off = (row_idx * seq + pos) * dim;
+                    flat_lex[off..off + dim].copy_from_slice(v);
+                }
+            }
+        }
+    }
+
+    ContextualTextBatch {
+        word_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_w, [b, seq]), device),
+        stem_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_s, [b, seq]), device),
+        suf_ids: Tensor::<2, Int>::from_data(TensorData::new(flat_f, [b, seq]), device),
+        mask: Tensor::<2>::from_data(TensorData::new(flat_m, [b, seq]), device),
+        lex_vecs: Some(Tensor::<3>::from_data(
+            TensorData::new(flat_lex, [b, seq, dim]),
+            device,
+        )),
+    }
+}
+
 /// Pre-LN Multi-Head Self-Attention + FFN Transformer block (`d_model=256, n_heads=4, d_ff=512`).
 #[derive(Module, Debug)]
 struct TextTransformerBlock {
@@ -537,6 +597,11 @@ impl ContextualTextEncoder {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Maximum content tokens supported by `pos_embed` (excluding leading `[CLS]`).
+    pub fn max_seq_len(&self) -> usize {
+        self.pos_embed.weight.dims()[0].saturating_sub(1)
     }
 
     fn encode_backbone(&self, batch: &ContextualTextBatch) -> (Tensor<2>, Tensor<3>) {
