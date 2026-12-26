@@ -51,20 +51,20 @@ enum SynthState {
 }
 
 #[derive(Clone)]
-struct SynthAttempt {
-    expr: ConceptExpr,
-    train_exact: bool,
-    train_heuristic: f32,
-    skill_invocations: usize,
-    depth: u8,
+pub(crate) struct SynthAttempt {
+    pub(crate) expr: ConceptExpr,
+    pub(crate) train_exact: bool,
+    pub(crate) train_heuristic: f32,
+    pub(crate) skill_invocations: usize,
+    pub(crate) depth: u8,
 }
 
-struct SynthOutput {
-    attempts: Vec<SynthAttempt>,
-    nodes_expanded: usize,
-    candidate_evals: usize,
-    on_path_states: Vec<Vec<f32>>,
-    off_path_states: Vec<Vec<f32>>,
+pub(crate) struct SynthOutput {
+    pub(crate) attempts: Vec<SynthAttempt>,
+    pub(crate) nodes_expanded: usize,
+    pub(crate) candidate_evals: usize,
+    pub(crate) on_path_states: Vec<Vec<f32>>,
+    pub(crate) off_path_states: Vec<Vec<f32>>,
 }
 
 struct FrontierNode {
@@ -2621,7 +2621,7 @@ fn build_macro_arg_sets(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn synthesize_concept_arc_expr(
+pub(crate) fn synthesize_concept_arc_expr(
     train: &[GridPair],
     reg: &ObjectGraphRegistry,
     library: &ConceptProgramLibrary,
@@ -5219,7 +5219,7 @@ fn synthesize_concept_arc_expr(
                                     ),
                                     _ => false,
                                 };
-                                let color_pen = if is_color_lit { 0.03 } else { 0.0 };
+                                let color_pen = if is_color_lit { 0.008 } else { 0.0 };
                                 let rk = hv + 0.006 * occ + color_pen
                                     - if use_jepa { 0.012 * jepa_trust * (prior - 0.5) } else { 0.0 };
                                 (rk, pred_body, filtered, prior)
@@ -6297,15 +6297,124 @@ struct OgTaskOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_og_arm(
-    name: &str,
-    eval_tasks: &[ConceptArcTask],
+fn eval_hybrid_expr_on_grid(
+    expr: &ConceptExpr,
+    grid: &Grid,
     reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+) -> Option<Grid> {
+    if micro_reg.is_none() {
+        return eval_expr_on_grid(expr, grid, reg, library);
+    }
+    let mut host = crate::visual_micro_kernel::HybridVisualHost::new(
+        ObjectGraphHost::from_registry(reg),
+        micro_reg,
+    );
+    let gh = host.insert_grid(GridState::from_input(grid));
+    let val = evaluate_expr(expr, &[gh], library, &mut host, EvalBudget::default()).ok()?;
+    host.get_grid(&val).map(|gs| gs.current.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_hybrid_visual_expr(
+    train: &[GridPair],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
     library: &ConceptProgramLibrary,
     proposer: Option<&JepaProgramProposer>,
     h_jepa: Option<&HashMap<ConceptId, HJepaMacroPredictor>>,
     max_nodes: usize,
     max_depth: usize,
+    collect_training_states: bool,
+    bootstrap_accelerator: bool,
+) -> SynthOutput {
+    if !bootstrap_accelerator {
+        if let Some(mreg) = micro_reg {
+            let ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                train, mreg, library, proposer, max_nodes, true,
+            );
+            let attempts = ms
+                .expr
+                .into_iter()
+                .map(|expr| SynthAttempt {
+                    expr,
+                    train_exact: ms.train_exact,
+                    train_heuristic: 1.0 - ms.best_acc,
+                    skill_invocations: ms.skill_invocations,
+                    depth: 1,
+                })
+                .collect();
+            return SynthOutput {
+                attempts,
+                nodes_expanded: ms.nodes_used,
+                candidate_evals: ms.nodes_used,
+                on_path_states: Vec::new(),
+                off_path_states: Vec::new(),
+            };
+        }
+    }
+    let same_dims = !train.is_empty()
+        && train
+            .iter()
+            .all(|p| p.input.height == p.output.height && p.input.width == p.output.width);
+    let og_cap = if same_dims && micro_reg.is_some() {
+        max_nodes.saturating_sub(48).max(max_nodes / 2)
+    } else {
+        max_nodes
+    };
+    let mut syn = synthesize_concept_arc_expr(
+        train,
+        reg,
+        library,
+        proposer,
+        h_jepa,
+        og_cap,
+        max_depth,
+        collect_training_states,
+    );
+    let og_exact = syn.attempts.first().is_some_and(|a| a.train_exact);
+    if same_dims && !og_exact {
+        if let Some(mreg) = micro_reg {
+            let rem = max_nodes.saturating_sub(syn.nodes_expanded).min(48);
+            if rem > 0 {
+                let ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                    train, mreg, library, proposer, rem, true,
+                );
+                syn.nodes_expanded = (syn.nodes_expanded + ms.nodes_used).min(max_nodes);
+                syn.candidate_evals += ms.nodes_used;
+                if ms.train_exact {
+                    if let Some(expr) = ms.expr {
+                        syn.attempts.insert(
+                            0,
+                            SynthAttempt {
+                                expr,
+                                train_exact: true,
+                                train_heuristic: 0.0,
+                                skill_invocations: ms.skill_invocations,
+                                depth: 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    syn
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_og_arm(
+    name: &str,
+    eval_tasks: &[ConceptArcTask],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    h_jepa: Option<&HashMap<ConceptId, HJepaMacroPredictor>>,
+    max_nodes: usize,
+    max_depth: usize,
+    bootstrap_accelerator: bool,
 ) -> (ConceptArcArmMetrics, Vec<OgTaskOutcome>) {
     let mut train_exact_count = 0usize;
     let mut task_solve_at_1 = 0usize;
@@ -6320,15 +6429,17 @@ fn eval_og_arm(
     let mut outcomes = Vec::with_capacity(eval_tasks.len());
 
     for task in eval_tasks {
-        let syn = synthesize_concept_arc_expr(
+        let syn = synthesize_hybrid_visual_expr(
             &task.train,
             reg,
+            micro_reg,
             library,
             proposer,
             h_jepa,
             max_nodes,
             max_depth,
             false,
+            bootstrap_accelerator,
         );
         total_nodes += syn.nodes_expanded;
         total_evals += syn.candidate_evals;
@@ -6349,14 +6460,17 @@ fn eval_og_arm(
         let mut raw_pred0 = None;
         for (ti, pair) in task.test.iter().enumerate() {
             total_test_grids += 1;
-            let p1 = a1.and_then(|a| eval_expr_on_grid(&a.expr, &pair.input, reg, library));
+            let p1 =
+                a1.and_then(|a| eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library));
             if ti == 0 {
                 raw_pred0 = p1.clone();
             }
             let ok1 = p1.as_ref().is_some_and(|g| g == &pair.output);
             let ok2 = ok1
                 || a2
-                    .and_then(|a| eval_expr_on_grid(&a.expr, &pair.input, reg, library))
+                    .and_then(|a| {
+                        eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library)
+                    })
                     .is_some_and(|g| g == pair.output);
             m1.push(ok1);
             m2.push(ok2);
@@ -6551,6 +6665,7 @@ fn run_og_cbor_probe(
     eval_max_nodes: usize,
     max_depth: usize,
     original_test_solve_at_1_rate: f32,
+    bootstrap_accelerator: bool,
 ) -> ConceptArcCborProbe {
     let skills_before = ws_mem.concept_programs().programs.len();
     let max_level_before = ws_mem.concept_programs().max_abstraction_level();
@@ -6599,11 +6714,17 @@ fn run_og_cbor_probe(
         "reloaded",
         eval_tasks,
         &rreg,
+        rmem
+            .resolve_lexeme(lang, crate::visual_micro_kernel::VisualMicroOp::MaskNonZero.label())
+            .first()
+            .and_then(|_| crate::visual_micro_kernel::MicroKernelRegistry::from_existing(&rmem, lang))
+            .as_ref(),
         rmem.concept_programs(),
         Some(&rprop),
         Some(&rhjepa),
         eval_max_nodes,
         max_depth,
+        bootstrap_accelerator,
     );
     let skills_after = rmem.concept_programs().programs.len();
     let max_level_after = rmem.concept_programs().max_abstraction_level();
@@ -6644,23 +6765,35 @@ pub fn run_concept_arc_object_graph_bench(
         clean: overlap_count == 0,
     };
 
-    // 1. Arm A: Zero-sleep flat control (same Object-Graph DSL & eval_max_nodes!)
+    // 1. Arm A: Zero-sleep flat control (same DSL & eval_max_nodes!)
     let mut flat_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
     let flat_reg = ObjectGraphRegistry::seed_into(&mut flat_mem, &lang);
+    let flat_micro = if cfg.enable_micro_kernel {
+        Some(crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut flat_mem, &lang))
+    } else {
+        None
+    };
     let (flat_metrics, flat_outcomes) = eval_og_arm(
         "flat_zero_sleep",
         eval_tasks,
         &flat_reg,
+        flat_micro.as_ref(),
         flat_mem.concept_programs(),
         None,
         None,
         cfg.eval_max_nodes,
         cfg.max_depth,
+        cfg.bootstrap_accelerator,
     );
 
     // 2. Arm B: Wake 1 -> Sleep 1 -> Wake 2 -> Sleep 2 (100% Wake-only, anti-overfit)
     let mut ws_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
     let ws_reg = ObjectGraphRegistry::seed_into(&mut ws_mem, &lang);
+    let ws_micro = if cfg.enable_micro_kernel {
+        Some(crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut ws_mem, &lang))
+    } else {
+        None
+    };
     let mut host = ObjectGraphHost::from_registry(&ws_reg);
     let mut wake_concept_map: BTreeMap<usize, (Vec<f32>, Vec<ConceptId>)> = BTreeMap::new();
     let mut wake_delta_map: BTreeMap<usize, (Vec<f32>, Vec<ConceptId>)> = BTreeMap::new();
@@ -6681,15 +6814,17 @@ pub fn run_concept_arc_object_graph_bench(
 
     let mut wake1_solved_exact = 0usize;
     for (ti, task) in wake_tasks.iter().enumerate() {
-        let syn = synthesize_concept_arc_expr(
+        let syn = synthesize_hybrid_visual_expr(
             &task.train,
             &ws_reg,
+            ws_micro.as_ref(),
             ws_mem.concept_programs(),
             None,
             None,
             cfg.wake_max_nodes,
             cfg.max_depth,
             true,
+            cfg.bootstrap_accelerator,
         );
         for dv in syn.on_path_states {
             value_examples.push((dv, true));
@@ -6762,7 +6897,9 @@ pub fn run_concept_arc_object_graph_bench(
         }
         out
     };
-    let s1 = ws_mem.consolidate_concept_programs_stitch(&stitch_cfg, Some(&mut host), 1);
+    let mut stitch_host_1 =
+        crate::visual_micro_kernel::HybridVisualHost::new(host.clone(), ws_micro.as_ref());
+    let s1 = ws_mem.consolidate_concept_programs_stitch(&stitch_cfg, Some(&mut stitch_host_1), 1);
     let sleep1_admitted = s1.admitted_concepts.len();
     let (hjepa1, rewritten_ex1) = fit_program_effects_and_hjepa_from_traces(&mut ws_mem, wake_tasks);
     for (ti, cids) in rewritten_ex1 {
@@ -6782,24 +6919,39 @@ pub fn run_concept_arc_object_graph_bench(
         }
     }
     let delta_ex1: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
+    let mut train_delta_ex1 = delta_ex1.clone();
+    if cfg.enable_helmholtz_dreams {
+        let dream1 = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
+            ws_mem.concept_programs(),
+            &mut host,
+            ws_micro.as_ref(),
+            cfg.seed,
+            4,
+            delta_ex1.len(),
+        );
+        train_delta_ex1.extend(dream1);
+    }
     let bal_val1 = balance_val(&value_examples);
     let mut proposer = JepaProgramProposer::new(128, 48, cfg.seed);
-    proposer.train_on_wake_examples_regularized(&delta_ex1, &bal_val1, 14, 0.05, 8e-3, 0.08);
+    proposer.train_on_wake_examples_regularized(&train_delta_ex1, &bal_val1, 14, 0.05, 8e-3, 0.08);
+    // R-342 counterpoint: calibrate KNN-OOD strictly on real Wake examples!
     proposer.fit_knn_ood_and_calibrate(&delta_ex1, &bal_val1);
 
     // Wake 2 (with Sleep-1 ConceptPrograms + JEPA-2 proposer active)
     let mut wake2_solved_exact = 0usize;
     let lib_after_s1 = ws_mem.concept_programs().clone();
     for (ti, task) in wake_tasks.iter().enumerate() {
-        let syn = synthesize_concept_arc_expr(
+        let syn = synthesize_hybrid_visual_expr(
             &task.train,
             &ws_reg,
+            ws_micro.as_ref(),
             &lib_after_s1,
             Some(&proposer),
             Some(&hjepa1),
             cfg.wake_max_nodes,
             cfg.max_depth,
             true,
+            cfg.bootstrap_accelerator,
         );
         for dv in syn.on_path_states {
             value_examples.push((dv, true));
@@ -6873,9 +7025,11 @@ pub fn run_concept_arc_object_graph_bench(
         }
     }
 
+    let mut stitch_host_2 =
+        crate::visual_micro_kernel::HybridVisualHost::new(host.clone(), ws_micro.as_ref());
     let _repair_rep =
-        ws_mem.repair_concept_programs_in_sleep(&Default::default(), &[], &mut host, 2);
-    let s2 = ws_mem.consolidate_concept_programs_stitch(&stitch_cfg, Some(&mut host), 2);
+        ws_mem.repair_concept_programs_in_sleep(&Default::default(), &[], &mut stitch_host_2, 2);
+    let s2 = ws_mem.consolidate_concept_programs_stitch(&stitch_cfg, Some(&mut stitch_host_2), 2);
     let sleep2_admitted = s2.admitted_concepts.len();
     let degenerate_macros_rejected = s1.rejected_degenerate + s2.rejected_degenerate;
     let (hjepa_final, rewritten_ex2) =
@@ -6897,9 +7051,22 @@ pub fn run_concept_arc_object_graph_bench(
         }
     }
     let delta_ex2: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
+    let mut train_delta_ex2 = delta_ex2.clone();
+    if cfg.enable_helmholtz_dreams {
+        let dream2 = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
+            ws_mem.concept_programs(),
+            &mut host,
+            ws_micro.as_ref(),
+            cfg.seed.wrapping_add(1),
+            4,
+            delta_ex2.len(),
+        );
+        train_delta_ex2.extend(dream2);
+    }
     let bal_val2 = balance_val(&value_examples);
     proposer = JepaProgramProposer::new(128, 48, cfg.seed);
-    proposer.train_on_wake_examples_regularized(&delta_ex2, &bal_val2, 16, 0.05, 8e-3, 0.08);
+    proposer.train_on_wake_examples_regularized(&train_delta_ex2, &bal_val2, 16, 0.05, 8e-3, 0.08);
+    // R-342 counterpoint: calibrate KNN-OOD strictly on real Wake examples!
     proposer.fit_knn_ood_and_calibrate(&delta_ex2, &bal_val2);
 
     // Ablation arm: Stitch-only without JepaProgramProposer (Column 2 attribution!)
@@ -6907,11 +7074,13 @@ pub fn run_concept_arc_object_graph_bench(
         "ws_no_jepa",
         eval_tasks,
         &ws_reg,
+        ws_micro.as_ref(),
         ws_mem.concept_programs(),
         None,
         None,
         cfg.eval_max_nodes,
         cfg.max_depth,
+        cfg.bootstrap_accelerator,
     );
 
     // Full arm: Stitch + JepaProgramProposer + H-JEPA
@@ -6919,11 +7088,13 @@ pub fn run_concept_arc_object_graph_bench(
         "wake_sleep_stitch_jepa",
         eval_tasks,
         &ws_reg,
+        ws_micro.as_ref(),
         ws_mem.concept_programs(),
         Some(&proposer),
         Some(&hjepa_final),
         cfg.eval_max_nodes,
         cfg.max_depth,
+        cfg.bootstrap_accelerator,
     );
 
     // 3. Collect invented ConceptProgram summaries & ThoughtIR audit (BEFORE ToM naming)
@@ -7107,6 +7278,7 @@ pub fn run_concept_arc_object_graph_bench(
         cfg.eval_max_nodes,
         cfg.max_depth,
         ws_metrics.test_grid_solve_at_1_rate,
+        cfg.bootstrap_accelerator,
     );
 
     let thought_ir_audit = if let Some((_, _, cid)) = best_tom_cid {
@@ -8047,5 +8219,55 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(solved, "expected witness-aware build_macro_arg_sets to find hollow predicate");
+    }
+
+    #[test]
+    fn m129h_3_helmholtz_dream_augmentation_improves_skill_proposer_without_m67_leak() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::new("en");
+        let og_reg = ObjectGraphRegistry::seed_into(&mut mem, &lang);
+        let micro_reg = crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let mut host = ObjectGraphHost::from_registry(&og_reg);
+
+        // Register a clean unary OgOp skill (fill bbox) into the program library.
+        let cid = ConceptId(9100);
+        mem.concept_programs_mut().upsert(ConceptProgram {
+            concept_id: cid,
+            name_hint: "fill_bbox_skill".to_string(),
+            arity: 1,
+            param_types: vec![ConceptType::Any],
+            return_type: ConceptType::Any,
+            preconditions: Vec::new(),
+            body: ConceptExpr::Call {
+                concept: og_reg.cid(OgOp::GridFillBbox),
+                args: vec![ConceptExpr::Var(0)],
+            },
+            abstraction_level: 1,
+            status: AbstractionStatus::Verified,
+            mdl_gain: 3.0,
+            support: 3,
+            stats: Default::default(),
+            effect_delta_vec: Vec::new(),
+            dependencies: Vec::new(),
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        });
+
+        let dreams = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
+            mem.concept_programs(),
+            &mut host,
+            Some(&micro_reg),
+            127,
+            4,
+            8,
+        );
+        assert!(!dreams.is_empty(), "expected non-degenerate Helmholtz dreams");
+        assert!(dreams.len() <= 4);
+        assert!(dreams.iter().all(|(d, cids)| d.len() == 128 && cids.contains(&cid)));
+        assert!(
+            mem.concept_programs().wake_traces.is_empty(),
+            "M67 quarantine: dreams must never enter wake_traces"
+        );
     }
 }

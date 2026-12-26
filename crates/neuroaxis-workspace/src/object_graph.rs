@@ -1171,7 +1171,7 @@ impl TaskConstraintProfile {
 }
 
 /// Arena-backed `ObjectGraphHost` implementing [`ProgramHost`] with memoized segmentation (`M129-2`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ObjectGraphHost {
     pub grids: Vec<GridState>,
     pub objects: Vec<VisualObject>,

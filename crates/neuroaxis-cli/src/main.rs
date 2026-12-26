@@ -154,6 +154,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "abstraction" => bench::run_abstraction_bench_cli(rest),
         "concept-arc" => bench::run_concept_arc_bench_cli(rest),
+        "open-visual" => bench::run_open_visual_bench_cli(rest),
         "list-string" => bench::run_list_string_bench_cli(rest),
         "self-healing" => bench::run_self_healing_bench_cli(rest),
         "workspace-agent" => bench::run_workspace_agent_bench_cli(rest),
@@ -318,6 +319,7 @@ fn print_bench_usage() {
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
     println!("  concept-arc   M127 ConceptARC external sleep-transfer bench [--corpus-dir PATH] [--split stratified|cross-group] [--wake-max-nodes N] [--eval-max-nodes N] [--max-depth N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
+    println!("  open-visual   M129h 24-task open-ended visual micro-kernel + Helmholtz Dream/Play 4-arm ablation [--eval-max-nodes N] [--seed N] [--show-samples] [--json PATH]");
     println!("  list-string   M128 DreamCoder-style List/String ConceptExpr bench [--step0-only] [--max-nodes N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  workspace-agent M130 Pillar 4 60-task evolving workspace bench [--step0-only] [--seed N] [--show-samples] [--llm-url URL --llm-model M --llm-model-mib F --llm-max-tasks N] [--broca-url URL --broca-model M] [--compare PATH] [--json PATH]");
     println!("  pillar2       M132 Pillar 2 continual memory, >=10k-epoch belief revision, Day-30 vs Day-1 & full LongMemEval/LoCoMo [--step0-only] [--seed N] [--session PATH] [--bench-dir PATH] [--show-samples] [--compare PATH] [--json PATH]");

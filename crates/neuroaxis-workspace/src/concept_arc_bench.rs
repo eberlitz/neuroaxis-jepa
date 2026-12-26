@@ -2740,6 +2740,9 @@ pub struct ConceptArcBenchConfig {
     pub max_depth: usize,
     pub seed: u64,
     pub show_samples: bool,
+    pub bootstrap_accelerator: bool,
+    pub enable_micro_kernel: bool,
+    pub enable_helmholtz_dreams: bool,
 }
 
 impl Default for ConceptArcBenchConfig {
@@ -2752,6 +2755,9 @@ impl Default for ConceptArcBenchConfig {
             max_depth: 4,
             seed: 127,
             show_samples: false,
+            bootstrap_accelerator: true,
+            enable_micro_kernel: true,
+            enable_helmholtz_dreams: true,
         }
     }
 }

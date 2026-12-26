@@ -1762,6 +1762,36 @@ impl AssociativeMemory {
         report
     }
 
+    /// Runs `Stitch` MDL compression over ephemeral dream/play traces (`is_imagination: true`,
+    /// `M129h`) WITHOUT storing any dream trace in `self.concept_programs.wake_traces` (strict
+    /// `M67` imagination quarantine). Newly minted concepts are admitted directly into
+    /// `self.concept_programs` with compositional `effect_delta_vec` embeddings.
+    pub fn consolidate_dream_program_traces(
+        &mut self,
+        dream_traces: &mut [ProgramTrace],
+        cfg: &StitchConfig,
+        host: Option<&mut dyn ProgramHost>,
+        epoch: u64,
+    ) -> StitchConsolidationReport {
+        let mut lib = std::mem::take(&mut self.concept_programs);
+        let report = stitch_compress_traces(&mut lib, dream_traces, cfg, epoch, host, |children| {
+            self.mint_abstraction_concept(children, None, epoch).ok()
+        });
+        self.concept_programs = lib;
+        for cid in &report.admitted_concepts {
+            if let Some(prog) = self.concept_programs.get(*cid) {
+                if prog.effect_delta_vec.len() != self.dim {
+                    let vec = self.compute_program_effect_delta_vec(prog);
+                    if let Some(pm) = self.concept_programs.get_mut(*cid) {
+                        pm.effect_delta_vec = vec;
+                    }
+                }
+            }
+        }
+        self.change_tracker.concept_programs_dirty = true;
+        report
+    }
+
     /// Runs Sleep 5-layer self-healing repair & cascade retirement over `concept_programs` (`M128-3`).
     pub fn repair_concept_programs_in_sleep(
         &mut self,

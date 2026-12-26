@@ -3136,6 +3136,9 @@ pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
     let max_depth = parse_usize_flag(args, "--max-depth", 5)?;
     let seed = parse_usize_flag(args, "--seed", 127)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
+    let bootstrap_accelerator = !args.iter().any(|a| a == "--no-bootstrap-accelerator");
+    let enable_micro_kernel = !args.iter().any(|a| a == "--no-micro-kernel");
+    let enable_helmholtz_dreams = !args.iter().any(|a| a == "--no-helmholtz-dreams");
     let compare_path = parse_optional_path_flag(args, "--compare")?;
     let json_out = parse_optional_path_flag(args, "--json")?;
 
@@ -3147,6 +3150,9 @@ pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
         max_depth,
         seed,
         show_samples,
+        bootstrap_accelerator,
+        enable_micro_kernel,
+        enable_helmholtz_dreams,
     };
     let report = neuroaxis_workspace::run_concept_arc_bench(&cfg)?;
     neuroaxis_workspace::print_concept_arc_bench_report(&report, show_samples);
@@ -3174,6 +3180,30 @@ pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
             "Wrote M127 ConceptARC benchmark JSON to {}",
             out_path.display()
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn run_open_visual_bench_cli(args: &[String]) -> Result<(), String> {
+    let eval_max_nodes = parse_usize_flag(args, "--eval-max-nodes", 120)?;
+    let seed = parse_usize_flag(args, "--seed", 127)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let report =
+        neuroaxis_workspace::open_visual_bench::run_open_visual_bench(seed, eval_max_nodes, show_samples);
+    neuroaxis_workspace::open_visual_bench::print_open_visual_report(&report, show_samples);
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M129h open-visual benchmark JSON to {}", out_path.display());
     }
     Ok(())
 }
