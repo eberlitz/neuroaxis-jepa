@@ -347,25 +347,12 @@ impl EmbodiedArenaEnv {
         false
     }
 
-    /// Checks whether the currently focused target (or next required subgoal target) has a hazard on path.
+    /// Checks whether the currently focused target has a hazard on the direct segment.
+    /// Zero `self.kind` peeking: returns `false` when no target is focused.
     pub fn hazard_on_path(&self) -> bool {
-        if let Some(tid) = self.focused_target {
-            return self.hazard_on_path_to(tid);
-        }
-        match self.kind {
-            EmbodiedTaskKind::AcquireKey => self.hazard_on_path_to(OBJ_KEY_ID),
-            EmbodiedTaskKind::ToggleSwitch => self.hazard_on_path_to(OBJ_SWITCH_ID),
-            EmbodiedTaskKind::ReachGoal => self.hazard_on_path_to(OBJ_GOAL_ID),
-            EmbodiedTaskKind::CompositeAB | EmbodiedTaskKind::CompositeABC => {
-                if !self.has_key {
-                    self.hazard_on_path_to(OBJ_KEY_ID)
-                } else if !self.switch_on {
-                    self.hazard_on_path_to(OBJ_SWITCH_ID)
-                } else {
-                    self.hazard_on_path_to(OBJ_GOAL_ID)
-                }
-            }
-        }
+        self.focused_target
+            .map(|tid| self.hazard_on_path_to(tid))
+            .unwrap_or(false)
     }
 
     fn nearest_blocking_hazard(&self, target_id: u32) -> Option<(f32, f32)> {
@@ -689,12 +676,20 @@ impl ProgramHost for EmbodiedReplayHost {
             return Err(EvalFailure::HostError("missing_snapshot_handle".to_string()));
         };
         let is_entry = matches!(op, OP_FOCUS_KEY | OP_FOCUS_SWITCH | OP_FOCUS_GOAL);
-        let need_reset = is_entry
-            || self
-                .active
-                .as_ref()
-                .map(|(aid, _)| *aid != *snap_id)
-                .unwrap_or(true);
+        let need_reset = if let Some((aid, ref cur)) = self.active {
+            if aid != *snap_id || is_entry {
+                true
+            } else if let Some(orig) = self.snapshots.get(snap_id) {
+                cur.has_key != orig.has_key
+                    || cur.switch_on != orig.switch_on
+                    || cur.at_goal != orig.at_goal
+                    || cur.hazard_collisions > 0
+            } else {
+                true
+            }
+        } else {
+            true
+        };
         if need_reset {
             let snap = self
                 .snapshots
@@ -749,11 +744,13 @@ struct SearchOutcome {
     collisions: u32,
     expr: Option<ConceptExpr>,
     used_macros: Vec<ConceptId>,
-    failed_macro: Option<(ConceptId, EmbodiedArenaEnv)>,
+    succeeded_macros: Vec<(ConceptId, EmbodiedArenaEnv)>,
+    failed_macros: Vec<(ConceptId, EmbodiedArenaEnv)>,
 }
 
 /// 100% domain-general, zero-oracle `VecDeque` BFS shared identically by `flat_zero_sleep`,
-/// `wake_sleep_no_repair`, and `wake_sleep_full`.
+/// `wake_sleep_no_repair`, and `wake_sleep_full`, with a per-arena macro circuit-breaker
+/// so failing macros are not repeatedly rammed into hazards from identical states.
 fn search_embodied_plan(
     arena: &EmbodiedArenaEnv,
     lib: &ConceptProgramLibrary,
@@ -763,6 +760,7 @@ fn search_embodied_plan(
     struct Node {
         steps: Vec<ConceptExpr>,
         used_macros: Vec<ConceptId>,
+        succeeded_macros: Vec<(ConceptId, EmbodiedArenaEnv)>,
         env: EmbodiedArenaEnv,
     }
 
@@ -781,17 +779,19 @@ fn search_embodied_plan(
 
     let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
+    let mut failed_macro_states: HashSet<(ConceptId, Option<u32>, bool, bool)> = HashSet::new();
     let start_key = arena.obs_key();
     visited.insert(start_key);
     queue.push_back(Node {
         steps: Vec::new(),
         used_macros: Vec::new(),
+        succeeded_macros: Vec::new(),
         env: arena.clone(),
     });
 
     let mut nodes_expanded = 0usize;
     let mut total_collisions = 0u32;
-    let mut failed_macro: Option<(ConceptId, EmbodiedArenaEnv)> = None;
+    let mut failed_macros: Vec<(ConceptId, EmbodiedArenaEnv)> = Vec::new();
 
     while let Some(cur) = queue.pop_front() {
         if nodes_expanded >= max_nodes {
@@ -812,12 +812,17 @@ fn search_embodied_plan(
                 collisions: total_collisions,
                 expr: Some(expr),
                 used_macros: cur.used_macros,
-                failed_macro,
+                succeeded_macros: cur.succeeded_macros,
+                failed_macros,
             };
         }
 
         // 1. Learned non-retired macros (evaluated blind with zero body inspection).
         for &cid in &active_macros {
+            let cb_key = (cid, cur.env.focused_target, cur.env.has_key, cur.env.switch_on);
+            if failed_macro_states.contains(&cb_key) {
+                continue;
+            }
             let mut host = EmbodiedLiveHost {
                 env: cur.env.clone(),
             };
@@ -835,18 +840,37 @@ fn search_embodied_plan(
                         next_steps.push(call_macro(cid));
                         let mut next_macros = cur.used_macros.clone();
                         next_macros.push(cid);
+                        let mut next_succ = cur.succeeded_macros.clone();
+                        next_succ.push((cid, cur.env.clone()));
+                        if host.env.is_task_complete() {
+                            let expr = if next_steps.len() == 1 {
+                                next_steps[0].clone()
+                            } else {
+                                ConceptExpr::Seq(next_steps)
+                            };
+                            return SearchOutcome {
+                                solved: true,
+                                nodes_expanded,
+                                sim_steps: host.env.sim_steps,
+                                collisions: total_collisions,
+                                expr: Some(expr),
+                                used_macros: next_macros,
+                                succeeded_macros: next_succ,
+                                failed_macros,
+                            };
+                        }
                         queue.push_back(Node {
                             steps: next_steps,
                             used_macros: next_macros,
+                            succeeded_macros: next_succ,
                             env: host.env,
                         });
                     }
                 }
                 Err(EvalFailure::HostError(ref msg)) if msg == "hazard_collision" => {
                     total_collisions = total_collisions.saturating_add(host.env.hazard_collisions);
-                    if failed_macro.is_none() {
-                        failed_macro = Some((cid, cur.env.clone()));
-                    }
+                    failed_macro_states.insert(cb_key);
+                    failed_macros.push((cid, cur.env.clone()));
                 }
                 Err(_) => {}
             }
@@ -875,6 +899,7 @@ fn search_embodied_plan(
                         queue.push_back(Node {
                             steps: next_steps,
                             used_macros: cur.used_macros.clone(),
+                            succeeded_macros: cur.succeeded_macros.clone(),
                             env: host.env,
                         });
                     }
@@ -894,39 +919,57 @@ fn search_embodied_plan(
         collisions: total_collisions,
         expr: None,
         used_macros: Vec::new(),
-        failed_macro,
+        succeeded_macros: Vec::new(),
+        failed_macros,
     }
 }
 
-/// Extracts a verified detour recovery `ConceptExpr` directly from a solved BFS plan
-/// (zero hardcoded workflow templates in production Wake-Sleep).
-fn extract_detour_recovery_segment(plan: &ConceptExpr) -> Option<ConceptExpr> {
-    let ConceptExpr::Seq(steps) = plan else {
-        return None;
-    };
-    let mut start = None;
-    for (idx, step) in steps.iter().enumerate() {
-        if let ConceptExpr::Call { concept, .. } = step {
-            if matches!(*concept, OP_FOCUS_KEY | OP_FOCUS_SWITCH | OP_FOCUS_GOAL) {
-                start = Some(idx);
-            } else if *concept == OP_DETOUR_AROUND_HAZARD {
-                if let Some(s) = start {
-                    // Take through the completing Activate / Verify op.
-                    let mut end = idx + 1;
-                    while end < steps.len() {
-                        if let ConceptExpr::Call { concept: c, .. } = &steps[end] {
-                            end += 1;
-                            if matches!(*c, OP_ACTIVATE_OBJECT | OP_VERIFY_GOAL) {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if end > s {
-                        return Some(ConceptExpr::Seq(steps[s..end].to_vec()));
-                    }
-                }
+/// Derives a safe primitive detour recovery `ConceptExpr` directly from `start_env`
+/// using zero-oracle primitive BFS until physical progress (`has_key`, `switch_on`, or `at_goal`)
+/// flips `false -> true` with zero hazard collisions.
+fn find_primitive_recovery_from(start_env: &EmbodiedArenaEnv, max_nodes: usize) -> Option<ConceptExpr> {
+    let empty_lib = ConceptProgramLibrary::default();
+    let budget = EvalBudget::default();
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    visited.insert(start_env.obs_key());
+    queue.push_back((Vec::<ConceptExpr>::new(), start_env.clone()));
+    let mut expanded = 0usize;
+
+    while let Some((steps, env)) = queue.pop_front() {
+        if expanded >= max_nodes {
+            break;
+        }
+        expanded += 1;
+        let progressed = (env.has_key && !start_env.has_key)
+            || (env.switch_on && !start_env.switch_on)
+            || (env.at_goal && !start_env.at_goal);
+        if progressed && env.hazard_collisions == 0 && !steps.is_empty() {
+            return Some(if steps.len() == 1 {
+                steps[0].clone()
+            } else {
+                ConceptExpr::Seq(steps)
+            });
+        }
+        for op in ALL_PRIMITIVE_OPS {
+            if !primitive_physically_enabled(&env, op) {
+                continue;
+            }
+            let mut host = EmbodiedLiveHost { env: env.clone() };
+            if evaluate_expr(
+                &make_op_call(op),
+                &[ConceptValue::Int(env.id)],
+                &empty_lib,
+                &mut host,
+                budget,
+            )
+            .is_ok()
+                && host.env.hazard_collisions == 0
+                && visited.insert(host.env.obs_key())
+            {
+                let mut next = steps.clone();
+                next.push(make_op_call(op));
+                queue.push_back((next, host.env));
             }
         }
     }
@@ -1163,69 +1206,85 @@ fn run_embodied_wake_sleep_arm(
     let l1_cids = s1_rep.admitted_concepts;
 
     // Capture real Phase-1 success snapshots, ConceptDemoRecords, and HJepaTransitions
-    // by evaluating each organically invented L1 skill on Phase-1 arenas.
-    // Also record real `is_phase2 = false` single-skill runs so `M128-3` checks prior-success retention.
+    // by evaluating each organically invented L1 skill on Phase-1 arenas — both directly and
+    // from post-focus states so leaf macros (e.g. `AdvanceDirect ; Activate`) get clean snapshots.
+    let mut next_snap_id = 10_000i64;
     for &cid in &l1_cids {
         for arena in phase1 {
-            let mut host = EmbodiedLiveHost {
-                env: arena.clone(),
-            };
-            let lib_snap = memory.concept_programs().clone();
-            if evaluate_program(
-                cid,
-                &[ConceptValue::Int(arena.id)],
-                &lib_snap,
-                &mut host,
-                EvalBudget::default(),
-            )
-            .is_ok()
-                && host.env.is_task_complete()
-            {
-                replay_snapshots.insert(arena.id, arena.clone());
-                let z_before = arena.encode_state_512d();
-                let z_after = host.env.encode_state_512d();
-                memory.concept_programs_mut().record_program_outcome(
+            let candidate_focuses: &[Option<u32>] = &[None, Some(OBJ_KEY_ID), Some(OBJ_SWITCH_ID), Some(OBJ_GOAL_ID)];
+            for &focus_opt in candidate_focuses {
+                let mut probe_env = arena.clone();
+                if let Some(fid) = focus_opt {
+                    probe_env.focused_target = Some(fid);
+                }
+                let mut host = EmbodiedLiveHost {
+                    env: probe_env.clone(),
+                };
+                let lib_snap = memory.concept_programs().clone();
+                if evaluate_program(
                     cid,
-                    true,
-                    ProgramExecutionSample {
-                        args: vec![ConceptValue::Int(arena.id)],
-                        expected: Some(ConceptValue::Int(arena.id)),
-                        actual: Some(ConceptValue::Int(arena.id)),
-                        failure: None,
-                        recovery_expr: None,
-                        epoch: epoch + 1,
-                    },
-                );
-                let (obs, _) = arena.to_jepa1_obs(epoch + 1);
-                let _ = runtime.record_wake_demo(
-                    ConceptDemoRecord {
-                        concept_id: cid,
-                        obs_features: obs.features,
-                        z_t: z_before.clone(),
-                        goal_z: z_after.clone(),
-                        action_chunk: Jepa1ActionChunk {
-                            horizon: 1,
-                            action_dim: 2,
-                            steps: [[0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; JEPA1_CHUNK_LEN],
-                        },
-                        next_z: z_after.clone(),
-                        state_args: vec![ConceptValue::Int(arena.id)],
-                        expected_out: Some(ConceptValue::Int(arena.id)),
-                        epoch: epoch + 1,
-                        is_imagination: false,
-                    },
-                    false,
-                );
-                let _ = runtime.record_h_jepa_transition(
-                    HJepaTransition {
-                        concept_id: cid,
-                        z_before,
-                        z_after,
-                        epoch: epoch + 1,
-                        is_imagination: false,
-                    },
-                    false,
-                );
+                    &[ConceptValue::Int(probe_env.id)],
+                    &lib_snap,
+                    &mut host,
+                    EvalBudget::default(),
+                )
+                .is_ok()
+                {
+                    let progressed = (host.env.has_key && !probe_env.has_key)
+                        || (host.env.switch_on && !probe_env.switch_on)
+                        || (host.env.at_goal && !probe_env.at_goal);
+                    if progressed && host.env.hazard_collisions == 0 {
+                        let sid = next_snap_id;
+                        next_snap_id += 1;
+                        probe_env.id = sid;
+                        replay_snapshots.insert(sid, probe_env.clone());
+                        let z_before = probe_env.encode_state_512d();
+                        let z_after = host.env.encode_state_512d();
+                        memory.concept_programs_mut().record_program_outcome(
+                            cid,
+                            true,
+                            ProgramExecutionSample {
+                                args: vec![ConceptValue::Int(sid)],
+                                expected: Some(ConceptValue::Int(sid)),
+                                actual: Some(ConceptValue::Int(sid)),
+                                failure: None,
+                                recovery_expr: None,
+                                epoch: epoch + 1,
+                            },
+                        );
+                        let (obs, _) = probe_env.to_jepa1_obs(epoch + 1);
+                        let _ = runtime.record_wake_demo(
+                            ConceptDemoRecord {
+                                concept_id: cid,
+                                obs_features: obs.features,
+                                z_t: z_before.clone(),
+                                goal_z: z_after.clone(),
+                                action_chunk: Jepa1ActionChunk {
+                                    horizon: 1,
+                                    action_dim: 2,
+                                    steps: [[0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]; JEPA1_CHUNK_LEN],
+                                },
+                                next_z: z_after.clone(),
+                                state_args: vec![ConceptValue::Int(sid)],
+                                expected_out: Some(ConceptValue::Int(sid)),
+                                epoch: epoch + 1,
+                                is_imagination: false,
+                            },
+                            false,
+                        );
+                        let _ = runtime.record_h_jepa_transition(
+                            HJepaTransition {
+                                concept_id: cid,
+                                z_before,
+                                z_after,
+                                epoch: epoch + 1,
+                                is_imagination: false,
+                            },
+                            false,
+                        );
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1296,23 +1355,27 @@ fn run_embodied_wake_sleep_arm(
                     is_imagination: false,
                 });
             }
-            for &mcid in &out.used_macros {
-                replay_snapshots.entry(arena.id).or_insert_with(|| arena.clone());
+            for (mcid, pre_env) in &out.succeeded_macros {
+                let sid = next_snap_id;
+                next_snap_id += 1;
+                let mut snap = pre_env.clone();
+                snap.id = sid;
+                replay_snapshots.insert(sid, snap);
                 memory.concept_programs_mut().record_program_outcome(
-                    mcid,
+                    *mcid,
                     true,
                     ProgramExecutionSample {
-                        args: vec![ConceptValue::Int(arena.id)],
-                        expected: Some(ConceptValue::Int(arena.id)),
-                        actual: Some(ConceptValue::Int(arena.id)),
+                        args: vec![ConceptValue::Int(sid)],
+                        expected: Some(ConceptValue::Int(sid)),
+                        actual: Some(ConceptValue::Int(sid)),
                         failure: None,
                         recovery_expr: None,
                         epoch: epoch + 2,
                     },
                 );
-                let (obs, gz) = arena.to_jepa1_obs(epoch + 2);
+                let (obs, gz) = pre_env.to_jepa1_obs(epoch + 2);
                 if let ReflexAttemptResult::Executed { latency_us, .. } =
-                    runtime.try_execute_reflex(mcid, &obs, gz, 0.05, 0.0, epoch + 2)
+                    runtime.try_execute_reflex(*mcid, &obs, gz, 0.05, 0.0, epoch + 2)
                 {
                     reflex_fires += 1;
                     reflex_latency_sum += latency_us;
@@ -1384,27 +1447,45 @@ fn run_embodied_wake_sleep_arm(
             wake_unchanged = false;
         }
 
-        // Capture genuine BFS-discovered detour recovery trace on Arenas 0..2 when an un-patched macro hit hazard.
-        if idx < 2 {
-            if let Some((fcid, fail_env)) = out.failed_macro {
-                let rec_opt = out
-                    .expr
-                    .as_ref()
-                    .and_then(extract_detour_recovery_segment);
-                if let Some(rec_expr) = rec_opt {
-                    replay_snapshots.insert(fail_env.id, fail_env.clone());
+        // Capture genuine BFS-discovered detour recovery trace on Arenas 0..2 from the
+        // lowest-level failed macro so repairing the root leaf heals all parent L2-L4 skills.
+        if idx < 2 && !out.failed_macros.is_empty() {
+            let mut failed_sorted = out.failed_macros;
+            failed_sorted.sort_by_key(|(fcid, _)| {
+                let lvl = memory
+                    .concept_programs()
+                    .get(*fcid)
+                    .map(|p| p.abstraction_level)
+                    .unwrap_or(99);
+                (lvl, fcid.0)
+            });
+            for (fcid, mut fail_env) in failed_sorted {
+                let lvl = memory
+                    .concept_programs()
+                    .get(fcid)
+                    .map(|p| p.abstraction_level)
+                    .unwrap_or(99);
+                if lvl != 1 {
+                    continue;
+                }
+                if let Some(rec_expr) = find_primitive_recovery_from(&fail_env, 40) {
+                    let sid = next_snap_id;
+                    next_snap_id += 1;
+                    fail_env.id = sid;
+                    replay_snapshots.insert(sid, fail_env);
                     memory.concept_programs_mut().record_program_outcome(
                         fcid,
                         false,
                         ProgramExecutionSample {
-                            args: vec![ConceptValue::Int(fail_env.id)],
-                            expected: Some(ConceptValue::Int(fail_env.id)),
+                            args: vec![ConceptValue::Int(sid)],
+                            expected: Some(ConceptValue::Int(sid)),
                             actual: None,
                             failure: Some("hazard_collision".to_string()),
                             recovery_expr: Some(rec_expr),
                             epoch: epoch + 4,
                         },
                     );
+                    break;
                 }
             }
         }
@@ -1643,10 +1724,13 @@ fn build_m131_causal_suite(seed: u64) -> Vec<BlindCausalCase> {
         id += 1;
     }
 
-    // Family 3: Mediated diamonds (`X -> M -> Y` + direct `X -> Y` + hidden confounder, `N=6..9`).
+    // Family 3: Mediation disambiguation (3 diamonds with direct shortcut 0->2 + 3 pure chains without 0->2, `N=6..9`).
     for i in 0..6 {
         let n = 6 + (i % 4);
-        let mut obs = vec![(0, 1, 2.3), (1, 2, 2.3), (0, 2, 2.3), (2, 3, 2.1)];
+        let mut obs = vec![(0, 1, 2.3), (1, 2, 2.3), (2, 3, 2.1)];
+        if i % 2 == 0 {
+            obs.push((0, 2, 2.3));
+        }
         if n >= 7 {
             obs.push((3, 6, 2.1));
         }
@@ -1868,7 +1952,12 @@ fn run_causal_arm(
         }
         probes_sum += used;
 
-        let summary = tracker.finalize_graph_and_confounders();
+        let summary = match mode {
+            CausalArmMode::ObservationalOnly => tracker.pc_observational_baseline(),
+            CausalArmMode::RandomDo | CausalArmMode::ActiveEigScientist => {
+                tracker.finalize_graph_and_confounders()
+            }
+        };
         let true_dir = case.scm.true_direct_edges();
         let pred_dir = &summary.predicted_direct_edges;
 
@@ -1919,16 +2008,33 @@ fn run_causal_arm(
         }
 
         if case.family == CausalFamily::MediatedDiamond {
-            for &(u, v) in &true_dir {
-                let has_mediator = (0..case.scm.num_obs).any(|m| {
-                    m != u && m != v && true_dir.contains(&(u, m)) && true_dir.contains(&(m, v))
-                });
-                if has_mediator {
+            // Check BOTH diamonds (true direct shortcut u->v with mediator m) AND pure chains
+            // (u->m->v with NO direct u->v edge).
+            for u in 0..case.scm.num_obs {
+                for v in 0..case.scm.num_obs {
+                    if u == v {
+                        continue;
+                    }
+                    let mediators: Vec<usize> = (0..case.scm.num_obs)
+                        .filter(|&m| {
+                            m != u
+                                && m != v
+                                && true_dir.contains(&(u, m))
+                                && true_dir.contains(&(m, v))
+                        })
+                        .collect();
+                    if mediators.is_empty() {
+                        continue;
+                    }
                     med_total += 1;
-                    if pred_dir.contains(&(u, v))
-                        && (0..case.scm.num_obs)
-                            .any(|m| pred_dir.contains(&(u, m)) && pred_dir.contains(&(m, v)))
-                    {
+                    let chain_ok = mediators
+                        .iter()
+                        .any(|&m| pred_dir.contains(&(u, m)) && pred_dir.contains(&(m, v)));
+                    if true_dir.contains(&(u, v)) {
+                        if chain_ok && pred_dir.contains(&(u, v)) {
+                            med_ok += 1;
+                        }
+                    } else if chain_ok && !pred_dir.contains(&(u, v)) {
                         med_ok += 1;
                     }
                 }
@@ -1951,6 +2057,7 @@ fn run_causal_arm(
                     None,
                     1,
                 ) {
+                    mem.set_canonical_label(cid, LanguageTag::en(), &format!("var_{v}"));
                     node_cids.push(cid);
                 }
             }
@@ -2134,6 +2241,11 @@ impl<'a> ConceptUnfoldResolver for Pillar3UnfoldResolver<'a> {
         }
         if let Some(node) = self.mem.concept(concept) {
             if !node.nameless {
+                if let Some(lbl) = self.mem.preferred_label(concept, lang) {
+                    if !lbl.trim().is_empty() {
+                        return Some(lbl.to_string());
+                    }
+                }
                 if let Some((lbl, _)) = self.mem.lexemes_for_concept(concept, lang).first() {
                     if !lbl.trim().is_empty() {
                         return Some(lbl.clone());
@@ -2231,6 +2343,15 @@ impl Default for Pillar3BenchConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbodiedBudgetPoint {
+    pub max_nodes: usize,
+    pub flat_solve_pct: f64,
+    pub flat_mean_nodes: f64,
+    pub ws_solve_pct: f64,
+    pub ws_mean_nodes: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pillar3BenchReport {
     pub suite: String,
     pub seed: u64,
@@ -2240,6 +2361,8 @@ pub struct Pillar3BenchReport {
     pub embodied_no_repair: Option<EmbodiedArmReport>,
     #[serde(default)]
     pub embodied_wake_sleep_full: Option<EmbodiedArmReport>,
+    #[serde(default)]
+    pub budget_curve: Vec<EmbodiedBudgetPoint>,
     pub causal_observational: CausalArmReport,
     #[serde(default)]
     pub causal_random_do: Option<CausalArmReport>,
@@ -2394,6 +2517,7 @@ pub fn run_pillar3_bench(cfg: &Pillar3BenchConfig) -> Result<Pillar3BenchReport,
             embodied_reactive,
             embodied_no_repair: None,
             embodied_wake_sleep_full: None,
+            budget_curve: Vec::new(),
             causal_observational,
             causal_random_do: None,
             causal_active_eig: None,
@@ -2576,6 +2700,33 @@ pub fn run_pillar3_bench(cfg: &Pillar3BenchConfig) -> Result<Pillar3BenchReport,
             (false, false)
         };
 
+    // Multi-budget transfer curve (`max_nodes = [12, 18, 25, 35, 45]`).
+    let mut budget_curve = Vec::new();
+    for b in [12usize, 18, 25, 35, 45] {
+        let (mut fs, mut fn_sum) = (0usize, 0usize);
+        let (mut ws_s, mut wn_sum) = (0usize, 0usize);
+        for a in &all_p2 {
+            let fo = search_embodied_plan(a, &empty_lib, b);
+            if fo.solved {
+                fs += 1;
+            }
+            fn_sum += fo.nodes_expanded;
+            let wo = search_embodied_plan(a, emb_mem.concept_programs(), b);
+            if wo.solved {
+                ws_s += 1;
+            }
+            wn_sum += wo.nodes_expanded;
+        }
+        let tot = all_p2.len().max(1) as f64;
+        budget_curve.push(EmbodiedBudgetPoint {
+            max_nodes: b,
+            flat_solve_pct: (fs as f64 / tot) * 100.0,
+            flat_mean_nodes: fn_sum as f64 / tot,
+            ws_solve_pct: (ws_s as f64 / tot) * 100.0,
+            ws_mean_nodes: wn_sum as f64 / tot,
+        });
+    }
+
     Ok(Pillar3BenchReport {
         suite: M131_SUITE_VERSION.to_string(),
         seed: cfg.seed,
@@ -2583,6 +2734,7 @@ pub fn run_pillar3_bench(cfg: &Pillar3BenchConfig) -> Result<Pillar3BenchReport,
         embodied_reactive,
         embodied_no_repair: Some(embodied_no_repair),
         embodied_wake_sleep_full: Some(embodied_wake_sleep_full),
+        budget_curve,
         causal_observational,
         causal_random_do: Some(causal_random_do),
         causal_active_eig: Some(causal_active_eig),
@@ -2672,8 +2824,8 @@ mod tests {
             (9.5, 2.0),
             &[(4.4, 4.0)],
         );
-        assert!(!env_clear.hazard_on_path());
-        assert!(env_hazard.hazard_on_path());
+        assert!(!env_clear.hazard_on_path_to(OBJ_KEY_ID));
+        assert!(env_hazard.hazard_on_path_to(OBJ_KEY_ID));
 
         let mut lib = ConceptProgramLibrary::default();
         let kc = ConceptId(77);
@@ -2739,8 +2891,24 @@ mod tests {
         assert!(report.hygiene.cbor_v4_causal_ok);
         assert!(report.hygiene.cbor_v4_agm_ok);
         assert!(report.hygiene.tom_diff);
+        let nr = report.embodied_no_repair.expect("no_repair arm present");
         let ws = report.embodied_wake_sleep_full.expect("ws arm present");
         assert!(ws.wake_jepa1_checksum_unchanged);
         assert_eq!(ws.m67_imagination_leaks, 0);
+        assert!(
+            ws.self_healed_count >= 1,
+            "expected live M128-3 self-healing in Phase 2b, got 0"
+        );
+        assert_eq!(ws.post_repair_collisions, 0);
+        assert!(ws.post_repair_collisions < nr.post_repair_collisions);
+        let causal_ir = report
+            .sample_thought_irs
+            .iter()
+            .find(|s| s.starts_with("causal_confounder_ir:"))
+            .expect("causal confounder ThoughtIR present");
+        assert!(
+            causal_ir.contains("var_") && !causal_ir.contains("unnamed concept"),
+            "observed causal var must resolve cleanly: {causal_ir}"
+        );
     }
 }

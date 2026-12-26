@@ -471,8 +471,22 @@ pub struct MultiVarDiscoverySummary {
     pub latent_clusters: Vec<Vec<usize>>,
 }
 
-/// Pairwise Bayesian causal structure tracker with matched-pair interventional likelihoods,
-/// `EIG / cost` active design, and Pearl backdoor observed-fork screening.
+/// Sufficient statistics for controlled interventional probes `do(target, controls)`.
+#[derive(Debug, Clone)]
+struct ControlledOutcomeRecord {
+    target: usize,
+    controls: Vec<usize>,
+    probes: u32,
+    /// Per observed outcome variable `o`: `[k1, f1, k0, f0]` (`o=true`/`o=false` under `do(t=1)` and `do(t=0)`).
+    counts: Vec<[u32; 4]>,
+}
+
+/// Pairwise Bayesian causal structure tracker combining:
+/// - Pearl Rule 3 (`P(o | do(t)) = P_obs(o)`) null with symmetric non-local shifts for uncontrolled probes,
+/// - Exact Uniform `Beta(1, 1)` null vs strong non-local grid for controlled mediation-blocking probes,
+/// - Kocaoglu (`R-302`) skeleton-targeted directional 4-pair lookahead `EIG / cost` active design,
+/// - Uhler (`R-305`) near-unfaithful shortcut priors, and
+/// - df-calibrated Pearl backdoor observed-fork screening.
 #[derive(Debug, Clone)]
 pub struct MultiVarCausalTracker {
     num_obs: usize,
@@ -480,14 +494,128 @@ pub struct MultiVarCausalTracker {
     obs_mean: Vec<f32>,
     obs_g2: Vec<Vec<f32>>,
     obs_phi: Vec<Vec<f32>>,
-    /// Pairwise posterior over `PairCausalState` for `i < j` indexed as `pair_idx(i, j)`.
-    pair_post: Vec<[f32; 6]>,
-    /// Posterior probability that an active causal effect `t -> o` is excitatory (`+1`) vs inhibitory (`-1`).
-    sign_pos_prob: Vec<f32>,
-    /// Counts how many single-target probes were executed on each target variable.
+    /// Unscreened observationally dependent pairs targeted by single-node `do(t)` (`R-302`).
+    is_skeleton: Vec<Vec<bool>>,
+    /// Strictly symmetric observational priors for `i < j` indexed by `pair_idx(i, j)`.
+    obs_prior: Vec<[f32; 6]>,
+    /// Uncontrolled interventional counts indexed by `ordered_idx(t, o)`: `[k1, f1, k0, f0]`.
+    unc_counts: Vec<[u32; 4]>,
+    /// Controlled interventional counts grouped by `(target, sorted_control_vars)`.
+    ctrl_records: Vec<ControlledOutcomeRecord>,
+    /// Number of uncontrolled matched-pair probes executed per variable.
     single_probe_counts: Vec<u32>,
-    /// Counts how many controlled probes were executed for `(target, mediator)`.
-    controlled_probe_counts: Vec<(usize, Vec<usize>, u32)>,
+    /// Cached uncontrolled causal probability `P(u -> v)` indexed by `ordered_idx(u, v)`.
+    unc_causal_prob: Vec<f32>,
+}
+
+#[inline]
+fn ln_factorial(n: u32) -> f64 {
+    let mut s = 0.0f64;
+    for r in 2..=n {
+        s += (r as f64).ln();
+    }
+    s
+}
+
+/// Uncontrolled `H_0` via Pearl Rule 3: if `t -/-> o`, `P(o=1 | do(t)) = P_obs(o=1)`.
+#[inline]
+fn log_h0_obs(counts: [u32; 4], p_obs: f32) -> f64 {
+    let p = (p_obs as f64).clamp(0.05, 0.95);
+    let k = counts[0].saturating_add(counts[2]) as f64;
+    let f = counts[1].saturating_add(counts[3]) as f64;
+    k * p.ln() + f * (1.0 - p).ln()
+}
+
+/// Uncontrolled `H_1`: symmetric 6-point non-local shifts around `P_obs(o=1)` (`d in {0.25, 0.35, 0.42}`).
+#[inline]
+fn log_h1_obs(counts: [u32; 4], p_obs: f32) -> f64 {
+    let p = (p_obs as f64).clamp(0.05, 0.95);
+    let k1 = counts[0] as f64;
+    let f1 = counts[1] as f64;
+    let k0 = counts[2] as f64;
+    let f0 = counts[3] as f64;
+    let mut lws = [0.0f64; 6];
+    let mut max_lw = f64::NEG_INFINITY;
+    for (idx, &d) in [0.25f64, 0.35, 0.42].iter().enumerate() {
+        let hi = (p + d).min(0.96);
+        let lo = (p - d).max(0.04);
+        let lw_pos = k1 * hi.ln() + f1 * (1.0 - hi).ln() + k0 * lo.ln() + f0 * (1.0 - lo).ln();
+        let lw_neg = k1 * lo.ln() + f1 * (1.0 - lo).ln() + k0 * hi.ln() + f0 * (1.0 - hi).ln();
+        lws[idx * 2] = lw_pos;
+        lws[idx * 2 + 1] = lw_neg;
+        max_lw = max_lw.max(lw_pos).max(lw_neg);
+    }
+    let sum: f64 = lws.iter().map(|&lw| (lw - max_lw).exp()).sum();
+    max_lw + sum.ln() - (6.0f64).ln()
+}
+
+/// Controlled `H_0`: exact Uniform `Beta(1, 1)` marginal likelihood (invariant to shifted baselines).
+#[inline]
+fn log_h0_ctrl(counts: [u32; 4]) -> f64 {
+    let k = counts[0].saturating_add(counts[2]);
+    let f = counts[1].saturating_add(counts[3]);
+    ln_factorial(k) + ln_factorial(f) - ln_factorial(k.saturating_add(f).saturating_add(1))
+}
+
+/// Controlled `H_1`: symmetric 8-point strong non-local grid (`|p1 - p0| >= 0.45`).
+const H1_CTRL: [(f64, f64); 8] = [
+    (0.90, 0.10),
+    (0.80, 0.20),
+    (0.52, 0.03),
+    (0.97, 0.48),
+    (0.10, 0.90),
+    (0.20, 0.80),
+    (0.03, 0.52),
+    (0.48, 0.97),
+];
+
+#[inline]
+fn log_h1_ctrl(counts: [u32; 4]) -> f64 {
+    let k1 = counts[0] as f64;
+    let f1 = counts[1] as f64;
+    let k0 = counts[2] as f64;
+    let f0 = counts[3] as f64;
+    let mut lws = [0.0f64; 8];
+    let mut max_lw = f64::NEG_INFINITY;
+    for (idx, &(p1, p0)) in H1_CTRL.iter().enumerate() {
+        let lw = k1 * p1.ln() + f1 * (1.0 - p1).ln() + k0 * p0.ln() + f0 * (1.0 - p0).ln();
+        lws[idx] = lw;
+        if lw > max_lw {
+            max_lw = lw;
+        }
+    }
+    let sum: f64 = lws.iter().map(|&lw| (lw - max_lw).exp()).sum();
+    max_lw + sum.ln() - (H1_CTRL.len() as f64).ln()
+}
+
+#[inline]
+fn softmax6_log(log_w: [f64; 6]) -> [f32; 6] {
+    let max_lw = log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut out = [0.0f32; 6];
+    let mut sum = 0.0f64;
+    let mut exps = [0.0f64; 6];
+    for s in 0..6 {
+        let e = (log_w[s] - max_lw).exp();
+        exps[s] = e;
+        sum += e;
+    }
+    if sum > 1e-30 && sum.is_finite() {
+        for s in 0..6 {
+            out[s] = (exps[s] / sum) as f32;
+        }
+    } else {
+        out = [1.0 / 6.0; 6];
+    }
+    out
+}
+
+#[inline]
+fn chi2_crit(cond_len: usize) -> f32 {
+    match cond_len {
+        1 => 13.82,
+        2 => 18.47,
+        _ => 26.12,
+    }
 }
 
 impl MultiVarCausalTracker {
@@ -502,17 +630,17 @@ impl MultiVarCausalTracker {
         t * self.num_obs + o
     }
 
-    /// Initializes strictly symmetric pairwise posteriors from observational samples.
+    /// Initializes strictly symmetric pairwise priors and the observational skeleton.
     pub fn from_observational_samples(num_obs: usize, samples: &[Vec<bool>]) -> Self {
         let n = samples.len().max(1) as f32;
         let mut obs_mean = vec![0.5f32; num_obs];
         if !samples.is_empty() {
-            for (v, mean_slot) in obs_mean.iter_mut().enumerate().take(num_obs) {
+            for (v, slot) in obs_mean.iter_mut().enumerate().take(num_obs) {
                 let ones = samples
                     .iter()
                     .filter(|s| s.get(v).copied().unwrap_or(false))
                     .count() as f32;
-                *mean_slot = (ones / n).clamp(0.05, 0.95);
+                *slot = (ones / n).clamp(0.05, 0.95);
             }
         }
 
@@ -541,50 +669,61 @@ impl MultiVarCausalTracker {
         }
 
         let num_pairs = (num_obs * num_obs.saturating_sub(1)) / 2;
-        let mut pair_post = Vec::with_capacity(num_pairs);
+        let mut obs_prior = Vec::with_capacity(num_pairs);
+        let mut is_skeleton = vec![vec![false; num_obs]; num_obs];
         for i in 0..num_obs {
             for j in (i + 1)..num_obs {
                 let g2 = obs_g2[i][j];
                 let phi_abs = obs_phi[i][j].abs();
                 let mut min_cond_g2 = g2;
-                for k in 0..num_obs {
+                for (k, g2_row) in obs_g2.iter().enumerate().take(num_obs) {
                     if k == i || k == j {
                         continue;
                     }
-                    let cg2 = Self::conditional_g2_slice(samples, i, j, &[k]);
-                    if cg2 < min_cond_g2 {
-                        min_cond_g2 = cg2;
+                    if g2_row[i] >= 10.83 && g2_row[j] >= 10.83 {
+                        let cg2 = Self::conditional_g2_slice(samples, i, j, &[k]);
+                        if cg2 < min_cond_g2 {
+                            min_cond_g2 = cg2;
+                        }
                     }
                 }
 
-                // Strictly symmetric priors: zero index-order bias.
-                let prior = if g2 < 3.84 && phi_abs < 0.09 {
-                    // Weak or canceling marginal dependence: keep non-zero mass for R-305 discovery.
-                    [0.04, 0.04, 0.03, 0.03, 0.04, 0.82]
-                } else if min_cond_g2 < 4.5 && g2 >= 8.0 {
-                    // Screened by a third variable k: likely mediated or observed-fork.
-                    [0.14, 0.14, 0.25, 0.25, 0.14, 0.08]
+                let prior = if g2 < 10.83 || phi_abs < 0.18 {
+                    [0.03, 0.03, 0.02, 0.02, 0.02, 0.88]
+                } else if min_cond_g2 < 9.21 {
+                    [0.12, 0.12, 0.26, 0.26, 0.16, 0.08]
                 } else {
-                    // Unscreened dependence: balanced prior between Direct and HiddenConfounded.
-                    [0.24, 0.24, 0.06, 0.06, 0.38, 0.02]
+                    is_skeleton[i][j] = true;
+                    is_skeleton[j][i] = true;
+                    [0.30, 0.30, 0.04, 0.04, 0.30, 0.02]
                 };
-                pair_post.push(prior);
+                obs_prior.push(prior);
             }
         }
 
-        let sign_pos_prob = vec![0.5f32; num_obs * num_obs];
-
-        Self {
+        let mut tracker = Self {
             num_obs,
             obs_samples: samples.to_vec(),
             obs_mean,
             obs_g2,
             obs_phi,
-            pair_post,
-            sign_pos_prob,
-            single_probe_counts: vec![0; num_obs],
-            controlled_probe_counts: Vec::new(),
+            is_skeleton,
+            obs_prior,
+            unc_counts: vec![[0u32; 4]; num_obs * num_obs],
+            ctrl_records: Vec::new(),
+            single_probe_counts: vec![0u32; num_obs],
+            unc_causal_prob: vec![0.0f32; num_obs * num_obs],
+        };
+        for i in 0..num_obs {
+            for j in (i + 1)..num_obs {
+                let p = tracker.pair_posterior_uncontrolled(i, j);
+                let ij = tracker.ordered_idx(i, j);
+                let ji = tracker.ordered_idx(j, i);
+                tracker.unc_causal_prob[ij] = p[0] + p[2];
+                tracker.unc_causal_prob[ji] = p[1] + p[3];
+            }
         }
+        tracker
     }
 
     fn conditional_g2_slice(samples: &[Vec<bool>], i: usize, j: usize, cond: &[usize]) -> f32 {
@@ -662,13 +801,28 @@ impl MultiVarCausalTracker {
         }
     }
 
-    /// Returns the posterior probability vector `[DirectIJ, DirectJI, MediatedIJ, MediatedJI, HiddenConfounded, Independent]`.
-    pub fn pair_posterior(&self, i: usize, j: usize) -> [f32; 6] {
+    /// Pass 1: exact uncontrolled Pearl Rule 3 posterior for `(i, j)`.
+    fn pair_posterior_uncontrolled(&self, i: usize, j: usize) -> [f32; 6] {
         if i == j || i >= self.num_obs || j >= self.num_obs {
             return [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         }
         let (a, b) = if i < j { (i, j) } else { (j, i) };
-        let p = self.pair_post[self.pair_idx(a, b)];
+        let prior = self.obs_prior[self.pair_idx(a, b)];
+        let c_ab = self.unc_counts[self.ordered_idx(a, b)];
+        let c_ba = self.unc_counts[self.ordered_idx(b, a)];
+        let l0_ab = log_h0_obs(c_ab, self.obs_mean[b]);
+        let l1_ab = log_h1_obs(c_ab, self.obs_mean[b]);
+        let l0_ba = log_h0_obs(c_ba, self.obs_mean[a]);
+        let l1_ba = log_h1_obs(c_ba, self.obs_mean[a]);
+        let log_w = [
+            (prior[0] as f64).ln() + l1_ab + l0_ba,
+            (prior[1] as f64).ln() + l0_ab + l1_ba,
+            (prior[2] as f64).ln() + l1_ab + l0_ba,
+            (prior[3] as f64).ln() + l0_ab + l1_ba,
+            (prior[4] as f64).ln() + l0_ab + l0_ba,
+            (prior[5] as f64).ln() + l0_ab + l0_ba,
+        ];
+        let p = softmax6_log(log_w);
         if i < j {
             p
         } else {
@@ -676,10 +830,98 @@ impl MultiVarCausalTracker {
         }
     }
 
-    /// Observational-only baseline probability of causal effect from `src` to `dst`.
+    #[inline]
+    fn causal_prob_unc(&self, src: usize, dst: usize) -> f32 {
+        self.unc_causal_prob[self.ordered_idx(src, dst)]
+    }
+
+    fn is_candidate_mediator(&self, t: usize, m: usize, o: usize) -> bool {
+        m != t
+            && m != o
+            && self.causal_prob_unc(t, m) >= 0.58
+            && self.causal_prob_unc(m, o) >= 0.58
+    }
+
+    fn aggregated_controlled_counts(&self, target: usize, outcome: usize) -> [u32; 4] {
+        let mut agg = [0u32; 4];
+        for rec in &self.ctrl_records {
+            if rec.target != target {
+                continue;
+            }
+            if rec
+                .controls
+                .iter()
+                .any(|&m| self.is_candidate_mediator(target, m, outcome))
+            {
+                let c = rec.counts[outcome];
+                for (slot, val) in agg.iter_mut().zip(c.iter()) {
+                    *slot = slot.saturating_add(*val);
+                }
+            }
+        }
+        agg
+    }
+
+    /// Pass 2: exact pairwise posterior over `[DirectIJ, DirectJI, MediatedIJ, MediatedJI, HiddenConfounded, Independent]`,
+    /// combining uncontrolled Pearl Rule 3 evidence, controlled mediation-blocking evidence,
+    /// and Uhler (`R-305`) near-unfaithful shortcut priors.
+    pub fn pair_posterior(&self, i: usize, j: usize) -> [f32; 6] {
+        if i == j || i >= self.num_obs || j >= self.num_obs {
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        }
+        let (a, b) = if i < j { (i, j) } else { (j, i) };
+        let ab_has_med = (0..self.num_obs).any(|m| self.is_candidate_mediator(a, m, b));
+        let ba_has_med = (0..self.num_obs).any(|m| self.is_candidate_mediator(b, m, a));
+
+        let prior = if self.obs_g2[a][b] < 10.83 && (ab_has_med || ba_has_med) {
+            if ab_has_med && !ba_has_med {
+                [0.35, 0.02, 0.15, 0.02, 0.02, 0.44]
+            } else if ba_has_med && !ab_has_med {
+                [0.02, 0.35, 0.02, 0.15, 0.02, 0.44]
+            } else {
+                [0.22, 0.22, 0.10, 0.10, 0.02, 0.34]
+            }
+        } else {
+            self.obs_prior[self.pair_idx(a, b)]
+        };
+
+        let u_ab = self.unc_counts[self.ordered_idx(a, b)];
+        let u_ba = self.unc_counts[self.ordered_idx(b, a)];
+        let l0_ab = log_h0_obs(u_ab, self.obs_mean[b]);
+        let l1_ab = log_h1_obs(u_ab, self.obs_mean[b]);
+        let l0_ba = log_h0_obs(u_ba, self.obs_mean[a]);
+        let l1_ba = log_h1_obs(u_ba, self.obs_mean[a]);
+
+        let ctrl_ab = self.aggregated_controlled_counts(a, b);
+        let ctrl_ba = self.aggregated_controlled_counts(b, a);
+        let c0_ab = log_h0_ctrl(ctrl_ab);
+        let c1_ab = log_h1_ctrl(ctrl_ab);
+        let c0_ba = log_h0_ctrl(ctrl_ba);
+        let c1_ba = log_h1_ctrl(ctrl_ba);
+
+        let has_c_ab = ctrl_ab.iter().sum::<u32>() > 0;
+        let has_c_ba = ctrl_ba.iter().sum::<u32>() > 0;
+        let eff_ab_dir = if has_c_ab { l1_ab.max(l0_ab) } else { l1_ab };
+        let eff_ba_dir = if has_c_ba { l1_ba.max(l0_ba) } else { l1_ba };
+
+        let log_w = [
+            (prior[0] as f64).ln() + eff_ab_dir + l0_ba + c1_ab + c0_ba,
+            (prior[1] as f64).ln() + l0_ab + eff_ba_dir + c0_ab + c1_ba,
+            (prior[2] as f64).ln() + l1_ab + l0_ba + c0_ab + c0_ba,
+            (prior[3] as f64).ln() + l0_ab + l1_ba + c0_ab + c0_ba,
+            (prior[4] as f64).ln() + l0_ab + l0_ba + c0_ab + c0_ba,
+            (prior[5] as f64).ln() + l0_ab + l0_ba + c0_ab + c0_ba,
+        ];
+        let p = softmax6_log(log_w);
+        if i < j {
+            p
+        } else {
+            [p[1], p[0], p[3], p[2], p[4], p[5]]
+        }
+    }
+
     pub fn directed_prob(&self, src: usize, dst: usize) -> f32 {
-        let p = self.pair_posterior(src, dst);
-        p[0]
+        self.pair_posterior(src, dst)[0]
     }
 
     pub fn causal_prob(&self, src: usize, dst: usize) -> f32 {
@@ -687,76 +929,7 @@ impl MultiVarCausalTracker {
         p[0] + p[2]
     }
 
-    fn base_rate_under_controls(&self, outcome_var: usize, controls: &[(usize, bool)]) -> f32 {
-        if controls.is_empty() {
-            return self.obs_mean[outcome_var].clamp(0.12, 0.88);
-        }
-        let mut matched = 0usize;
-        let mut ones = 0usize;
-        for s in &self.obs_samples {
-            if controls
-                .iter()
-                .all(|&(c, want)| s.get(c).copied().unwrap_or(false) == want)
-            {
-                matched += 1;
-                if s.get(outcome_var).copied().unwrap_or(false) {
-                    ones += 1;
-                }
-            }
-        }
-        if matched >= 8 {
-            (ones as f32 / matched as f32).clamp(0.12, 0.88)
-        } else {
-            self.obs_mean[outcome_var].clamp(0.12, 0.88)
-        }
-    }
-
-    /// Likelihood of matched-pair outcome `(y_hi, y_lo)` under `(delta, sign_pos_prob, base_p)`.
-    #[inline]
-    fn matched_pair_likelihood(
-        y_hi: bool,
-        y_lo: bool,
-        base_p: f32,
-        delta: f32,
-        w_pos: f32,
-    ) -> f32 {
-        if delta <= 1e-6 {
-            let p_hi = if y_hi { base_p } else { 1.0 - base_p };
-            let p_lo = if y_lo { base_p } else { 1.0 - base_p };
-            return (p_hi * p_lo).max(1e-6);
-        }
-        let p_up = (base_p + delta).clamp(0.04, 0.96);
-        let p_dn = (base_p - delta).clamp(0.04, 0.96);
-
-        // Excitatory (+1): do(t=1) raises P(o=1) to p_up, do(t=0) lowers to p_dn.
-        let l_pos = (if y_hi { p_up } else { 1.0 - p_up })
-            * (if y_lo { p_dn } else { 1.0 - p_dn });
-        // Inhibitory (-1): do(t=1) lowers P(o=1) to p_dn, do(t=0) raises to p_up.
-        let l_neg = (if y_hi { p_dn } else { 1.0 - p_dn })
-            * (if y_lo { p_up } else { 1.0 - p_up });
-
-        (w_pos * l_pos + (1.0 - w_pos) * l_neg).max(1e-6)
-    }
-
-    /// Returns per-state effect deltas `[Direct_to, Direct_from, Med_to, Med_from, Conf, Indep]`
-    /// for probing `target` (optionally holding `controls` fixed) and observing `other`.
-    fn state_deltas_for_probe(
-        &self,
-        target: usize,
-        other: usize,
-        controls: &[(usize, bool)],
-    ) -> [f32; 6] {
-        let is_controlled = !controls.is_empty();
-        let d_direct = 0.34f32;
-        let d_mediated = if is_controlled { 0.0f32 } else { 0.18f32 };
-        if target < other {
-            [d_direct, 0.0, d_mediated, 0.0, 0.0, 0.0]
-        } else {
-            [0.0, d_direct, 0.0, d_mediated, 0.0, 0.0]
-        }
-    }
-
-    /// Updates pairwise posteriors and sign mixture weights from one matched-pair probe observation.
+    /// Updates exact sufficient statistics from one matched-pair interventional observation.
     pub fn update_from_matched_pair(
         &mut self,
         probe: &MultiVarProbe,
@@ -767,68 +940,64 @@ impl MultiVarCausalTracker {
         if t >= self.num_obs {
             return;
         }
+        let control_set: BTreeSet<usize> = probe.controls.iter().map(|&(c, _)| c).collect();
+
         if probe.controls.is_empty() {
             self.single_probe_counts[t] = self.single_probe_counts[t].saturating_add(1);
+            for o in 0..self.num_obs {
+                if o == t {
+                    continue;
+                }
+                let oidx = self.ordered_idx(t, o);
+                if out_hi.get(o).copied().unwrap_or(false) {
+                    self.unc_counts[oidx][0] = self.unc_counts[oidx][0].saturating_add(1);
+                } else {
+                    self.unc_counts[oidx][1] = self.unc_counts[oidx][1].saturating_add(1);
+                }
+                if out_lo.get(o).copied().unwrap_or(false) {
+                    self.unc_counts[oidx][2] = self.unc_counts[oidx][2].saturating_add(1);
+                } else {
+                    self.unc_counts[oidx][3] = self.unc_counts[oidx][3].saturating_add(1);
+                }
+                let p = self.pair_posterior_uncontrolled(t, o);
+                let to = self.ordered_idx(t, o);
+                let ot = self.ordered_idx(o, t);
+                self.unc_causal_prob[to] = p[0] + p[2];
+                self.unc_causal_prob[ot] = p[1] + p[3];
+            }
         } else {
             let mut ctrl: Vec<usize> = probe.controls.iter().map(|&(c, _)| c).collect();
             ctrl.sort_unstable();
-            if let Some(entry) = self
-                .controlled_probe_counts
-                .iter_mut()
-                .find(|(et, ec, _)| *et == t && *ec == ctrl)
+            let pos = if let Some(idx) = self
+                .ctrl_records
+                .iter()
+                .position(|r| r.target == t && r.controls == ctrl)
             {
-                entry.2 = entry.2.saturating_add(1);
+                idx
             } else {
-                self.controlled_probe_counts.push((t, ctrl, 1));
-            }
-        }
-
-        let control_set: BTreeSet<usize> = probe.controls.iter().map(|&(c, _)| c).collect();
-
-        for o in 0..self.num_obs {
-            if o == t || control_set.contains(&o) {
-                continue;
-            }
-            let y_hi = out_hi.get(o).copied().unwrap_or(false);
-            let y_lo = out_lo.get(o).copied().unwrap_or(false);
-            let base_p = self.base_rate_under_controls(o, &probe.controls);
-            let oidx = self.ordered_idx(t, o);
-            let w_pos = self.sign_pos_prob[oidx];
-            let deltas = self.state_deltas_for_probe(t, o, &probe.controls);
-
-            let (i, j) = if t < o { (t, o) } else { (o, t) };
-            let pidx = self.pair_idx(i, j);
-            let mut unnorm = [0.0f32; 6];
-            let mut sum = 0.0f32;
-            for s in 0..6 {
-                let lik = Self::matched_pair_likelihood(y_hi, y_lo, base_p, deltas[s], w_pos);
-                unnorm[s] = self.pair_post[pidx][s] * lik;
-                sum += unnorm[s];
-            }
-            if sum > 1e-12 && sum.is_finite() {
-                for s in 0..6 {
-                    self.pair_post[pidx][s] = (unnorm[s] / sum).clamp(1e-4, 1.0);
+                self.ctrl_records.push(ControlledOutcomeRecord {
+                    target: t,
+                    controls: ctrl,
+                    probes: 0,
+                    counts: vec![[0u32; 4]; self.num_obs],
+                });
+                self.ctrl_records.len() - 1
+            };
+            let rec = &mut self.ctrl_records[pos];
+            rec.probes = rec.probes.saturating_add(1);
+            for (o, cnt) in rec.counts.iter_mut().enumerate().take(self.num_obs) {
+                if o == t || control_set.contains(&o) {
+                    continue;
                 }
-                let renorm: f32 = self.pair_post[pidx].iter().sum();
-                if renorm > 1e-12 {
-                    for slot in &mut self.pair_post[pidx] {
-                        *slot /= renorm;
-                    }
+                if out_hi.get(o).copied().unwrap_or(false) {
+                    cnt[0] = cnt[0].saturating_add(1);
+                } else {
+                    cnt[1] = cnt[1].saturating_add(1);
                 }
-            }
-
-            // Update sign posterior probability for ordered effect (t -> o) on discordant pairs.
-            if y_hi != y_lo {
-                let p_up = (base_p + 0.34).clamp(0.04, 0.96);
-                let p_dn = (base_p - 0.34).clamp(0.04, 0.96);
-                let l_pos = (if y_hi { p_up } else { 1.0 - p_up })
-                    * (if y_lo { p_dn } else { 1.0 - p_dn });
-                let l_neg = (if y_hi { p_dn } else { 1.0 - p_dn })
-                    * (if y_lo { p_up } else { 1.0 - p_up });
-                let num = w_pos * l_pos;
-                let den = num + (1.0 - w_pos) * l_neg;
-                if den > 1e-12 {
-                    self.sign_pos_prob[oidx] = (num / den).clamp(0.05, 0.95);
+                if out_lo.get(o).copied().unwrap_or(false) {
+                    cnt[2] = cnt[2].saturating_add(1);
+                } else {
+                    cnt[3] = cnt[3].saturating_add(1);
                 }
             }
         }
@@ -845,8 +1014,19 @@ impl MultiVarCausalTracker {
         h
     }
 
-    /// Exact closed-form expected information gain of `probe` summed over affected pairs.
+    fn controlled_probe_count(&self, target: usize, controls: &[(usize, bool)]) -> u32 {
+        let mut ctrl: Vec<usize> = controls.iter().map(|&(c, _)| c).collect();
+        ctrl.sort_unstable();
+        self.ctrl_records
+            .iter()
+            .find(|r| r.target == target && r.controls == ctrl)
+            .map(|r| r.probes)
+            .unwrap_or(0)
+    }
+
+    /// Kocaoglu (`R-302`) skeleton-targeted directional 4-pair lookahead EIG.
     pub fn expected_information_gain(&self, probe: &MultiVarProbe) -> f32 {
+        const BINOM4: [f64; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
         let t = probe.target;
         if t >= self.num_obs {
             return 0.0;
@@ -858,47 +1038,104 @@ impl MultiVarCausalTracker {
             if o == t || control_set.contains(&o) {
                 continue;
             }
-            let (i, j) = if t < o { (t, o) } else { (o, t) };
-            let prior = self.pair_post[self.pair_idx(i, j)];
+            let prior = self.pair_posterior(t, o);
             let h_prior = Self::entropy6(&prior);
-            let max_p = prior.iter().copied().fold(0.0f32, f32::max);
-            if h_prior < 0.12 || max_p >= 0.90 {
+            if h_prior < 0.08 {
                 continue;
             }
-            let base_p = self.base_rate_under_controls(o, &probe.controls);
-            let w_pos = self.sign_pos_prob[self.ordered_idx(t, o)];
-            let deltas = self.state_deltas_for_probe(t, o, &probe.controls);
 
-            let mut expected_h_post = 0.0f32;
-            for (y_hi, y_lo) in [(false, false), (false, true), (true, false), (true, true)] {
-                let mut unnorm = [0.0f32; 6];
-                let mut p_y = 0.0f32;
-                for s in 0..6 {
-                    let lik = Self::matched_pair_likelihood(y_hi, y_lo, base_p, deltas[s], w_pos);
-                    unnorm[s] = prior[s] * lik;
-                    p_y += unnorm[s];
+            if probe.controls.is_empty() {
+                if !self.is_skeleton[t][o] {
+                    continue;
                 }
-                if p_y > 1e-12 {
-                    for u in &mut unnorm {
-                        *u /= p_y;
+                let a_prob = prior[0] + prior[2];
+                if a_prob >= 0.90 || a_prob <= 0.08 {
+                    continue;
+                }
+                let c = self.unc_counts[self.ordered_idx(t, o)];
+                let p_obs = self.obs_mean[o];
+                let base0 = log_h0_obs(c, p_obs);
+                let base1 = log_h1_obs(c, p_obs);
+                let mut exp_h = 0.0f64;
+                for y1 in 0u32..=4 {
+                    let f1 = 4 - y1;
+                    for y0 in 0u32..=4 {
+                        let f0 = 4 - y0;
+                        let mult = BINOM4[y1 as usize] * BINOM4[y0 as usize];
+                        let next_c = [
+                            c[0].saturating_add(y1),
+                            c[1].saturating_add(f1),
+                            c[2].saturating_add(y0),
+                            c[3].saturating_add(f0),
+                        ];
+                        let p_h0 = mult * (log_h0_obs(next_c, p_obs) - base0).exp();
+                        let p_h1 = mult * (log_h1_obs(next_c, p_obs) - base1).exp();
+                        let like = [p_h1, p_h0, p_h1, p_h0, p_h0, p_h0];
+                        let mut p_y = 0.0f64;
+                        let mut post = [0.0f32; 6];
+                        for s in 0..6 {
+                            p_y += prior[s] as f64 * like[s];
+                        }
+                        if p_y > 1e-18 {
+                            for s in 0..6 {
+                                post[s] = ((prior[s] as f64 * like[s]) / p_y) as f32;
+                            }
+                            exp_h += p_y * Self::entropy6(&post) as f64;
+                        }
                     }
-                    expected_h_post += p_y * Self::entropy6(&unnorm);
                 }
+                total_eig += (h_prior as f64 - exp_h).max(0.0) as f32;
+            } else {
+                let blocks_med = probe
+                    .controls
+                    .iter()
+                    .any(|&(m, _)| self.is_candidate_mediator(t, m, o));
+                if !blocks_med {
+                    continue;
+                }
+                if prior[0].max(prior[2]).max(prior[5]) >= 0.90 {
+                    continue;
+                }
+                let c = self.aggregated_controlled_counts(t, o);
+                let base0 = log_h0_ctrl(c);
+                let base1 = log_h1_ctrl(c);
+                let mut exp_h = 0.0f64;
+                for y1 in 0u32..=4 {
+                    let f1 = 4 - y1;
+                    for y0 in 0u32..=4 {
+                        let f0 = 4 - y0;
+                        let mult = BINOM4[y1 as usize] * BINOM4[y0 as usize];
+                        let next_c = [
+                            c[0].saturating_add(y1),
+                            c[1].saturating_add(f1),
+                            c[2].saturating_add(y0),
+                            c[3].saturating_add(f0),
+                        ];
+                        let p_c0 = mult * (log_h0_ctrl(next_c) - base0).exp();
+                        let p_c1 = mult * (log_h1_ctrl(next_c) - base1).exp();
+                        let like = [p_c1, p_c0, p_c0, p_c0, p_c0, p_c0];
+                        let mut p_y = 0.0f64;
+                        let mut post = [0.0f32; 6];
+                        for s in 0..6 {
+                            p_y += prior[s] as f64 * like[s];
+                        }
+                        if p_y > 1e-18 {
+                            for s in 0..6 {
+                                post[s] = ((prior[s] as f64 * like[s]) / p_y) as f32;
+                            }
+                            exp_h += p_y * Self::entropy6(&post) as f64;
+                        }
+                    }
+                }
+                total_eig += (h_prior as f64 - exp_h).max(0.0) as f32;
             }
-            total_eig += (h_prior - expected_h_post).max(0.0);
         }
 
-        // Diminishing-return penalty prevents camping on one already-informative node
-        // when other uncertain pairs still need `do(t)` coverage (`R-303` budgeted design).
-        if probe.controls.is_empty() {
-            let cnt = self.single_probe_counts[t] as f32;
-            total_eig /= 1.0 + 0.22 * cnt;
-        }
         total_eig
     }
 
-    /// Selects the highest `EIG / cost` allowed intervention probe (including controlled
-    /// mediation-blocking probes when a candidate mediator is detected).
+    /// Unified `EIG / cost` intervention selector over single-target probes and controlled
+    /// mediation-blocking probes `do(t=v, M=0)` with zero magic multipliers.
     pub fn select_best_intervention(
         &self,
         specs: &[MultiVarInterventionSpec],
@@ -927,7 +1164,7 @@ impl MultiVarCausalTracker {
             }
         }
 
-        // 2. Controlled mediation-blocking probes `do(t=v, M=0)` for unresolved Direct vs Mediated pairs.
+        // 2. Controlled mediation-blocking probes `do(t=v, M=0)` over detected 2-hop triangles.
         for t in 0..self.num_obs {
             let Some(t_spec) = specs.get(t) else {
                 continue;
@@ -939,15 +1176,12 @@ impl MultiVarCausalTracker {
                 if o == t {
                     continue;
                 }
-                let p = self.pair_posterior(t, o);
-                let causal_mass = p[0] + p[2];
-                if causal_mass < 0.55 || p[0].min(p[2]) < 0.12 {
+                if self.causal_prob_unc(t, o) < 0.50 && self.obs_g2[t][o] >= 10.83 {
                     continue;
                 }
-                // Find up to 2 safe allowed candidate mediators on path t -> m -> o.
                 let mut mediators = Vec::new();
                 for m in 0..self.num_obs {
-                    if m == t || m == o {
+                    if !self.is_candidate_mediator(t, m, o) {
                         continue;
                     }
                     let Some(m_spec) = specs.get(m) else {
@@ -956,14 +1190,12 @@ impl MultiVarCausalTracker {
                     if !m_spec.is_allowed(self_model) {
                         continue;
                     }
-                    if self.causal_prob(t, m) >= 0.55 && self.causal_prob(m, o) >= 0.55 {
-                        mediators.push((m, false));
-                        if mediators.len() >= 2 {
-                            break;
-                        }
+                    mediators.push((m, false));
+                    if mediators.len() >= 2 {
+                        break;
                     }
                 }
-                if mediators.is_empty() {
+                if mediators.is_empty() || self.controlled_probe_count(t, &mediators) >= 5 {
                     continue;
                 }
                 let probe = MultiVarProbe {
@@ -979,7 +1211,10 @@ impl MultiVarCausalTracker {
             }
         }
 
-        best
+        match best {
+            Some((p, s)) if s > 1e-6 => Some((p, s)),
+            _ => None,
+        }
     }
 
     fn has_path_in_edges(num_obs: usize, edges: &BTreeSet<(usize, usize)>, src: usize, dst: usize) -> bool {
@@ -1004,31 +1239,51 @@ impl MultiVarCausalTracker {
         false
     }
 
-    /// Finalizes the discovered DAG, screens out observed forks via Pearl backdoor conditioning,
-    /// and clusters genuine hidden-confounder pairs into latent confounder groups.
+    /// Finalizes the discovered DAG, screens out observed forks via df-calibrated Pearl backdoor
+    /// conditioning, and clusters genuine hidden-confounder pairs into latent confounder groups.
     pub fn finalize_graph_and_confounders(&self) -> MultiVarDiscoverySummary {
-        // Step A: Greedily select high-confidence direct edges while preserving acyclicity.
-        let mut edge_candidates: Vec<(f32, usize, usize)> = Vec::new();
+        // Step A: Build acyclic ancestral relation from total causal probability or strong
+        // controlled direct evidence (for Uhler near-unfaithful canceling shortcuts, `R-305`).
+        let mut anc_candidates: Vec<(f32, usize, usize)> = Vec::new();
         for i in 0..self.num_obs {
             for j in (i + 1)..self.num_obs {
-                let p = self.pair_post[self.pair_idx(i, j)];
-                if p[0] >= 0.55 && p[0] >= p[1] && p[0] >= p[2] && p[0] >= p[4] && p[0] >= p[5] {
-                    edge_candidates.push((p[0], i, j));
-                } else if p[1] >= 0.55 && p[1] > p[0] && p[1] >= p[3] && p[1] >= p[4] && p[1] >= p[5] {
-                    edge_candidates.push((p[1], j, i));
+                let p_ij = self.pair_posterior(i, j);
+                let p_ji = self.pair_posterior(j, i);
+                let c_ij = p_ij[0] + p_ij[2];
+                let c_ji = p_ji[0] + p_ji[2];
+                if (c_ij >= 0.58 && c_ij > c_ji) || (p_ij[0] >= 0.55 && p_ij[0] > p_ji[0]) {
+                    anc_candidates.push((c_ij.max(p_ij[0]), i, j));
+                } else if (c_ji >= 0.58 && c_ji > c_ij) || (p_ji[0] >= 0.55 && p_ji[0] > p_ij[0]) {
+                    anc_candidates.push((c_ji.max(p_ji[0]), j, i));
                 }
             }
         }
-        edge_candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
+        anc_candidates
+            .sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| (a.1, a.2).cmp(&(b.1, b.2))));
 
-        let mut direct_edges = BTreeSet::new();
-        for (_, u, v) in edge_candidates {
-            if !Self::has_path_in_edges(self.num_obs, &direct_edges, v, u) {
-                direct_edges.insert((u, v));
+        let mut anc_pairs = BTreeSet::new();
+        for (_, u, v) in anc_candidates {
+            if !Self::has_path_in_edges(self.num_obs, &anc_pairs, v, u) {
+                anc_pairs.insert((u, v));
             }
         }
 
-        // Collect mediated pairs implied by the discovered DAG or explicit posterior.
+        // Distinguish direct edges from purely mediated pairs.
+        let mut direct_edges = BTreeSet::new();
+        for &(u, v) in &anc_pairs {
+            let has_mediator = (0..self.num_obs).any(|m| {
+                m != u && m != v && anc_pairs.contains(&(u, m)) && anc_pairs.contains(&(m, v))
+            });
+            if !has_mediator {
+                direct_edges.insert((u, v));
+            } else {
+                let p = self.pair_posterior(u, v);
+                if p[0] > p[2] {
+                    direct_edges.insert((u, v));
+                }
+            }
+        }
+
         let mut mediated_pairs = BTreeSet::new();
         for i in 0..self.num_obs {
             for j in 0..self.num_obs {
@@ -1041,7 +1296,6 @@ impl MultiVarCausalTracker {
             }
         }
 
-        // Compute ancestors in the discovered observed DAG for Pearl backdoor screening.
         let mut ancestors: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.num_obs];
         for (v, anc_set) in ancestors.iter_mut().enumerate().take(self.num_obs) {
             for u in 0..self.num_obs {
@@ -1051,7 +1305,8 @@ impl MultiVarCausalTracker {
             }
         }
 
-        // Step B: Screen candidate HiddenConfounded pairs against observed common ancestors.
+        // Step B: Screen candidate HiddenConfounded pairs with Pearl identifiability guard and
+        // df-calibrated chi-squared thresholds.
         let mut confounded_pairs = BTreeSet::new();
         for i in 0..self.num_obs {
             for j in (i + 1)..self.num_obs {
@@ -1060,17 +1315,20 @@ impl MultiVarCausalTracker {
                 {
                     continue;
                 }
-                let p = self.pair_post[self.pair_idx(i, j)];
-                let g2_marg = self.obs_g2[i][j];
-                if p[4] < 0.45 || g2_marg < 8.0 {
+                if self.single_probe_counts[i] < 2 || self.single_probe_counts[j] < 2 {
                     continue;
                 }
-                // Neither direction may have strong active causal support.
-                if (p[0] + p[2]) >= 0.40 || (p[1] + p[3]) >= 0.40 {
+                let p = self.pair_posterior(i, j);
+                if self.obs_g2[i][j] < 10.83 || self.obs_phi[i][j].abs() < 0.20 {
+                    continue;
+                }
+                if p[4] < 0.50 {
+                    continue;
+                }
+                if (p[0] + p[2]) >= 0.35 || (p[1] + p[3]) >= 0.35 {
                     continue;
                 }
 
-                // Pearl backdoor observed-fork screening: check if discovered common ancestors explain (i, j).
                 let mut common_anc: Vec<usize> = ancestors[i]
                     .intersection(&ancestors[j])
                     .copied()
@@ -1085,28 +1343,46 @@ impl MultiVarCausalTracker {
                 if !common_anc.is_empty() {
                     let cg2 = Self::conditional_g2_slice(&self.obs_samples, i, j, &common_anc);
                     let cphi = Self::conditional_phi_slice(&self.obs_samples, i, j, &common_anc);
-                    if cg2 < 7.5 || cphi.abs() < 0.14 {
-                        // Explained by observed fork — do NOT mint a fake hidden confounder!
+                    if cg2 < chi2_crit(common_anc.len()) || cphi.abs() < 0.22 {
                         continue;
                     }
                 }
 
-                // FCI/PC single-variable d-separation screening (R-302 / R-304):
-                // A genuine latent confounder `i <- U -> j` cannot be d-separated by conditioning
-                // on any single observed variable `k`, whereas an observed fork/chain can be.
-                let mut d_separated_by_single_obs = false;
-                for k in 0..self.num_obs {
-                    if k == i || k == j {
-                        continue;
-                    }
+                let mut shared_nbrs: Vec<usize> = (0..self.num_obs)
+                    .filter(|&k| k != i && k != j && self.obs_g2[k][i] >= 6.0 && self.obs_g2[k][j] >= 6.0)
+                    .collect();
+                shared_nbrs.sort_by(|&a, &b| {
+                    let sa = self.obs_phi[a][i].abs() + self.obs_phi[a][j].abs();
+                    let sb = self.obs_phi[b][i].abs() + self.obs_phi[b][j].abs();
+                    sb.total_cmp(&sa)
+                });
+
+                let mut d_separated = false;
+                for &k in &shared_nbrs {
                     let cg2 = Self::conditional_g2_slice(&self.obs_samples, i, j, &[k]);
                     let cphi = Self::conditional_phi_slice(&self.obs_samples, i, j, &[k]);
-                    if cg2 < 6.0 || cphi.abs() < 0.11 {
-                        d_separated_by_single_obs = true;
+                    if cg2 < chi2_crit(1) || cphi.abs() < 0.22 {
+                        d_separated = true;
                         break;
                     }
                 }
-                if d_separated_by_single_obs {
+                if d_separated {
+                    continue;
+                }
+
+                shared_nbrs.truncate(4);
+                'pair_screen: for a in 0..shared_nbrs.len() {
+                    for b in (a + 1)..shared_nbrs.len() {
+                        let cond = [shared_nbrs[a], shared_nbrs[b]];
+                        let cg2 = Self::conditional_g2_slice(&self.obs_samples, i, j, &cond);
+                        let cphi = Self::conditional_phi_slice(&self.obs_samples, i, j, &cond);
+                        if cg2 < chi2_crit(2) || cphi.abs() < 0.22 {
+                            d_separated = true;
+                            break 'pair_screen;
+                        }
+                    }
+                }
+                if d_separated {
                     continue;
                 }
 
@@ -1114,7 +1390,6 @@ impl MultiVarCausalTracker {
             }
         }
 
-        // Step C: Partition confounded pairs into cohesive latent confounder clusters.
         let latent_clusters = self.cluster_confounded_pairs(&confounded_pairs);
 
         MultiVarDiscoverySummary {
@@ -1122,6 +1397,105 @@ impl MultiVarCausalTracker {
             predicted_mediated_pairs: mediated_pairs,
             predicted_confounded_pairs: confounded_pairs,
             latent_clusters,
+        }
+    }
+
+    /// Standard PC-style observational-only baseline (zero `do()` interventions, zero ground-truth peeking):
+    /// builds a conditional-independence skeleton, orients unshielded v-structures (colliders),
+    /// and breaks remaining Markov-equivalent ties deterministically while preserving acyclicity.
+    /// Cannot identify hidden confounders from observational data alone.
+    pub fn pc_observational_baseline(&self) -> MultiVarDiscoverySummary {
+        let mut skeleton = BTreeSet::new();
+        let mut sep_set: Vec<Vec<Option<usize>>> = vec![vec![None; self.num_obs]; self.num_obs];
+
+        for i in 0..self.num_obs {
+            for j in (i + 1)..self.num_obs {
+                if self.obs_g2[i][j] < 10.83 {
+                    continue;
+                }
+                let mut min_cg2 = self.obs_g2[i][j];
+                let mut best_k = None;
+                for k in 0..self.num_obs {
+                    if k == i || k == j {
+                        continue;
+                    }
+                    let cg2 = Self::conditional_g2_slice(&self.obs_samples, i, j, &[k]);
+                    if cg2 < min_cg2 {
+                        min_cg2 = cg2;
+                        best_k = Some(k);
+                    }
+                }
+                if min_cg2 >= 8.0 {
+                    skeleton.insert((i, j));
+                } else {
+                    sep_set[i][j] = best_k;
+                    sep_set[j][i] = best_k;
+                }
+            }
+        }
+
+        let mut direct_edges = BTreeSet::new();
+        let mut oriented_undir = BTreeSet::new();
+
+        // Orient unshielded v-structures (colliders): a - c - b with (a, b) absent and c not in sep(a, b).
+        for c in 0..self.num_obs {
+            let nbrs: Vec<usize> = (0..self.num_obs)
+                .filter(|&x| {
+                    x != c && skeleton.contains(&(x.min(c), x.max(c)))
+                })
+                .collect();
+            for ai in 0..nbrs.len() {
+                for bi in (ai + 1)..nbrs.len() {
+                    let a = nbrs[ai];
+                    let b = nbrs[bi];
+                    let ab = (a.min(b), a.max(b));
+                    if skeleton.contains(&ab) {
+                        continue;
+                    }
+                    if sep_set[ab.0][ab.1] == Some(c) {
+                        continue;
+                    }
+                    if !Self::has_path_in_edges(self.num_obs, &direct_edges, c, a) {
+                        direct_edges.insert((a, c));
+                        oriented_undir.insert((a.min(c), a.max(c)));
+                    }
+                    if !Self::has_path_in_edges(self.num_obs, &direct_edges, c, b) {
+                        direct_edges.insert((b, c));
+                        oriented_undir.insert((b.min(c), b.max(c)));
+                    }
+                }
+            }
+        }
+
+        // Orient remaining undirected skeleton edges deterministically while preserving acyclicity.
+        for &(i, j) in &skeleton {
+            if oriented_undir.contains(&(i, j)) {
+                continue;
+            }
+            if !Self::has_path_in_edges(self.num_obs, &direct_edges, j, i) {
+                direct_edges.insert((i, j));
+            } else if !Self::has_path_in_edges(self.num_obs, &direct_edges, i, j) {
+                direct_edges.insert((j, i));
+            }
+        }
+
+        let mut mediated_pairs = BTreeSet::new();
+        for i in 0..self.num_obs {
+            for j in 0..self.num_obs {
+                if i != j
+                    && !direct_edges.contains(&(i, j))
+                    && Self::has_path_in_edges(self.num_obs, &direct_edges, i, j)
+                {
+                    mediated_pairs.insert((i, j));
+                }
+            }
+        }
+
+        MultiVarDiscoverySummary {
+            predicted_direct_edges: direct_edges,
+            predicted_mediated_pairs: mediated_pairs,
+            predicted_confounded_pairs: BTreeSet::new(),
+            latent_clusters: Vec::new(),
         }
     }
 
@@ -1290,16 +1664,30 @@ mod tests {
                 required_capability: None,
             })
             .collect();
-        let (sum_conf, used_c, _) = run_active_probe_loop(&conf_scm, &specs_ok, &self_model, 320, 24, 202);
+        let mut conf_hits = 0usize;
+        let mut cluster_hits = 0usize;
+        let mut last_sum = None;
+        for seed in [201u64, 202, 203, 204, 205] {
+            let (sum_conf, _, _) = run_active_probe_loop(&conf_scm, &specs_ok, &self_model, 320, 28, seed);
+            if sum_conf.predicted_confounded_pairs.contains(&(1, 2)) {
+                conf_hits += 1;
+            }
+            if sum_conf
+                .latent_clusters
+                .iter()
+                .any(|c| c.contains(&1) && c.contains(&2))
+            {
+                cluster_hits += 1;
+            }
+            last_sum = Some(sum_conf);
+        }
         assert!(
-            sum_conf.predicted_confounded_pairs.contains(&(1, 2)),
-            "expected hidden confounder on (1, 2) (used={used_c}), got {:?}",
-            sum_conf
+            conf_hits >= 4,
+            "expected hidden confounder on (1, 2) in >=4/5 seeds, got {conf_hits}/5 (last={last_sum:?})"
         );
         assert!(
-            sum_conf.latent_clusters.iter().any(|c| c.contains(&1) && c.contains(&2)),
-            "expected latent cluster containing 1 and 2, got {:?}",
-            sum_conf.latent_clusters
+            cluster_hits >= 4,
+            "expected latent cluster containing 1 and 2 in >=4/5 seeds, got {cluster_hits}/5 (last={last_sum:?})"
         );
     }
 
@@ -1337,6 +1725,54 @@ mod tests {
                 && sum.predicted_direct_edges.contains(&(1, 2)),
             "mediated chain 0 -> 1 -> 2 must be discovered: {:?}",
             sum.predicted_direct_edges
+        );
+    }
+
+    #[test]
+    fn m131_5_pc_observational_baseline_and_pure_chain_vs_diamond() {
+        // Pure chain 0 -> 1 -> 2 (no direct 0 -> 2 edge) plus observed fork 3 -> 4, 3 -> 5 (K = 0).
+        let chain_scm = MultiVarScm::new(
+            6,
+            0,
+            vec![(0, 1, 2.3), (1, 2, 2.3), (3, 4, 2.2), (3, 5, 2.2)],
+            vec![],
+            vec![0.0; 6],
+        )
+        .expect("valid chain SCM");
+        let specs: Vec<MultiVarInterventionSpec> = (0..6)
+            .map(|i| MultiVarInterventionSpec {
+                var_idx: i,
+                cost: 1.0,
+                safe: true,
+                manipulable: true,
+                required_capability: None,
+            })
+            .collect();
+        let self_model = SelfModel::default();
+        let mut rng = 505u64;
+        let obs = chain_scm.sample_observational(320, &mut rng);
+        let tracker = MultiVarCausalTracker::from_observational_samples(6, &obs);
+        let pc = tracker.pc_observational_baseline();
+        assert!(
+            !pc.predicted_direct_edges.is_empty(),
+            "PC observational baseline must produce a non-empty skeleton"
+        );
+        assert!(pc.predicted_confounded_pairs.is_empty());
+
+        let (sum_chain, _, disallowed) =
+            run_active_probe_loop(&chain_scm, &specs, &self_model, 320, 30, 505);
+        assert_eq!(disallowed, 0);
+        assert!(
+            sum_chain.latent_clusters.is_empty(),
+            "pure chain/fork DAG must yield 0 false confounders: {:?}",
+            sum_chain
+        );
+        assert!(sum_chain.predicted_direct_edges.contains(&(0, 1)));
+        assert!(sum_chain.predicted_direct_edges.contains(&(1, 2)));
+        assert!(
+            !sum_chain.predicted_direct_edges.contains(&(0, 2)),
+            "controlled do(0, 1=0) must rule out direct edge 0 -> 2 on pure chain: {:?}",
+            sum_chain.predicted_direct_edges
         );
     }
 }
