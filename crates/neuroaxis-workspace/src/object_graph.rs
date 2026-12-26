@@ -1,0 +1,3634 @@
+//! General multi-view Object-Graph `ProgramHost` & typed visual DSL (`M129-2`).
+//!
+//! Grounded in:
+//! - `ARGA` (Xu, Khalil & Sanner, *AAAI 2023*, `R-293`): object-centric graph abstractions,
+//!   binary spatial/color/shape relations, and train-only constraint acquisition.
+//! - Multi-view segmentation (`R-296` counterpoint): `4-conn`, `8-conn`, `multicolor`, and
+//!   `by-color` extraction + both 4-conn and 8-conn boundary hole checks so diagonal shapes
+//!   (e.g., hollow diamonds) stay intact.
+//!
+//! Zero task-specific or group-name rules; zero panics outside `#[cfg(test)]`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use neuroaxis_core::{
+    ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, EvalFailure, LanguageTag, ProgramHost,
+    l2_normalize,
+};
+use neuroaxis_memory::AssociativeMemory;
+use serde::{Deserialize, Serialize};
+
+use crate::concept_arc_bench::{Grid, GridPair, GridState, MAX_GRID_DIM};
+
+/// Multi-view object segmentation strategy (`R-296`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SegmentationMode {
+    Conn4 = 0,
+    Conn8 = 1,
+    Multicolor4 = 2,
+    ByColor = 3,
+}
+
+/// First-class object node inside the `ObjectGraph`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VisualObject {
+    pub cells: Vec<(usize, usize, u8)>,
+    pub bbox: (usize, usize, usize, usize), // (min_r, max_r, min_c, max_c)
+    pub area: usize,
+    pub primary_color: u8,
+    pub has_hole: bool,
+    pub is_rect: bool,
+    pub is_divider_h: bool,
+    pub is_divider_v: bool,
+    pub shape_sig: u64,
+    pub center_r2: usize,
+    pub center_c2: usize,
+    pub grid_h: usize,
+    pub grid_w: usize,
+    pub bg: u8,
+    pub seg_mode: SegmentationMode,
+}
+
+impl VisualObject {
+    pub fn bbox_h(&self) -> usize {
+        self.bbox.1.saturating_sub(self.bbox.0) + 1
+    }
+
+    pub fn bbox_w(&self) -> usize {
+        self.bbox.3.saturating_sub(self.bbox.2) + 1
+    }
+
+    pub fn is_divider(&self) -> bool {
+        self.is_divider_h || self.is_divider_v
+    }
+
+    pub fn touches_boundary(&self) -> bool {
+        self.bbox.0 == 0
+            || self.bbox.2 == 0
+            || self.bbox.1 + 1 >= self.grid_h
+            || self.bbox.3 + 1 >= self.grid_w
+    }
+
+    pub fn center_cell(&self) -> (usize, usize) {
+        (self.center_r2 / 2, self.center_c2 / 2)
+    }
+
+    pub fn interior_cells(&self) -> Vec<(usize, usize)> {
+        let (min_r, max_r, min_c, max_c) = self.bbox;
+        let bh = max_r.saturating_sub(min_r) + 1;
+        let bw = max_c.saturating_sub(min_c) + 1;
+        if bh < 3 || bw < 3 {
+            return Vec::new();
+        }
+        let mut occupied = vec![false; bh * bw];
+        for &(r, c, _) in &self.cells {
+            let lr = r.saturating_sub(min_r);
+            let lc = c.saturating_sub(min_c);
+            if lr < bh && lc < bw {
+                occupied[lr * bw + lc] = true;
+            }
+        }
+        // Flood-fill empty bbox cells from the border using 4-connectivity (stops at 8-conn
+        // diagonal walls? No — 4-conn border flood CAN leak across diagonals! Use 4-conn wall
+        // check: an empty cell leaks to border only via 4-conn steps, and we also mark an empty
+        // cell enclosed if a 4-conn flood blocked by 8-conn diagonal adjacency can't reach border.)
+        let mut reachable = vec![false; bh * bw];
+        let mut q = VecDeque::new();
+        for lr in 0..bh {
+            for lc in 0..bw {
+                if (lr == 0 || lc == 0 || lr + 1 == bh || lc + 1 == bw) && !occupied[lr * bw + lc] {
+                    reachable[lr * bw + lc] = true;
+                    q.push_back((lr, lc));
+                }
+            }
+        }
+        // Standard 4-conn flood fill first.
+        while let Some((lr, lc)) = q.pop_front() {
+            for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let nr = lr as isize + dr;
+                let nc = lc as isize + dc;
+                if nr >= 0 && nc >= 0 && (nr as usize) < bh && (nc as usize) < bw {
+                    let ur = nr as usize;
+                    let uc = nc as usize;
+                    let idx = ur * bw + uc;
+                    if !occupied[idx] && !reachable[idx] {
+                        reachable[idx] = true;
+                        q.push_back((ur, uc));
+                    }
+                }
+            }
+        }
+        let mut interior = Vec::new();
+        for lr in 0..bh {
+            for lc in 0..bw {
+                let idx = lr * bw + lc;
+                if !occupied[idx] && !reachable[idx] {
+                    interior.push((min_r + lr, min_c + lc));
+                }
+            }
+        }
+        if !interior.is_empty() {
+            return interior;
+        }
+        // Diagonal-wall fallback: check enclosed cells for 8-connected hollow shapes (e.g. diamonds)
+        // by blocking diagonal corner cuts between two adjacent occupied cells.
+        let mut diag_reach = vec![false; bh * bw];
+        let mut dq = VecDeque::new();
+        for lr in 0..bh {
+            for lc in 0..bw {
+                if (lr == 0 || lc == 0 || lr + 1 == bh || lc + 1 == bw) && !occupied[lr * bw + lc] {
+                    diag_reach[lr * bw + lc] = true;
+                    dq.push_back((lr, lc));
+                }
+            }
+        }
+        let has_occ = |r: isize, c: isize| -> bool {
+            r >= 0
+                && c >= 0
+                && (r as usize) < bh
+                && (c as usize) < bw
+                && occupied[(r as usize) * bw + (c as usize)]
+        };
+        while let Some((lr, lc)) = dq.pop_front() {
+            // Only step orthogonally when not squeezed strictly between diagonal wall pixels.
+            for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let nr = lr as isize + dr;
+                let nc = lc as isize + dc;
+                if nr < 0 || nc < 0 || (nr as usize) >= bh || (nc as usize) >= bw {
+                    continue;
+                }
+                let ur = nr as usize;
+                let uc = nc as usize;
+                let idx = ur * bw + uc;
+                if occupied[idx] || diag_reach[idx] {
+                    continue;
+                }
+                // Check if stepping from (lr,lc) to (nr,nc) passes through a closed diagonal gate:
+                // e.g. moving vertically, both side neighbors on destination or origin form a diagonal corner.
+                let squeezed = if dr != 0 {
+                    (has_occ(lr as isize, lc as isize - 1) && has_occ(nr, nc + 1))
+                        || (has_occ(lr as isize, lc as isize + 1) && has_occ(nr, nc - 1))
+                } else {
+                    (has_occ(lr as isize - 1, lc as isize) && has_occ(nr + 1, nc))
+                        || (has_occ(lr as isize + 1, lc as isize) && has_occ(nr - 1, nc))
+                };
+                if !squeezed {
+                    diag_reach[idx] = true;
+                    dq.push_back((ur, uc));
+                }
+            }
+        }
+        for lr in 0..bh {
+            for lc in 0..bw {
+                let idx = lr * bw + lc;
+                if !occupied[idx] && !diag_reach[idx] {
+                    interior.push((min_r + lr, min_c + lc));
+                }
+            }
+        }
+        interior
+    }
+
+    pub fn from_cells(
+        cells: Vec<(usize, usize, u8)>,
+        grid_h: usize,
+        grid_w: usize,
+        bg: u8,
+    ) -> Option<Self> {
+        Self::from_cells_with_mode(cells, grid_h, grid_w, bg, SegmentationMode::Conn4)
+    }
+
+    pub fn from_cells_with_mode(
+        cells: Vec<(usize, usize, u8)>,
+        grid_h: usize,
+        grid_w: usize,
+        bg: u8,
+        seg_mode: SegmentationMode,
+    ) -> Option<Self> {
+        if cells.is_empty() {
+            return None;
+        }
+        let mut min_r = grid_h;
+        let mut max_r = 0usize;
+        let mut min_c = grid_w;
+        let mut max_c = 0usize;
+        let mut counts = [0usize; 10];
+        for &(r, c, col) in &cells {
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+            if (col as usize) < 10 {
+                counts[col as usize] += 1;
+            }
+        }
+        let mut primary_color = cells[0].2;
+        let mut best_cnt = 0usize;
+        for (c, &n) in counts.iter().enumerate() {
+            if n > best_cnt {
+                best_cnt = n;
+                primary_color = c as u8;
+            }
+        }
+        let area = cells.len();
+        let bh = max_r.saturating_sub(min_r) + 1;
+        let bw = max_c.saturating_sub(min_c) + 1;
+        let is_rect = area == bh * bw;
+        let is_divider_h = bh == 1 && bw == grid_w && grid_w >= 3;
+        let is_divider_v = bw == 1 && bh == grid_h && grid_h >= 3;
+        let center_r2 = min_r + max_r;
+        let center_c2 = min_c + max_c;
+
+        // Translation-invariant relative mask hash.
+        let mut rel: Vec<(usize, usize)> = cells
+            .iter()
+            .map(|&(r, c, _)| (r - min_r, c - min_c))
+            .collect();
+        rel.sort_unstable();
+        let mut shape_sig = 0xcbf29ce484222325u64;
+        for (dr, dc) in rel {
+            shape_sig ^= (dr as u64).wrapping_mul(31).wrapping_add(dc as u64);
+            shape_sig = shape_sig.wrapping_mul(0x100000001b3);
+        }
+
+        let mut obj = Self {
+            cells,
+            bbox: (min_r, max_r, min_c, max_c),
+            area,
+            primary_color,
+            has_hole: false,
+            is_rect,
+            is_divider_h,
+            is_divider_v,
+            shape_sig,
+            center_r2,
+            center_c2,
+            grid_h,
+            grid_w,
+            bg,
+            seg_mode,
+        };
+        obj.has_hole = !obj.interior_cells().is_empty();
+        Some(obj)
+    }
+
+    pub fn cells_touching(&self, other: &Self) -> bool {
+        let mut set: HashSet<(usize, usize)> = HashSet::with_capacity(self.cells.len());
+        for &(r, c, _) in &self.cells {
+            set.insert((r, c));
+        }
+        for &(r, c, _) in &other.cells {
+            for dr in -1isize..=1 {
+                for dc in -1isize..=1 {
+                    if dr == 0 && dc == 0 {
+                        continue;
+                    }
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nc >= 0 && set.contains(&(nr as usize, nc as usize)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn bbox_contains(&self, other: &Self) -> bool {
+        other.bbox.0 >= self.bbox.0
+            && other.bbox.1 <= self.bbox.1
+            && other.bbox.2 >= self.bbox.2
+            && other.bbox.3 <= self.bbox.3
+            && self != other
+    }
+}
+
+/// Extract connected objects under the requested segmentation view.
+pub fn segment_grid(grid: &Grid, bg: u8, mode: SegmentationMode) -> Vec<VisualObject> {
+    let h = grid.height;
+    let w = grid.width;
+    if h == 0 || w == 0 {
+        return Vec::new();
+    }
+    if mode == SegmentationMode::ByColor {
+        let mut by_c: [Vec<(usize, usize, u8)>; 10] = Default::default();
+        for r in 0..h {
+            for c in 0..w {
+                let col = grid.cells[r * w + c];
+                if col != bg && (col as usize) < 10 {
+                    by_c[col as usize].push((r, c, col));
+                }
+            }
+        }
+        let mut objs = Vec::new();
+        for cells in by_c {
+            if let Some(o) = VisualObject::from_cells_with_mode(cells, h, w, bg, mode) {
+                objs.push(o);
+            }
+        }
+        return objs;
+    }
+
+    let mut visited = vec![false; h * w];
+    let mut objs = Vec::new();
+    let dirs4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    let dirs8: [(isize, isize); 8] = [
+        (-1, 0),
+        (1, 0),
+        (0, -1),
+        (0, 1),
+        (-1, -1),
+        (-1, 1),
+        (1, -1),
+        (1, 1),
+    ];
+    let dirs = if mode == SegmentationMode::Conn8 {
+        &dirs8[..]
+    } else {
+        &dirs4[..]
+    };
+
+    for sr in 0..h {
+        for sc in 0..w {
+            let idx = sr * w + sc;
+            if visited[idx] {
+                continue;
+            }
+            let start_col = grid.cells[idx];
+            if start_col == bg {
+                continue;
+            }
+            let mut q = VecDeque::new();
+            let mut cells = Vec::new();
+            visited[idx] = true;
+            q.push_back((sr, sc));
+            while let Some((r, c)) = q.pop_front() {
+                let col = grid.cells[r * w + c];
+                cells.push((r, c, col));
+                for &(dr, dc) in dirs {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr < 0 || nc < 0 || (nr as usize) >= h || (nc as usize) >= w {
+                        continue;
+                    }
+                    let ur = nr as usize;
+                    let uc = nc as usize;
+                    let nidx = ur * w + uc;
+                    if visited[nidx] {
+                        continue;
+                    }
+                    let ncol = grid.cells[nidx];
+                    let match_ok = if mode == SegmentationMode::Multicolor4 {
+                        ncol != bg
+                    } else {
+                        ncol == start_col
+                    };
+                    if match_ok {
+                        visited[nidx] = true;
+                        q.push_back((ur, uc));
+                    }
+                }
+            }
+            if let Some(o) = VisualObject::from_cells_with_mode(cells, h, w, bg, mode) {
+                objs.push(o);
+            }
+        }
+    }
+    objs
+}
+
+/// Complete primitive/relation operation enum for the unified object-graph `ConceptExpr` DSL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OgOp {
+    // Object extractors (Grid -> List<Obj>, 4)
+    Objects4Conn,
+    Objects8Conn,
+    ObjectsMulticolor,
+    ObjectsByColor,
+    // Anchor selectors (Grid -> Obj, 7)
+    AnchorDivider,
+    AnchorLargest,
+    AnchorSmallest,
+    AnchorRarestColor,
+    AnchorDominantColor,
+    AnchorCentral,
+    AnchorHollow,
+    AnchorByColorLargest,
+    AnchorMulticolor,
+    // Unary/context object predicates (RelMatch, 20)
+    IsHollow,
+    IsSolid,
+    IsHorizontal,
+    IsVertical,
+    IsSquare,
+    IsSinglePixel,
+    IsDivider,
+    TouchesBoundary,
+    IsLargest,
+    IsSmallest,
+    IsTopmost,
+    IsBottommost,
+    IsLeftmost,
+    IsRightmost,
+    IsMostCentral,
+    IsUniqueShape,
+    IsRepeatedShape,
+    IsMostFreqColor,
+    IsLeastFreqColor,
+    HasColor,
+    // Binary object-graph relations (RelMatch, 13)
+    RelAbove,
+    RelBelow,
+    RelLeftOf,
+    RelRightOf,
+    RelInsideBbox,
+    RelOutsideBbox,
+    RelTouching,
+    RelSameColor,
+    RelSameShape,
+    RelAlignedH,
+    RelAlignedV,
+    RelLargerThan,
+    RelIsAnchor,
+    // Object transforms (17)
+    ObjRecolor,
+    ObjFillInterior,
+    ObjFillBbox,
+    ObjMarkCenter,
+    ObjExtractOutline,
+    ObjExtractInterior,
+    ObjFlipH,
+    ObjFlipV,
+    ObjRot90,
+    ObjCompleteSymH,
+    ObjCompleteSymV,
+    ObjSlideDir,
+    ObjSlideToAnchor,
+    ObjSlideToNearestBoundary,
+    ObjExtendRayDir,
+    ObjExtendFullDir,
+    ObjExtendCenterRayFarthest,
+    ObjExtendRays4Dir,
+    ObjExtendAxisH,
+    ObjExtendAxisV,
+    // Object-list renderers / aggregators (11)
+    RenderOnBg,
+    RenderOntoGrid,
+    ClearObjectsFromGrid,
+    RenderKeepWithAnchor,
+    CropObjectsTight,
+    CropObjectInteriorFromGrid,
+    ExtractColorSwatch,
+    CountToBar,
+    SortAndPackH,
+    SortAndPackV,
+    ReorderObjectsInSlots,
+    StampTemplateAtTargets,
+    // Grid-level & binary grid ops (26)
+    GridFlipH,
+    GridFlipV,
+    GridRot90,
+    GridRot180,
+    GridRot270,
+    GridTranspose,
+    GridCropFg,
+    GridPadToOriginal,
+    GridTileH2,
+    GridTileV2,
+    GridTile2x2,
+    GridConcatH,
+    GridConcatV,
+    GridCompleteSymH,
+    GridCompleteSymV,
+    GridCompleteSymRot180,
+    GridGravityDir,
+    GridRecolorColor,
+    GridOverlay,
+    GridSubtract,
+    GridMask,
+    GridExtractCenterCell,
+    GridMarkCenter,
+    GridCropAboveDivider,
+    GridCropBelowDivider,
+    GridFillEnclosed,
+    GridFillBbox,
+    GridOutlineFg,
+    GridInteriorFg,
+    GridOverlayOriginal,
+    GridOverlayOntoOriginal,
+    GridSubtractOriginal,
+    GridMaskOriginal,
+    GridConnectCollinearH,
+    GridConnectCollinearV,
+    GridDenoiseNeighbors,
+    GridRecolorDominant,
+    GridRecolorRarest,
+}
+
+impl OgOp {
+    pub const ALL: &'static [OgOp] = &[
+        Self::Objects4Conn,
+        Self::Objects8Conn,
+        Self::ObjectsMulticolor,
+        Self::ObjectsByColor,
+        Self::AnchorDivider,
+        Self::AnchorLargest,
+        Self::AnchorSmallest,
+        Self::AnchorRarestColor,
+        Self::AnchorDominantColor,
+        Self::AnchorCentral,
+        Self::AnchorHollow,
+        Self::AnchorByColorLargest,
+        Self::AnchorMulticolor,
+        Self::IsHollow,
+        Self::IsSolid,
+        Self::IsHorizontal,
+        Self::IsVertical,
+        Self::IsSquare,
+        Self::IsSinglePixel,
+        Self::IsDivider,
+        Self::TouchesBoundary,
+        Self::IsLargest,
+        Self::IsSmallest,
+        Self::IsTopmost,
+        Self::IsBottommost,
+        Self::IsLeftmost,
+        Self::IsRightmost,
+        Self::IsMostCentral,
+        Self::IsUniqueShape,
+        Self::IsRepeatedShape,
+        Self::IsMostFreqColor,
+        Self::IsLeastFreqColor,
+        Self::HasColor,
+        Self::RelAbove,
+        Self::RelBelow,
+        Self::RelLeftOf,
+        Self::RelRightOf,
+        Self::RelInsideBbox,
+        Self::RelOutsideBbox,
+        Self::RelTouching,
+        Self::RelSameColor,
+        Self::RelSameShape,
+        Self::RelAlignedH,
+        Self::RelAlignedV,
+        Self::RelLargerThan,
+        Self::RelIsAnchor,
+        Self::ObjRecolor,
+        Self::ObjFillInterior,
+        Self::ObjFillBbox,
+        Self::ObjMarkCenter,
+        Self::ObjExtractOutline,
+        Self::ObjExtractInterior,
+        Self::ObjFlipH,
+        Self::ObjFlipV,
+        Self::ObjRot90,
+        Self::ObjCompleteSymH,
+        Self::ObjCompleteSymV,
+        Self::ObjSlideDir,
+        Self::ObjSlideToAnchor,
+        Self::ObjSlideToNearestBoundary,
+        Self::ObjExtendRayDir,
+        Self::ObjExtendFullDir,
+        Self::ObjExtendCenterRayFarthest,
+        Self::ObjExtendRays4Dir,
+        Self::ObjExtendAxisH,
+        Self::ObjExtendAxisV,
+        Self::RenderOnBg,
+        Self::RenderOntoGrid,
+        Self::ClearObjectsFromGrid,
+        Self::RenderKeepWithAnchor,
+        Self::CropObjectsTight,
+        Self::CropObjectInteriorFromGrid,
+        Self::ExtractColorSwatch,
+        Self::CountToBar,
+        Self::SortAndPackH,
+        Self::SortAndPackV,
+        Self::ReorderObjectsInSlots,
+        Self::StampTemplateAtTargets,
+        Self::GridFlipH,
+        Self::GridFlipV,
+        Self::GridRot90,
+        Self::GridRot180,
+        Self::GridRot270,
+        Self::GridTranspose,
+        Self::GridCropFg,
+        Self::GridPadToOriginal,
+        Self::GridTileH2,
+        Self::GridTileV2,
+        Self::GridTile2x2,
+        Self::GridConcatH,
+        Self::GridConcatV,
+        Self::GridCompleteSymH,
+        Self::GridCompleteSymV,
+        Self::GridCompleteSymRot180,
+        Self::GridGravityDir,
+        Self::GridRecolorColor,
+        Self::GridOverlay,
+        Self::GridSubtract,
+        Self::GridMask,
+        Self::GridExtractCenterCell,
+        Self::GridMarkCenter,
+        Self::GridCropAboveDivider,
+        Self::GridCropBelowDivider,
+        Self::GridFillEnclosed,
+        Self::GridFillBbox,
+        Self::GridOutlineFg,
+        Self::GridInteriorFg,
+        Self::GridOverlayOriginal,
+        Self::GridOverlayOntoOriginal,
+        Self::GridSubtractOriginal,
+        Self::GridMaskOriginal,
+        Self::GridConnectCollinearH,
+        Self::GridConnectCollinearV,
+        Self::GridDenoiseNeighbors,
+        Self::GridRecolorDominant,
+        Self::GridRecolorRarest,
+    ];
+
+    pub const EXTRACTORS: &'static [OgOp] = &[
+        Self::Objects4Conn,
+        Self::Objects8Conn,
+        Self::ObjectsMulticolor,
+        Self::ObjectsByColor,
+    ];
+
+    pub const ANCHORS: &'static [OgOp] = &[
+        Self::AnchorDivider,
+        Self::AnchorLargest,
+        Self::AnchorSmallest,
+        Self::AnchorRarestColor,
+        Self::AnchorDominantColor,
+        Self::AnchorCentral,
+        Self::AnchorHollow,
+        Self::AnchorByColorLargest,
+        Self::AnchorMulticolor,
+    ];
+
+    pub const UNARY_PREDS: &'static [OgOp] = &[
+        Self::IsHollow,
+        Self::IsSolid,
+        Self::IsHorizontal,
+        Self::IsVertical,
+        Self::IsSquare,
+        Self::IsSinglePixel,
+        Self::IsDivider,
+        Self::TouchesBoundary,
+    ];
+
+    pub const CONTEXT_PREDS: &'static [OgOp] = &[
+        Self::IsLargest,
+        Self::IsSmallest,
+        Self::IsTopmost,
+        Self::IsBottommost,
+        Self::IsLeftmost,
+        Self::IsRightmost,
+        Self::IsMostCentral,
+        Self::IsUniqueShape,
+        Self::IsRepeatedShape,
+        Self::IsMostFreqColor,
+        Self::IsLeastFreqColor,
+    ];
+
+    pub const BINARY_RELS: &'static [OgOp] = &[
+        Self::RelAbove,
+        Self::RelBelow,
+        Self::RelLeftOf,
+        Self::RelRightOf,
+        Self::RelInsideBbox,
+        Self::RelOutsideBbox,
+        Self::RelTouching,
+        Self::RelSameColor,
+        Self::RelSameShape,
+        Self::RelAlignedH,
+        Self::RelAlignedV,
+        Self::RelLargerThan,
+        Self::RelIsAnchor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Objects4Conn => "extract 4-connected objects",
+            Self::Objects8Conn => "extract 8-connected objects",
+            Self::ObjectsMulticolor => "extract multicolor objects",
+            Self::ObjectsByColor => "extract objects by color",
+            Self::AnchorDivider => "divider anchor",
+            Self::AnchorLargest => "largest anchor",
+            Self::AnchorSmallest => "smallest anchor",
+            Self::AnchorRarestColor => "rarest color anchor",
+            Self::AnchorDominantColor => "dominant color anchor",
+            Self::AnchorCentral => "central anchor",
+            Self::AnchorHollow => "hollow anchor",
+            Self::AnchorByColorLargest => "largest by-color anchor",
+            Self::AnchorMulticolor => "multicolor template anchor",
+            Self::IsHollow => "is hollow",
+            Self::IsSolid => "is solid",
+            Self::IsHorizontal => "is horizontal",
+            Self::IsVertical => "is vertical",
+            Self::IsSquare => "is square",
+            Self::IsSinglePixel => "is single pixel",
+            Self::IsDivider => "is divider",
+            Self::TouchesBoundary => "touches boundary",
+            Self::IsLargest => "is largest",
+            Self::IsSmallest => "is smallest",
+            Self::IsTopmost => "is topmost",
+            Self::IsBottommost => "is bottommost",
+            Self::IsLeftmost => "is leftmost",
+            Self::IsRightmost => "is rightmost",
+            Self::IsMostCentral => "is most central",
+            Self::IsUniqueShape => "is unique shape",
+            Self::IsRepeatedShape => "is repeated shape",
+            Self::IsMostFreqColor => "is most frequent color",
+            Self::IsLeastFreqColor => "is least frequent color",
+            Self::HasColor => "has color",
+            Self::RelAbove => "above",
+            Self::RelBelow => "below",
+            Self::RelLeftOf => "left of",
+            Self::RelRightOf => "right of",
+            Self::RelInsideBbox => "inside box",
+            Self::RelOutsideBbox => "outside box",
+            Self::RelTouching => "touching",
+            Self::RelSameColor => "same color as",
+            Self::RelSameShape => "same shape as",
+            Self::RelAlignedH => "horizontally aligned with",
+            Self::RelAlignedV => "vertically aligned with",
+            Self::RelLargerThan => "larger than",
+            Self::RelIsAnchor => "matches anchor",
+            Self::ObjRecolor => "recolor object",
+            Self::ObjFillInterior => "fill object interior",
+            Self::ObjFillBbox => "fill object box",
+            Self::ObjMarkCenter => "mark object center",
+            Self::ObjExtractOutline => "extract object outline",
+            Self::ObjExtractInterior => "extract object interior",
+            Self::ObjFlipH => "flip object horizontally",
+            Self::ObjFlipV => "flip object vertically",
+            Self::ObjRot90 => "rotate object 90",
+            Self::ObjCompleteSymH => "complete object h-symmetry",
+            Self::ObjCompleteSymV => "complete object v-symmetry",
+            Self::ObjSlideDir => "slide object",
+            Self::ObjSlideToAnchor => "slide object to anchor",
+            Self::ObjSlideToNearestBoundary => "slide object to boundary",
+            Self::ObjExtendRayDir => "extend object ray",
+            Self::ObjExtendFullDir => "extend object full direction",
+            Self::ObjExtendCenterRayFarthest => "extend center ray to boundary",
+            Self::ObjExtendRays4Dir => "extend object rays 4-way",
+            Self::ObjExtendAxisH => "extend object horizontal axis",
+            Self::ObjExtendAxisV => "extend object vertical axis",
+            Self::RenderOnBg => "render objects on background",
+            Self::RenderOntoGrid => "render objects onto grid",
+            Self::ClearObjectsFromGrid => "clear objects from grid",
+            Self::RenderKeepWithAnchor => "render objects with anchor",
+            Self::CropObjectsTight => "crop objects tight",
+            Self::CropObjectInteriorFromGrid => "crop object interior from grid",
+            Self::ExtractColorSwatch => "extract color swatch",
+            Self::CountToBar => "count objects to bar",
+            Self::SortAndPackH => "sort objects horizontally",
+            Self::SortAndPackV => "sort objects vertically",
+            Self::ReorderObjectsInSlots => "reorder objects in slots",
+            Self::StampTemplateAtTargets => "stamp template at targets",
+            Self::GridFlipH => "flip grid horizontally",
+            Self::GridFlipV => "flip grid vertically",
+            Self::GridRot90 => "rotate grid 90",
+            Self::GridRot180 => "rotate grid 180",
+            Self::GridRot270 => "rotate grid 270",
+            Self::GridTranspose => "transpose grid",
+            Self::GridCropFg => "crop foreground",
+            Self::GridPadToOriginal => "pad to original",
+            Self::GridTileH2 => "tile horizontally 2x",
+            Self::GridTileV2 => "tile vertically 2x",
+            Self::GridTile2x2 => "tile 2x2",
+            Self::GridConcatH => "concat horizontally",
+            Self::GridConcatV => "concat vertically",
+            Self::GridCompleteSymH => "complete h-symmetry",
+            Self::GridCompleteSymV => "complete v-symmetry",
+            Self::GridCompleteSymRot180 => "complete rot180 symmetry",
+            Self::GridGravityDir => "gravity shift",
+            Self::GridRecolorColor => "recolor grid color",
+            Self::GridOverlay => "overlay grids",
+            Self::GridSubtract => "subtract grids",
+            Self::GridMask => "mask grids",
+            Self::GridExtractCenterCell => "extract center cell",
+            Self::GridMarkCenter => "mark grid center",
+            Self::GridCropAboveDivider => "crop above divider",
+            Self::GridCropBelowDivider => "crop below divider",
+            Self::GridFillEnclosed => "fill enclosed holes",
+            Self::GridFillBbox => "fill bounding box",
+            Self::GridOutlineFg => "extract outline",
+            Self::GridInteriorFg => "extract interior",
+            Self::GridOverlayOriginal => "overlay original",
+            Self::GridOverlayOntoOriginal => "overlay onto original",
+            Self::GridSubtractOriginal => "subtract original",
+            Self::GridMaskOriginal => "mask original",
+            Self::GridConnectCollinearH => "connect collinear horizontal",
+            Self::GridConnectCollinearV => "connect collinear vertical",
+            Self::GridDenoiseNeighbors => "denoise isolated pixels",
+            Self::GridRecolorDominant => "recolor to dominant",
+            Self::GridRecolorRarest => "recolor to rarest",
+        }
+    }
+}
+
+/// Registry mapping every [`OgOp`] to a named `ConceptId` in `AssociativeMemory`.
+#[derive(Debug, Clone)]
+pub struct ObjectGraphRegistry {
+    pub op_to_cid: HashMap<OgOp, ConceptId>,
+    pub cid_to_op: HashMap<ConceptId, OgOp>,
+}
+
+fn og_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn og_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
+    let mut s = seed;
+    let mut v = Vec::with_capacity(dim);
+    let mut norm_sq = 0.0f32;
+    for _ in 0..dim {
+        let u = ((og_splitmix64(&mut s) >> 40) as f32 / ((1u32 << 24) as f32)) * 2.0 - 1.0;
+        norm_sq += u * u;
+        v.push(u);
+    }
+    let inv = 1.0 / norm_sq.sqrt().max(1e-6);
+    for x in &mut v {
+        *x *= inv;
+    }
+    v
+}
+
+impl ObjectGraphRegistry {
+    pub fn seed_into(mem: &mut AssociativeMemory, lang: &LanguageTag) -> Self {
+        let dim = mem.dim();
+        let mut op_to_cid = HashMap::with_capacity(OgOp::ALL.len());
+        let mut cid_to_op = HashMap::with_capacity(OgOp::ALL.len());
+        for (idx, &op) in OgOp::ALL.iter().enumerate() {
+            let cid = mem
+                .insert_concept(
+                    neuroaxis_core::SemanticCategory::Action,
+                    neuroaxis_core::PartOfSpeech::Verb,
+                    None,
+                    og_unit_vec(30_000 + idx as u64, dim),
+                    None,
+                    1,
+                )
+                .unwrap_or(ConceptId(30_000 + idx as u32));
+            mem.bind_lexeme_hebbian(op.label(), lang.clone(), cid, 0.95);
+            op_to_cid.insert(op, cid);
+            cid_to_op.insert(cid, op);
+        }
+        Self {
+            op_to_cid,
+            cid_to_op,
+        }
+    }
+
+    pub fn from_existing(mem: &AssociativeMemory, lang: &LanguageTag) -> Option<Self> {
+        let mut op_to_cid = HashMap::with_capacity(OgOp::ALL.len());
+        let mut cid_to_op = HashMap::with_capacity(OgOp::ALL.len());
+        for &op in OgOp::ALL {
+            let cid = mem
+                .lookup_lexeme(lang, op.label())?
+                .iter()
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?
+                .0;
+            let canon = mem.canonical_id(cid);
+            op_to_cid.insert(op, canon);
+            cid_to_op.insert(canon, op);
+        }
+        Some(Self {
+            op_to_cid,
+            cid_to_op,
+        })
+    }
+
+    pub fn cid(&self, op: OgOp) -> ConceptId {
+        self.op_to_cid.get(&op).copied().unwrap_or(ConceptId(0))
+    }
+
+    pub fn op(&self, cid: ConceptId) -> Option<OgOp> {
+        self.cid_to_op.get(&cid).copied()
+    }
+}
+
+/// Train-only constraint profile (`ARGA` `R-293`) — NEVER touches `task.test`, `task.group`, or `task.id`.
+#[derive(Debug, Clone, Default)]
+pub struct TaskConstraintProfile {
+    pub all_same_dims: bool,
+    pub all_smaller: bool,
+    pub all_larger: bool,
+    pub all_1x1: bool,
+    pub all_1x_const_w: Option<usize>,
+    pub all_const_h_x1: Option<usize>,
+    pub inferred_new_colors: Vec<i64>,
+    pub inferred_color_swap: Option<(i64, i64)>,
+    pub has_divider_all_train: bool,
+    pub has_hollow_all_train: bool,
+    pub inferred_tile_h2: bool,
+    pub inferred_tile_v2: bool,
+    pub inferred_tile_2x2: bool,
+    pub same_palette_count_drop: bool,
+}
+
+impl TaskConstraintProfile {
+    pub fn from_train_pairs(train: &[GridPair]) -> Self {
+        if train.is_empty() {
+            return Self::default();
+        }
+        let mut all_same_dims = true;
+        let mut all_smaller = true;
+        let mut all_larger = true;
+        let mut all_1x1 = true;
+        let mut first_1x_w: Option<usize> = None;
+        let mut all_1x_const = true;
+        let mut first_h_x1: Option<usize> = None;
+        let mut all_hx1_const = true;
+        let mut inferred_tile_h2 = true;
+        let mut inferred_tile_v2 = true;
+        let mut inferred_tile_2x2 = true;
+        let mut has_divider_all_train = true;
+        let mut has_hollow_all_train = true;
+        let mut new_color_votes: [usize; 10] = [0; 10];
+        let mut swap_candidates: Option<HashSet<(u8, u8)>> = None;
+        let mut palette_drop_all = true;
+
+        for p in train {
+            let ih = p.input.height;
+            let iw = p.input.width;
+            let oh = p.output.height;
+            let ow = p.output.width;
+            if (ih, iw) != (oh, ow) {
+                all_same_dims = false;
+            }
+            if oh * ow >= ih * iw {
+                all_smaller = false;
+            }
+            if oh * ow <= ih * iw {
+                all_larger = false;
+            }
+            if oh != 1 || ow != 1 {
+                all_1x1 = false;
+            }
+            if oh == 1 {
+                match first_1x_w {
+                    None => first_1x_w = Some(ow),
+                    Some(w) if w != ow => all_1x_const = false,
+                    _ => {}
+                }
+            } else {
+                all_1x_const = false;
+            }
+            if ow == 1 {
+                match first_h_x1 {
+                    None => first_h_x1 = Some(oh),
+                    Some(h) if h != oh => all_hx1_const = false,
+                    _ => {}
+                }
+            } else {
+                all_hx1_const = false;
+            }
+            if oh != ih || ow != iw * 2 {
+                inferred_tile_h2 = false;
+            }
+            if oh != ih * 2 || ow != iw {
+                inferred_tile_v2 = false;
+            }
+            if oh != ih * 2 || ow != iw * 2 {
+                inferred_tile_2x2 = false;
+            }
+
+            let bg = p.input.most_frequent_color();
+            let ic = p.input.color_counts();
+            let oc = p.output.color_counts();
+            let in_fg_distinct = (0..10).filter(|&c| c as u8 != bg && ic[c] > 0).count();
+            let out_fg_distinct = (0..10).filter(|&c| c as u8 != bg && oc[c] > 0).count();
+            if out_fg_distinct >= in_fg_distinct {
+                palette_drop_all = false;
+            }
+            for c in 0..10 {
+                if c as u8 != bg && oc[c] > ic[c] {
+                    new_color_votes[c] += 1;
+                }
+            }
+            if (ih, iw) == (oh, ow) {
+                let mut pair_map: HashSet<(u8, u8)> = HashSet::new();
+                for i in 0..p.input.cell_count() {
+                    let a = p.input.cells[i];
+                    let b = p.output.cells[i];
+                    if a != b && a != bg && b != bg {
+                        pair_map.insert((a, b));
+                    }
+                }
+                swap_candidates = Some(match swap_candidates {
+                    None => pair_map,
+                    Some(prev) => prev.intersection(&pair_map).copied().collect(),
+                });
+            }
+
+            let o4 = segment_grid(&p.input, bg, SegmentationMode::Conn4);
+            let o8 = segment_grid(&p.input, bg, SegmentationMode::Conn8);
+            if !o4.iter().any(|o| o.is_divider()) {
+                has_divider_all_train = false;
+            }
+            if !o4.iter().any(|o| o.has_hole) && !o8.iter().any(|o| o.has_hole) {
+                has_hollow_all_train = false;
+            }
+        }
+
+        let mut new_colors: Vec<(usize, usize)> = new_color_votes
+            .iter()
+            .enumerate()
+            .filter(|(_, &v)| v > 0)
+            .map(|(c, &v)| (v, c))
+            .collect();
+        new_colors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let inferred_new_colors: Vec<i64> = new_colors
+            .into_iter()
+            .take(4)
+            .map(|(_, c)| c as i64)
+            .collect();
+
+        let inferred_color_swap = swap_candidates
+            .and_then(|s| s.into_iter().next())
+            .map(|(a, b)| (a as i64, b as i64));
+
+        Self {
+            all_same_dims,
+            all_smaller,
+            all_larger,
+            all_1x1,
+            all_1x_const_w: if all_1x_const { first_1x_w } else { None },
+            all_const_h_x1: if all_hx1_const { first_h_x1 } else { None },
+            inferred_new_colors,
+            inferred_color_swap,
+            has_divider_all_train,
+            has_hollow_all_train,
+            inferred_tile_h2,
+            inferred_tile_v2,
+            inferred_tile_2x2,
+            same_palette_count_drop: palette_drop_all,
+        }
+    }
+}
+
+/// Arena-backed `ObjectGraphHost` implementing [`ProgramHost`] with memoized segmentation (`M129-2`).
+#[derive(Debug, Default)]
+pub struct ObjectGraphHost {
+    pub grids: Vec<GridState>,
+    pub objects: Vec<VisualObject>,
+    pub seg_cache: HashMap<(u64, SegmentationMode), Vec<ConceptValue>>,
+    pub cid_to_op: HashMap<ConceptId, OgOp>,
+}
+
+impl ObjectGraphHost {
+    pub fn from_registry(reg: &ObjectGraphRegistry) -> Self {
+        Self {
+            grids: Vec::new(),
+            objects: Vec::new(),
+            seg_cache: HashMap::new(),
+            cid_to_op: reg.cid_to_op.clone(),
+        }
+    }
+
+    pub fn insert_grid(&mut self, state: GridState) -> ConceptValue {
+        let id = self.grids.len() as u64;
+        self.grids.push(state);
+        ConceptValue::Handle {
+            domain: "grid".to_string(),
+            id,
+        }
+    }
+
+    pub fn insert_object(&mut self, obj: VisualObject) -> ConceptValue {
+        let id = self.objects.len() as u64;
+        self.objects.push(obj);
+        ConceptValue::Handle {
+            domain: "obj".to_string(),
+            id,
+        }
+    }
+
+    pub fn get_grid(&self, v: &ConceptValue) -> Option<&GridState> {
+        match v {
+            ConceptValue::Handle { domain, id } if domain == "grid" => {
+                self.grids.get(*id as usize)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn get_obj(&self, v: &ConceptValue) -> Option<&VisualObject> {
+        match v {
+            ConceptValue::Handle { domain, id } if domain == "obj" => {
+                self.objects.get(*id as usize)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn get_obj_list(&self, v: &ConceptValue) -> Option<Vec<VisualObject>> {
+        match v {
+            ConceptValue::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    out.push(self.get_obj(it)?.clone());
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn segmented_cached(&mut self, grid_val: &ConceptValue, mode: SegmentationMode) -> Option<Vec<VisualObject>> {
+        let gid = match grid_val {
+            ConceptValue::Handle { domain, id } if domain == "grid" => *id,
+            _ => return None,
+        };
+        if let Some(handles) = self.seg_cache.get(&(gid, mode)) {
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                out.push(self.get_obj(h)?.clone());
+            }
+            return Some(out);
+        }
+        let st = self.grids.get(gid as usize)?.clone();
+        let objs = segment_grid(&st.current, st.bg, mode);
+        let handles: Vec<ConceptValue> = objs.iter().cloned().map(|o| self.insert_object(o)).collect();
+        self.seg_cache.insert((gid, mode), handles);
+        Some(objs)
+    }
+}
+
+pub fn eval_context_objects(
+    grid: &GridState,
+    mode_hint: Option<SegmentationMode>,
+) -> Vec<VisualObject> {
+    let m = mode_hint.unwrap_or(SegmentationMode::Conn4);
+    segment_grid(&grid.current, grid.bg, m)
+}
+
+pub fn anchor_seg_mode(op: OgOp) -> SegmentationMode {
+    match op {
+        OgOp::AnchorHollow => SegmentationMode::Conn8,
+        OgOp::AnchorByColorLargest => SegmentationMode::ByColor,
+        OgOp::AnchorMulticolor => SegmentationMode::Multicolor4,
+        _ => SegmentationMode::Conn4,
+    }
+}
+
+pub fn select_anchor(objs: &[VisualObject], op: OgOp) -> Option<VisualObject> {
+    if objs.is_empty() {
+        return None;
+    }
+    match op {
+        OgOp::AnchorDivider => objs.iter().find(|o| o.is_divider()).cloned(),
+        OgOp::AnchorLargest | OgOp::AnchorByColorLargest => {
+            objs.iter().max_by_key(|o| o.area).cloned()
+        }
+        OgOp::AnchorSmallest => objs.iter().min_by_key(|o| o.area).cloned(),
+        OgOp::AnchorHollow => objs.iter().find(|o| o.has_hole).cloned(),
+        OgOp::AnchorMulticolor => {
+            let mut cands: Vec<&VisualObject> = objs
+                .iter()
+                .filter(|o| {
+                    if o.area <= 1 {
+                        return false;
+                    }
+                    let colors: HashSet<u8> = o.cells.iter().map(|c| c.2).collect();
+                    colors.len() >= 2
+                })
+                .collect();
+            cands.sort_by_key(|o| (o.has_hole, o.area));
+            cands.into_iter().next().cloned()
+        }
+        OgOp::AnchorCentral => {
+            let gr = objs[0].grid_h as i64;
+            let gc = objs[0].grid_w as i64;
+            objs.iter()
+                .min_by_key(|o| {
+                    let dr = o.center_r2 as i64 - (gr - 1);
+                    let dc = o.center_c2 as i64 - (gc - 1);
+                    dr * dr + dc * dc
+                })
+                .cloned()
+        }
+        OgOp::AnchorDominantColor | OgOp::AnchorRarestColor => {
+            let mut counts = [0usize; 10];
+            for o in objs {
+                if (o.primary_color as usize) < 10 {
+                    counts[o.primary_color as usize] += o.area;
+                }
+            }
+            if op == OgOp::AnchorDominantColor {
+                let best_c = (0..10).max_by_key(|&c| counts[c])? as u8;
+                objs.iter().find(|o| o.primary_color == best_c).cloned()
+            } else {
+                let best_c = (0..10)
+                    .filter(|&c| counts[c] > 0)
+                    .min_by_key(|&c| counts[c])? as u8;
+                objs.iter().find(|o| o.primary_color == best_c).cloned()
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn eval_unary_pred(op: OgOp, obj: &VisualObject) -> bool {
+    match op {
+        OgOp::IsHollow => obj.has_hole,
+        OgOp::IsSolid => !obj.has_hole,
+        OgOp::IsHorizontal => obj.bbox_w() > obj.bbox_h(),
+        OgOp::IsVertical => obj.bbox_h() > obj.bbox_w(),
+        OgOp::IsSquare => obj.bbox_h() == obj.bbox_w() && obj.area >= 4,
+        OgOp::IsSinglePixel => obj.area == 1,
+        OgOp::IsDivider => obj.is_divider(),
+        OgOp::TouchesBoundary => obj.touches_boundary(),
+        _ => false,
+    }
+}
+
+pub fn eval_context_pred(op: OgOp, obj: &VisualObject, all: &[VisualObject]) -> bool {
+    if all.is_empty() {
+        return false;
+    }
+    match op {
+        OgOp::IsLargest => {
+            let max_a = all.iter().map(|o| o.area).max().unwrap_or(0);
+            obj.area == max_a
+        }
+        OgOp::IsSmallest => {
+            let min_a = all.iter().map(|o| o.area).min().unwrap_or(usize::MAX);
+            obj.area == min_a
+        }
+        OgOp::IsTopmost => {
+            let min_r = all.iter().map(|o| o.bbox.0).min().unwrap_or(usize::MAX);
+            obj.bbox.0 == min_r
+        }
+        OgOp::IsBottommost => {
+            let max_r = all.iter().map(|o| o.bbox.1).max().unwrap_or(0);
+            obj.bbox.1 == max_r
+        }
+        OgOp::IsLeftmost => {
+            let min_c = all.iter().map(|o| o.bbox.2).min().unwrap_or(usize::MAX);
+            obj.bbox.2 == min_c
+        }
+        OgOp::IsRightmost => {
+            let max_c = all.iter().map(|o| o.bbox.3).max().unwrap_or(0);
+            obj.bbox.3 == max_c
+        }
+        OgOp::IsMostCentral => {
+            let gr = obj.grid_h as i64;
+            let gc = obj.grid_w as i64;
+            let dist = |o: &VisualObject| {
+                let dr = o.center_r2 as i64 - (gr - 1);
+                let dc = o.center_c2 as i64 - (gc - 1);
+                dr * dr + dc * dc
+            };
+            let min_d = all.iter().map(dist).min().unwrap_or(i64::MAX);
+            dist(obj) == min_d
+        }
+        OgOp::IsUniqueShape => {
+            all.iter().filter(|o| o.shape_sig == obj.shape_sig).count() == 1
+        }
+        OgOp::IsRepeatedShape => {
+            all.iter().filter(|o| o.shape_sig == obj.shape_sig).count() >= 2
+        }
+        OgOp::IsMostFreqColor => {
+            let mut counts = [0usize; 10];
+            for o in all {
+                if (o.primary_color as usize) < 10 {
+                    counts[o.primary_color as usize] += o.area;
+                }
+            }
+            let max_cnt = counts.iter().copied().max().unwrap_or(0);
+            (obj.primary_color as usize) < 10 && counts[obj.primary_color as usize] == max_cnt
+        }
+        OgOp::IsLeastFreqColor => {
+            let mut counts = [0usize; 10];
+            for o in all {
+                if (o.primary_color as usize) < 10 {
+                    counts[o.primary_color as usize] += o.area;
+                }
+            }
+            let min_cnt = counts
+                .iter()
+                .copied()
+                .filter(|&c| c > 0)
+                .min()
+                .unwrap_or(0);
+            (obj.primary_color as usize) < 10 && counts[obj.primary_color as usize] == min_cnt
+        }
+        _ => eval_unary_pred(op, obj),
+    }
+}
+
+pub fn eval_binary_rel(op: OgOp, a: &VisualObject, b: &VisualObject) -> bool {
+    match op {
+        OgOp::RelAbove => a.bbox.1 < b.bbox.0 || a.center_r2 < b.center_r2 && a != b && a.bbox.0 < b.bbox.0,
+        OgOp::RelBelow => a.bbox.0 > b.bbox.1 || a.center_r2 > b.center_r2 && a != b && a.bbox.1 > b.bbox.1,
+        OgOp::RelLeftOf => a.bbox.3 < b.bbox.2 || a.center_c2 < b.center_c2 && a != b && a.bbox.2 < b.bbox.2,
+        OgOp::RelRightOf => a.bbox.2 > b.bbox.3 || a.center_c2 > b.center_c2 && a != b && a.bbox.3 > b.bbox.3,
+        OgOp::RelInsideBbox => b.bbox_contains(a),
+        OgOp::RelOutsideBbox => !b.bbox_contains(a) && a != b,
+        OgOp::RelTouching => a != b && a.cells_touching(b),
+        OgOp::RelSameColor => a.primary_color == b.primary_color,
+        OgOp::RelSameShape => a.shape_sig == b.shape_sig,
+        OgOp::RelAlignedH => a.bbox.0 <= b.bbox.1 && b.bbox.0 <= a.bbox.1,
+        OgOp::RelAlignedV => a.bbox.2 <= b.bbox.3 && b.bbox.2 <= a.bbox.3,
+        OgOp::RelLargerThan => a.area > b.area,
+        OgOp::RelIsAnchor => a == b,
+        _ => false,
+    }
+}
+
+pub fn transform_object(
+    op: OgOp,
+    obj: &VisualObject,
+    base_grid: Option<&GridState>,
+    anchor: Option<&VisualObject>,
+    param: i64,
+) -> Option<VisualObject> {
+    let col = if (0..=9).contains(&param) {
+        param as u8
+    } else {
+        obj.primary_color
+    };
+    let h = obj.grid_h;
+    let w = obj.grid_w;
+    let bg = obj.bg;
+    match op {
+        OgOp::ObjRecolor => {
+            let cells = obj.cells.iter().map(|&(r, c, _)| (r, c, col)).collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjFillInterior => {
+            let mut cells = obj.cells.clone();
+            for (r, c) in obj.interior_cells() {
+                cells.push((r, c, col));
+            }
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjFillBbox => {
+            let mut cells = Vec::with_capacity(obj.bbox_h() * obj.bbox_w());
+            for r in obj.bbox.0..=obj.bbox.1 {
+                for c in obj.bbox.2..=obj.bbox.3 {
+                    cells.push((r, c, col));
+                }
+            }
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjMarkCenter => {
+            let mut cells = obj.cells.clone();
+            let (cr, cc) = obj.center_cell();
+            if let Some(pos) = cells.iter().position(|&(r, c, _)| r == cr && c == cc) {
+                cells[pos].2 = col;
+            } else {
+                cells.push((cr, cc, col));
+            }
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjExtractOutline => {
+            let set: HashSet<(usize, usize)> = obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+            let cells: Vec<(usize, usize, u8)> = obj
+                .cells
+                .iter()
+                .copied()
+                .filter(|&(r, c, _)| {
+                    r == 0
+                        || c == 0
+                        || r + 1 >= h
+                        || c + 1 >= w
+                        || !set.contains(&(r - 1, c))
+                        || !set.contains(&(r + 1, c))
+                        || !set.contains(&(r, c - 1))
+                        || !set.contains(&(r, c + 1))
+                })
+                .collect();
+            if cells.is_empty() {
+                Some(obj.clone())
+            } else {
+                VisualObject::from_cells(cells, h, w, bg)
+            }
+        }
+        OgOp::ObjExtractInterior => {
+            let int = obj.interior_cells();
+            if int.is_empty() {
+                return None;
+            }
+            let cells = int.into_iter().map(|(r, c)| (r, c, col)).collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjFlipH => {
+            let (min_c, max_c) = (obj.bbox.2, obj.bbox.3);
+            let cells = obj
+                .cells
+                .iter()
+                .map(|&(r, c, cl)| (r, min_c + (max_c - c), cl))
+                .collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjFlipV => {
+            let (min_r, max_r) = (obj.bbox.0, obj.bbox.1);
+            let cells = obj
+                .cells
+                .iter()
+                .map(|&(r, c, cl)| (min_r + (max_r - r), c, cl))
+                .collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjRot90 => {
+            let (min_r, _, min_c, _) = obj.bbox;
+            let bh = obj.bbox_h();
+            let cells: Vec<(usize, usize, u8)> = obj
+                .cells
+                .iter()
+                .filter_map(|&(r, c, cl)| {
+                    let nr = min_r + (c - min_c);
+                    let nc = min_c + (bh - 1 - (r - min_r));
+                    if nr < h && nc < w {
+                        Some((nr, nc, cl))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjCompleteSymH => {
+            let (min_c, max_c) = (obj.bbox.2, obj.bbox.3);
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            for &(r, c, cl) in &obj.cells {
+                let mc = min_c + (max_c - c);
+                map.entry((r, mc)).or_insert(cl);
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjCompleteSymV => {
+            let (min_r, max_r) = (obj.bbox.0, obj.bbox.1);
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            for &(r, c, cl) in &obj.cells {
+                let mr = min_r + (max_r - r);
+                map.entry((mr, c)).or_insert(cl);
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells(cells, h, w, bg)
+        }
+        OgOp::ObjSlideDir => {
+            let (dr, dc): (isize, isize) = match param {
+                0 => (-1, 0), // up
+                1 => (1, 0),  // down
+                2 => (0, -1), // left
+                _ => (0, 1),  // right
+            };
+            let g = &base_grid?.current;
+            slide_object_rigid(obj, g, bg, dr, dc)
+        }
+        OgOp::ObjSlideToAnchor => {
+            let g = &base_grid?.current;
+            let a = anchor?;
+            if obj == a {
+                return Some(obj.clone());
+            }
+            let dr = (a.center_r2 as isize) - (obj.center_r2 as isize);
+            let dc = (a.center_c2 as isize) - (obj.center_c2 as isize);
+            let (step_r, step_c) = if dr.abs() >= dc.abs() {
+                (dr.signum(), 0)
+            } else {
+                (0, dc.signum())
+            };
+            slide_object_rigid(obj, g, bg, step_r, step_c)
+        }
+        OgOp::ObjSlideToNearestBoundary => {
+            let d_top = obj.bbox.0;
+            let d_bot = h.saturating_sub(1 + obj.bbox.1);
+            let d_left = obj.bbox.2;
+            let d_right = w.saturating_sub(1 + obj.bbox.3);
+            let min_d = d_top.min(d_bot).min(d_left).min(d_right);
+            let (step_r, step_c): (isize, isize) = if min_d == d_top {
+                (-1, 0)
+            } else if min_d == d_bot {
+                (1, 0)
+            } else if min_d == d_left {
+                (0, -1)
+            } else {
+                (0, 1)
+            };
+            if let Some(bg_st) = base_grid {
+                slide_object_rigid(obj, &bg_st.current, bg, step_r, step_c)
+            } else {
+                let (dr, dc) = (step_r * min_d as isize, step_c * min_d as isize);
+                let cells = obj
+                    .cells
+                    .iter()
+                    .map(|&(r, c, cl)| ((r as isize + dr) as usize, (c as isize + dc) as usize, cl))
+                    .collect();
+                VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+            }
+        }
+        OgOp::ObjExtendRayDir => {
+            let (dr, dc): (isize, isize) = match param {
+                0 => (-1, 0),
+                1 => (1, 0),
+                2 => (0, -1),
+                _ => (0, 1),
+            };
+            let self_set: HashSet<(usize, usize)> =
+                obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            let (cr, cc) = obj.center_cell();
+            let mut r = cr as isize;
+            let mut c = cc as isize;
+            while r >= 0 && c >= 0 && (r as usize) < h && (c as usize) < w {
+                let ur = r as usize;
+                let uc = c as usize;
+                if !self_set.contains(&(ur, uc))
+                    && base_grid.is_some_and(|st| st.current.cells[ur * w + uc] != bg)
+                {
+                    break;
+                }
+                map.entry((ur, uc)).or_insert(obj.primary_color);
+                r += dr;
+                c += dc;
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
+        OgOp::ObjExtendFullDir => {
+            let (dr, dc): (isize, isize) = match param {
+                0 => (-1, 0),
+                1 => (1, 0),
+                2 => (0, -1),
+                _ => (0, 1),
+            };
+            let self_set: HashSet<(usize, usize)> =
+                obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            for &(sr, sc, scol) in &obj.cells {
+                let mut r = sr as isize + dr;
+                let mut c = sc as isize + dc;
+                while r >= 0 && c >= 0 && (r as usize) < h && (c as usize) < w {
+                    let ur = r as usize;
+                    let uc = c as usize;
+                    if !self_set.contains(&(ur, uc))
+                        && base_grid.is_some_and(|st| st.current.cells[ur * w + uc] != bg)
+                    {
+                        break;
+                    }
+                    map.entry((ur, uc)).or_insert(scol);
+                    r += dr;
+                    c += dc;
+                }
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
+        OgOp::ObjExtendCenterRayFarthest => {
+            let d_top = obj.bbox.0;
+            let d_bot = h.saturating_sub(1 + obj.bbox.1);
+            let d_left = obj.bbox.2;
+            let d_right = w.saturating_sub(1 + obj.bbox.3);
+            let max_d = d_top.max(d_bot).max(d_left).max(d_right);
+            let (dr, dc): (isize, isize) = if max_d == d_right {
+                (0, 1)
+            } else if max_d == d_left {
+                (0, -1)
+            } else if max_d == d_bot {
+                (1, 0)
+            } else {
+                (-1, 0)
+            };
+            let self_set: HashSet<(usize, usize)> =
+                obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            let (cr, cc) = obj.center_cell();
+            let mut r = cr as isize;
+            let mut c = cc as isize;
+            while r >= 0 && c >= 0 && (r as usize) < h && (c as usize) < w {
+                let ur = r as usize;
+                let uc = c as usize;
+                if !self_set.contains(&(ur, uc))
+                    && base_grid.is_some_and(|st| st.current.cells[ur * w + uc] != bg)
+                {
+                    break;
+                }
+                map.entry((ur, uc)).or_insert(obj.primary_color);
+                r += dr;
+                c += dc;
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
+        OgOp::ObjExtendRays4Dir | OgOp::ObjExtendAxisH | OgOp::ObjExtendAxisV => {
+            let dirs: &[(isize, isize)] = match op {
+                OgOp::ObjExtendAxisH => &[(0, -1), (0, 1)],
+                OgOp::ObjExtendAxisV => &[(-1, 0), (1, 0)],
+                _ => &[(-1, 0), (1, 0), (0, -1), (0, 1)],
+            };
+            let self_set: HashSet<(usize, usize)> =
+                obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+            let mut map: HashMap<(usize, usize), u8> =
+                obj.cells.iter().map(|&(r, c, cl)| ((r, c), cl)).collect();
+            let (cr, cc) = obj.center_cell();
+            for &(dr, dc) in dirs {
+                let mut r = cr as isize;
+                let mut c = cc as isize;
+                while r >= 0 && c >= 0 && (r as usize) < h && (c as usize) < w {
+                    let ur = r as usize;
+                    let uc = c as usize;
+                    if !self_set.contains(&(ur, uc))
+                        && base_grid.is_some_and(|st| st.current.cells[ur * w + uc] != bg)
+                    {
+                        break;
+                    }
+                    map.entry((ur, uc)).or_insert(obj.primary_color);
+                    r += dr;
+                    c += dc;
+                }
+            }
+            let cells = map.into_iter().map(|((r, c), cl)| (r, c, cl)).collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
+        _ => None,
+    }
+}
+
+fn slide_object_rigid(
+    obj: &VisualObject,
+    g: &Grid,
+    bg: u8,
+    dr: isize,
+    dc: isize,
+) -> Option<VisualObject> {
+    if dr == 0 && dc == 0 {
+        return Some(obj.clone());
+    }
+    let self_set: HashSet<(usize, usize)> = obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
+    let mut step = 0isize;
+    loop {
+        let next_step = step + 1;
+        let mut ok = true;
+        for &(r, c, _) in &obj.cells {
+            let nr = r as isize + dr * next_step;
+            let nc = c as isize + dc * next_step;
+            if nr < 0 || nc < 0 || (nr as usize) >= g.height || (nc as usize) >= g.width {
+                ok = false;
+                break;
+            }
+            let ur = nr as usize;
+            let uc = nc as usize;
+            if !self_set.contains(&(ur, uc)) && g.cells[ur * g.width + uc] != bg {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            break;
+        }
+        step = next_step;
+        if step > MAX_GRID_DIM as isize {
+            break;
+        }
+    }
+    let cells = obj
+        .cells
+        .iter()
+        .map(|&(r, c, cl)| {
+            (
+                (r as isize + dr * step) as usize,
+                (c as isize + dc * step) as usize,
+                cl,
+            )
+        })
+        .collect();
+    VisualObject::from_cells(cells, obj.grid_h, obj.grid_w, bg)
+}
+
+pub fn render_objects_op(
+    op: OgOp,
+    base: &GridState,
+    objs: &[VisualObject],
+    anchor: Option<&VisualObject>,
+    param1: i64,
+    param2: i64,
+) -> Option<GridState> {
+    let h = base.current.height;
+    let w = base.current.width;
+    let bg = base.bg;
+    let mut out = base.clone();
+    match op {
+        OgOp::RenderOnBg => {
+            let mut g = Grid::filled(h, w, bg)?;
+            for o in objs {
+                for &(r, c, cl) in &o.cells {
+                    g.set(r, c, cl);
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::RenderOntoGrid => {
+            let mut g = base.current.clone();
+            for o in objs {
+                for &(r, c, cl) in &o.cells {
+                    g.set(r, c, cl);
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::ClearObjectsFromGrid => {
+            let mut g = base.current.clone();
+            for o in objs {
+                for &(r, c, _) in &o.cells {
+                    g.set(r, c, bg);
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::RenderKeepWithAnchor => {
+            let mut g = Grid::filled(h, w, bg)?;
+            if let Some(a) = anchor {
+                for &(r, c, cl) in &a.cells {
+                    g.set(r, c, cl);
+                }
+            }
+            for o in objs {
+                for &(r, c, cl) in &o.cells {
+                    g.set(r, c, cl);
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::CropObjectsTight => {
+            if objs.is_empty() {
+                return None;
+            }
+            let min_r = objs.iter().map(|o| o.bbox.0).min()?;
+            let max_r = objs.iter().map(|o| o.bbox.1).max()?;
+            let min_c = objs.iter().map(|o| o.bbox.2).min()?;
+            let max_c = objs.iter().map(|o| o.bbox.3).max()?;
+            let nh = max_r - min_r + 1;
+            let nw = max_c - min_c + 1;
+            let mut g = Grid::filled(nh, nw, bg)?;
+            for o in objs {
+                for &(r, c, cl) in &o.cells {
+                    g.set(r - min_r, c - min_c, cl);
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::CropObjectInteriorFromGrid => {
+            let mut cells: Vec<(usize, usize)> = Vec::new();
+            for o in objs {
+                let ic = o.interior_cells();
+                if !ic.is_empty() {
+                    cells.extend(ic);
+                }
+            }
+            if cells.is_empty() {
+                return None;
+            }
+            let min_r = cells.iter().map(|p| p.0).min()?;
+            let max_r = cells.iter().map(|p| p.0).max()?;
+            let min_c = cells.iter().map(|p| p.1).min()?;
+            let max_c = cells.iter().map(|p| p.1).max()?;
+            let nh = max_r - min_r + 1;
+            let nw = max_c - min_c + 1;
+            if nh == 0 || nw == 0 || nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                return None;
+            }
+            let mut g = Grid::filled(nh, nw, bg)?;
+            for r in min_r..=max_r {
+                for c in min_c..=max_c {
+                    if let Some(col) = base.current.get(r, c) {
+                        g.set(r - min_r, c - min_c, col);
+                    }
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::ExtractColorSwatch => {
+            let first = objs.first()?;
+            let g = Grid::filled(1, 1, first.primary_color)?;
+            out.current = g;
+            Some(out)
+        }
+        OgOp::CountToBar => {
+            let cnt = objs.len();
+            let bar_w = if param2 > 0 {
+                (param2 as usize).min(MAX_GRID_DIM)
+            } else {
+                cnt.clamp(1, MAX_GRID_DIM)
+            };
+            let fill_c = if (0..=9).contains(&param1) {
+                param1 as u8
+            } else {
+                base.current.dominant_fg_color(bg).unwrap_or(1)
+            };
+            let mut g = Grid::filled(1, bar_w, bg)?;
+            for c in 0..cnt.min(bar_w) {
+                g.set(0, c, fill_c);
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::SortAndPackH | OgOp::SortAndPackV => {
+            if objs.is_empty() {
+                return None;
+            }
+            let mut sorted: Vec<&VisualObject> = objs.iter().collect();
+            match param1 {
+                0 => sorted.sort_by_key(|o| o.area),
+                1 => sorted.sort_by_key(|o| std::cmp::Reverse(o.area)),
+                2 => sorted.sort_by_key(|o| o.primary_color),
+                _ => sorted.sort_by_key(|o| (o.bbox.0, o.bbox.2)),
+            }
+            if op == OgOp::SortAndPackH {
+                let nh = sorted.iter().map(|o| o.bbox_h()).max().unwrap_or(1);
+                let nw: usize = sorted.iter().map(|o| o.bbox_w()).sum::<usize>()
+                    + sorted.len().saturating_sub(1);
+                let mut g = Grid::filled(nh, nw, bg)?;
+                let mut cursor = 0usize;
+                for o in sorted {
+                    for &(r, c, cl) in &o.cells {
+                        g.set(r - o.bbox.0, cursor + (c - o.bbox.2), cl);
+                    }
+                    cursor += o.bbox_w() + 1;
+                }
+                out.current = g;
+            } else {
+                let nw = sorted.iter().map(|o| o.bbox_w()).max().unwrap_or(1);
+                let nh: usize = sorted.iter().map(|o| o.bbox_h()).sum::<usize>()
+                    + sorted.len().saturating_sub(1);
+                let mut g = Grid::filled(nh, nw, bg)?;
+                let mut cursor = 0usize;
+                for o in sorted {
+                    for &(r, c, cl) in &o.cells {
+                        g.set(cursor + (r - o.bbox.0), c - o.bbox.2, cl);
+                    }
+                    cursor += o.bbox_h() + 1;
+                }
+                out.current = g;
+            }
+            Some(out)
+        }
+        OgOp::ReorderObjectsInSlots => {
+            if objs.len() < 2 {
+                return None;
+            }
+            let mut slot_centers: Vec<(usize, usize)> =
+                objs.iter().map(|o| o.center_cell()).collect();
+            let min_r = slot_centers.iter().map(|s| s.0).min()?;
+            let max_r = slot_centers.iter().map(|s| s.0).max()?;
+            let min_c = slot_centers.iter().map(|s| s.1).min()?;
+            let max_c = slot_centers.iter().map(|s| s.1).max()?;
+            let horiz_spread = max_c.saturating_sub(min_c) >= max_r.saturating_sub(min_r);
+            if horiz_spread {
+                slot_centers.sort_by_key(|&(r, c)| (c, r));
+            } else {
+                slot_centers.sort_by_key(|&(r, c)| (r, c));
+            }
+            let mut sorted: Vec<&VisualObject> = objs.iter().collect();
+            match param1 {
+                0 => sorted.sort_by_key(|o| (o.area, o.primary_color)),
+                1 => sorted.sort_by_key(|o| (std::cmp::Reverse(o.area), o.primary_color)),
+                2 => sorted.sort_by_key(|o| (o.primary_color, o.area)),
+                _ => sorted.sort_by_key(|o| (!o.has_hole, o.area)),
+            }
+            let mut g = Grid::filled(h, w, bg)?;
+            for (o, &(tr, tc)) in sorted.iter().zip(slot_centers.iter()) {
+                let (ocr, occ) = o.center_cell();
+                for &(r, c, cl) in &o.cells {
+                    let nr = tr as isize + (r as isize - ocr as isize);
+                    let nc = tc as isize + (c as isize - occ as isize);
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        g.set(nr as usize, nc as usize, cl);
+                    }
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::StampTemplateAtTargets => {
+            let tpl = anchor?;
+            let (tcr, tcc) = tpl.center_cell();
+            let mut g = base.current.clone();
+            for t in objs {
+                if t == tpl {
+                    continue;
+                }
+                let (cr, cc) = t.center_cell();
+                for &(r, c, cl) in &tpl.cells {
+                    let nr = cr as isize + (r as isize - tcr as isize);
+                    let nc = cc as isize + (c as isize - tcc as isize);
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        g.set(nr as usize, nc as usize, cl);
+                    }
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+pub fn apply_grid_op(op: OgOp, g: &GridState, other: Option<&GridState>, p1: i64, p2: i64) -> Option<GridState> {
+    let mut out = g.clone();
+    let src = &g.current;
+    let h = src.height;
+    let w = src.width;
+    let bg = g.bg;
+    out.current = match op {
+        OgOp::GridFlipH => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(r, w - 1 - c, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridFlipV => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(h - 1 - r, c, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridRot90 => {
+            let mut dst = Grid::filled(w, h, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(c, h - 1 - r, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridRot180 => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(h - 1 - r, w - 1 - c, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridRot270 => {
+            let mut dst = Grid::filled(w, h, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(w - 1 - c, r, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridTranspose => {
+            let mut dst = Grid::filled(w, h, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(c, r, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridCropFg => {
+            let (r0, r1, c0, c1) = src.fg_bbox(bg)?;
+            let mut dst = Grid::filled(r1 - r0 + 1, c1 - c0 + 1, bg)?;
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    dst.set(r - r0, c - c0, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridPadToOriginal => {
+            let oh = g.original.height;
+            let ow = g.original.width;
+            let mut dst = Grid::filled(oh, ow, bg)?;
+            let r_off = oh.saturating_sub(h) / 2;
+            let c_off = ow.saturating_sub(w) / 2;
+            for r in 0..h.min(oh) {
+                for c in 0..w.min(ow) {
+                    dst.set(r + r_off, c + c_off, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridTileH2 => {
+            let mut dst = Grid::filled(h, w * 2, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    let v = src.cells[r * w + c];
+                    dst.set(r, c, v);
+                    dst.set(r, w + c, v);
+                }
+            }
+            dst
+        }
+        OgOp::GridTileV2 => {
+            let mut dst = Grid::filled(h * 2, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    let v = src.cells[r * w + c];
+                    dst.set(r, c, v);
+                    dst.set(h + r, c, v);
+                }
+            }
+            dst
+        }
+        OgOp::GridTile2x2 => {
+            let mut dst = Grid::filled(h * 2, w * 2, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    let v = src.cells[r * w + c];
+                    dst.set(r, c, v);
+                    dst.set(r, w + c, v);
+                    dst.set(h + r, c, v);
+                    dst.set(h + r, w + c, v);
+                }
+            }
+            dst
+        }
+        OgOp::GridConcatH => {
+            let o = &other?.current;
+            if o.height != h {
+                return None;
+            }
+            let mut dst = Grid::filled(h, w + o.width, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(r, c, src.cells[r * w + c]);
+                }
+                for c in 0..o.width {
+                    dst.set(r, w + c, o.cells[r * o.width + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridConcatV => {
+            let o = &other?.current;
+            if o.width != w {
+                return None;
+            }
+            let mut dst = Grid::filled(h + o.height, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    dst.set(r, c, src.cells[r * w + c]);
+                }
+            }
+            for r in 0..o.height {
+                for c in 0..w {
+                    dst.set(h + r, c, o.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridCompleteSymH => {
+            let mut dst = src.clone();
+            for r in 0..h {
+                for c in 0..w {
+                    let a = src.cells[r * w + c];
+                    if a == bg {
+                        let m = src.cells[r * w + (w - 1 - c)];
+                        if m != bg {
+                            dst.set(r, c, m);
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridCompleteSymV => {
+            let mut dst = src.clone();
+            for r in 0..h {
+                for c in 0..w {
+                    let a = src.cells[r * w + c];
+                    if a == bg {
+                        let m = src.cells[(h - 1 - r) * w + c];
+                        if m != bg {
+                            dst.set(r, c, m);
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridCompleteSymRot180 => {
+            let mut dst = src.clone();
+            for r in 0..h {
+                for c in 0..w {
+                    let a = src.cells[r * w + c];
+                    if a == bg {
+                        let m = src.cells[(h - 1 - r) * w + (w - 1 - c)];
+                        if m != bg {
+                            dst.set(r, c, m);
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridGravityDir => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            match p1 {
+                0 => {
+                    for c in 0..w {
+                        let mut wr = 0usize;
+                        for r in 0..h {
+                            let v = src.cells[r * w + c];
+                            if v != bg {
+                                dst.set(wr, c, v);
+                                wr += 1;
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    for c in 0..w {
+                        let mut wr = h;
+                        for r in (0..h).rev() {
+                            let v = src.cells[r * w + c];
+                            if v != bg {
+                                wr -= 1;
+                                dst.set(wr, c, v);
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    for r in 0..h {
+                        let mut wc = 0usize;
+                        for c in 0..w {
+                            let v = src.cells[r * w + c];
+                            if v != bg {
+                                dst.set(r, wc, v);
+                                wc += 1;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for r in 0..h {
+                        let mut wc = w;
+                        for c in (0..w).rev() {
+                            let v = src.cells[r * w + c];
+                            if v != bg {
+                                wc -= 1;
+                                dst.set(r, wc, v);
+                            }
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridRecolorColor => {
+            let from_c = p1 as u8;
+            let to_c = p2 as u8;
+            let mut dst = src.clone();
+            for cell in &mut dst.cells {
+                if *cell == from_c {
+                    *cell = to_c;
+                }
+            }
+            dst
+        }
+        OgOp::GridOverlay => {
+            let o = &other?.current;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = o.clone();
+            for i in 0..dst.cell_count() {
+                if src.cells[i] != bg {
+                    dst.cells[i] = src.cells[i];
+                }
+            }
+            dst
+        }
+        OgOp::GridSubtract => {
+            let o = &other?.current;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = o.clone();
+            for i in 0..dst.cell_count() {
+                if src.cells[i] != bg {
+                    dst.cells[i] = bg;
+                }
+            }
+            dst
+        }
+        OgOp::GridMask => {
+            let o = &other?.current;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = Grid::filled(h, w, bg)?;
+            for i in 0..dst.cell_count() {
+                if src.cells[i] != bg && o.cells[i] != bg {
+                    dst.cells[i] = o.cells[i];
+                }
+            }
+            dst
+        }
+        OgOp::GridExtractCenterCell => {
+            let v = src.cells[(h / 2) * w + (w / 2)];
+            Grid::filled(1, 1, v)?
+        }
+        OgOp::GridMarkCenter => {
+            let mut dst = src.clone();
+            let col = if (0..=9).contains(&p1) {
+                p1 as u8
+            } else {
+                src.dominant_fg_color(bg).unwrap_or(1)
+            };
+            dst.set(h / 2, w / 2, col);
+            dst
+        }
+        OgOp::GridCropAboveDivider => {
+            let div_r = (0..h).find(|&r| {
+                let first = src.cells[r * w];
+                first != bg && (1..w).all(|c| src.cells[r * w + c] == first)
+            })?;
+            if div_r == 0 {
+                return None;
+            }
+            let mut dst = Grid::filled(div_r, w, bg)?;
+            for r in 0..div_r {
+                for c in 0..w {
+                    dst.set(r, c, src.cells[r * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridCropBelowDivider => {
+            let div_r = (0..h).find(|&r| {
+                let first = src.cells[r * w];
+                first != bg && (1..w).all(|c| src.cells[r * w + c] == first)
+            })?;
+            if div_r + 1 >= h {
+                return None;
+            }
+            let nh = h - div_r - 1;
+            let mut dst = Grid::filled(nh, w, bg)?;
+            for r in 0..nh {
+                for c in 0..w {
+                    dst.set(r, c, src.cells[(div_r + 1 + r) * w + c]);
+                }
+            }
+            dst
+        }
+        OgOp::GridFillEnclosed => {
+            let mut dst = src.clone();
+            let fill_c = if (0..=9).contains(&p1) {
+                p1 as u8
+            } else {
+                src.dominant_fg_color(bg).unwrap_or(1)
+            };
+            let mut reach = vec![false; h * w];
+            let mut q = VecDeque::new();
+            for r in 0..h {
+                for c in 0..w {
+                    if (r == 0 || c == 0 || r + 1 == h || c + 1 == w) && src.cells[r * w + c] == bg
+                    {
+                        reach[r * w + c] = true;
+                        q.push_back((r, c));
+                    }
+                }
+            }
+            while let Some((r, c)) = q.pop_front() {
+                for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        let ur = nr as usize;
+                        let uc = nc as usize;
+                        let idx = ur * w + uc;
+                        if src.cells[idx] == bg && !reach[idx] {
+                            reach[idx] = true;
+                            q.push_back((ur, uc));
+                        }
+                    }
+                }
+            }
+            for r in 0..h {
+                for c in 0..w {
+                    let idx = r * w + c;
+                    if src.cells[idx] == bg && !reach[idx] {
+                        dst.set(r, c, fill_c);
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridFillBbox => {
+            let (r0, r1, c0, c1) = src.fg_bbox(bg)?;
+            let fill_c = src.dominant_fg_color(bg).unwrap_or(1);
+            let mut dst = src.clone();
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    dst.set(r, c, fill_c);
+                }
+            }
+            dst
+        }
+        OgOp::GridOutlineFg => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            for r in 0..h {
+                for c in 0..w {
+                    let v = src.cells[r * w + c];
+                    if v == bg {
+                        continue;
+                    }
+                    let on_edge = r == 0
+                        || c == 0
+                        || r + 1 >= h
+                        || c + 1 >= w
+                        || src.cells[(r - 1) * w + c] == bg
+                        || src.cells[(r + 1) * w + c] == bg
+                        || src.cells[r * w + (c - 1)] == bg
+                        || src.cells[r * w + (c + 1)] == bg;
+                    if on_edge {
+                        dst.set(r, c, v);
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridInteriorFg => {
+            let mut dst = Grid::filled(h, w, bg)?;
+            for r in 1..h.saturating_sub(1) {
+                for c in 1..w.saturating_sub(1) {
+                    let v = src.cells[r * w + c];
+                    if v != bg
+                        && src.cells[(r - 1) * w + c] != bg
+                        && src.cells[(r + 1) * w + c] != bg
+                        && src.cells[r * w + (c - 1)] != bg
+                        && src.cells[r * w + (c + 1)] != bg
+                    {
+                        dst.set(r, c, v);
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridOverlayOriginal => {
+            let o = &g.original;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = src.clone();
+            for i in 0..dst.cell_count() {
+                if o.cells[i] != bg {
+                    dst.cells[i] = o.cells[i];
+                }
+            }
+            dst
+        }
+        OgOp::GridOverlayOntoOriginal => {
+            let o = &g.original;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = o.clone();
+            for i in 0..dst.cell_count() {
+                if src.cells[i] != bg {
+                    dst.cells[i] = src.cells[i];
+                }
+            }
+            dst
+        }
+        OgOp::GridSubtractOriginal => {
+            let o = &g.original;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = src.clone();
+            for i in 0..dst.cell_count() {
+                if o.cells[i] != bg {
+                    dst.cells[i] = bg;
+                }
+            }
+            dst
+        }
+        OgOp::GridMaskOriginal => {
+            let o = &g.original;
+            if o.height != h || o.width != w {
+                return None;
+            }
+            let mut dst = Grid::filled(h, w, bg)?;
+            for i in 0..dst.cell_count() {
+                if src.cells[i] != bg && o.cells[i] != bg {
+                    dst.cells[i] = o.cells[i];
+                }
+            }
+            dst
+        }
+        OgOp::GridConnectCollinearH => {
+            let mut dst = src.clone();
+            for r in 0..h {
+                for color in 0u8..10 {
+                    if color == bg {
+                        continue;
+                    }
+                    let first = (0..w).find(|&c| src.cells[r * w + c] == color);
+                    let last = (0..w).rev().find(|&c| src.cells[r * w + c] == color);
+                    if let (Some(c0), Some(c1)) = (first, last) {
+                        if c0 < c1 {
+                            for c in c0..=c1 {
+                                if dst.cells[r * w + c] == bg {
+                                    dst.set(r, c, color);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridConnectCollinearV => {
+            let mut dst = src.clone();
+            for c in 0..w {
+                for color in 0u8..10 {
+                    if color == bg {
+                        continue;
+                    }
+                    let first = (0..h).find(|&r| src.cells[r * w + c] == color);
+                    let last = (0..h).rev().find(|&r| src.cells[r * w + c] == color);
+                    if let (Some(r0), Some(r1)) = (first, last) {
+                        if r0 < r1 {
+                            for r in r0..=r1 {
+                                if dst.cells[r * w + c] == bg {
+                                    dst.set(r, c, color);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridDenoiseNeighbors => {
+            let mut dst = src.clone();
+            for r in 0..h {
+                for c in 0..w {
+                    let cur = src.cells[r * w + c];
+                    let mut counts = [0usize; 10];
+                    let mut same = 0usize;
+                    let mut neigh = 0usize;
+                    for (dr, dc) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                        let nr = r as isize + dr;
+                        let nc = c as isize + dc;
+                        if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                            let nc_col = src.cells[(nr as usize) * w + (nc as usize)];
+                            neigh += 1;
+                            if nc_col == cur {
+                                same += 1;
+                            }
+                            if (nc_col as usize) < 10 {
+                                counts[nc_col as usize] += 1;
+                            }
+                        }
+                    }
+                    if neigh >= 2 && same == 0 {
+                        if let Some((best_c, &best_n)) =
+                            counts.iter().enumerate().max_by_key(|(_, &n)| n)
+                        {
+                            if best_n >= 2 {
+                                let mut chosen = best_c as u8;
+                                // Tie-break orthogonal stripe ambiguity (L==R==c_h && T==B==c_v, c_h!=c_v)
+                                // by 2D row vs column continuity.
+                                if best_n == 2 && c > 0 && c + 1 < w && r > 0 && r + 1 < h {
+                                    let left = src.cells[r * w + (c - 1)];
+                                    let right = src.cells[r * w + (c + 1)];
+                                    let top = src.cells[(r - 1) * w + c];
+                                    let bot = src.cells[(r + 1) * w + c];
+                                    if left == right && top == bot && left != top {
+                                        let row_cnt =
+                                            (0..w).filter(|&cc| src.cells[r * w + cc] == left).count();
+                                        let col_cnt =
+                                            (0..h).filter(|&rr| src.cells[rr * w + c] == top).count();
+                                        chosen = if row_cnt >= col_cnt { left } else { top };
+                                    }
+                                }
+                                dst.set(r, c, chosen);
+                            }
+                        }
+                    }
+                }
+            }
+            dst
+        }
+        OgOp::GridRecolorDominant => {
+            let dom = src.dominant_fg_color(bg)?;
+            let mut dst = src.clone();
+            for cell in &mut dst.cells {
+                if *cell != bg {
+                    *cell = dom;
+                }
+            }
+            dst
+        }
+        OgOp::GridRecolorRarest => {
+            let counts = src.color_counts();
+            let rarest = (0..10)
+                .filter(|&c| c as u8 != bg && counts[c] > 0)
+                .min_by_key(|&c| counts[c])? as u8;
+            let mut dst = src.clone();
+            for cell in &mut dst.cells {
+                if *cell != bg {
+                    *cell = rarest;
+                }
+            }
+            dst
+        }
+        _ => return None,
+    };
+    Some(out)
+}
+
+impl ProgramHost for ObjectGraphHost {
+    fn call_primitive(
+        &mut self,
+        op_cid: ConceptId,
+        args: &[ConceptValue],
+    ) -> Result<ConceptValue, EvalFailure> {
+        let Some(&op) = self.cid_to_op.get(&op_cid) else {
+            return Err(EvalFailure::HostError(format!(
+                "unknown object-graph op {}",
+                op_cid.0
+            )));
+        };
+        let err = |msg: &str| EvalFailure::HostError(msg.to_string());
+        match op {
+            OgOp::Objects4Conn
+            | OgOp::Objects8Conn
+            | OgOp::ObjectsMulticolor
+            | OgOp::ObjectsByColor => {
+                let [g_val] = args else {
+                    return Err(EvalFailure::ArityMismatch {
+                        expected: 1,
+                        got: args.len(),
+                    });
+                };
+                let mode = match op {
+                    OgOp::Objects4Conn => SegmentationMode::Conn4,
+                    OgOp::Objects8Conn => SegmentationMode::Conn8,
+                    OgOp::ObjectsMulticolor => SegmentationMode::Multicolor4,
+                    _ => SegmentationMode::ByColor,
+                };
+                let gid = match g_val {
+                    ConceptValue::Handle { domain, id } if domain == "grid" => *id,
+                    _ => return Err(err("expected grid handle")),
+                };
+                if let Some(cached) = self.seg_cache.get(&(gid, mode)) {
+                    return Ok(ConceptValue::List(cached.clone()));
+                }
+                let st = self
+                    .grids
+                    .get(gid as usize)
+                    .cloned()
+                    .ok_or_else(|| err("grid handle out of bounds"))?;
+                let objs = segment_grid(&st.current, st.bg, mode);
+                let handles: Vec<ConceptValue> =
+                    objs.into_iter().map(|o| self.insert_object(o)).collect();
+                self.seg_cache.insert((gid, mode), handles.clone());
+                Ok(ConceptValue::List(handles))
+            }
+            OgOp::AnchorDivider
+            | OgOp::AnchorLargest
+            | OgOp::AnchorSmallest
+            | OgOp::AnchorRarestColor
+            | OgOp::AnchorDominantColor
+            | OgOp::AnchorCentral
+            | OgOp::AnchorHollow
+            | OgOp::AnchorByColorLargest
+            | OgOp::AnchorMulticolor => {
+                let [g_val] = args else {
+                    return Err(EvalFailure::ArityMismatch {
+                        expected: 1,
+                        got: args.len(),
+                    });
+                };
+                let mode = anchor_seg_mode(op);
+                let objs = self
+                    .segmented_cached(g_val, mode)
+                    .ok_or_else(|| err("expected grid handle"))?;
+                let anchor = select_anchor(&objs, op)
+                    .or_else(|| {
+                        if op == OgOp::AnchorHollow {
+                            let o4 = self.segmented_cached(g_val, SegmentationMode::Conn4)?;
+                            select_anchor(&o4, op)
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| err("anchor not found"))?;
+                Ok(self.insert_object(anchor))
+            }
+            OgOp::ObjRecolor
+            | OgOp::ObjFillInterior
+            | OgOp::ObjFillBbox
+            | OgOp::ObjMarkCenter => {
+                let (o_val, p) = match args {
+                    [o] => (o, -1),
+                    [o, ConceptValue::Int(c)] => (o, *c),
+                    _ => {
+                        return Err(EvalFailure::ArityMismatch {
+                            expected: 2,
+                            got: args.len(),
+                        });
+                    }
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = transform_object(op, obj, None, None, p)
+                    .ok_or_else(|| err("transform failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjExtractOutline
+            | OgOp::ObjExtractInterior
+            | OgOp::ObjFlipH
+            | OgOp::ObjFlipV
+            | OgOp::ObjRot90
+            | OgOp::ObjCompleteSymH
+            | OgOp::ObjCompleteSymV => {
+                let [o_val] = args else {
+                    return Err(EvalFailure::ArityMismatch {
+                        expected: 1,
+                        got: args.len(),
+                    });
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = transform_object(op, obj, None, None, -1)
+                    .ok_or_else(|| err("transform failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjExtendCenterRayFarthest
+            | OgOp::ObjExtendRays4Dir
+            | OgOp::ObjExtendAxisH
+            | OgOp::ObjExtendAxisV => {
+                let (o_val, g_opt) = match args {
+                    [o] => (o, None),
+                    [o, g] => (o, self.get_grid(g)),
+                    _ => return Err(err("expected (obj, [grid])")),
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = transform_object(op, obj, g_opt, None, -1)
+                    .ok_or_else(|| err("ray failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjSlideDir | OgOp::ObjExtendRayDir | OgOp::ObjExtendFullDir => {
+                let [o_val, g_val, ConceptValue::Int(dir)] = args else {
+                    return Err(err("expected (obj, grid, dir)"));
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let next = transform_object(op, obj, Some(g), None, *dir)
+                    .ok_or_else(|| err("slide/ray failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjSlideToAnchor => {
+                let [o_val, a_val, g_val] = args else {
+                    return Err(err("expected (obj, anchor, grid)"));
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let next = transform_object(op, obj, Some(g), Some(anc), -1)
+                    .ok_or_else(|| err("slide to anchor failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjSlideToNearestBoundary => {
+                let (o_val, g_opt) = match args {
+                    [o] => (o, None),
+                    [o, g] => (o, self.get_grid(g)),
+                    _ => return Err(err("expected (obj) or (obj, grid)")),
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = transform_object(op, obj, g_opt, None, -1)
+                    .ok_or_else(|| err("slide boundary failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::RenderOnBg
+            | OgOp::RenderOntoGrid
+            | OgOp::ClearObjectsFromGrid
+            | OgOp::CropObjectsTight
+            | OgOp::CropObjectInteriorFromGrid
+            | OgOp::ExtractColorSwatch => {
+                let [g_val, list_val] = args else {
+                    return Err(err("expected (grid, obj_list)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let next = render_objects_op(op, g, &objs, None, -1, -1)
+                    .ok_or_else(|| err("render failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::RenderKeepWithAnchor | OgOp::StampTemplateAtTargets => {
+                let [g_val, list_val, a_val] = args else {
+                    return Err(err("expected (grid, obj_list, anchor)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
+                let next = render_objects_op(op, g, &objs, Some(anc), -1, -1)
+                    .ok_or_else(|| err("render anchor failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::CountToBar => {
+                let [g_val, list_val, ConceptValue::Int(col), ConceptValue::Int(w)] = args else {
+                    return Err(err("expected (grid, obj_list, color, width)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let next = render_objects_op(op, g, &objs, None, *col, *w)
+                    .ok_or_else(|| err("count_to_bar failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::SortAndPackH | OgOp::SortAndPackV | OgOp::ReorderObjectsInSlots => {
+                let [g_val, list_val, ConceptValue::Int(key)] = args else {
+                    return Err(err("expected (grid, obj_list, key)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let next = render_objects_op(op, g, &objs, None, *key, -1)
+                    .ok_or_else(|| err("sort pack failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::GridOverlay
+            | OgOp::GridSubtract
+            | OgOp::GridMask
+            | OgOp::GridConcatH
+            | OgOp::GridConcatV => {
+                let [g1, g2] = args else {
+                    return Err(err("expected (grid, grid)"));
+                };
+                let s1 = self.get_grid(g1).ok_or_else(|| err("expected grid 1"))?;
+                let s2 = self.get_grid(g2).ok_or_else(|| err("expected grid 2"))?;
+                let next = apply_grid_op(op, s1, Some(s2), -1, -1)
+                    .ok_or_else(|| err("binary grid op failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::GridGravityDir => {
+                let [g, ConceptValue::Int(dir)] = args else {
+                    return Err(err("expected (grid, dir)"));
+                };
+                let s = self.get_grid(g).ok_or_else(|| err("expected grid"))?;
+                let next = apply_grid_op(op, s, None, *dir, -1)
+                    .ok_or_else(|| err("gravity failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::GridRecolorColor => {
+                let [g, ConceptValue::Int(fc), ConceptValue::Int(tc)] = args else {
+                    return Err(err("expected (grid, from_c, to_c)"));
+                };
+                let s = self.get_grid(g).ok_or_else(|| err("expected grid"))?;
+                let next = apply_grid_op(op, s, None, *fc, *tc)
+                    .ok_or_else(|| err("recolor failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::GridMarkCenter | OgOp::GridFillEnclosed => {
+                let (g, p) = match args {
+                    [g] => (g, -1),
+                    [g, ConceptValue::Int(c)] => (g, *c),
+                    _ => return Err(err("expected (grid, [color])")),
+                };
+                let s = self.get_grid(g).ok_or_else(|| err("expected grid"))?;
+                let next = apply_grid_op(op, s, None, p, -1)
+                    .ok_or_else(|| err("grid fill/mark failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            _ => {
+                let [g] = args else {
+                    return Err(EvalFailure::ArityMismatch {
+                        expected: 1,
+                        got: args.len(),
+                    });
+                };
+                let s = self.get_grid(g).ok_or_else(|| err("expected grid"))?;
+                let next = apply_grid_op(op, s, None, -1, -1)
+                    .ok_or_else(|| err("grid op failed"))?;
+                Ok(self.insert_grid(next))
+            }
+        }
+    }
+
+    fn eval_relation(&self, pred_cid: ConceptId, args: &[ConceptValue]) -> bool {
+        let Some(&op) = self.cid_to_op.get(&pred_cid) else {
+            return false;
+        };
+        match op {
+            OgOp::HasColor => match args {
+                [o, ConceptValue::Int(c)] => self
+                    .get_obj(o)
+                    .is_some_and(|obj| obj.primary_color as i64 == *c),
+                _ => false,
+            },
+            OgOp::IsHollow
+            | OgOp::IsSolid
+            | OgOp::IsHorizontal
+            | OgOp::IsVertical
+            | OgOp::IsSquare
+            | OgOp::IsSinglePixel
+            | OgOp::IsDivider
+            | OgOp::TouchesBoundary => match args {
+                [o] => self.get_obj(o).is_some_and(|obj| eval_unary_pred(op, obj)),
+                _ => false,
+            },
+            OgOp::IsLargest
+            | OgOp::IsSmallest
+            | OgOp::IsTopmost
+            | OgOp::IsBottommost
+            | OgOp::IsLeftmost
+            | OgOp::IsRightmost
+            | OgOp::IsMostCentral
+            | OgOp::IsUniqueShape
+            | OgOp::IsRepeatedShape
+            | OgOp::IsMostFreqColor
+            | OgOp::IsLeastFreqColor => match args {
+                [o, g] => {
+                    let (Some(obj), Some(st)) = (self.get_obj(o), self.get_grid(g)) else {
+                        return false;
+                    };
+                    let all = eval_context_objects(st, Some(obj.seg_mode));
+                    eval_context_pred(op, obj, &all)
+                }
+                _ => false,
+            },
+            OgOp::RelAbove
+            | OgOp::RelBelow
+            | OgOp::RelLeftOf
+            | OgOp::RelRightOf
+            | OgOp::RelInsideBbox
+            | OgOp::RelOutsideBbox
+            | OgOp::RelTouching
+            | OgOp::RelSameColor
+            | OgOp::RelSameShape
+            | OgOp::RelAlignedH
+            | OgOp::RelAlignedV
+            | OgOp::RelLargerThan
+            | OgOp::RelIsAnchor => match args {
+                [a, b] => match (self.get_obj(a), self.get_obj(b)) {
+                    (Some(oa), Some(ob)) => eval_binary_rel(op, oa, ob),
+                    _ => false,
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_degenerate_output(&self, value: &ConceptValue) -> bool {
+        if let Some(st) = self.get_grid(value) {
+            st.current.height == 0 || st.current.width == 0 || st.current.fg_count(st.bg) == 0
+        } else if let ConceptValue::List(items) = value {
+            items.is_empty()
+        } else {
+            value.is_empty_constant()
+        }
+    }
+
+    fn values_equal(&self, a: &ConceptValue, b: &ConceptValue) -> bool {
+        match (a, b) {
+            (
+                ConceptValue::Handle { domain: da, .. },
+                ConceptValue::Handle { domain: db, .. },
+            ) if da == "grid" && db == "grid" => match (self.get_grid(a), self.get_grid(b)) {
+                (Some(ga), Some(gb)) => ga.current == gb.current,
+                _ => false,
+            },
+            (
+                ConceptValue::Handle { domain: da, .. },
+                ConceptValue::Handle { domain: db, .. },
+            ) if da == "obj" && db == "obj" => match (self.get_obj(a), self.get_obj(b)) {
+                (Some(oa), Some(ob)) => oa == ob,
+                _ => false,
+            },
+            (ConceptValue::List(la), ConceptValue::List(lb)) => {
+                la.len() == lb.len()
+                    && la
+                        .iter()
+                        .zip(lb.iter())
+                        .all(|(x, y)| self.values_equal(x, y))
+            }
+            _ => a == b,
+        }
+    }
+
+    fn value_semantic_key(&self, v: &ConceptValue, out: &mut String) {
+        use std::fmt::Write;
+        if let Some(g) = self.get_grid(v) {
+            let mut h = 0xcbf29ce484222325u64;
+            for &c in &g.current.cells {
+                h = h.wrapping_mul(0x100000001b3) ^ (c as u64);
+            }
+            let _ = write!(out, "G:{}x{}:{h:x}", g.current.height, g.current.width);
+        } else if let Some(o) = self.get_obj(v) {
+            let _ = write!(out, "O:{:x}:{}:{:?}", o.shape_sig, o.primary_color, o.bbox);
+        } else if let ConceptValue::List(items) = v {
+            out.push('[');
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                self.value_semantic_key(it, out);
+            }
+            out.push(']');
+        } else {
+            v.canonical_key(out);
+        }
+    }
+}
+
+/// Zero-BFS `96d` visual feature vector for fast inner-loop `JepaProgramProposer` value scoring (`M129-3`).
+pub fn encode_fast_grid_96d(grid: &Grid, bg: u8) -> Vec<f32> {
+    let mut v = vec![0.0f32; 96];
+    let h = grid.height.max(1) as f32;
+    let w = grid.width.max(1) as f32;
+    let total = grid.cell_count().max(1) as f32;
+    let fg = grid.fg_count(bg) as f32;
+    let counts = grid.color_counts();
+    let distinct_fg = counts
+        .iter()
+        .enumerate()
+        .filter(|(c, &n)| *c as u8 != bg && n > 0)
+        .count() as f32;
+
+    v[0] = (h / 30.0).clamp(0.0, 1.0);
+    v[1] = (w / 30.0).clamp(0.0, 1.0);
+    v[2] = (h / w).min(4.0) / 4.0;
+    v[3] = fg / total;
+    v[4] = distinct_fg / 9.0;
+    for (c, &n) in counts.iter().enumerate() {
+        v[5 + c] = n as f32 / total;
+    }
+
+    let mut sym_h = 0usize;
+    let mut sym_v = 0usize;
+    for r in 0..grid.height {
+        for c in 0..grid.width {
+            let cur = grid.cells[r * grid.width + c];
+            if cur == grid.cells[r * grid.width + (grid.width - 1 - c)] {
+                sym_h += 1;
+            }
+            if cur == grid.cells[(grid.height - 1 - r) * grid.width + c] {
+                sym_v += 1;
+            }
+        }
+    }
+    v[21] = sym_h as f32 / total;
+    v[22] = sym_v as f32 / total;
+
+    if let Some((min_r, max_r, min_c, max_c)) = grid.fg_bbox(bg) {
+        let bh = (max_r - min_r + 1) as f32;
+        let bw = (max_c - min_c + 1) as f32;
+        v[23] = bh / h;
+        v[24] = bw / w;
+        v[25] = fg / (bh * bw).max(1.0);
+        v[26] = ((min_r + max_r) as f32 * 0.5) / h;
+        v[27] = ((min_c + max_c) as f32 * 0.5) / w;
+    }
+
+    for br in 0..8usize {
+        for bc in 0..8usize {
+            let r0 = (br * grid.height) / 8;
+            let r1 = (((br + 1) * grid.height) / 8).max(r0 + 1).min(grid.height);
+            let c0 = (bc * grid.width) / 8;
+            let c1 = (((bc + 1) * grid.width) / 8).max(c0 + 1).min(grid.width);
+            let mut hit = 0usize;
+            let mut cells = 0usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    cells += 1;
+                    if grid.cells[r * grid.width + c] != bg {
+                        hit += 1;
+                    }
+                }
+            }
+            v[32 + br * 8 + bc] = hit as f32 / cells.max(1) as f32;
+        }
+    }
+    l2_normalize(&v)
+}
+
+/// Zero-BFS `96d` projection of an `ObjectList` for fast inner-loop value scoring (`M129-3`).
+pub fn encode_fast_obj_list_96d(objs: &[VisualObject], base_grid: &Grid, bg: u8) -> Vec<f32> {
+    if let Some(mut g) = Grid::filled(base_grid.height, base_grid.width, bg) {
+        for o in objs {
+            for &(r, c, cl) in &o.cells {
+                g.set(r, c, cl);
+            }
+        }
+        encode_fast_grid_96d(&g, bg)
+    } else {
+        vec![0.0f32; 96]
+    }
+}
+
+/// Factorized `512d` visual + object-graph feature vector for any `Grid` (`M129-2`).
+pub fn encode_grid_graph_512d(grid: &Grid, bg: u8) -> Vec<f32> {
+    let mut v = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let h = grid.height.max(1) as f32;
+    let w = grid.width.max(1) as f32;
+    let total = grid.cell_count().max(1) as f32;
+    let fg = grid.fg_count(bg) as f32;
+    let counts = grid.color_counts();
+    let distinct_fg = counts
+        .iter()
+        .enumerate()
+        .filter(|(c, &n)| *c as u8 != bg && n > 0)
+        .count() as f32;
+
+    v[0] = (h / 30.0).clamp(0.0, 1.0);
+    v[1] = (w / 30.0).clamp(0.0, 1.0);
+    v[2] = (h / w).min(4.0) / 4.0;
+    v[3] = fg / total;
+    v[4] = distinct_fg / 9.0;
+    for (c, &n) in counts.iter().enumerate() {
+        v[5 + c] = n as f32 / total;
+    }
+
+    // Symmetry scores (21..23)
+    let mut sym_h = 0usize;
+    let mut sym_v = 0usize;
+    for r in 0..grid.height {
+        for c in 0..grid.width {
+            let cur = grid.cells[r * grid.width + c];
+            if cur == grid.cells[r * grid.width + (grid.width - 1 - c)] {
+                sym_h += 1;
+            }
+            if cur == grid.cells[(grid.height - 1 - r) * grid.width + c] {
+                sym_v += 1;
+            }
+        }
+    }
+    v[21] = sym_h as f32 / total;
+    v[22] = sym_v as f32 / total;
+
+    if let Some((min_r, max_r, min_c, max_c)) = grid.fg_bbox(bg) {
+        let bh = (max_r - min_r + 1) as f32;
+        let bw = (max_c - min_c + 1) as f32;
+        v[23] = bh / h;
+        v[24] = bw / w;
+        v[25] = fg / (bh * bw).max(1.0);
+        v[26] = ((min_r + max_r) as f32 * 0.5) / h;
+        v[27] = ((min_c + max_c) as f32 * 0.5) / w;
+    }
+
+    // Coarse 8x8 foreground occupancy (32..96)
+    for br in 0..8usize {
+        for bc in 0..8usize {
+            let r0 = (br * grid.height) / 8;
+            let r1 = (((br + 1) * grid.height) / 8).max(r0 + 1).min(grid.height);
+            let c0 = (bc * grid.width) / 8;
+            let c1 = (((bc + 1) * grid.width) / 8).max(c0 + 1).min(grid.width);
+            let mut hit = 0usize;
+            let mut cells = 0usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    cells += 1;
+                    if grid.cells[r * grid.width + c] != bg {
+                        hit += 1;
+                    }
+                }
+            }
+            v[32 + br * 8 + bc] = hit as f32 / cells.max(1) as f32;
+        }
+    }
+
+    // Multi-view object-graph features (96..128)
+    let o4 = segment_grid(grid, bg, SegmentationMode::Conn4);
+    let o8 = segment_grid(grid, bg, SegmentationMode::Conn8);
+    let fill_stats = |dst: &mut [f32], objs: &[VisualObject]| {
+        let n = objs.len() as f32;
+        let denom = n.max(1.0);
+        dst[0] = (n / 16.0).clamp(0.0, 1.0);
+        dst[1] = objs.iter().filter(|o| o.has_hole).count() as f32 / denom;
+        dst[2] = objs.iter().filter(|o| !o.has_hole).count() as f32 / denom;
+        dst[3] = objs.iter().filter(|o| o.bbox_w() > o.bbox_h()).count() as f32 / denom;
+        dst[4] = objs.iter().filter(|o| o.bbox_h() > o.bbox_w()).count() as f32 / denom;
+        dst[5] = objs.iter().filter(|o| o.is_divider()).count() as f32 / denom;
+        dst[6] = objs.iter().filter(|o| o.area == 1).count() as f32 / denom;
+        dst[7] = objs.iter().filter(|o| o.touches_boundary()).count() as f32 / denom;
+        dst[8] = objs
+            .iter()
+            .filter(|o| objs.iter().filter(|x| x.shape_sig == o.shape_sig).count() >= 2)
+            .count() as f32
+            / denom;
+    };
+    fill_stats(&mut v[96..105], &o4);
+    fill_stats(&mut v[105..114], &o8);
+
+    // Pairwise relational edge densities over 4-conn objects (114..128)
+    let k = o4.len().min(12);
+    let pairs = (k * k.saturating_sub(1)).max(1) as f32;
+    let mut e_touch = 0usize;
+    let mut e_inside = 0usize;
+    let mut e_same_col = 0usize;
+    let mut e_same_shp = 0usize;
+    let mut e_align_h = 0usize;
+    let mut e_align_v = 0usize;
+    for i in 0..k {
+        for j in 0..k {
+            if i == j {
+                continue;
+            }
+            if o4[i].cells_touching(&o4[j]) {
+                e_touch += 1;
+            }
+            if o4[j].bbox_contains(&o4[i]) {
+                e_inside += 1;
+            }
+            if o4[i].primary_color == o4[j].primary_color {
+                e_same_col += 1;
+            }
+            if o4[i].shape_sig == o4[j].shape_sig {
+                e_same_shp += 1;
+            }
+            if eval_binary_rel(OgOp::RelAlignedH, &o4[i], &o4[j]) {
+                e_align_h += 1;
+            }
+            if eval_binary_rel(OgOp::RelAlignedV, &o4[i], &o4[j]) {
+                e_align_v += 1;
+            }
+        }
+    }
+    v[114] = e_touch as f32 / pairs;
+    v[115] = e_inside as f32 / pairs;
+    v[116] = e_same_col as f32 / pairs;
+    v[117] = e_same_shp as f32 / pairs;
+    v[118] = e_align_h as f32 / pairs;
+    v[119] = e_align_v as f32 / pairs;
+
+    l2_normalize(&v)
+}
+
+/// Projects an intermediate `ObjectList` into the exact same `512d` space as grids (`M129-2`).
+pub fn encode_object_list_512d(objs: &[VisualObject], base_grid: &Grid, bg: u8) -> Vec<f32> {
+    if let Some(mut g) = Grid::filled(base_grid.height, base_grid.width, bg) {
+        for o in objs {
+            for &(r, c, cl) in &o.cells {
+                g.set(r, c, cl);
+            }
+        }
+        encode_grid_graph_512d(&g, bg)
+    } else {
+        vec![0.0f32; DEFAULT_CONCEPT_DIM]
+    }
+}
+
+/// Factorized `512d` task-context descriptor combining `z_in`, `z_out`, `z_out - z_in`,
+/// and structural delta indicators strictly from `task.train` (`M129-2`, zero eval leakage).
+pub fn task_graph_delta_512d(train: &[GridPair]) -> Vec<f32> {
+    if train.is_empty() {
+        return vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    }
+    let mut z_in_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let mut z_out_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let mut z_diff_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    for p in train {
+        let bg = p.input.most_frequent_color();
+        let zi = encode_grid_graph_512d(&p.input, bg);
+        let zo = encode_grid_graph_512d(&p.output, bg);
+        for d in 0..DEFAULT_CONCEPT_DIM {
+            z_in_acc[d] += zi[d];
+            z_out_acc[d] += zo[d];
+            z_diff_acc[d] += zo[d] - zi[d];
+        }
+    }
+    let inv = 1.0 / (train.len() as f32);
+    for d in 0..DEFAULT_CONCEPT_DIM {
+        z_in_acc[d] *= inv;
+        z_out_acc[d] *= inv;
+        z_diff_acc[d] *= inv;
+    }
+
+    let prof = TaskConstraintProfile::from_train_pairs(train);
+    let mut ctx = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    // Slots 0..128: mean delta (z_out - z_in)
+    ctx[0..128].copy_from_slice(&z_diff_acc[0..128]);
+    // Slots 128..256: mean input graph profile
+    ctx[128..256].copy_from_slice(&z_in_acc[0..128]);
+    // Slots 256..384: mean output graph profile
+    ctx[256..384].copy_from_slice(&z_out_acc[0..128]);
+    // Slots 384..400: explicit structural constraint indicators
+    ctx[384] = if prof.all_same_dims { 1.0 } else { 0.0 };
+    ctx[385] = if prof.all_smaller { 1.0 } else { 0.0 };
+    ctx[386] = if prof.all_larger { 1.0 } else { 0.0 };
+    ctx[387] = if prof.all_1x1 { 1.0 } else { 0.0 };
+    ctx[388] = if prof.all_1x_const_w.is_some() { 1.0 } else { 0.0 };
+    ctx[389] = if !prof.inferred_new_colors.is_empty() { 1.0 } else { 0.0 };
+    ctx[390] = if prof.has_divider_all_train { 1.0 } else { 0.0 };
+    ctx[391] = if prof.has_hollow_all_train { 1.0 } else { 0.0 };
+    ctx[392] = if prof.inferred_tile_h2 { 1.0 } else { 0.0 };
+    ctx[393] = if prof.inferred_tile_v2 { 1.0 } else { 0.0 };
+    ctx[394] = if prof.inferred_tile_2x2 { 1.0 } else { 0.0 };
+    ctx[395] = if prof.same_palette_count_drop { 1.0 } else { 0.0 };
+    l2_normalize(&ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuroaxis_core::{ConceptExpr, ConceptProgramLibrary, EvalBudget, evaluate_expr};
+
+    fn grid_from_str(rows: &[&str]) -> Grid {
+        let parsed: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|r| {
+                r.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| if c == '.' { 0 } else { (c as u8) - b'0' })
+                    .collect()
+            })
+            .collect();
+        Grid::from_rows(&parsed).unwrap()
+    }
+
+    #[test]
+    fn m129_2_8conn_hollow_diamond_and_conditional_map() {
+        let g = grid_from_str(&[
+            ". . . . . . . .",
+            ". . 6 . . . . .",
+            ". 6 . 6 . 2 2 .",
+            ". . 6 . . 2 2 .",
+            ". . . . . . . .",
+        ]);
+        let o4 = segment_grid(&g, 0, SegmentationMode::Conn4);
+        let o8 = segment_grid(&g, 0, SegmentationMode::Conn8);
+        assert!(o4.len() > 2, "4-conn should shatter diagonal diamond");
+        assert_eq!(o8.len(), 2, "8-conn must keep diamond and square as 2 objects");
+        let diamond = o8.iter().find(|o| o.primary_color == 6).unwrap();
+        assert!(diamond.has_hole, "8-conn diamond must detect enclosed hole");
+        let sq = o8.iter().find(|o| o.primary_color == 2).unwrap();
+        assert!(!sq.has_hole, "solid 2x2 square must not report a hole");
+
+        // Evaluate Map + If + RelMatch(is_hollow) -> fill interior via ConceptExpr.
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let lib = ConceptProgramLibrary::default();
+        let gh = host.insert_grid(GridState::from_input(&g));
+        let expr = ConceptExpr::Call {
+            concept: reg.cid(OgOp::RenderOnBg),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Map {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(OgOp::Objects8Conn),
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    func: Box::new(ConceptExpr::Lambda {
+                        params: 1,
+                        body: Box::new(ConceptExpr::If {
+                            cond: Box::new(ConceptExpr::RelMatch {
+                                predicate: reg.cid(OgOp::IsHollow),
+                                args: vec![ConceptExpr::Var(0)],
+                            }),
+                            then_br: Box::new(ConceptExpr::Call {
+                                concept: reg.cid(OgOp::ObjFillInterior),
+                                args: vec![
+                                    ConceptExpr::Var(0),
+                                    ConceptExpr::Const(ConceptValue::Int(6)),
+                                ],
+                            }),
+                            else_br: Box::new(ConceptExpr::Var(0)),
+                        }),
+                    }),
+                },
+            ],
+        };
+        let out_val = evaluate_expr(&expr, &[gh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let out_g = &host.get_grid(&out_val).unwrap().current;
+        assert_eq!(out_g.get(2, 2), Some(6), "diamond center must be filled with 6");
+    }
+
+    #[test]
+    fn m129_2_filter_above_divider_and_rigid_slide_to_anchor() {
+        let g = grid_from_str(&[
+            ". 4 4 . .",
+            ". . . . .",
+            "2 2 2 2 2",
+            ". 4 4 . .",
+        ]);
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let lib = ConceptProgramLibrary::default();
+        let gh = host.insert_grid(GridState::from_input(&g));
+        let keep_above = ConceptExpr::Call {
+            concept: reg.cid(OgOp::RenderKeepWithAnchor),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Filter {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(OgOp::Objects4Conn),
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    pred: Box::new(ConceptExpr::Lambda {
+                        params: 1,
+                        body: Box::new(ConceptExpr::RelMatch {
+                            predicate: reg.cid(OgOp::RelAbove),
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Call {
+                                    concept: reg.cid(OgOp::AnchorDivider),
+                                    args: vec![ConceptExpr::Var(1)],
+                                },
+                            ],
+                        }),
+                    }),
+                },
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::AnchorDivider),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+            ],
+        };
+        let res = evaluate_expr(&keep_above, &[gh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let out_g = &host.get_grid(&res).unwrap().current;
+        assert_eq!(out_g.get(0, 1), Some(4));
+        assert_eq!(out_g.get(2, 0), Some(2));
+        assert_eq!(out_g.get(3, 1), Some(0), "object below divider must be removed");
+
+        // Rigid slide toward right vertical divider
+        let g2 = grid_from_str(&[
+            ". . . 2",
+            "1 1 . 2",
+            ". . . 2",
+        ]);
+        let gh2 = host.insert_grid(GridState::from_input(&g2));
+        let slide = ConceptExpr::Call {
+            concept: reg.cid(OgOp::RenderOnBg),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Map {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(OgOp::Objects4Conn),
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    func: Box::new(ConceptExpr::Lambda {
+                        params: 1,
+                        body: Box::new(ConceptExpr::Call {
+                            concept: reg.cid(OgOp::ObjSlideToAnchor),
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Call {
+                                    concept: reg.cid(OgOp::AnchorDivider),
+                                    args: vec![ConceptExpr::Var(1)],
+                                },
+                                ConceptExpr::Var(1),
+                            ],
+                        }),
+                    }),
+                },
+            ],
+        };
+        let res2 = evaluate_expr(&slide, &[gh2], &lib, &mut host, EvalBudget::default()).unwrap();
+        let out2 = &host.get_grid(&res2).unwrap().current;
+        assert_eq!(out2.get(1, 0), Some(0));
+        assert_eq!(out2.get(1, 1), Some(1));
+        assert_eq!(out2.get(1, 2), Some(1));
+        assert_eq!(out2.get(1, 3), Some(2));
+    }
+
+    #[test]
+    fn m129_2_count_bar_swatch_and_sort_pack() {
+        let g = grid_from_str(&[
+            "3 3 . 5 . 7 7 7",
+            "3 3 . . . . . .",
+        ]);
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let lib = ConceptProgramLibrary::default();
+        let gh = host.insert_grid(GridState::from_input(&g));
+        let count_e = ConceptExpr::Call {
+            concept: reg.cid(OgOp::CountToBar),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::Objects4Conn),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+                ConceptExpr::Const(ConceptValue::Int(4)),
+                ConceptExpr::Const(ConceptValue::Int(5)),
+            ],
+        };
+        let cv = evaluate_expr(&count_e, std::slice::from_ref(&gh), &lib, &mut host, EvalBudget::default()).unwrap();
+        let cg = &host.get_grid(&cv).unwrap().current;
+        assert_eq!((cg.height, cg.width), (1, 5));
+        assert_eq!(cg.cells, vec![4, 4, 4, 0, 0]);
+
+        let sort_e = ConceptExpr::Call {
+            concept: reg.cid(OgOp::SortAndPackH),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::Objects4Conn),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+                ConceptExpr::Const(ConceptValue::Int(0)),
+            ],
+        };
+        let sv = evaluate_expr(&sort_e, &[gh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let sg = &host.get_grid(&sv).unwrap().current;
+        assert_eq!(sg.height, 2);
+        assert_eq!(sg.get(0, 0), Some(5), "smallest object (area 1) should come first");
+    }
+
+    #[test]
+    fn m129_2_obstacle_ray_collinear_denoise_reorder_and_handle_eq() {
+        // 1) Obstacle-stopping vertical axis ray
+        let g = grid_from_str(&[
+            ". . 3 . .",
+            ". . . . .",
+            ". . 2 . .",
+            ". . . . .",
+            ". . . . .",
+        ]);
+        let st = GridState::from_input(&g);
+        let objs = segment_grid(&g, 0, SegmentationMode::Conn4);
+        let dot2 = objs.iter().find(|o| o.primary_color == 2).unwrap();
+        let ext = transform_object(OgOp::ObjExtendAxisV, dot2, Some(&st), None, -1).unwrap();
+        assert!(!ext.cells.iter().any(|&(r, c, _)| r == 0 && c == 2), "ray must stop before obstacle 3");
+        assert!(ext.cells.iter().any(|&(r, c, _)| r == 1 && c == 2));
+        assert!(ext.cells.iter().any(|&(r, c, _)| r == 4 && c == 2));
+
+        // 2) Connect collinear horizontal
+        let ch_g = grid_from_str(&["2 . . 2 ."]);
+        let ch_out = apply_grid_op(OgOp::GridConnectCollinearH, &GridState::from_input(&ch_g), None, -1, -1).unwrap();
+        assert_eq!(ch_out.current.cells, vec![2, 2, 2, 2, 0]);
+
+        // 3) Denoise isolated pixel
+        let dn_g = grid_from_str(&[
+            "3 3 3",
+            "3 6 3",
+            "3 3 3",
+        ]);
+        let dn_out = apply_grid_op(OgOp::GridDenoiseNeighbors, &GridState::from_input(&dn_g), None, -1, -1).unwrap();
+        assert_eq!(dn_out.current.get(1, 1), Some(3));
+
+        // 4) ReorderObjectsInSlots
+        let ro_g = grid_from_str(&[
+            "7 7 . 5 . 3",
+            "7 7 . . . .",
+        ]);
+        let ro_st = GridState::from_input(&ro_g);
+        let ro_objs = segment_grid(&ro_g, 0, SegmentationMode::Conn4);
+        let ro_out = render_objects_op(OgOp::ReorderObjectsInSlots, &ro_st, &ro_objs, None, 0, -1).unwrap();
+        assert_eq!((ro_out.current.height, ro_out.current.width), (2, 6));
+        assert_eq!(ro_out.current.get(0, 5), Some(7), "largest object should move to rightmost slot");
+
+        // 5) ObjectGraphHost::values_equal across distinct handle IDs
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let h1 = host.insert_grid(GridState::from_input(&ch_g));
+        let h2 = host.insert_grid(GridState::from_input(&ch_g));
+        assert_ne!(h1, h2);
+        assert!(host.values_equal(&h1, &h2));
+        let mut k1 = String::new();
+        let mut k2 = String::new();
+        host.value_semantic_key(&h1, &mut k1);
+        host.value_semantic_key(&h2, &mut k2);
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn m129_3_extend_full_dir_stops_at_obstacle() {
+        let g = grid_from_str(&[
+            "2 2 . . .",
+            "2 2 . 5 .",
+            ". . . . .",
+        ]);
+        let st = GridState::from_input(&g);
+        let objs = segment_grid(&g, 0, SegmentationMode::Conn4);
+        let box2 = objs.iter().find(|o| o.primary_color == 2).unwrap();
+        let ext = transform_object(OgOp::ObjExtendFullDir, box2, Some(&st), None, 3).unwrap();
+        // Row 0 has no obstacle: extends all the way to col 4.
+        for c in 0..5 {
+            assert!(ext.cells.iter().any(|&(r, cc, _)| r == 0 && cc == c));
+        }
+        // Row 1 stops before obstacle 5 at col 3.
+        assert!(ext.cells.iter().any(|&(r, cc, _)| r == 1 && cc == 2));
+        assert!(!ext.cells.iter().any(|&(r, cc, _)| r == 1 && cc == 3));
+        assert!(!ext.cells.iter().any(|&(r, cc, _)| r == 1 && cc == 4));
+    }
+
+    #[test]
+    fn m129_4_anchor_by_color_multicolor_interior_crop_and_denoise_stripes() {
+        // 1) GridDenoiseNeighbors resolves horizontal-stripe tie-break
+        let stripes = grid_from_str(&[
+            "4 4 4 4 4",
+            "3 3 6 3 3",
+            "4 4 4 4 4",
+        ]);
+        let dn = apply_grid_op(
+            OgOp::GridDenoiseNeighbors,
+            &GridState::from_input(&stripes),
+            None,
+            -1,
+            -1,
+        )
+        .unwrap();
+        assert_eq!(dn.current.get(1, 2), Some(3));
+
+        // 2) AnchorByColorLargest encloses a dot inside a dotted frame
+        let dotted = grid_from_str(&[
+            "2 . 2 . 2",
+            ". . . . .",
+            "2 . 5 . 2",
+            ". . . . .",
+            "2 . 2 . 2",
+        ]);
+        let by_col = segment_grid(&dotted, 0, anchor_seg_mode(OgOp::AnchorByColorLargest));
+        let frame = select_anchor(&by_col, OgOp::AnchorByColorLargest).unwrap();
+        let c4 = segment_grid(&dotted, 0, SegmentationMode::Conn4);
+        let dot5 = c4.iter().find(|o| o.primary_color == 5).unwrap();
+        assert!(eval_binary_rel(OgOp::RelInsideBbox, dot5, &frame));
+
+        // 3) AnchorMulticolor selects a 2-color template & StampTemplateAtTargets stamps it
+        let stamp_g = grid_from_str(&[
+            "2 2 2 . . . . .",
+            "2 4 2 . 8 8 8 .",
+            "2 2 2 . 8 . 8 .",
+            ". . . . 8 8 8 .",
+        ]);
+        let mc_objs = segment_grid(&stamp_g, 0, anchor_seg_mode(OgOp::AnchorMulticolor));
+        let tpl = select_anchor(&mc_objs, OgOp::AnchorMulticolor).unwrap();
+        assert_eq!(tpl.bbox_h(), 3);
+        let hollow_objs = segment_grid(&stamp_g, 0, SegmentationMode::Conn4);
+        let hollow: Vec<VisualObject> = hollow_objs.into_iter().filter(|o| o.has_hole).collect();
+        let stamped = render_objects_op(
+            OgOp::StampTemplateAtTargets,
+            &GridState::from_input(&stamp_g),
+            &hollow,
+            Some(&tpl),
+            -1,
+            -1,
+        )
+        .unwrap();
+        assert_eq!(stamped.current.get(2, 5), Some(4));
+
+        // 4) CropObjectInteriorFromGrid via evaluate_expr
+        let crop_g = grid_from_str(&[
+            ". . . . .",
+            ". 3 3 3 .",
+            ". 3 1 3 .",
+            ". 3 3 3 .",
+            ". . . . .",
+        ]);
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let lib = ConceptProgramLibrary::default();
+        let gh = host.insert_grid(GridState::from_input(&crop_g));
+        let expr = ConceptExpr::Call {
+            concept: reg.cid(OgOp::CropObjectInteriorFromGrid),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Filter {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(OgOp::Objects4Conn),
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    pred: Box::new(ConceptExpr::Lambda {
+                        params: 1,
+                        body: Box::new(ConceptExpr::RelMatch {
+                            predicate: reg.cid(OgOp::IsHollow),
+                            args: vec![ConceptExpr::Var(0)],
+                        }),
+                    }),
+                },
+            ],
+        };
+        let cv = evaluate_expr(&expr, &[gh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let cg = &host.get_grid(&cv).unwrap().current;
+        assert_eq!((cg.height, cg.width), (1, 1));
+        assert_eq!(cg.cells, vec![1]);
+    }
+}

@@ -81,7 +81,7 @@
 | `M123` | Post-reboot remediation, architecture closure & legacy `vision_encoder_512d` retirement *(done, `D-128`)* | `REBOOT-2` | Full Stack |
 | `M124` | Honest fluency gate, 10-ch `OutputRouter`, live `SpatialTemporalPredictor` & Invariant 1 cleanup *(M124-1..7 done, `D-129`–`D-131`; custom 60M LM track aborted)* | `CLOSURE` | Full Stack |
 | `M125` | **`ThoughtIR`-first output + Option 2 local dumb-mouth debugger → Recursive Concept & Abstraction Invention Loop** *(Active North-Star)* | `BRAIN-9` | Brain / Output |
-| `M126` | **Option 1: Dedicated `100M–300M` serial `ThoughtIR → Text` neural realizer** *(Target standalone deployment, swaps out Option 2)* | `IO-2` | Output |
+| `M126` | **Option 1: Dedicated `100M–300M` serial `ThoughtIR → Text` neural realizer** *(Deferred — keep Option 2 external delegation while prioritizing Pillars 1–4)* | `IO-2` | Output |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -622,6 +622,15 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 - **Verification:** `clippy -D warnings` `0`, `nextest` 100% PASS, `abstraction` PASS (`T3 100%`), `scientist` `98.6%`, `eval` **`Composite 100.0 / 100.0`**, `audit-licenses` `0`.
 - **Depends on:** `M125` *(done, `db25876`)*, `M127` Step 0 *(done, `D-134`)*. **Cost:** `100%` CPU (`$0` GPU).
 
+### Milestone 129 — Multi-Argument Object-Graph `ConceptExpr` Synthesis & Neural `JEPA-2` Program Proposal on `ConceptARC` *(Completed — Honest Charter Partial, `D-137` — [docs/PLAN_M129_OBJECT_GRAPH_PROGRAMS.md](docs/PLAN_M129_OBJECT_GRAPH_PROGRAMS.md))*
+- **Status (`2026-12-26`):** **Completed — Honest Charter Partial (`M129-0..4`, `100%` pure Rust, `100%` CPU, `$0` GPU, `0` `.bpk` writes, `0` `data/` changes; `R-293..R-296`).**
+  - Replaced the flat `58`-op unary pipeline with a `116`-op multi-view Object-Graph `ProgramHost` (`object_graph.rs`: `Conn4`/`Conn8`/`Multicolor4`/`ByColor`, `AnchorByColorLargest`/`AnchorMulticolor`, `CropObjectInteriorFromGrid`, obstacle-aware raycasts/slides, `TaskConstraintProfile`), De Bruijn-safe multi-arg `Stitch` with structural `Handle` equality (`concept_program.rs`), and a decoupled `JepaProgramProposer` (`512->96` proposal + `96->32->1` `BUSTLE` value MLP, `59,854` params) in `concept_runtime.rs` / `object_graph_synth.rs`.
+  - **Strict monotonic 4-column ladder across both blind splits:**
+    - `stratified-50-50` (`240` grids, `55.9 s`): `flat 27.5% (174.2n)` → `ws_no_jepa 28.3% (173.3n)` → **`ws_jepa_full 29.2% (70/240) / Grid@2=31.7% (76/240) / Nodes=174.1`** (`+1.67 pp` vs flat, **`+13.0 pp`** vs `M128-5`, `max_lvl=2`, `multi_arg=9`, `0` degen macros, `ToM comp=93.8%`, `CBOR v4 PASS`).
+    - `cross-group-12v4` (`120` grids, `55.4 s`): `flat 35.0% (161.8n)` → `ws_no_jepa 35.0% (161.6n)` → **`ws_jepa_full 35.8% (43/120) / Grid@2=36.7% (44/120) / Nodes=158.5`** (`+0.83 pp`, `-2.0%` nodes, `max_lvl=2`, `multi_arg=8`, `0` degen macros, `CBOR v4 PASS`).
+  - **Honest Charter Partial:** Narrow misses on strict `stratified` thresholds (`29.2%` vs `>=30.0%`, `31.7%` vs `>=35.0%`, `TrainFit 28/80` vs `>=30/80`, `Nodes 174.1` vs `<=160`, `WS-Flat +1.67 pp` vs `>=+3.0 pp`) and `cross-group` `WS-Flat` (`+0.83 pp` vs `>=+2.0 pp`), driven by `Order 0/15` (`0/30`) and depth-`6+` tasks. All hygiene, `JEPA-2` ablation, `cross-group Nodes <= 160`, `clippy 0`, `nextest 713/713` (1 timing flake solo PASS), `audit-licenses 0`, regression benches, and `eval 100.0/100.0` **PASS**.
+- **Depends on:** `M128` *(done, `9336114`)*. **Cost:** `100%` CPU (`$0` GPU).
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -655,10 +664,12 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Recommended Next 3 Steps
 
-1. **`M129` (Active Next, 100% CPU, `$0` GPU):** Multi-argument object-graph `ConceptExpr` synthesis (`Map`/`Filter`/`If`/`RelMatch`, multi-arity `Stitch`) + trainable pure-Rust `JEPA-2` neural program proposer on `ConceptARC` (closing the honest `stratified-50-50` `16.2%` / `215.1` nodes gap vs `>= 30.0%` / `<= 160` with zero task-specific rules).
-2. **`M126` (Deferred Option 1 Realizer):** Train the dedicated `136.5M` serial `ThoughtIR -> Text` neural realizer to swap out Option 2 behind `ThoughtIrRealizer`.
-3. **`M76c` (Permissive Pack):** Cut the reproducible permissive starter pack (`neuroaxis-cli pack`) after sign-off on `data/backup_pre_m122/`.
-   - *(Completed prior steps: `M124-1..7`, `M125-1..6` + `db25876` bug fixes, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`.)*
+*(Pillar 5 Part 2 / `M126` Option-1 serial realizer **deferred** — continue delegating `ThoughtIR -> Text` to the external Option-2 dumb-mouth model while focusing on core cognitive Charter Pillars 1–4.)*
+
+1. **Pillar 4 (Open-Book Personal Agent):** Scale `workspace-agent` from `30` sandbox tasks to `>= 50` real evolving workspace tasks with a same-hardware local `4B–8B` + RAG control.
+2. **Pillar 3 (World Model & Active Science):** Compositional embodied `A + B` sleep-transfer benchmark (`SimWorld2D` / `DMControl`) + `5–10`-variable hidden-confounder causal science lab beyond 2-var `M63`.
+3. **Pillar 2 (Continual Memory & Belief Revision):** Day-30 vs. Day-1 accumulation benchmark + `>= 10,000`-epoch contradictory document stream + full-split `LongMemEval`/`LoCoMo` (or optional `M129b` / `M76c` permissive pack).
+   - *(Completed prior steps: `M124-1..7`, `M125-1..6` + `db25876` bug fixes, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129-0..4` `D-137` [Honest Charter Partial].)*
 
 ## Open Questions for the User
 

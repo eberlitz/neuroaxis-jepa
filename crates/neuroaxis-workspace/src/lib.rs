@@ -8,6 +8,8 @@ pub mod code_deliberation;
 pub mod concept_arc_bench;
 pub mod concept_runtime;
 pub mod list_string_bench;
+pub mod object_graph;
+pub mod object_graph_synth;
 pub mod self_healing_bench;
 pub mod workspace_agent_bench;
 pub mod code_vocoder_pipeline;

@@ -1,19 +1,20 @@
 # `neuroaxis-jepa`
 
-> A brain-like, local cognitive engine built in pure Rust — aiming for high capability on cheap hardware through **recursive concept/abstraction invention**, **persistent belief-revising memory**, and a clean split between **non-verbal thought (`ThoughtIR`)** and a compact **language serializer**.
+> A brain-like, local cognitive engine built in pure Rust — built around **non-verbal reasoning**, **recursive `ConceptExpr` program synthesis (Stitch-MDL)**, **5-layer self-healing repair**, **persistent belief-revising memory**, and a clean split between **thought (`ThoughtIR`)** and a compact **language serializer**.
 
-**`neuroaxis-jepa` is NOT a next-token LLM.** Instead of cramming internet trivia into massive static weights inside data centers, it models cognition the way biological brains scale on ~20 watts: perception projects multimodal signals into a language-agnostic `512d` concept space (`ConceptId`), backed by persistent associative & episodic memory, a `50 Hz` read-only System-1 reflex plane, a deliberate System-2 JEPA world model, causally isolated Affect, and a **recursive abstraction loop** that compresses experience into new reusable concepts and emits structured **`ThoughtIR`** trees for decoupled text realization.
+**`neuroaxis-jepa` is NOT a next-token LLM.** Instead of cramming internet trivia into massive static weights inside data centers, it models cognition the way biological brains scale on ~20 watts: perception projects multimodal signals into a language-agnostic `512d` concept space (`ConceptId`), backed by persistent associative & episodic memory, a `50 Hz` read-only System-1 reflex plane (`JEPA-1`), a deliberate System-2 world model (`JEPA-2` in **Propose / Simulate / Monitor** roles), causally isolated Affect, and a **recursive `ConceptExpr` abstraction loop** that compresses verified traces via **Stitch-MDL (`L1 → L2 → L3+`)**, repairs failing abstractions in Sleep, distills mastered routines into `< 1 ms` reflexes, and emits structured **`ThoughtIR`** trees for decoupled text realization.
 
 - **Status:** Active research prototype (Linux + Vulkan/ROCm/CUDA tested; macOS Apple Silicon Metal shims wired, untested). No weights or datasets are shipped in git.
-- **Active North-Star Track (`M125`–`M126`):** `ThoughtIR`-first output & Option 2 local dumb-mouth debugger → Recursive Concept/Abstraction Invention Loop → Option 1 dedicated `100M–300M` serial `ThoughtIR → Text` realizer ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md)).
+- **Active Reasoning Track (`M125`–`M129`):** Unified `ConceptExpr` thought-programs + multi-argument Object-Graph `ConceptARC` synthesis + Stitch-MDL (`L1 → L2 → L3+`) + 5-layer self-healing + closed-loop `JEPA-1 / JEPA-2` runtime ([docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md), [docs/PLAN_M129_OBJECT_GRAPH_PROGRAMS.md](docs/PLAN_M129_OBJECT_GRAPH_PROGRAMS.md)), governed by the [5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md). Next: core cognitive Charter Pillars 2–4 (Pillar 5 / `M126` Option-1 realizer deferred; continuing Option-2 external `ThoughtIR → Text` delegation).
 - **Lineage:** `100%` permissive / disclosed synthetic-distillable training stack (`0` violations under `cargo xtask audit-licenses`; see [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md)).
 
 ## Contents
 
 - [Core Thesis & Output-Layer Strategy](#core-thesis--output-layer-strategy)
+- [Reasoning & Fluid Abstraction Benchmarks (Featured — `M125`–`M128`)](#reasoning--fluid-abstraction-benchmarks-featured--m125m128)
 - [How It Works](#how-it-works)
 - [Runtime Cost, Memory & Speed](#runtime-cost-memory--speed)
-- [Benchmarks & Eval Scorecard](#benchmarks--eval-scorecard)
+- [Full Multimodal, Memory, Code & Dialogue Scorecard](#full-multimodal-memory-code--dialogue-scorecard)
 - [Offline Pre-Training Cost & Time](#offline-pre-training-cost--time)
 - [Quickstart](#quickstart)
 - [Repository Layout](#repository-layout)
@@ -62,6 +63,36 @@ flowchart TD
   TR2 --> M2
   C2 -.->|"compose further into L3+"| P2
   C2 --> UF
+```
+
+---
+
+## Reasoning & Fluid Abstraction Benchmarks (Featured — `M125`–`M128`)
+
+Evaluated strictly under the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (`4`-column format, `100%` pure Rust, `$0` GPU / `$0` cloud cost, zero LLM reasoning inside the cognitive core, raw **`ThoughtIR`** grading separated from prose realization). Latest verified results from `docs/JOURNAL.md` (`D-132`–`D-137`):
+
+| External / Reasoning Suite | Score | Ablation / Control Delta | `ThoughtIR` & Efficiency Cost |
+|---|---|---|---|
+| **DreamCoder List/String Synthesis** (`M128-5`, `bench list-string`, `20/20`, `max_nodes=400`) | **`14/20 (70.0%)`** (`4` invented, **`max_lvl=3`**, `mdl=11.50`) | **`+50.0 pp`** vs `flat_zero_sleep` `4/20 (20.0%)` · **`nodes 374.1 → 212.2 (-161.9)`** | **`0` raw ID leaks**, **`91.7%` ToM comp**, `0/20` noise junk, `CBOR v4 PASS`, **`80.1 ms`** CPU (`$0` GPU) |
+| **Open-Book Personal Agent Sandbox** (`M128-5`, `bench workspace-agent`, `30` tasks, Pillar 4) | **`p1=15/15`, `p2=15/15`**, **`100.0%` AGM stale retraction**, `100.0%` `Fallback` recovery, **`healed=1`** | **`p2_cost 15.3 → 2.0 (-86.9%)`** vs flat · **`stale_retract 100.0% vs 0.0%`** vs `stateless_control` | **`0` raw ID leaks**, `CBOR v4 PASS`, **`1.6 ms`** CPU (`$0` cloud) |
+| **5-Layer Self-Healing Probe** (`M128-3`, `bench self-healing`, adversarial) | **`10/10 (100.0%)`** over-generalized repaired (`pre=5, if=5`), `100.0%` prior-success retention, **`5/5`** unrepairable retired + tombstoned | **`0`** re-inventions / `10` sleep cycles · L2 cascade `inherited=2, fallback_survived=1, cascade_retired=2, orphaned=0` · atomic `SleepRetentionGate` rollback & `HumanDirect` PASS | **`0` raw ID leaks**, **`28.4 ms`** CPU |
+| **Closed-Loop `JEPA-1 / JEPA-2` Runtime** (`M128-4`, `CognitiveEngine` soak) | **PASS** (`0` wake `JEPA-1` weight writes, `R-075 ≥ 50%` real floor, `1-hop H-JEPA val_mse < copy_last`) | Hazard simulation rejected unsafe action before execution · NMI de-automatization → Sleep repair → re-distilled **`< 1 ms`** CPU reflex | **`0` `M67` leaks** across `1,000` imagined ticks, `< 1 ms` reflex latency |
+| **3-Tier Recursive Abstraction** (`M125`, `bench abstraction`, `56` skills) | **`T1/T2/T3 = 100.0%`** (`max_lvl=2`, MDL relational predicate invention PASS) | **`T3: 0.0% → 100.0%` (`251 → 9` nodes)** · `512d` recognition **`-77.3%`** match checks | **`0` raw ID leaks**, `88.9%` ToM comp, `0/20` noise junk, **`65.1 ms`** CPU |
+| **Theory of Mind** (`M62`, `tom-bench`) | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | Full belief/perspective attribution vs `42.7%` ToM-disabled | CPU/core (`0.003 s`) |
+| **Active Causal Science** (`M63`, `scientist-bench`) | **`98.6%`** (disambig `95.0%`, `safety 100%`, `AGM 98.3%`, `Minton 100%`) | `eig_steps 11.70 vs rand 14.37` · **`20.25×`** transfer node speedup | CPU/core (`0.075 s`) |
+| **Belief Revision & Continual** (`Ripple-Revision`, Seq-Domain) | **`100% / 100% / 100% / 100%`** (`BWT +0.0%`, `0` rollbacks) | Zero catastrophic forgetting across `3` sequential domains | `45.87 MiB` VRAM index |
+| **Episodic & Long-Horizon Reasoning** (`bAbI All-20`, `LongMemEval`, `LoCoMo`) | **`99.71%`** (`Core-4 100%`) · **`R@5 79.8%`** · **`R@5 57.0%`** (`LLM-free R@k`) | Strict `EngineEvalSnapshot` rollback, `0` quar/prov leaks | `982 KiB` trigram (`20 µs/q`) |
+| **`ConceptARC` External Blind** (`M129`, `D-137`, `bench concept-arc`, `116` object-graph ops) | `stratified-50-50`: **`29.2% / 31.7%`** (`70/240`, `Nodes=174.1`, `TrainFit=28/80`) · `cross-group-12v4`: **`35.8% / 36.7%`** (`43/120`, **`Nodes=158.5`**) | **`+1.67 pp`** vs flat `27.5%` (`+13.0 pp` vs `M128-5`, `+0.9 pp` vs `ws_no_jepa`) · **`+0.83 pp / -2.0%n`** vs cross-group flat `35.0%` *(Honest Charter Partial vs `>=30.0%/<=160/+3.0pp`; `max_lvl=2`, `multi_arg=9/8`)* | **`0` degen macros**, **`0` leaks**, `0` overlap, `0/20` noise, **`93.8%` ToM comp**, **`CBOR v4 PASS`**, `55–56 s` CPU |
+
+Reproduce the full CPU reasoning suite locally with zero GPU cost:
+
+```bash
+cargo run --release --offline -p neuroaxis-cli -- bench self-healing --show-samples
+cargo run --release --offline -p neuroaxis-cli -- bench list-string --compare data/baselines/m128_step0_list_string.json --show-samples
+cargo run --release --offline -p neuroaxis-cli -- bench workspace-agent --compare data/baselines/m128_step0_workspace_agent.json --show-samples
+cargo run --release --offline -p neuroaxis-cli -- bench abstraction --compare data/baselines/m125_step0_abstraction.json
+cargo run --release --offline -p neuroaxis-cli -- bench scientist
+cargo run --release --offline -p neuroaxis-cli -- bench concept-arc --split stratified-50-50 --compare data/baselines/m127_step0_concept_arc.json --show-samples
 ```
 
 ---
@@ -135,9 +166,9 @@ Measured on the `M123`/`M124` permissive build (`AMD Radeon 8060S`, `32 GiB` VRA
 
 ---
 
-## Benchmarks & Eval Scorecard
+## Full Multimodal, Memory, Code & Dialogue Scorecard
 
-All scores below are from the **`M123`/`M124` permissive build** with strict leak-free isolation (`EngineEvalSnapshot` rollback between suites; held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training). Going forward (`M125+`), all brain evaluations are governed by the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (skill-acquisition efficiency, external zero-memorization suites like `ConceptARC`/`ARC-AGI`, open-book tool benchmarks, and strict raw-`ThoughtIR` grading separated from Option 2/Option 1 text realizers).
+Full system health & perceptual scores from the **`M123`/`M124` permissive build** (latest `M128` `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`**, `RSS 2,003.1 MiB`, `VRAM_idx 45.87 MiB`, `0` quar/prov leaks, `0` license violations). Held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training. See [Reasoning & Fluid Abstraction Benchmarks (Featured — `M125`–`M128`)](#reasoning--fluid-abstraction-benchmarks-featured--m125m128) above for the flagship `M125`–`M128` reasoning results.
 
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
@@ -260,11 +291,11 @@ On macOS Apple Silicon, prefix test runs with `TMPDIR=/tmp` and use `cargo test 
 
 | Crate | Role |
 |---|---|
-| `crates/neuroaxis-core` | Pure domain contracts (`ConceptId`, `512d` hub constants, modalities, affect, skills, `ThoughtIR`, math). No `burn`/`image`. |
+| `crates/neuroaxis-core` | Pure domain contracts (`ConceptId`, `512d` hub constants, modalities, affect, skills, **`ConceptExpr`/Stitch-MDL/5-layer self-healing**, `ThoughtIR`, math). No `burn`/`image`. |
 | `crates/neuroaxis-memory` | Dual-tier associative memory (Hebbian graph, Hopfield bank, AGM revision, CRC32 WAL/CBOR). No `burn`/`image`. |
 | `crates/neuroaxis-ingest` | Streaming readers with held-out eval split isolation. No `burn`/`image`. |
 | `crates/neuroaxis-grounding` | `512d` contrastive grounding and 3-layer `ContextualTextEncoder`. |
-| `crates/neuroaxis-workspace` | `CognitiveEngine`, `JEPA-2 Core v3`, encoders, decoders, System 1/2, daemon, IPC/MCP, Web Cockpit, eval harness. |
+| `crates/neuroaxis-workspace` | `CognitiveEngine`, `JEPA-2 Core v3`, **closed-loop `JEPA-1/2 ↔ ConceptExpr` runtime (`concept_runtime`)**, reasoning/self-healing/synthesis benches, encoders, decoders, daemon, IPC/MCP, Web Cockpit, eval harness. |
 | `crates/neuroaxis-cli` | CLI for training, benchmarks, `eval`, `chat`, `daemon`, `ui`, `mcp`, and `pack`. |
 | `crates/neuroaxis-xtask` | Pure-Rust dataset downloaders, `TRI1` shard builder, and `audit-licenses`. |
 | `crates/neuroaxis-inspector` | Live `egui` + `wgpu` visual EEG and graph inspector. |
@@ -280,10 +311,11 @@ Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MI
 
 ## Further Reading
 
-- [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — Active north-star plan: `ThoughtIR`-first output (Option 2 local dumb mouth → Option 1 dedicated `100M–300M` realizer) + Recursive Concept/Abstraction Invention Loop.
+- [docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md) — Unified `ConceptExpr` thought-programs, Stitch-MDL compression, 5-layer self-healing repair, and closed-loop `JEPA-1 / JEPA-2` execution (`D-135`–`D-136`).
 - [docs/EVAL_CHARTER.md](docs/EVAL_CHARTER.md) — 5-Pillar Brain Evaluation Charter (external zero-memorization benchmarks, Option-2 anti-cheating rule, and 4-column efficiency reporting).
-- [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and upcoming tracks (`M125`–`M126`, `M76c`).
+- [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — `ThoughtIR`-first output (Option 2 local dumb mouth → Option 1 dedicated `100M–300M` realizer) + Recursive Concept/Abstraction Invention Loop (`D-132`).
+- [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and upcoming tracks (`M129`, `M126`, `M76c`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127` (`M122`), `D-128` (`M123`), and `D-129`–`D-131` (`M124`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127`–`D-136`.
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.

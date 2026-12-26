@@ -3133,7 +3133,7 @@ pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
     };
     let wake_max_nodes = parse_usize_flag(args, "--wake-max-nodes", 500)?;
     let eval_max_nodes = parse_usize_flag(args, "--eval-max-nodes", 250)?;
-    let max_depth = parse_usize_flag(args, "--max-depth", 4)?;
+    let max_depth = parse_usize_flag(args, "--max-depth", 5)?;
     let seed = parse_usize_flag(args, "--seed", 127)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
     let compare_path = parse_optional_path_flag(args, "--compare")?;

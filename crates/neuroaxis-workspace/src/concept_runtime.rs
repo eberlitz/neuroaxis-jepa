@@ -224,6 +224,7 @@ pub struct ConceptRuntimeState {
     pub concept_demos: HashMap<ConceptId, VecDeque<ConceptDemoRecord>>,
     pub pending_h_jepa_transitions: VecDeque<HJepaTransition>,
     pub h_jepa_predictors: HashMap<ConceptId, HJepaMacroPredictor>,
+    pub program_proposer: JepaProgramProposer,
     pub stats: ConceptRuntimeStats,
 }
 
@@ -240,6 +241,7 @@ impl Clone for ConceptRuntimeState {
             concept_demos: self.concept_demos.clone(),
             pending_h_jepa_transitions: self.pending_h_jepa_transitions.clone(),
             h_jepa_predictors: self.h_jepa_predictors.clone(),
+            program_proposer: self.program_proposer.clone(),
             stats: self.stats.clone(),
         }
     }
@@ -258,6 +260,7 @@ impl Default for ConceptRuntimeState {
             concept_demos: HashMap::new(),
             pending_h_jepa_transitions: VecDeque::new(),
             h_jepa_predictors: HashMap::new(),
+            program_proposer: JepaProgramProposer::new(neuroaxis_core::DEFAULT_CONCEPT_DIM, 96, 129),
             stats: ConceptRuntimeStats::default(),
         }
     }
@@ -598,5 +601,351 @@ impl ConceptRuntimeState {
         self.pending_h_jepa_transitions.clear();
 
         report
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M129-3: Trainable Pure-Rust JEPA-2 Neural Program Proposer (`BUSTLE` R-294)
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn proposer_sigmoid(x: f32) -> f32 {
+    let clamped = x.clamp(-20.0, 20.0);
+    1.0 / (1.0 + (-clamped).exp())
+}
+
+#[inline]
+fn proposer_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn proposer_rand_sym(state: &mut u64, scale: f32) -> f32 {
+    let u = ((proposer_splitmix64(state) >> 40) as f32) / ((1u64 << 24) as f32);
+    (u * 2.0 - 1.0) * scale
+}
+
+/// Pure-Rust CPU neural program proposer (`M129-3`, `R-294`/`R-295`).
+///
+/// Uses a `512 -> hidden -> concept logits` trunk for task-level concept proposal and a
+/// decoupled `96 -> 32 -> 1` value MLP for fast zero-BFS intermediate state scoring.
+/// Strictly trained on Wake-only real traces (`M67` safe), supports dynamic
+/// `ensure_concept(cid)` growth for Sleep-invented `L1`/`L2`/`L3+` abstractions, and
+/// serializes cleanly via CBOR v4.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JepaProgramProposer {
+    pub input_dim: usize,
+    pub hidden_dim: usize,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub concept_ids: Vec<ConceptId>,
+    pub concept_index: HashMap<ConceptId, usize>,
+    pub w_prop: Vec<f32>,
+    pub b_prop: Vec<f32>,
+    #[serde(default)]
+    pub val_input_dim: usize,
+    #[serde(default)]
+    pub val_hidden_dim: usize,
+    #[serde(default)]
+    pub w_val1: Vec<f32>,
+    #[serde(default)]
+    pub b_val1: Vec<f32>,
+    #[serde(default)]
+    pub w_val2: Vec<f32>,
+    #[serde(default)]
+    pub b_val2: f32,
+    pub trained: bool,
+    pub seed: u64,
+}
+
+impl Default for JepaProgramProposer {
+    fn default() -> Self {
+        Self::new(neuroaxis_core::DEFAULT_CONCEPT_DIM, 96, 129)
+    }
+}
+
+impl JepaProgramProposer {
+    pub fn new(input_dim: usize, hidden_dim: usize, seed: u64) -> Self {
+        let mut st = seed;
+        let val_input_dim = input_dim.clamp(1, 96);
+        let val_hidden_dim = 32usize;
+        let s1 = (2.0 / input_dim.max(1) as f32).sqrt() * 0.5;
+        let sv1 = (2.0 / val_input_dim as f32).sqrt() * 0.5;
+        let sv2 = (1.0 / val_hidden_dim as f32).sqrt() * 0.5;
+        let w1: Vec<f32> = (0..(hidden_dim * input_dim))
+            .map(|_| proposer_rand_sym(&mut st, s1))
+            .collect();
+        let b1 = vec![0.0f32; hidden_dim];
+        let w_val1: Vec<f32> = (0..(val_hidden_dim * val_input_dim))
+            .map(|_| proposer_rand_sym(&mut st, sv1))
+            .collect();
+        let b_val1 = vec![0.0f32; val_hidden_dim];
+        let w_val2: Vec<f32> = (0..val_hidden_dim)
+            .map(|_| proposer_rand_sym(&mut st, sv2))
+            .collect();
+        Self {
+            input_dim,
+            hidden_dim,
+            w1,
+            b1,
+            concept_ids: Vec::new(),
+            concept_index: HashMap::new(),
+            w_prop: Vec::new(),
+            b_prop: Vec::new(),
+            val_input_dim,
+            val_hidden_dim,
+            w_val1,
+            b_val1,
+            w_val2,
+            b_val2: 0.0,
+            trained: false,
+            seed,
+        }
+    }
+
+    /// Total trainable parameter count.
+    pub fn param_count(&self) -> usize {
+        self.w1.len()
+            + self.b1.len()
+            + self.w_prop.len()
+            + self.b_prop.len()
+            + self.w_val1.len()
+            + self.b_val1.len()
+            + self.w_val2.len()
+            + 1
+    }
+
+    /// Ensures `cid` has a dedicated proposal logit row (idempotent for Wake & Sleep mints).
+    pub fn ensure_concept(&mut self, cid: ConceptId) -> usize {
+        if let Some(&idx) = self.concept_index.get(&cid) {
+            return idx;
+        }
+        let idx = self.concept_ids.len();
+        self.concept_ids.push(cid);
+        self.concept_index.insert(cid, idx);
+        let mut st = self.seed ^ (cid.0 as u64).wrapping_mul(0x517cc1b727220a95) ^ (idx as u64);
+        let scale = (1.0 / self.hidden_dim.max(1) as f32).sqrt() * 0.3;
+        for _ in 0..self.hidden_dim {
+            self.w_prop.push(proposer_rand_sym(&mut st, scale));
+        }
+        self.b_prop.push(-0.5);
+        idx
+    }
+
+    fn forward_hidden(&self, x: &[f32]) -> Vec<f32> {
+        let mut h = vec![0.0f32; self.hidden_dim];
+        let d = self.input_dim.min(x.len());
+        for j in 0..self.hidden_dim {
+            let row = &self.w1[j * self.input_dim..(j + 1) * self.input_dim];
+            let mut acc = self.b1[j];
+            for i in 0..d {
+                acc += row[i] * x[i];
+            }
+            h[j] = acc.max(0.0);
+        }
+        h
+    }
+
+    fn forward_val_hidden(&self, x: &[f32]) -> Vec<f32> {
+        let mut h = vec![0.0f32; self.val_hidden_dim];
+        if self.val_input_dim == 0 || self.val_hidden_dim == 0 {
+            return h;
+        }
+        let d = self.val_input_dim.min(x.len());
+        for j in 0..self.val_hidden_dim {
+            let row = &self.w_val1[j * self.val_input_dim..(j + 1) * self.val_input_dim];
+            let mut acc = self.b_val1[j];
+            for i in 0..d {
+                acc += row[i] * x[i];
+            }
+            h[j] = acc.max(0.0);
+        }
+        h
+    }
+
+    /// Returns sigmoid probabilities in `[0, 1]` for every registered concept.
+    pub fn propose_scores(&self, query: &[f32]) -> HashMap<ConceptId, f32> {
+        let mut out = HashMap::with_capacity(self.concept_ids.len());
+        if !self.trained || self.concept_ids.is_empty() {
+            return out;
+        }
+        let h = self.forward_hidden(query);
+        for (idx, &cid) in self.concept_ids.iter().enumerate() {
+            let row = &self.w_prop[idx * self.hidden_dim..(idx + 1) * self.hidden_dim];
+            let mut logit = self.b_prop[idx];
+            for j in 0..self.hidden_dim {
+                logit += row[j] * h[j];
+            }
+            out.insert(cid, proposer_sigmoid(logit));
+        }
+        out
+    }
+
+    /// Predicts progress probability `V(state_delta) ∈ (0, 1)` (`BUSTLE` `R-294`) using the
+    /// decoupled compact value MLP (`val_input_dim -> val_hidden_dim -> 1`).
+    pub fn predict_value(&self, state_delta: &[f32]) -> f32 {
+        if !self.trained || self.val_hidden_dim == 0 {
+            return 0.5;
+        }
+        let h = self.forward_val_hidden(state_delta);
+        let mut logit = self.b_val2;
+        for j in 0..self.val_hidden_dim {
+            logit += self.w_val2[j] * h[j];
+        }
+        proposer_sigmoid(logit)
+    }
+
+    /// Trains both the multi-label concept proposal head and the decoupled execution-guided
+    /// value MLP strictly on Wake-only real examples (`weight_decay = 1e-4`).
+    pub fn train_on_wake_examples(
+        &mut self,
+        concept_examples: &[(Vec<f32>, Vec<ConceptId>)],
+        value_examples: &[(Vec<f32>, bool)],
+        epochs: usize,
+        lr: f32,
+    ) {
+        if concept_examples.is_empty() && value_examples.is_empty() {
+            return;
+        }
+        for (_, cids) in concept_examples {
+            for &cid in cids {
+                self.ensure_concept(cid);
+            }
+        }
+        let num_c = self.concept_ids.len();
+        let hd = self.hidden_dim;
+        let id = self.input_dim;
+        let vhd = self.val_hidden_dim;
+        let vid = self.val_input_dim;
+        let wd = 1e-4f32;
+        let mut h_buf = vec![0.0f32; hd];
+        let mut dh = vec![0.0f32; hd];
+        let mut vh_buf = vec![0.0f32; vhd];
+        let mut dvh = vec![0.0f32; vhd];
+
+        for _ in 0..epochs {
+            // 1. Multi-label BCE on concept presence (512 -> hidden -> concepts)
+            for (x, pos_cids) in concept_examples {
+                let d = id.min(x.len());
+                for j in 0..hd {
+                    let row = &self.w1[j * id..(j + 1) * id];
+                    let mut acc = self.b1[j];
+                    for i in 0..d {
+                        acc += row[i] * x[i];
+                    }
+                    h_buf[j] = acc.max(0.0);
+                    dh[j] = 0.0;
+                }
+                if num_c > 0 {
+                    for ci in 0..num_c {
+                        let cid = self.concept_ids[ci];
+                        let target = if pos_cids.contains(&cid) { 1.0f32 } else { 0.0f32 };
+                        let row_off = ci * hd;
+                        let mut logit = self.b_prop[ci];
+                        for j in 0..hd {
+                            logit += self.w_prop[row_off + j] * h_buf[j];
+                        }
+                        let prob = proposer_sigmoid(logit);
+                        // Boost positive gradient slightly to counter sparse multi-label imbalance.
+                        let weight = if target > 0.5 { 2.5f32 } else { 1.0f32 };
+                        let grad = (prob - target) * weight;
+                        for j in 0..hd {
+                            let w_old = self.w_prop[row_off + j];
+                            dh[j] += grad * w_old;
+                            self.w_prop[row_off + j] = w_old - lr * (grad * h_buf[j] + wd * w_old);
+                        }
+                        self.b_prop[ci] -= lr * grad;
+                    }
+                    for j in 0..hd {
+                        if h_buf[j] <= 0.0 {
+                            continue;
+                        }
+                        let g = dh[j].clamp(-5.0, 5.0);
+                        let row_off = j * id;
+                        for i in 0..d {
+                            let w_old = self.w1[row_off + i];
+                            self.w1[row_off + i] = w_old - lr * (g * x[i] + wd * w_old);
+                        }
+                        self.b1[j] -= lr * g;
+                    }
+                }
+            }
+
+            // 2. Binary cross-entropy on decoupled intermediate state value MLP (96 -> 32 -> 1)
+            if vhd > 0 && vid > 0 {
+                for (x, is_good) in value_examples {
+                    let d = vid.min(x.len());
+                    for j in 0..vhd {
+                        let row = &self.w_val1[j * vid..(j + 1) * vid];
+                        let mut acc = self.b_val1[j];
+                        for i in 0..d {
+                            acc += row[i] * x[i];
+                        }
+                        vh_buf[j] = acc.max(0.0);
+                    }
+                    let mut logit = self.b_val2;
+                    for j in 0..vhd {
+                        logit += self.w_val2[j] * vh_buf[j];
+                    }
+                    let prob = proposer_sigmoid(logit);
+                    let target = if *is_good { 1.0f32 } else { 0.0f32 };
+                    let grad = (prob - target) * 0.5;
+                    for j in 0..vhd {
+                        let w_old = self.w_val2[j];
+                        dvh[j] = if vh_buf[j] > 0.0 {
+                            (grad * w_old).clamp(-5.0, 5.0)
+                        } else {
+                            0.0
+                        };
+                        self.w_val2[j] = w_old - lr * (grad * vh_buf[j] + wd * w_old);
+                    }
+                    self.b_val2 -= lr * grad;
+                    for j in 0..vhd {
+                        if dvh[j] == 0.0 {
+                            continue;
+                        }
+                        let row_off = j * vid;
+                        let g = dvh[j];
+                        for i in 0..d {
+                            let w_old = self.w_val1[row_off + i];
+                            self.w_val1[row_off + i] = w_old - lr * (g * x[i] + wd * w_old);
+                        }
+                        self.b_val1[j] -= lr * g;
+                    }
+                }
+            }
+        }
+        self.trained = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m129_3_jepa_program_proposer_learns_concepts_and_value() {
+        let mut prop = JepaProgramProposer::new(16, 24, 42);
+        let c1 = ConceptId(1);
+        let c2 = ConceptId(2);
+        let mut x1 = vec![0.0f32; 16];
+        x1[0] = 1.0;
+        let mut x2 = vec![0.0f32; 16];
+        x2[1] = 1.0;
+        prop.train_on_wake_examples(
+            &[(x1.clone(), vec![c1]), (x2.clone(), vec![c2])],
+            &[(x1.clone(), true), (x2.clone(), false)],
+            40,
+            0.15,
+        );
+        let s1 = prop.propose_scores(&x1);
+        let s2 = prop.propose_scores(&x2);
+        assert!(s1.get(&c1).copied().unwrap_or(0.0) > s1.get(&c2).copied().unwrap_or(1.0));
+        assert!(s2.get(&c2).copied().unwrap_or(0.0) > s2.get(&c1).copied().unwrap_or(1.0));
+        assert!(prop.predict_value(&x1) > prop.predict_value(&x2));
     }
 }

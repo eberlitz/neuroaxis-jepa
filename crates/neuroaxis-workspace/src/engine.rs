@@ -1968,6 +1968,13 @@ impl CognitiveEngine {
             .propose_top_k(self.memory.concept_programs(), goal_delta_z, top_k)
     }
 
+    /// Role 1 — Neural Propose (`M129-3`): returns sigmoid probabilities from `JepaProgramProposer`.
+    pub fn propose_concepts_neural(&self, query_512d: &[f32]) -> HashMap<ConceptId, f32> {
+        self.concept_runtime
+            .program_proposer
+            .propose_scores(query_512d)
+    }
+
     /// Role 2 — Simulate: strictly read-only `JEPA-2` mental rollout (`M67` quarantined, `M128-4`).
     pub fn simulate_concept_program(
         &self,

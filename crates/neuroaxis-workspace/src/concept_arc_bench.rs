@@ -146,7 +146,7 @@ impl Grid {
         self.height * self.width
     }
 
-    fn color_counts(&self) -> [usize; 10] {
+    pub(crate) fn color_counts(&self) -> [usize; 10] {
         let mut counts = [0usize; 10];
         for &v in &self.cells {
             if (v as usize) < 10 {
@@ -156,7 +156,7 @@ impl Grid {
         counts
     }
 
-    fn most_frequent_color(&self) -> u8 {
+    pub(crate) fn most_frequent_color(&self) -> u8 {
         let counts = self.color_counts();
         let mut best_c = 0u8;
         let mut best_n = 0usize;
@@ -169,7 +169,7 @@ impl Grid {
         best_c
     }
 
-    fn dominant_fg_color(&self, bg: u8) -> Option<u8> {
+    pub(crate) fn dominant_fg_color(&self, bg: u8) -> Option<u8> {
         let counts = self.color_counts();
         let mut best_c = None;
         let mut best_n = 0usize;
@@ -201,7 +201,7 @@ impl Grid {
         best_c
     }
 
-    fn fg_bbox(&self, bg: u8) -> Option<(usize, usize, usize, usize)> {
+    pub(crate) fn fg_bbox(&self, bg: u8) -> Option<(usize, usize, usize, usize)> {
         let mut min_r = usize::MAX;
         let mut max_r = 0usize;
         let mut min_c = usize::MAX;
@@ -221,7 +221,7 @@ impl Grid {
         found.then_some((min_r, max_r, min_c, max_c))
     }
 
-    fn fg_count(&self, bg: u8) -> usize {
+    pub(crate) fn fg_count(&self, bg: u8) -> usize {
         self.cells.iter().filter(|&&v| v != bg).count()
     }
 }
@@ -2892,6 +2892,14 @@ pub struct ConceptArcBenchReport {
     pub sample_outputs: Vec<ConceptArcSampleOutput>,
     #[serde(default)]
     pub degenerate_macros_rejected: usize,
+    #[serde(default)]
+    pub ws_no_jepa_grid_at_1: Option<f32>,
+    #[serde(default)]
+    pub ws_no_jepa_mean_nodes: Option<f32>,
+    #[serde(default)]
+    pub multi_arg_concepts_invented: usize,
+    #[serde(default)]
+    pub proposer_params: usize,
 }
 
 struct TaskEvalOutcome {
@@ -3714,6 +3722,10 @@ pub fn run_concept_arc_bench_on_tasks(
         cbor_probe,
         sample_outputs,
         degenerate_macros_rejected,
+        ws_no_jepa_grid_at_1: None,
+        ws_no_jepa_mean_nodes: None,
+        multi_arg_concepts_invented: 0,
+        proposer_params: 0,
     }
 }
 
@@ -3722,7 +3734,9 @@ pub fn run_concept_arc_bench(
 ) -> Result<ConceptArcBenchReport, String> {
     let tasks = load_concept_arc_corpus(&cfg.corpus_dir)?;
     let (wake, eval) = split_concept_arc_tasks(&tasks, cfg.split);
-    Ok(run_concept_arc_bench_on_tasks(&wake, &eval, cfg))
+    Ok(crate::object_graph_synth::run_concept_arc_object_graph_bench(
+        &wake, &eval, cfg,
+    ))
 }
 
 pub fn print_concept_arc_bench_report(report: &ConceptArcBenchReport, show_samples: bool) {
@@ -3739,15 +3753,26 @@ pub fn print_concept_arc_bench_report(report: &ConceptArcBenchReport, show_sampl
         report.elapsed_ms
     );
     println!(
-        "Wake/Sleep: wake1_exact={} -> sleep1_admitted={} -> wake2_exact={} -> sleep2_admitted={} (skills={}, max_lvl={}, degen_rej={})",
+        "Wake/Sleep: wake1_exact={} -> sleep1_admitted={} -> wake2_exact={} -> sleep2_admitted={} (skills={}, max_lvl={}, multi_arg={}, proposer_params={}, degen_rej={})",
         report.wake1_solved_exact,
         report.sleep1_admitted,
         report.wake2_solved_exact,
         report.sleep2_admitted,
         report.wake_sleep.skills_count,
         report.wake_sleep.max_abstraction_level,
+        report.multi_arg_concepts_invented,
+        report.proposer_params,
         report.degenerate_macros_rejected
     );
+    if let (Some(nj1), Some(nj_n)) = (report.ws_no_jepa_grid_at_1, report.ws_no_jepa_mean_nodes) {
+        println!(
+            "Ablation: ws_no_jepa Grid@1={:.1}% (Nodes={:.1}) vs ws_jepa_full Grid@1={:.1}% (Nodes={:.1})",
+            nj1 * 100.0,
+            nj_n,
+            report.wake_sleep.test_grid_solve_at_1_rate * 100.0,
+            report.wake_sleep.mean_nodes_expanded
+        );
+    }
     println!(
         "  {:<18} {:>9} {:>10} {:>10} {:>10} {:>10} {:>9} {:>8}",
         "Arm", "TrainFit", "Task@1", "Task@2", "Grid@1", "Grid@2", "Nodes", "SkillUse"

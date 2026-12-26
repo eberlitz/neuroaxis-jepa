@@ -372,6 +372,157 @@ impl ConceptExpr {
         }
     }
 
+    /// Returns `true` if any free variable in `self` refers to a binder in `0..bound`
+    /// outside `self` (accounting for inner `Lambda` binders via De Bruijn offsets).
+    pub fn has_free_var_below(&self, bound: u8) -> bool {
+        bound > 0 && self.has_free_var_below_inner(0, bound)
+    }
+
+    fn has_free_var_below_inner(&self, local_binders: u8, bound: u8) -> bool {
+        match self {
+            Self::Var(v) => *v >= local_binders && (*v - local_binders) < bound,
+            Self::Const(_) => false,
+            Self::Lambda { params, body } => {
+                body.has_free_var_below_inner(local_binders.saturating_add(*params), bound)
+            }
+            Self::Call { args, .. } | Self::RelMatch { args, .. } => args
+                .iter()
+                .any(|a| a.has_free_var_below_inner(local_binders, bound)),
+            Self::Map { list, func } => {
+                list.has_free_var_below_inner(local_binders, bound)
+                    || func.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::Filter { list, pred } => {
+                list.has_free_var_below_inner(local_binders, bound)
+                    || pred.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::Fold { list, init, func } => {
+                list.has_free_var_below_inner(local_binders, bound)
+                    || init.has_free_var_below_inner(local_binders, bound)
+                    || func.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::Seq(items) | Self::Fallback(items) | Self::And(items) => items
+                .iter()
+                .any(|i| i.has_free_var_below_inner(local_binders, bound)),
+            Self::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.has_free_var_below_inner(local_binders, bound)
+                    || then_br.has_free_var_below_inner(local_binders, bound)
+                    || else_br.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::RepeatUntil { cond, body, .. } => {
+                cond.has_free_var_below_inner(local_binders, bound)
+                    || body.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::Not(inner) => inner.has_free_var_below_inner(local_binders, bound),
+            Self::Cmp { left, right, .. } => {
+                left.has_free_var_below_inner(local_binders, bound)
+                    || right.has_free_var_below_inner(local_binders, bound)
+            }
+        }
+    }
+
+    /// Decrements free variable indices that lie at or above `delta` (outside any inner
+    /// `Lambda` binders), lifting a sub-expression out of `delta` enclosing binders.
+    pub fn unshift_free_vars(&self, delta: u8) -> Self {
+        if delta == 0 {
+            return self.clone();
+        }
+        self.unshift_free_vars_inner(0, delta)
+    }
+
+    fn unshift_free_vars_inner(&self, local_binders: u8, delta: u8) -> Self {
+        match self {
+            Self::Var(v) => {
+                let threshold = local_binders.saturating_add(delta);
+                if *v >= threshold {
+                    Self::Var(*v - delta)
+                } else {
+                    Self::Var(*v)
+                }
+            }
+            Self::Const(c) => Self::Const(c.clone()),
+            Self::Lambda { params, body } => Self::Lambda {
+                params: *params,
+                body: Box::new(
+                    body.unshift_free_vars_inner(local_binders.saturating_add(*params), delta),
+                ),
+            },
+            Self::Call { concept, args } => Self::Call {
+                concept: *concept,
+                args: args
+                    .iter()
+                    .map(|a| a.unshift_free_vars_inner(local_binders, delta))
+                    .collect(),
+            },
+            Self::RelMatch { predicate, args } => Self::RelMatch {
+                predicate: *predicate,
+                args: args
+                    .iter()
+                    .map(|a| a.unshift_free_vars_inner(local_binders, delta))
+                    .collect(),
+            },
+            Self::Map { list, func } => Self::Map {
+                list: Box::new(list.unshift_free_vars_inner(local_binders, delta)),
+                func: Box::new(func.unshift_free_vars_inner(local_binders, delta)),
+            },
+            Self::Filter { list, pred } => Self::Filter {
+                list: Box::new(list.unshift_free_vars_inner(local_binders, delta)),
+                pred: Box::new(pred.unshift_free_vars_inner(local_binders, delta)),
+            },
+            Self::Fold { list, init, func } => Self::Fold {
+                list: Box::new(list.unshift_free_vars_inner(local_binders, delta)),
+                init: Box::new(init.unshift_free_vars_inner(local_binders, delta)),
+                func: Box::new(func.unshift_free_vars_inner(local_binders, delta)),
+            },
+            Self::Seq(items) => Self::Seq(
+                items
+                    .iter()
+                    .map(|i| i.unshift_free_vars_inner(local_binders, delta))
+                    .collect(),
+            ),
+            Self::Fallback(items) => Self::Fallback(
+                items
+                    .iter()
+                    .map(|i| i.unshift_free_vars_inner(local_binders, delta))
+                    .collect(),
+            ),
+            Self::And(items) => Self::And(
+                items
+                    .iter()
+                    .map(|i| i.unshift_free_vars_inner(local_binders, delta))
+                    .collect(),
+            ),
+            Self::If {
+                cond,
+                then_br,
+                else_br,
+            } => Self::If {
+                cond: Box::new(cond.unshift_free_vars_inner(local_binders, delta)),
+                then_br: Box::new(then_br.unshift_free_vars_inner(local_binders, delta)),
+                else_br: Box::new(else_br.unshift_free_vars_inner(local_binders, delta)),
+            },
+            Self::RepeatUntil {
+                cond,
+                body,
+                max_iters,
+            } => Self::RepeatUntil {
+                cond: Box::new(cond.unshift_free_vars_inner(local_binders, delta)),
+                body: Box::new(body.unshift_free_vars_inner(local_binders, delta)),
+                max_iters: *max_iters,
+            },
+            Self::Not(inner) => Self::Not(Box::new(inner.unshift_free_vars_inner(local_binders, delta))),
+            Self::Cmp { op, left, right } => Self::Cmp {
+                op: *op,
+                left: Box::new(left.unshift_free_vars_inner(local_binders, delta)),
+                right: Box::new(right.unshift_free_vars_inner(local_binders, delta)),
+            },
+        }
+    }
+
     /// Deduped deterministic list of referenced `ConceptId`s (calls, relations, constants).
     pub fn referenced_concepts(&self) -> Vec<ConceptId> {
         let mut out = Vec::new();
@@ -703,6 +854,16 @@ pub trait ProgramHost {
     /// Optional hook allowing domains (e.g. `ConceptARC` empty grids) to flag degenerate outputs.
     fn is_degenerate_output(&self, value: &ConceptValue) -> bool {
         value.is_empty_constant()
+    }
+
+    /// Structural semantic equality for host-owned values (overrides opaque `Handle` ID comparison).
+    fn values_equal(&self, a: &ConceptValue, b: &ConceptValue) -> bool {
+        a == b
+    }
+
+    /// Semantic canonical key for host-owned values (used by `Stitch` Check 2 deduplication).
+    fn value_semantic_key(&self, v: &ConceptValue, out: &mut String) {
+        v.canonical_key(out);
     }
 }
 
@@ -3180,10 +3341,11 @@ fn find_best_stitch_candidate(
                 let mut cm = m.clone();
                 if let Some(sub) = cm.hole_nodes.remove(&hole_id) {
                     // Do not capture lambda-bound inner vars into outer abstraction arguments.
-                    if bound_at_hole > 0 && sub.max_var_index().is_some_and(|v| v < bound_at_hole) {
+                    if sub.has_free_var_below(bound_at_hole) {
                         continue;
                     }
-                    cm.param_bindings.push(sub);
+                    cm.param_bindings
+                        .push(sub.unshift_free_vars(bound_at_hole));
                     child_matches.push(cm);
                 }
             }
@@ -3211,8 +3373,12 @@ fn find_best_stitch_candidate(
                     .iter()
                     .filter_map(|m| {
                         let sub = m.hole_nodes.get(&hole_id)?;
+                        if sub.has_free_var_below(bound_at_hole) {
+                            return None;
+                        }
                         let bound = m.param_bindings.get(p as usize)?;
-                        if sub == bound {
+                        let unshifted = sub.unshift_free_vars(bound_at_hole);
+                        if &unshifted == bound {
                             let mut cm = m.clone();
                             cm.hole_nodes.remove(&hole_id);
                             Some(cm)
@@ -3272,10 +3438,14 @@ fn match_pattern_rec(
         if *idx >= bound_offset {
             let slot = (*idx - bound_offset) as usize;
             if slot < bindings.len() {
-                if let Some(existing) = &bindings[slot] {
-                    return existing == expr;
+                if expr.has_free_var_below(bound_offset) {
+                    return false;
                 }
-                bindings[slot] = Some(expr.clone());
+                let unshifted = expr.unshift_free_vars(bound_offset);
+                if let Some(existing) = &bindings[slot] {
+                    return existing == &unshifted;
+                }
+                bindings[slot] = Some(unshifted);
                 return true;
             }
         } else {
@@ -3685,6 +3855,64 @@ pub fn rewrite_expr_with_concept(
     }
 }
 
+/// Collects argument lists for every top-level match of `pattern` in `expr` without
+/// descending into `Lambda` bodies (so extracted arguments evaluate in `expr`'s outer env).
+fn collect_top_level_pattern_matches(
+    expr: &ConceptExpr,
+    pattern: &ConceptExpr,
+    arity: u8,
+    out: &mut Vec<Vec<ConceptExpr>>,
+) {
+    if let Some(args) = match_pattern(pattern, expr, arity) {
+        out.push(args);
+        return;
+    }
+    match expr {
+        ConceptExpr::Var(_) | ConceptExpr::Const(_) | ConceptExpr::Lambda { .. } => {}
+        ConceptExpr::Call { args, .. } | ConceptExpr::RelMatch { args, .. } => {
+            for a in args {
+                collect_top_level_pattern_matches(a, pattern, arity, out);
+            }
+        }
+        ConceptExpr::Map { list, func } => {
+            collect_top_level_pattern_matches(list, pattern, arity, out);
+            collect_top_level_pattern_matches(func, pattern, arity, out);
+        }
+        ConceptExpr::Filter { list, pred } => {
+            collect_top_level_pattern_matches(list, pattern, arity, out);
+            collect_top_level_pattern_matches(pred, pattern, arity, out);
+        }
+        ConceptExpr::Fold { list, init, func } => {
+            collect_top_level_pattern_matches(list, pattern, arity, out);
+            collect_top_level_pattern_matches(init, pattern, arity, out);
+            collect_top_level_pattern_matches(func, pattern, arity, out);
+        }
+        ConceptExpr::Seq(items) | ConceptExpr::Fallback(items) | ConceptExpr::And(items) => {
+            for i in items {
+                collect_top_level_pattern_matches(i, pattern, arity, out);
+            }
+        }
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_top_level_pattern_matches(cond, pattern, arity, out);
+            collect_top_level_pattern_matches(then_br, pattern, arity, out);
+            collect_top_level_pattern_matches(else_br, pattern, arity, out);
+        }
+        ConceptExpr::RepeatUntil { cond, body, .. } => {
+            collect_top_level_pattern_matches(cond, pattern, arity, out);
+            collect_top_level_pattern_matches(body, pattern, arity, out);
+        }
+        ConceptExpr::Not(inner) => collect_top_level_pattern_matches(inner, pattern, arity, out),
+        ConceptExpr::Cmp { left, right, .. } => {
+            collect_top_level_pattern_matches(left, pattern, arity, out);
+            collect_top_level_pattern_matches(right, pattern, arity, out);
+        }
+    }
+}
+
 /// Pure-Rust **Stitch-style** Wake-Sleep MDL compressor with the **4-Check Semantic Admission Guard**
 /// (`M128-2`). Rewrites `traces` in place so iterative passes organically compose `L1 -> L2 -> L3+`.
 pub fn stitch_compress_traces(
@@ -3730,11 +3958,13 @@ pub fn stitch_compress_traces(
         }
         if let Some(h) = host.as_deref_mut() {
             let mut eval_ok = 0usize;
+            let mut attempted_evals = 0usize;
+            let mut degenerate_count = 0usize;
             let mut distinct_inputs: HashSet<String> = HashSet::new();
             let mut distinct_outputs: HashSet<String> = HashSet::new();
             let mut all_identity = true;
-            let mut any_degenerate_const = false;
             let mut saw_samples = false;
+            let mut saw_top_level_match = false;
 
             let needed_env = cand
                 .body
@@ -3742,41 +3972,101 @@ pub fn stitch_compress_traces(
                 .map(|m| (m as usize) + 1)
                 .unwrap_or(0)
                 .max(cand.arity as usize);
+
+            // Preferred path (`M129-1`): evaluate at matched top-level call sites by evaluating
+            // each bound argument expression in the trace's real outer environment first.
             for tr in traces.iter() {
-                for (inputs, _) in &tr.io_samples {
-                    saw_samples = true;
-                    // Evaluate the candidate body directly on sample inputs when arity & free vars fit.
-                    if needed_env <= inputs.len() {
-                        let slice = &inputs[..needed_env];
+                if tr.io_samples.is_empty() {
+                    continue;
+                }
+                saw_samples = true;
+                let mut sites = Vec::new();
+                collect_top_level_pattern_matches(&tr.expr, &cand.body, cand.arity, &mut sites);
+                if sites.is_empty() {
+                    continue;
+                }
+                saw_top_level_match = true;
+                for arg_exprs in &sites {
+                    for (inputs, _) in &tr.io_samples {
+                        let mut arg_vals = Vec::with_capacity(arg_exprs.len());
+                        let mut args_ok = true;
+                        for ae in arg_exprs {
+                            match evaluate_expr(ae, inputs, library, h, cfg.eval_budget) {
+                                Ok(v) => arg_vals.push(v),
+                                Err(_) => {
+                                    args_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !args_ok {
+                            continue;
+                        }
+                        attempted_evals += 1;
                         if let Ok(out) =
-                            evaluate_expr(&cand.body, slice, library, h, cfg.eval_budget)
+                            evaluate_expr(&cand.body, &arg_vals, library, h, cfg.eval_budget)
                         {
                             eval_ok += 1;
                             let mut ik = String::new();
-                            for inp in slice {
-                                inp.canonical_key(&mut ik);
+                            for inp in &arg_vals {
+                                h.value_semantic_key(inp, &mut ik);
                                 ik.push('|');
                             }
                             distinct_inputs.insert(ik);
                             let mut ok = String::new();
-                            out.canonical_key(&mut ok);
+                            h.value_semantic_key(&out, &mut ok);
                             distinct_outputs.insert(ok);
                             if h.is_degenerate_output(&out) {
-                                any_degenerate_const = true;
+                                degenerate_count += 1;
                             }
-                            if slice.len() != 1 || out != slice[0] {
+                            if arg_vals.len() != 1 || !h.values_equal(&out, &arg_vals[0]) {
                                 all_identity = false;
                             }
                         }
                     }
                 }
             }
+
+            // Fallback path when no top-level match sites exist (e.g. matches strictly inside a Lambda).
+            if !saw_top_level_match {
+                for tr in traces.iter() {
+                    for (inputs, _) in &tr.io_samples {
+                        if needed_env <= inputs.len() {
+                            let slice = &inputs[..needed_env];
+                            attempted_evals += 1;
+                            if let Ok(out) =
+                                evaluate_expr(&cand.body, slice, library, h, cfg.eval_budget)
+                            {
+                                eval_ok += 1;
+                                let mut ik = String::new();
+                                for inp in slice {
+                                    h.value_semantic_key(inp, &mut ik);
+                                    ik.push('|');
+                                }
+                                distinct_inputs.insert(ik);
+                                let mut ok = String::new();
+                                h.value_semantic_key(&out, &mut ok);
+                                distinct_outputs.insert(ok);
+                                if h.is_degenerate_output(&out) {
+                                    degenerate_count += 1;
+                                }
+                                if slice.len() != 1 || !h.values_equal(&out, &slice[0]) {
+                                    all_identity = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             if saw_samples && !cand.is_relational {
-                let collapsed_constant =
-                    distinct_inputs.len() >= 2 && distinct_outputs.len() == 1 && any_degenerate_const;
-                let failed_or_identity =
-                    (eval_ok == 0 && needed_env > 0) || (eval_ok >= 1 && all_identity && needed_env == 1);
-                if collapsed_constant || failed_or_identity {
+                let collapsed_constant = distinct_inputs.len() >= 2
+                    && distinct_outputs.len() == 1
+                    && degenerate_count > 0;
+                let all_degenerate = eval_ok >= 1 && degenerate_count == eval_ok;
+                let failed_all = attempted_evals > 0 && eval_ok == 0;
+                let pure_identity = eval_ok >= 1 && all_identity && cand.arity == 1;
+                if collapsed_constant || all_degenerate || failed_all || pure_identity {
                     report.rejected_degenerate += 1;
                     rejected_sigs.insert(sig);
                     continue;
@@ -3841,7 +4131,7 @@ pub fn stitch_compress_traces(
                 for (inputs, expected) in &tr.io_samples {
                     saw_rewritten_sample = true;
                     match evaluate_expr(&rewritten, inputs, &tmp_lib, h, cfg.eval_budget) {
-                        Ok(actual) if &actual == expected => {}
+                        Ok(actual) if h.values_equal(&actual, expected) => {}
                         _ => {
                             contradiction = true;
                             break;
@@ -4456,5 +4746,416 @@ mod tests {
             elapsed_ms < 1000,
             "Stitch on 200 ASTs took too long: {elapsed_ms}ms"
         );
+    }
+
+    #[test]
+    fn m129_1_stitch_multi_arg_lambda_capture_and_unshift() {
+        struct MultiArgHost;
+        const RENDER: ConceptId = ConceptId(900);
+        const OBJS: ConceptId = ConceptId(901);
+        const SCALE_ADD: ConceptId = ConceptId(902);
+        impl ProgramHost for MultiArgHost {
+            fn call_primitive(
+                &mut self,
+                op: ConceptId,
+                args: &[ConceptValue],
+            ) -> Result<ConceptValue, EvalFailure> {
+                match (op, args) {
+                    (OBJS, [ConceptValue::Int(x)]) => {
+                        Ok(ConceptValue::List(vec![ConceptValue::Int(*x), ConceptValue::Int(*x + 1)]))
+                    }
+                    (SCALE_ADD, [ConceptValue::Int(item), ConceptValue::Int(ctx), ConceptValue::Int(c)]) => {
+                        Ok(ConceptValue::Int(item + ctx + c))
+                    }
+                    (RENDER, [ConceptValue::Int(ctx), ConceptValue::List(xs)]) => {
+                        let sum: i64 = xs
+                            .iter()
+                            .filter_map(|v| match v {
+                                ConceptValue::Int(n) => Some(*n),
+                                _ => None,
+                            })
+                            .sum();
+                        Ok(ConceptValue::Int(sum + ctx))
+                    }
+                    _ => Err(EvalFailure::HostError("bad op".to_string())),
+                }
+            }
+            fn eval_relation(&self, _predicate: ConceptId, _args: &[ConceptValue]) -> bool {
+                false
+            }
+        }
+
+        let mk_expr = |c: i64| ConceptExpr::Call {
+            concept: RENDER,
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Map {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: OBJS,
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    func: Box::new(ConceptExpr::Lambda {
+                        params: 1,
+                        body: Box::new(ConceptExpr::Call {
+                            concept: SCALE_ADD,
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Var(1),
+                                ConceptExpr::Const(ConceptValue::Int(c)),
+                            ],
+                        }),
+                    }),
+                },
+            ],
+        };
+
+        let mut host = MultiArgHost;
+        let mut lib = ConceptProgramLibrary::default();
+        let e1 = mk_expr(3);
+        let e2 = mk_expr(7);
+        let o1 = evaluate_expr(&e1, &[ConceptValue::Int(10)], &lib, &mut host, EvalBudget::default()).unwrap();
+        let o2 = evaluate_expr(&e2, &[ConceptValue::Int(10)], &lib, &mut host, EvalBudget::default()).unwrap();
+        let mut traces = vec![
+            ProgramTrace {
+                task_id: 1,
+                expr: e1,
+                io_samples: vec![(vec![ConceptValue::Int(10)], o1.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 2,
+                expr: e2,
+                io_samples: vec![(vec![ConceptValue::Int(10)], o2.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+
+        let mut next_id = 950u32;
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            max_arity: 3,
+            min_mdl_gain: 0.75,
+            max_inventions_per_cycle: 4,
+            max_search_expansions: 1024,
+            min_body_cost: 2,
+            eval_budget: EvalBudget::default(),
+        };
+        let rep = stitch_compress_traces(&mut lib, &mut traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert!(!rep.admitted_concepts.is_empty(), "expected multi-arg lambda abstraction");
+        let prog = lib.get(rep.admitted_concepts[0]).unwrap();
+        assert_eq!(prog.arity, 2, "Var(0) outside & Var(1) inside Lambda must unify into 1 param");
+        // Verify exact replay equivalence of rewritten traces.
+        let r1 = evaluate_expr(&traces[0].expr, &[ConceptValue::Int(10)], &lib, &mut host, EvalBudget::default()).unwrap();
+        let r2 = evaluate_expr(&traces[1].expr, &[ConceptValue::Int(10)], &lib, &mut host, EvalBudget::default()).unwrap();
+        assert_eq!(r1, o1);
+        assert_eq!(r2, o2);
+    }
+
+    #[test]
+    fn m129_1_stitch_check2_admits_multi_arg_and_rejects_all_degenerate() {
+        struct DegHost;
+        const ADD3: ConceptId = ConceptId(910);
+        const EMPTY_OP: ConceptId = ConceptId(911);
+        impl ProgramHost for DegHost {
+            fn call_primitive(
+                &mut self,
+                op: ConceptId,
+                args: &[ConceptValue],
+            ) -> Result<ConceptValue, EvalFailure> {
+                match (op, args) {
+                    (ADD3, [ConceptValue::Int(a), ConceptValue::Int(b), ConceptValue::Int(c)]) => {
+                        Ok(ConceptValue::Int(a + b + c))
+                    }
+                    // Returns distinct empty-tagged lists on distinct inputs!
+                    (EMPTY_OP, [ConceptValue::Int(_)]) => Ok(ConceptValue::List(Vec::new())),
+                    _ => Err(EvalFailure::HostError("bad op".to_string())),
+                }
+            }
+            fn eval_relation(&self, _predicate: ConceptId, _args: &[ConceptValue]) -> bool {
+                false
+            }
+            fn is_degenerate_output(&self, value: &ConceptValue) -> bool {
+                matches!(value, ConceptValue::List(v) if v.is_empty())
+            }
+        }
+
+        let mut host = DegHost;
+        let mut lib = ConceptProgramLibrary::default();
+        // 1) Multi-arg ADD3(Var(0), Const(1), Const(c)) on 1-input traces should be admitted!
+        let mut good_traces = vec![
+            ProgramTrace {
+                task_id: 1,
+                expr: ConceptExpr::Call {
+                    concept: ADD3,
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(1)),
+                        ConceptExpr::Const(ConceptValue::Int(2)),
+                    ],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(5)], ConceptValue::Int(8))],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 2,
+                expr: ConceptExpr::Call {
+                    concept: ADD3,
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(1)),
+                        ConceptExpr::Const(ConceptValue::Int(9)),
+                    ],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(5)], ConceptValue::Int(15))],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 3,
+                expr: ConceptExpr::Call {
+                    concept: ADD3,
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(1)),
+                        ConceptExpr::Const(ConceptValue::Int(4)),
+                    ],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(5)], ConceptValue::Int(10))],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+        let mut next_id = 960u32;
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            max_arity: 3,
+            min_mdl_gain: 0.5,
+            max_inventions_per_cycle: 2,
+            max_search_expansions: 512,
+            min_body_cost: 2,
+            eval_budget: EvalBudget::default(),
+        };
+        let good_rep = stitch_compress_traces(&mut lib, &mut good_traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert!(!good_rep.admitted_concepts.is_empty());
+
+        // 2) All-degenerate empty-output macro must be rejected.
+        let mut bad_traces = vec![
+            ProgramTrace {
+                task_id: 10,
+                expr: ConceptExpr::Call {
+                    concept: EMPTY_OP,
+                    args: vec![ConceptExpr::Call {
+                        concept: EMPTY_OP,
+                        args: vec![ConceptExpr::Var(0)],
+                    }],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(1)], ConceptValue::List(Vec::new()))],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 11,
+                expr: ConceptExpr::Call {
+                    concept: EMPTY_OP,
+                    args: vec![ConceptExpr::Call {
+                        concept: EMPTY_OP,
+                        args: vec![ConceptExpr::Var(0)],
+                    }],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(2)], ConceptValue::List(Vec::new()))],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 12,
+                expr: ConceptExpr::Call {
+                    concept: EMPTY_OP,
+                    args: vec![ConceptExpr::Call {
+                        concept: EMPTY_OP,
+                        args: vec![ConceptExpr::Var(0)],
+                    }],
+                },
+                io_samples: vec![(vec![ConceptValue::Int(3)], ConceptValue::List(Vec::new()))],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+        let bad_rep = stitch_compress_traces(&mut lib, &mut bad_traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert!(bad_rep.admitted_concepts.is_empty());
+        assert!(bad_rep.rejected_degenerate >= 1);
+    }
+
+    #[test]
+    fn m129_1_stitch_handle_semantic_equality_admits_and_replays() {
+        #[derive(Default)]
+        struct FreshHandleHost {
+            arena: Vec<i64>,
+        }
+        const H_INC: ConceptId = ConceptId(920);
+        const H_DBL: ConceptId = ConceptId(921);
+        impl FreshHandleHost {
+            fn alloc(&mut self, v: i64) -> ConceptValue {
+                let id = self.arena.len() as u64;
+                self.arena.push(v);
+                ConceptValue::Handle {
+                    domain: "box".to_string(),
+                    id,
+                }
+            }
+            fn get(&self, v: &ConceptValue) -> Option<i64> {
+                match v {
+                    ConceptValue::Handle { domain, id } if domain == "box" => {
+                        self.arena.get(*id as usize).copied()
+                    }
+                    _ => None,
+                }
+            }
+        }
+        impl ProgramHost for FreshHandleHost {
+            fn call_primitive(
+                &mut self,
+                op: ConceptId,
+                args: &[ConceptValue],
+            ) -> Result<ConceptValue, EvalFailure> {
+                let [a] = args else {
+                    return Err(EvalFailure::ArityMismatch {
+                        expected: 1,
+                        got: args.len(),
+                    });
+                };
+                let x = self
+                    .get(a)
+                    .ok_or_else(|| EvalFailure::HostError("bad handle".to_string()))?;
+                match op {
+                    H_INC => Ok(self.alloc(x + 1)),
+                    H_DBL => Ok(self.alloc(x * 2)),
+                    _ => Err(EvalFailure::HostError("unknown op".to_string())),
+                }
+            }
+            fn eval_relation(&self, _predicate: ConceptId, _args: &[ConceptValue]) -> bool {
+                false
+            }
+            fn values_equal(&self, a: &ConceptValue, b: &ConceptValue) -> bool {
+                match (self.get(a), self.get(b)) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => a == b,
+                }
+            }
+            fn value_semantic_key(&self, v: &ConceptValue, out: &mut String) {
+                use std::fmt::Write;
+                if let Some(x) = self.get(v) {
+                    let _ = write!(out, "box:{x}");
+                } else {
+                    v.canonical_key(out);
+                }
+            }
+        }
+
+        let mut host = FreshHandleHost::default();
+        let mut lib = ConceptProgramLibrary::default();
+        let mk = || ConceptExpr::Call {
+            concept: H_DBL,
+            args: vec![ConceptExpr::Call {
+                concept: H_INC,
+                args: vec![ConceptExpr::Var(0)],
+            }],
+        };
+        let i1 = host.alloc(3);
+        let o1 = host.alloc(8);
+        let i2 = host.alloc(5);
+        let o2 = host.alloc(12);
+        let i3 = host.alloc(7);
+        let o3 = host.alloc(16);
+        let mut traces = vec![
+            ProgramTrace {
+                task_id: 1,
+                expr: mk(),
+                io_samples: vec![(vec![i1.clone()], o1.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 2,
+                expr: mk(),
+                io_samples: vec![(vec![i2.clone()], o2.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 3,
+                expr: mk(),
+                io_samples: vec![(vec![i3], o3)],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+        let mut next_id = 980u32;
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            max_arity: 2,
+            min_mdl_gain: 0.5,
+            max_inventions_per_cycle: 2,
+            max_search_expansions: 512,
+            min_body_cost: 2,
+            eval_budget: EvalBudget::default(),
+        };
+        let rep = stitch_compress_traces(&mut lib, &mut traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert_eq!(rep.rejected_contradiction, 0);
+        assert!(!rep.admitted_concepts.is_empty(), "must admit with fresh handle IDs");
+        let r1 = evaluate_expr(&traces[0].expr, &[i1], &lib, &mut host, EvalBudget::default()).unwrap();
+        assert!(host.values_equal(&r1, &o1));
+
+        // Actual semantic contradiction (expected 999 instead of 8) MUST be rejected.
+        let mut bad_lib = ConceptProgramLibrary::default();
+        let bad_out = host.alloc(999);
+        let mut bad_traces = vec![
+            ProgramTrace {
+                task_id: 1,
+                expr: mk(),
+                io_samples: vec![(vec![host.alloc(3)], bad_out.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 2,
+                expr: mk(),
+                io_samples: vec![(vec![host.alloc(5)], bad_out.clone())],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 3,
+                expr: mk(),
+                io_samples: vec![(vec![host.alloc(7)], bad_out)],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+        let bad_rep = stitch_compress_traces(&mut bad_lib, &mut bad_traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert!(bad_rep.admitted_concepts.is_empty());
+        assert!(bad_rep.rejected_contradiction >= 1);
     }
 }
