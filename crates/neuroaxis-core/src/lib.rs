@@ -13,9 +13,14 @@ pub mod affect;
 pub mod concept_program;
 pub mod epistemic;
 pub mod jepa1;
+pub mod multi_causal;
 pub mod scientist;
 pub mod system1;
 pub mod thought_ir;
+pub use multi_causal::{
+    MultiVarCausalTracker, MultiVarDiscoverySummary, MultiVarDoAction, MultiVarInterventionSpec,
+    MultiVarProbe, MultiVarScm, MultiVarScmError, PairCausalState,
+};
 pub use concept_program::{
     AbstractionStatus, CmpOp, ConceptExpr, ConceptProgram, ConceptProgramLibrary, ConceptType,
     ConceptValue, DEFAULT_MAX_CONCEPT_PROGRAMS, EvalBudget, EvalFailure, HumanCorrectionReport,

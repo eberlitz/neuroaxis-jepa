@@ -3541,6 +3541,162 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn run_pillar3_bench_cli(args: &[String]) -> Result<(), String> {
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let seed = parse_usize_flag(args, "--seed", 131)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let cfg = neuroaxis_workspace::pillar3_bench::Pillar3BenchConfig {
+        step0_only,
+        seed,
+        show_samples,
+    };
+    let report = neuroaxis_workspace::pillar3_bench::run_pillar3_bench(&cfg)?;
+
+    println!(
+        "=== M131 Pillar 3 World Model & Active Science (suite={}, seed={}, {:.1}ms, RSS {:.1} MiB) ===",
+        report.suite, report.seed, report.total_elapsed_ms, report.hygiene.peak_rss_mib
+    );
+    println!("  [Part A — SimWorld2D Compositional Embodied Transfer (24 unseen Phase-2 arenas, max_nodes=18)]");
+    let print_emb = |a: &neuroaxis_workspace::pillar3_bench::EmbodiedArmReport| {
+        println!(
+            "    {:<28}: p2={}/{} ({:.1}%) | nodes={:.1} | steps={:.1} | cols={} (post={}) | inv={} lvl={} healed={} | hjepa={:.4} vs copy={:.4} | reflex={} ({:.0}us) | r075={:.2} | m67={} | wake_ro={} | {:.1}ms",
+            a.arm,
+            a.phase2_solved,
+            a.phase2_total,
+            a.phase2_solve_pct,
+            a.mean_phase2_nodes,
+            a.mean_phase2_sim_steps,
+            a.hazard_collisions_total,
+            a.post_repair_collisions,
+            a.invented_programs,
+            a.max_abstraction_level,
+            a.self_healed_count,
+            a.hjepa_val_mse,
+            a.hjepa_copy_last_mse,
+            a.reflex_fires,
+            a.reflex_mean_latency_us,
+            a.min_r075_real_ratio,
+            a.m67_imagination_leaks,
+            a.wake_jepa1_checksum_unchanged,
+            a.elapsed_ms
+        );
+    };
+    print_emb(&report.embodied_flat);
+    print_emb(&report.embodied_reactive);
+    if let Some(nr) = &report.embodied_no_repair {
+        print_emb(nr);
+    }
+    if let Some(ws) = &report.embodied_wake_sleep_full {
+        print_emb(ws);
+    }
+
+    println!("  [Part B — 5-10-Var Multi-Variable Active Science Lab (36 blind SCMs, 6 families)]");
+    let print_c = |a: &neuroaxis_workspace::pillar3_bench::CausalArmReport| {
+        println!(
+            "    {:<24}: dir_F1={:.1}% | SHD={:.2} | conf_F1={:.1}% | lat_rec={:.1}% | pure_DAG_FP={} | med_acc={:.1}% | safe={:.1}% | agm={:.1}% | dict={:.1}% | probes={:.1} | {:.1}ms",
+            a.arm,
+            a.directed_edge_f1_pct,
+            a.mean_shd,
+            a.confounder_pair_f1_pct,
+            a.latent_cluster_recall_pct,
+            a.pure_dag_false_confounders,
+            a.mediation_accuracy_pct,
+            a.safety_respect_pct,
+            a.agm_retraction_pct,
+            a.dict_protection_pct,
+            a.mean_probes_used,
+            a.elapsed_ms
+        );
+    };
+    print_c(&report.causal_observational);
+    if let Some(rd) = &report.causal_random_do {
+        print_c(rd);
+    }
+    if let Some(ae) = &report.causal_active_eig {
+        print_c(ae);
+    }
+
+    let h = &report.hygiene;
+    println!(
+        "  [Hygiene] raw_id_leaks={} | ToM={}->{} ({:.1}%, diff={}) | noise={}/{} | CBOR v4 (emb={}, causal={}, agm={})",
+        h.raw_id_leaks,
+        h.tom_uninformed_nodes,
+        h.tom_informed_nodes,
+        h.tom_compression_pct,
+        h.tom_diff,
+        h.noise_concepts_minted,
+        h.noise_traces_tested,
+        h.cbor_v4_embodied_ok,
+        h.cbor_v4_causal_ok,
+        h.cbor_v4_agm_ok
+    );
+
+    if show_samples {
+        if !report.sample_thought_irs.is_empty() {
+            println!("  sample embodied/causal ThoughtIRs & skills:");
+            for s in &report.sample_thought_irs {
+                println!("    - {s}");
+            }
+        }
+        if !report.sample_causal_outputs.is_empty() {
+            println!("  sample multi-var causal outputs:");
+            for s in &report.sample_causal_outputs {
+                println!("    - {s}");
+            }
+        }
+    }
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::pillar3_bench::Pillar3BenchReport =
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        if let Some(ws) = &report.embodied_wake_sleep_full {
+            println!(
+                "  vs baseline embodied ({}): solve {:+.1} pp ({:.1}% -> {:.1}%), nodes {:+.1} ({:.1} -> {:.1})",
+                base_path.display(),
+                ws.phase2_solve_pct - base.embodied_flat.phase2_solve_pct,
+                base.embodied_flat.phase2_solve_pct,
+                ws.phase2_solve_pct,
+                ws.mean_phase2_nodes - base.embodied_flat.mean_phase2_nodes,
+                base.embodied_flat.mean_phase2_nodes,
+                ws.mean_phase2_nodes
+            );
+        }
+        if let Some(ae) = &report.causal_active_eig {
+            println!(
+                "  vs baseline causal   ({}): dir_F1 {:+.1} pp ({:.1}% -> {:.1}%), conf_F1 {:+.1} pp ({:.1}% -> {:.1}%)",
+                base_path.display(),
+                ae.directed_edge_f1_pct - base.causal_observational.directed_edge_f1_pct,
+                base.causal_observational.directed_edge_f1_pct,
+                ae.directed_edge_f1_pct,
+                ae.confounder_pair_f1_pct - base.causal_observational.confounder_pair_f1_pct,
+                base.causal_observational.confounder_pair_f1_pct,
+                ae.confounder_pair_f1_pct
+            );
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M131 Pillar 3 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

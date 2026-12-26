@@ -2599,3 +2599,27 @@
   - `bench scientist`: **`98.6%`** (`0.076s`).
   - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`94.90s`, `RSS=2029.7 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
   - `--compare data/baselines/m128_step0_workspace_agent.json`: **PASS** (`p2_cost -11.7`, `15.3 -> 3.7`).
+
+### D-140 — `M131`: Pillar 3 Compositional Embodied Sleep-Transfer (`SimWorld2D`) & `5–10`-Var Active Causal Science Lab *(2026-12-26)*
+
+- **Status:** **Completed — Honest Charter Partial** (`100%` pure Rust, `100%` CPU, `150.5 ms`, `29.8 MiB` RSS, `$0` GPU / `$0` cloud spend, `0` `.bpk` writes; `data/baselines/m131_step0_pillar3.json` added, all preserved baselines / `data/checkpoints/` / `data/backup_pre_m122/` / `data/sessions/live/` untouched; refs `R-302..R-307`).
+- **Scope & Files Touched:**
+  - `crates/neuroaxis-core/src/multi_causal.rs` & `lib.rs`: Pure-domain `MultiVarScm` (Kahn topological validation, excitatory/inhibitory weights, latent confounders, `sample_observational`, `execute_do`) and `MultiVarCausalTracker` (matched-pair base-rate-invariant interventional Bayesian inference, two-component sign mixture, `EIG / cost` design with diminishing-return probe penalty `1/(1+0.22*cnt)` and controlled `do(X=v, M=0)` mediation-blocking probes, Pearl backdoor observed-fork screening + FCI/PC single-variable d-separation check, clique-based latent clustering). Zero `thiserror`/`burn`/`image` deps, zero panics outside `#[cfg(test)]`.
+  - `crates/neuroaxis-workspace/src/pillar3_bench.rs` & `lib.rs`: Zero-oracle `VecDeque` BFS + real continuous `SimWorld2D::apply_motor_command` physics (`OP_*` offset to `10_001..=10_009` preventing `ConceptId` collision with `AssociativeMemory`), pure organic `Stitch` MDL compression (zero manual fallback minting), `ConceptRuntimeState` (`HJepaMacroPredictor`, `< 1 ms` read-only `JEPA-1` reflexes, `R-075`, `M67` quarantine, Wake-scoped checksum invariance), `36` blind Fisher-Yates-permuted `5–10`-var SCMs across `6` families with `AssociativeMemory` hidden-confounder concept minting & AGM retraction, noise rejection, raw `ThoughtIR` ToM compression, and CBOR v4 persistence probes.
+  - `crates/neuroaxis-cli/src/bench.rs` & `main.rs`: Added `bench pillar3 [--step0-only] [--seed N] [--show-samples] [--compare PATH] [--json PATH]`.
+- **4-Column Charter Scorecard (`m131-pillar3-world-model-science-v1`, `seed=131`, `150.5 ms`, `29.8 MiB` RSS):**
+  - **Part A (`SimWorld2D`, `24` unseen Phase-2 arenas, `max_nodes=18`):** `flat_zero_sleep` `0/24 (0.0%, 18.0n)` · `reactive_stateless_control` `1/24 (4.2%, 1.0n)` · `wake_sleep_no_repair` `24/24 (100.0%, 9.1n)` · **`wake_sleep_full` `24/24 (100.0%, +100.0 pp vs flat, +95.8 pp vs reactive, nodes -49.4%, inv=6, lvl=4, hjepa=0.0001 vs copy=0.0019, reflex=3 @ 74 µs, r075=0.60, m67=0, wake_ro=true, 30.1 ms)`**. Live `healed=0` / `post=89` (isolated `m131_3` unit repair test **PASS**: `1` patched, `0` collisions).
+  - **Part B (`36` blind `5–10`-var SCMs, `6` families):** `observational_only` `dir_F1=0.0%, SHD=4.50, conf_F1=0.0%` · `random_do_baseline` `dir_F1=70.4%, SHD=2.33, conf_F1=71.8%, lat_rec=77.8%, pure_DAG_FP=5` · **`active_eig_scientist` `dir_F1=76.7% (+76.7 pp vs obs, +6.3 pp vs rand), SHD=2.08, conf_F1=66.7%, lat_rec=69.4%, pure_DAG_FP=2, med_acc=16.7%, safe=100.0%, agm=69.4%, dict=100.0%`**.
+  - **Hygiene:** **`raw_id_leaks=0`, `ToM 27 → 1 (96.3%, diff=true)`, `noise=0/20`, `CBOR v4 PASS (emb=true, causal=true, agm=true)`**.
+- **Representative Raw Samples Inspected:**
+  - Organic 4-level `Stitch` hierarchy: `cid=1 (lvl=1): AdvanceDirect; Activate`, `cid=2 (lvl=1): FocusGoal; AdvanceDirect; VerifyGoal`, `cid=3 (lvl=2): FocusSwitch; cid=1`, `cid=4 (lvl=2): FocusKey; cid=1`, `cid=5 (lvl=3): cid=3; cid=4`, `cid=6 (lvl=4): cid=5; cid=2`.
+  - Unfolded ToM `ThoughtIR`: informed `"safe_key_skill"` (`1` node) vs uninformed `27`-node `L4 -> L3 -> L2 -> L1` tree (`0` raw `#id` leaks).
+  - Blind causal samples: `case=1 (N=5, K=1)` `pred_dir=2/2, pred_conf=1/1, clusters=[[1,2]]`; `case=2 (N=6, K=1)` `pred_dir=3/3, pred_conf=1/1, clusters=[[0,2]]`; `case=4 (N=5, K=1)` `pred_dir=2/2, pred_conf=1/1, clusters=[[0,2]]`; `case=19 (pure_dag_k0, N=6)` `pred_dir=6/5, pred_conf=1/0, clusters=[[1,3]]`.
+- **Full Global Verification Floor (All PASS):**
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **100% PASS** (exit `0`, incl. `m131_1..4` & all 4 invariants).
+  - `cargo xtask audit-licenses`: **PASS (`0` violations)**.
+  - `bench scientist`: **`98.6%`** (`0.075 s`).
+  - `bench abstraction --compare data/baselines/m125_step0_abstraction.json`: **PASS** (`T1/T2/T3 100.0%`, `recognition -77.3%`, `predicate PASS`).
+  - `bench list-string`, `bench workspace-agent`, `bench self-healing`: **PASS**.
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`97.05 s`, `RSS=1939.1 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
