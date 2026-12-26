@@ -10,15 +10,26 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub mod affect;
+pub mod concept_program;
 pub mod epistemic;
 pub mod jepa1;
 pub mod scientist;
 pub mod system1;
 pub mod thought_ir;
+pub use concept_program::{
+    AbstractionStatus, CmpOp, ConceptExpr, ConceptProgram, ConceptProgramLibrary, ConceptType,
+    ConceptValue, DEFAULT_MAX_CONCEPT_PROGRAMS, EvalBudget, EvalFailure, HumanCorrectionReport,
+    HumanProgramCorrection, MAX_PROGRAM_SAMPLES, MAX_REFUTED_TOMBSTONES, MAX_WAKE_PROGRAM_TRACES,
+    NullProgramHost, ProgramExecutionSample, ProgramHost, ProgramTrace, RepairConfig, RepairReport,
+    StitchConfig, StitchConsolidationReport, evaluate_expr, evaluate_program,
+    expr_guards_concept_with_fallback, match_pattern, repair_concept_programs_in_sleep,
+    rewrite_expr_with_concept, stitch_compress_traces, synthesize_discriminating_predicate,
+};
 pub use thought_ir::{
     AffectToneHint, ConceptUnfoldDefinition, ConceptUnfoldResolver, DEFAULT_UNFOLD_MAX_DEPTH,
     THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct, is_raw_unnamed_id_surface,
-    unfold_concept_for_listener, unfold_for_listener,
+    unfold_concept_expr_for_listener, unfold_concept_for_listener,
+    unfold_concept_program_for_listener, unfold_for_listener,
 };
 pub use affect::{
     AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState,

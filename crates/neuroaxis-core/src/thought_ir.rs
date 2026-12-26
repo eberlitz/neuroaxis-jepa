@@ -365,7 +365,7 @@ impl ThoughtNode {
         }
     }
 
-    fn has_raw_unnamed_id_leak(&self) -> bool {
+    pub fn has_raw_unnamed_id_leak(&self) -> bool {
         match self {
             Self::NamedConcept { surface, .. } => is_raw_unnamed_id_surface(surface),
             Self::Unfold { args, children, .. } => {
@@ -581,6 +581,509 @@ pub trait ConceptUnfoldResolver {
         concept: ConceptId,
         lang: &LanguageTag,
     ) -> Option<ConceptUnfoldDefinition>;
+
+    /// Optional unified `ConceptProgram` lookup (`M128-1`) enabling direct recursive unfolding
+    /// of control-flow (`If`, `RepeatUntil`, `Fallback`), higher-order (`Map`, `Filter`, `Fold`),
+    /// and arbitrary-depth relational (`And`, `RelMatch`, `Cmp`) abstractions.
+    fn concept_program(&self, _concept: ConceptId) -> Option<&crate::ConceptProgram> {
+        None
+    }
+}
+
+/// Recursively unfolds a [`crate::ConceptProgram`] for `listener` in `lang` (`M128-1`).
+pub fn unfold_concept_program_for_listener(
+    program: &crate::ConceptProgram,
+    lang: &LanguageTag,
+    listener: Option<ConceptId>,
+    resolver: &dyn ConceptUnfoldResolver,
+    max_depth: usize,
+) -> ThoughtNode {
+    if let Some(surface) = resolver.listener_known_surface(program.concept_id, lang, listener) {
+        let clean = surface.trim();
+        if !clean.is_empty() && !is_raw_unnamed_id_surface(clean) {
+            return ThoughtNode::NamedConcept {
+                id: program.concept_id,
+                surface: clean.to_string(),
+            };
+        }
+    }
+    let mut visiting = HashSet::new();
+    visiting.insert(program.concept_id);
+    let body_node = unfold_concept_expr_inner(
+        &program.body,
+        lang,
+        listener,
+        resolver,
+        1,
+        max_depth,
+        &mut visiting,
+    );
+    ThoughtNode::Unfold {
+        id: program.concept_id,
+        level: program.abstraction_level.max(1),
+        args: Vec::new(),
+        children: vec![body_node],
+    }
+}
+
+/// Recursively unfolds a [`crate::ConceptExpr`] AST into grounded [`ThoughtNode`]s (`M128-1`).
+pub fn unfold_concept_expr_for_listener(
+    expr: &crate::ConceptExpr,
+    lang: &LanguageTag,
+    listener: Option<ConceptId>,
+    resolver: &dyn ConceptUnfoldResolver,
+    max_depth: usize,
+) -> ThoughtNode {
+    let mut visiting = HashSet::new();
+    unfold_concept_expr_inner(expr, lang, listener, resolver, 0, max_depth, &mut visiting)
+}
+
+fn unfold_concept_expr_inner(
+    expr: &crate::ConceptExpr,
+    lang: &LanguageTag,
+    listener: Option<ConceptId>,
+    resolver: &dyn ConceptUnfoldResolver,
+    depth: usize,
+    max_depth: usize,
+    visiting: &mut HashSet<ConceptId>,
+) -> ThoughtNode {
+    use crate::{ConceptExpr, ConceptValue};
+
+    if depth >= max_depth {
+        return ThoughtNode::EpistemicState {
+            known: false,
+            uncertainty: 0.75,
+            gap: Some("unfolding depth limit".to_string()),
+        };
+    }
+
+    let safe_label = |raw: &str, fallback: &str| -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || is_raw_unnamed_id_surface(trimmed)
+            || contains_raw_unnamed_id_token(trimmed)
+        {
+            fallback.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    match expr {
+        ConceptExpr::Var(idx) => ThoughtNode::EpistemicState {
+            known: true,
+            uncertainty: 0.0,
+            gap: Some(format!("input {}", idx.saturating_add(1))),
+        },
+        ConceptExpr::Const(val) => match val {
+            ConceptValue::Concept(cid) => {
+                unfold_concept_inner(*cid, lang, listener, resolver, depth + 1, max_depth, visiting)
+            }
+            ConceptValue::List(items) => ThoughtNode::Sequence(
+                items
+                    .iter()
+                    .take(8)
+                    .map(|it| match it {
+                        ConceptValue::Concept(cid) => unfold_concept_inner(
+                            *cid,
+                            lang,
+                            listener,
+                            resolver,
+                            depth + 1,
+                            max_depth,
+                            visiting,
+                        ),
+                        other => ThoughtNode::EpistemicState {
+                            known: true,
+                            uncertainty: 0.0,
+                            gap: Some(safe_label(&other.display_compact(), "value")),
+                        },
+                    })
+                    .collect(),
+            ),
+            other => ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.0,
+                gap: Some(safe_label(&other.display_compact(), "value")),
+            },
+        },
+        ConceptExpr::Call { concept, args } => {
+            let head = unfold_concept_inner(
+                *concept,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            );
+            if args.is_empty() {
+                head
+            } else {
+                let unfolded_args: Vec<ThoughtNode> = args
+                    .iter()
+                    .map(|a| {
+                        unfold_concept_expr_inner(
+                            a,
+                            lang,
+                            listener,
+                            resolver,
+                            depth + 1,
+                            max_depth,
+                            visiting,
+                        )
+                    })
+                    .collect();
+                match head {
+                    ThoughtNode::Unfold {
+                        id,
+                        level,
+                        children,
+                        ..
+                    } => ThoughtNode::Unfold {
+                        id,
+                        level,
+                        args: unfolded_args,
+                        children,
+                    },
+                    other => ThoughtNode::Unfold {
+                        id: *concept,
+                        level: 1,
+                        args: unfolded_args,
+                        children: vec![other],
+                    },
+                }
+            }
+        }
+        ConceptExpr::Lambda { params, body } => ThoughtNode::Unfold {
+            id: ConceptId(0),
+            level: 0,
+            args: vec![ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.0,
+                gap: Some(format!("fn arity {params}")),
+            }],
+            children: vec![unfold_concept_expr_inner(
+                body,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )],
+        },
+        ConceptExpr::Map { list, func } => ThoughtNode::Proposition {
+            predicate: ConceptId(0),
+            predicate_label: "map".to_string(),
+            subject: Box::new(unfold_concept_expr_inner(
+                list,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            object: Box::new(unfold_concept_expr_inner(
+                func,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            polarity: true,
+            confidence: 1.0,
+        },
+        ConceptExpr::Filter { list, pred } => ThoughtNode::Proposition {
+            predicate: ConceptId(0),
+            predicate_label: "filter".to_string(),
+            subject: Box::new(unfold_concept_expr_inner(
+                list,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            object: Box::new(unfold_concept_expr_inner(
+                pred,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            polarity: true,
+            confidence: 1.0,
+        },
+        ConceptExpr::Fold { list, init, func } => ThoughtNode::Sequence(vec![
+            ThoughtNode::Proposition {
+                predicate: ConceptId(0),
+                predicate_label: "fold".to_string(),
+                subject: Box::new(unfold_concept_expr_inner(
+                    list,
+                    lang,
+                    listener,
+                    resolver,
+                    depth + 1,
+                    max_depth,
+                    visiting,
+                )),
+                object: Box::new(unfold_concept_expr_inner(
+                    func,
+                    lang,
+                    listener,
+                    resolver,
+                    depth + 1,
+                    max_depth,
+                    visiting,
+                )),
+                polarity: true,
+                confidence: 1.0,
+            },
+            unfold_concept_expr_inner(init, lang, listener, resolver, depth + 1, max_depth, visiting),
+        ]),
+        ConceptExpr::Seq(items) => ThoughtNode::Sequence(
+            items
+                .iter()
+                .map(|i| {
+                    unfold_concept_expr_inner(
+                        i,
+                        lang,
+                        listener,
+                        resolver,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    )
+                })
+                .collect(),
+        ),
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            let cond_n = unfold_concept_expr_inner(
+                cond,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            );
+            let then_n = unfold_concept_expr_inner(
+                then_br,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            );
+            let else_n = unfold_concept_expr_inner(
+                else_br,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            );
+            ThoughtNode::Contrast {
+                left: Box::new(ThoughtNode::Conditional {
+                    cond: Box::new(cond_n),
+                    then_branch: Box::new(then_n),
+                }),
+                right: Box::new(else_n),
+            }
+        }
+        ConceptExpr::RepeatUntil {
+            cond,
+            body,
+            max_iters,
+        } => ThoughtNode::Conditional {
+            cond: Box::new(unfold_concept_expr_inner(
+                cond,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            then_branch: Box::new(ThoughtNode::Proposition {
+                predicate: ConceptId(0),
+                predicate_label: format!("repeat up to {max_iters}"),
+                subject: Box::new(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.0,
+                    gap: Some("until condition".to_string()),
+                }),
+                object: Box::new(unfold_concept_expr_inner(
+                    body,
+                    lang,
+                    listener,
+                    resolver,
+                    depth + 1,
+                    max_depth,
+                    visiting,
+                )),
+                polarity: true,
+                confidence: 1.0,
+            }),
+        },
+        ConceptExpr::Fallback(branches) => {
+            let mut items: Vec<ThoughtNode> = branches
+                .iter()
+                .map(|b| {
+                    unfold_concept_expr_inner(
+                        b,
+                        lang,
+                        listener,
+                        resolver,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    )
+                })
+                .collect();
+            if items.len() == 2 {
+                let right = items.pop().unwrap_or(ThoughtNode::EpistemicState {
+                    known: false,
+                    uncertainty: 0.7,
+                    gap: Some("fallback".to_string()),
+                });
+                let left = items.pop().unwrap_or(ThoughtNode::EpistemicState {
+                    known: false,
+                    uncertainty: 0.7,
+                    gap: Some("primary".to_string()),
+                });
+                ThoughtNode::Contrast {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                }
+            } else {
+                ThoughtNode::Sequence(items)
+            }
+        }
+        ConceptExpr::RelMatch { predicate, args } => {
+            let pred_lbl = resolver
+                .listener_known_surface(*predicate, lang, listener)
+                .map(|s| safe_label(&s, "relates to"))
+                .unwrap_or_else(|| "relates to".to_string());
+            let subj = args
+                .first()
+                .map(|a| {
+                    unfold_concept_expr_inner(
+                        a,
+                        lang,
+                        listener,
+                        resolver,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    )
+                })
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.0,
+                    gap: Some("entity".to_string()),
+                });
+            let obj = args
+                .get(1)
+                .map(|a| {
+                    unfold_concept_expr_inner(
+                        a,
+                        lang,
+                        listener,
+                        resolver,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    )
+                })
+                .unwrap_or(ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.0,
+                    gap: Some("entity".to_string()),
+                });
+            ThoughtNode::Proposition {
+                predicate: *predicate,
+                predicate_label: pred_lbl,
+                subject: Box::new(subj),
+                object: Box::new(obj),
+                polarity: true,
+                confidence: 0.95,
+            }
+        }
+        ConceptExpr::And(items) => ThoughtNode::Sequence(
+            items
+                .iter()
+                .map(|i| {
+                    unfold_concept_expr_inner(
+                        i,
+                        lang,
+                        listener,
+                        resolver,
+                        depth + 1,
+                        max_depth,
+                        visiting,
+                    )
+                })
+                .collect(),
+        ),
+        ConceptExpr::Not(inner) => ThoughtNode::Proposition {
+            predicate: ConceptId(0),
+            predicate_label: "not".to_string(),
+            subject: Box::new(ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.0,
+                gap: Some("condition".to_string()),
+            }),
+            object: Box::new(unfold_concept_expr_inner(
+                inner,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            polarity: false,
+            confidence: 1.0,
+        },
+        ConceptExpr::Cmp { op, left, right } => ThoughtNode::Proposition {
+            predicate: ConceptId(0),
+            predicate_label: op.as_str().to_string(),
+            subject: Box::new(unfold_concept_expr_inner(
+                left,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            object: Box::new(unfold_concept_expr_inner(
+                right,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            )),
+            polarity: true,
+            confidence: 1.0,
+        },
+    }
 }
 
 /// Recursively unfolds a single `ConceptId` for `listener` in `lang`, bounded by `max_depth`
@@ -628,7 +1131,23 @@ fn unfold_concept_inner(
         };
     }
 
-    let result = if let Some(def) = resolver.concept_definition(concept, lang) {
+    let result = if let Some(program) = resolver.concept_program(concept) {
+        let body_node = unfold_concept_expr_inner(
+            &program.body,
+            lang,
+            listener,
+            resolver,
+            depth + 1,
+            max_depth,
+            visiting,
+        );
+        ThoughtNode::Unfold {
+            id: concept,
+            level: program.abstraction_level.max(1),
+            args: Vec::new(),
+            children: vec![body_node],
+        }
+    } else if let Some(def) = resolver.concept_definition(concept, lang) {
         let args: Vec<ThoughtNode> = def
             .args
             .into_iter()
@@ -1197,5 +1716,150 @@ mod tests {
         assert!(!is_raw_unnamed_id_surface("cat"));
         assert!(!is_raw_unnamed_id_surface("stack block"));
         assert!(!is_raw_unnamed_id_surface("Carbon"));
+    }
+
+    #[test]
+    fn m128_1_unfolds_nested_l3_concept_program_with_zero_leaks_and_tom_compression() {
+        use crate::{AbstractionStatus, ConceptExpr, ConceptProgram, ConceptType, ConceptValue};
+        use crate::scientist::SkillUtilityStats;
+
+        struct ProgResolver {
+            known: HashMap<ConceptId, String>,
+            progs: HashMap<ConceptId, ConceptProgram>,
+        }
+        impl ConceptUnfoldResolver for ProgResolver {
+            fn listener_known_surface(
+                &self,
+                concept: ConceptId,
+                _lang: &LanguageTag,
+                _listener: Option<ConceptId>,
+            ) -> Option<String> {
+                self.known.get(&concept).cloned()
+            }
+            fn concept_definition(
+                &self,
+                _concept: ConceptId,
+                _lang: &LanguageTag,
+            ) -> Option<ConceptUnfoldDefinition> {
+                None
+            }
+            fn concept_program(&self, concept: ConceptId) -> Option<&ConceptProgram> {
+                self.progs.get(&concept)
+            }
+        }
+
+        let op_fetch = ConceptId(1);
+        let op_clean = ConceptId(2);
+        let op_check = ConceptId(3);
+        let op_recover = ConceptId(4);
+        let l1 = ConceptId(10);
+        let l2 = ConceptId(20);
+        let l3 = ConceptId(30);
+
+        let mut known = HashMap::new();
+        known.insert(op_fetch, "fetch".to_string());
+        known.insert(op_clean, "clean".to_string());
+        known.insert(op_check, "valid".to_string());
+        known.insert(op_recover, "retry".to_string());
+
+        let mut progs = HashMap::new();
+        let mk = |cid, lvl, body| ConceptProgram {
+            concept_id: cid,
+            name_hint: String::new(),
+            arity: 1,
+            param_types: vec![ConceptType::Any],
+            return_type: ConceptType::Any,
+            preconditions: Vec::new(),
+            body,
+            abstraction_level: lvl,
+            status: AbstractionStatus::Verified,
+            mdl_gain: 1.0,
+            support: 2,
+            stats: SkillUtilityStats::default(),
+            effect_delta_vec: Vec::new(),
+            dependencies: Vec::new(),
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        };
+        progs.insert(
+            l1,
+            mk(
+                l1,
+                1,
+                ConceptExpr::Seq(vec![
+                    ConceptExpr::Call {
+                        concept: op_fetch,
+                        args: vec![],
+                    },
+                    ConceptExpr::Call {
+                        concept: op_clean,
+                        args: vec![],
+                    },
+                ]),
+            ),
+        );
+        progs.insert(
+            l2,
+            mk(
+                l2,
+                2,
+                ConceptExpr::If {
+                    cond: Box::new(ConceptExpr::RelMatch {
+                        predicate: op_check,
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    then_br: Box::new(ConceptExpr::Call {
+                        concept: l1,
+                        args: vec![],
+                    }),
+                    else_br: Box::new(ConceptExpr::Call {
+                        concept: op_recover,
+                        args: vec![],
+                    }),
+                },
+            ),
+        );
+        let l3_prog = mk(
+            l3,
+            3,
+            ConceptExpr::Fallback(vec![
+                ConceptExpr::Map {
+                    list: Box::new(ConceptExpr::Var(0)),
+                    func: Box::new(ConceptExpr::Const(ConceptValue::Concept(l2))),
+                },
+                ConceptExpr::RepeatUntil {
+                    cond: Box::new(ConceptExpr::RelMatch {
+                        predicate: op_check,
+                        args: vec![ConceptExpr::Var(0)],
+                    }),
+                    body: Box::new(ConceptExpr::Call {
+                        concept: op_recover,
+                        args: vec![],
+                    }),
+                    max_iters: 3,
+                },
+            ]),
+        );
+        progs.insert(l3, l3_prog.clone());
+
+        let lang = LanguageTag::en();
+        let uninf_resolver = ProgResolver {
+            known: known.clone(),
+            progs: progs.clone(),
+        };
+        let uninf_node = unfold_concept_program_for_listener(&l3_prog, &lang, None, &uninf_resolver, 10);
+        assert!(!uninf_node.has_raw_unnamed_id_leak());
+        let uninf_count = uninf_node.node_count();
+        assert!(uninf_count >= 10, "expected deep unfolding, got {uninf_count}");
+
+        known.insert(l3, "safe batch pipeline".to_string());
+        let inf_resolver = ProgResolver { known, progs };
+        let inf_node = unfold_concept_program_for_listener(&l3_prog, &lang, None, &inf_resolver, 10);
+        assert!(!inf_node.has_raw_unnamed_id_leak());
+        let inf_count = inf_node.node_count();
+        assert_eq!(inf_count, 1);
+        let compression = 1.0 - (inf_count as f32 / uninf_count as f32);
+        assert!(compression >= 0.5, "expected >= 50% ToM compression, got {compression}");
     }
 }

@@ -23,10 +23,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neuroaxis_core::{
-    AffectToneHint, ConceptId, DEFAULT_CONCEPT_DIM, DEFAULT_UNFOLD_MAX_DEPTH, GroundedActionStep,
-    GroundedAtom, LanguageTag, PartOfSpeech, ProceduralSkillLibrary, SemanticCategory,
-    THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
-    unfold_concept_for_listener, unfold_for_listener,
+    AffectToneHint, ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, DEFAULT_UNFOLD_MAX_DEPTH,
+    EvalFailure, GroundedActionStep, GroundedAtom, LanguageTag, PartOfSpeech,
+    ProceduralSkillLibrary, ProgramHost, SemanticCategory, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR,
+    ThoughtNode, ThoughtSpeechAct, cosine_similarity, l2_normalize, unfold_concept_for_listener,
+    unfold_for_listener,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -666,10 +667,41 @@ pub enum GridOp {
     RecolorToRarest = 29,
     DetectBg = 30,
     CountObjsToBar = 31,
+    // 4-Way Gravity & Movement (5)
+    GravityUp = 32,
+    GravityLeft = 33,
+    GravityRight = 34,
+    MoveObjsToNearestBoundary = 35,
+    MoveObjsTowardCenter = 36,
+    // Object Topology, Orientation & Uniqueness Filtering (9)
+    KeepSolidObjs = 37,
+    KeepHorizontalObjs = 38,
+    KeepVerticalObjs = 39,
+    KeepLeftObj = 40,
+    KeepRightObj = 41,
+    KeepUniqueShapeObjs = 42,
+    KeepRepeatedShapeObjs = 43,
+    DropSinglePixels = 44,
+    KeepSinglePixels = 45,
+    // Geometry, Symmetry & Spatial Dividers (9)
+    CompleteSymmetryH = 46,
+    CompleteSymmetryV = 47,
+    CompleteSymmetryRot180 = 48,
+    MarkGridCenter = 49,
+    ExtractCenterCell = 50,
+    CropAboveDivider = 51,
+    CropBelowDivider = 52,
+    ExtendRays4Dir = 53,
+    KeepOutsideLargestBbox = 54,
+    // Color, Ordering & Copy (3)
+    SwapTwoFgColors = 55,
+    SortObjsBySizeH = 56,
+    CopyLargestToMarkers = 57,
 }
 
 impl GridOp {
-    pub const ALL: [GridOp; 32] = [
+    pub const COUNT: usize = 58;
+    pub const ALL: [GridOp; 58] = [
         Self::FlipH,
         Self::FlipV,
         Self::Rot90,
@@ -702,6 +734,32 @@ impl GridOp {
         Self::RecolorToRarest,
         Self::DetectBg,
         Self::CountObjsToBar,
+        Self::GravityUp,
+        Self::GravityLeft,
+        Self::GravityRight,
+        Self::MoveObjsToNearestBoundary,
+        Self::MoveObjsTowardCenter,
+        Self::KeepSolidObjs,
+        Self::KeepHorizontalObjs,
+        Self::KeepVerticalObjs,
+        Self::KeepLeftObj,
+        Self::KeepRightObj,
+        Self::KeepUniqueShapeObjs,
+        Self::KeepRepeatedShapeObjs,
+        Self::DropSinglePixels,
+        Self::KeepSinglePixels,
+        Self::CompleteSymmetryH,
+        Self::CompleteSymmetryV,
+        Self::CompleteSymmetryRot180,
+        Self::MarkGridCenter,
+        Self::ExtractCenterCell,
+        Self::CropAboveDivider,
+        Self::CropBelowDivider,
+        Self::ExtendRays4Dir,
+        Self::KeepOutsideLargestBbox,
+        Self::SwapTwoFgColors,
+        Self::SortObjsBySizeH,
+        Self::CopyLargestToMarkers,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -738,6 +796,32 @@ impl GridOp {
             Self::RecolorToRarest => "recolor to rarest",
             Self::DetectBg => "detect background color",
             Self::CountObjsToBar => "count objects row",
+            Self::GravityUp => "gravity up",
+            Self::GravityLeft => "gravity left",
+            Self::GravityRight => "gravity right",
+            Self::MoveObjsToNearestBoundary => "move objects to boundary",
+            Self::MoveObjsTowardCenter => "move objects to center",
+            Self::KeepSolidObjs => "keep solid objects",
+            Self::KeepHorizontalObjs => "keep horizontal objects",
+            Self::KeepVerticalObjs => "keep vertical objects",
+            Self::KeepLeftObj => "keep leftmost object",
+            Self::KeepRightObj => "keep rightmost object",
+            Self::KeepUniqueShapeObjs => "keep unique shape",
+            Self::KeepRepeatedShapeObjs => "keep repeated shapes",
+            Self::DropSinglePixels => "remove single pixels",
+            Self::KeepSinglePixels => "keep single pixels",
+            Self::CompleteSymmetryH => "complete horizontal symmetry",
+            Self::CompleteSymmetryV => "complete vertical symmetry",
+            Self::CompleteSymmetryRot180 => "complete rotational symmetry",
+            Self::MarkGridCenter => "mark grid center",
+            Self::ExtractCenterCell => "extract center cell",
+            Self::CropAboveDivider => "crop above divider",
+            Self::CropBelowDivider => "crop below divider",
+            Self::ExtendRays4Dir => "extend rays 4-way",
+            Self::KeepOutsideLargestBbox => "keep outside largest frame",
+            Self::SwapTwoFgColors => "swap two colors",
+            Self::SortObjsBySizeH => "sort objects by size",
+            Self::CopyLargestToMarkers => "copy largest to markers",
         }
     }
 
@@ -1249,6 +1333,457 @@ impl GridOp {
                 let color = cur.dominant_fg_color(bg)?;
                 Grid::filled(1, n, color)?
             }
+            Self::GravityUp => {
+                let mut out = Grid::filled(h, w, bg)?;
+                for c in 0..w {
+                    let mut wr = 0usize;
+                    for r in 0..h {
+                        if let Some(v) = cur.get(r, c) {
+                            if v != bg {
+                                out.set(wr, c, v);
+                                wr += 1;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Self::GravityLeft => {
+                let mut out = Grid::filled(h, w, bg)?;
+                for r in 0..h {
+                    let mut wc = 0usize;
+                    for c in 0..w {
+                        if let Some(v) = cur.get(r, c) {
+                            if v != bg {
+                                out.set(r, wc, v);
+                                wc += 1;
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Self::GravityRight => {
+                let mut out = Grid::filled(h, w, bg)?;
+                for r in 0..h {
+                    let mut wc = w;
+                    for c in (0..w).rev() {
+                        if let Some(v) = cur.get(r, c) {
+                            if v != bg && wc > 0 {
+                                wc -= 1;
+                                out.set(r, wc, v);
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Self::MoveObjsToNearestBoundary => {
+                let comps = extract_components(cur, bg);
+                if comps.is_empty() {
+                    return None;
+                }
+                let mut out = Grid::filled(h, w, bg)?;
+                for comp in &comps {
+                    let dt = comp.min_r;
+                    let db = h.saturating_sub(1 + comp.max_r);
+                    let dl = comp.min_c;
+                    let dr = w.saturating_sub(1 + comp.max_c);
+                    let min_d = dt.min(db).min(dl).min(dr);
+                    let (sr, sc): (isize, isize) = if min_d == dt {
+                        (-(dt as isize), 0)
+                    } else if min_d == db {
+                        (db as isize, 0)
+                    } else if min_d == dl {
+                        (0, -(dl as isize))
+                    } else {
+                        (0, dr as isize)
+                    };
+                    for &(r, c) in &comp.cells {
+                        let nr = (r as isize + sr).clamp(0, h as isize - 1) as usize;
+                        let nc = (c as isize + sc).clamp(0, w as isize - 1) as usize;
+                        if let Some(v) = cur.get(r, c) {
+                            out.set(nr, nc, v);
+                        }
+                    }
+                }
+                out
+            }
+            Self::MoveObjsTowardCenter => {
+                let comps = extract_components(cur, bg);
+                if comps.is_empty() {
+                    return None;
+                }
+                let center_r = (h.saturating_sub(1)) as f32 * 0.5;
+                let center_c = (w.saturating_sub(1)) as f32 * 0.5;
+                let mut out = Grid::filled(h, w, bg)?;
+                for comp in &comps {
+                    let cr = (comp.min_r + comp.max_r) as f32 * 0.5;
+                    let cc = (comp.min_c + comp.max_c) as f32 * 0.5;
+                    let dr = if (center_r - cr).abs() < 0.5 {
+                        0
+                    } else if center_r > cr {
+                        1
+                    } else {
+                        -1
+                    };
+                    let dc = if (center_c - cc).abs() < 0.5 {
+                        0
+                    } else if center_c > cc {
+                        1
+                    } else {
+                        -1
+                    };
+                    for &(r, c) in &comp.cells {
+                        let nr = (r as isize + dr).clamp(0, h as isize - 1) as usize;
+                        let nc = (c as isize + dc).clamp(0, w as isize - 1) as usize;
+                        if let Some(v) = cur.get(r, c) {
+                            out.set(nr, nc, v);
+                        }
+                    }
+                }
+                out
+            }
+            Self::KeepSolidObjs => {
+                let comps = extract_components(cur, bg);
+                let keep: Vec<&GridComponent> =
+                    comps.iter().filter(|c| !c.has_enclosed_hole).collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::KeepHorizontalObjs => {
+                let comps = extract_components(cur, bg);
+                let keep: Vec<&GridComponent> = comps
+                    .iter()
+                    .filter(|c| (c.max_c - c.min_c) > (c.max_r - c.min_r))
+                    .collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::KeepVerticalObjs => {
+                let comps = extract_components(cur, bg);
+                let keep: Vec<&GridComponent> = comps
+                    .iter()
+                    .filter(|c| (c.max_r - c.min_r) > (c.max_c - c.min_c))
+                    .collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::KeepLeftObj => {
+                let comps = extract_components(cur, bg);
+                let best = comps.iter().min_by_key(|c| (c.min_c, c.min_r))?;
+                mask_to_components(cur, bg, &[best])
+            }
+            Self::KeepRightObj => {
+                let comps = extract_components(cur, bg);
+                let best = comps.iter().max_by_key(|c| (c.max_c, c.max_r))?;
+                mask_to_components(cur, bg, &[best])
+            }
+            Self::KeepUniqueShapeObjs => {
+                let comps = extract_components(cur, bg);
+                if comps.len() < 2 {
+                    return None;
+                }
+                let mut sigs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(comps.len());
+                let mut freq: HashMap<Vec<(usize, usize)>, usize> = HashMap::new();
+                for c in &comps {
+                    let mut s: Vec<(usize, usize)> = c
+                        .cells
+                        .iter()
+                        .map(|&(r, col)| (r - c.min_r, col - c.min_c))
+                        .collect();
+                    s.sort_unstable();
+                    *freq.entry(s.clone()).or_insert(0) += 1;
+                    sigs.push(s);
+                }
+                let keep: Vec<&GridComponent> = comps
+                    .iter()
+                    .zip(sigs.iter())
+                    .filter(|(_, s)| freq.get(*s).copied().unwrap_or(0) == 1)
+                    .map(|(c, _)| c)
+                    .collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::KeepRepeatedShapeObjs => {
+                let comps = extract_components(cur, bg);
+                if comps.len() < 2 {
+                    return None;
+                }
+                let mut sigs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(comps.len());
+                let mut freq: HashMap<Vec<(usize, usize)>, usize> = HashMap::new();
+                for c in &comps {
+                    let mut s: Vec<(usize, usize)> = c
+                        .cells
+                        .iter()
+                        .map(|&(r, col)| (r - c.min_r, col - c.min_c))
+                        .collect();
+                    s.sort_unstable();
+                    *freq.entry(s.clone()).or_insert(0) += 1;
+                    sigs.push(s);
+                }
+                let keep: Vec<&GridComponent> = comps
+                    .iter()
+                    .zip(sigs.iter())
+                    .filter(|(_, s)| freq.get(*s).copied().unwrap_or(0) >= 2)
+                    .map(|(c, _)| c)
+                    .collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::DropSinglePixels => {
+                let comps = extract_components(cur, bg);
+                let keep: Vec<&GridComponent> = comps.iter().filter(|c| c.area > 1).collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::KeepSinglePixels => {
+                let comps = extract_components(cur, bg);
+                let keep: Vec<&GridComponent> = comps.iter().filter(|c| c.area == 1).collect();
+                if keep.is_empty() || keep.len() == comps.len() {
+                    return None;
+                }
+                mask_to_components(cur, bg, &keep)
+            }
+            Self::CompleteSymmetryH => {
+                let mut out = cur.clone();
+                let mut changed = false;
+                for r in 0..h {
+                    for c in 0..w {
+                        let v = cur.cells[r * w + c];
+                        let mc = w - 1 - c;
+                        if v != bg && out.cells[r * w + mc] == bg {
+                            out.cells[r * w + mc] = v;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                out
+            }
+            Self::CompleteSymmetryV => {
+                let mut out = cur.clone();
+                let mut changed = false;
+                for r in 0..h {
+                    let mr = h - 1 - r;
+                    for c in 0..w {
+                        let v = cur.cells[r * w + c];
+                        if v != bg && out.cells[mr * w + c] == bg {
+                            out.cells[mr * w + c] = v;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                out
+            }
+            Self::CompleteSymmetryRot180 => {
+                let mut out = cur.clone();
+                let mut changed = false;
+                for r in 0..h {
+                    let mr = h - 1 - r;
+                    for c in 0..w {
+                        let mc = w - 1 - c;
+                        let v = cur.cells[r * w + c];
+                        if v != bg && out.cells[mr * w + mc] == bg {
+                            out.cells[mr * w + mc] = v;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                out
+            }
+            Self::MarkGridCenter => {
+                let (min_r, max_r, min_c, max_c) = cur.fg_bbox(bg)?;
+                let fill = cur.rarest_fg_color(bg).unwrap_or(2);
+                let mut out = cur.clone();
+                let cr = (min_r + max_r) / 2;
+                let cc = (min_c + max_c) / 2;
+                out.set(cr, cc, fill);
+                out
+            }
+            Self::ExtractCenterCell => {
+                let (min_r, max_r, min_c, max_c) = cur.fg_bbox(bg)?;
+                let cr = (min_r + max_r) / 2;
+                let cc = (min_c + max_c) / 2;
+                let v = cur.get(cr, cc)?;
+                Grid::filled(1, 1, v)?
+            }
+            Self::CropAboveDivider => {
+                let div_r = (1..h.saturating_sub(1)).find(|&r| {
+                    let first = cur.cells[r * w];
+                    first != bg && (1..w).all(|c| cur.cells[r * w + c] == first)
+                })?;
+                let mut out = Grid::filled(div_r, w, bg)?;
+                for r in 0..div_r {
+                    for c in 0..w {
+                        out.set(r, c, cur.cells[r * w + c]);
+                    }
+                }
+                out
+            }
+            Self::CropBelowDivider => {
+                let div_r = (1..h.saturating_sub(1)).find(|&r| {
+                    let first = cur.cells[r * w];
+                    first != bg && (1..w).all(|c| cur.cells[r * w + c] == first)
+                })?;
+                let nh = h.saturating_sub(div_r + 1);
+                if nh == 0 {
+                    return None;
+                }
+                let mut out = Grid::filled(nh, w, bg)?;
+                for r in 0..nh {
+                    for c in 0..w {
+                        out.set(r, c, cur.cells[(div_r + 1 + r) * w + c]);
+                    }
+                }
+                out
+            }
+            Self::ExtendRays4Dir => {
+                let mut out = cur.clone();
+                let mut changed = false;
+                for r in 0..h {
+                    for c in 0..w {
+                        let v = cur.cells[r * w + c];
+                        if v == bg {
+                            continue;
+                        }
+                        let alone = neighbors4(r, c, h, w)
+                            .iter()
+                            .all(|&(nr, nc)| cur.cells[nr * w + nc] == bg);
+                        if alone {
+                            for cc in 0..w {
+                                if out.cells[r * w + cc] == bg {
+                                    out.cells[r * w + cc] = v;
+                                    changed = true;
+                                }
+                            }
+                            for rr in 0..h {
+                                if out.cells[rr * w + c] == bg {
+                                    out.cells[rr * w + c] = v;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                out
+            }
+            Self::KeepOutsideLargestBbox => {
+                let comps = extract_components(cur, bg);
+                if comps.len() < 2 {
+                    return None;
+                }
+                let largest = comps.iter().max_by_key(|c| c.area)?;
+                let mut out = cur.clone();
+                for r in largest.min_r..=largest.max_r {
+                    for c in largest.min_c..=largest.max_c {
+                        out.set(r, c, bg);
+                    }
+                }
+                if out.fg_count(bg) == 0 {
+                    return None;
+                }
+                out
+            }
+            Self::SwapTwoFgColors => {
+                let counts = cur.color_counts();
+                let mut cols: Vec<u8> = (0u8..10)
+                    .filter(|&c| c != bg && counts[c as usize] > 0)
+                    .collect();
+                if cols.len() != 2 {
+                    return None;
+                }
+                cols.sort_unstable();
+                let (c0, c1) = (cols[0], cols[1]);
+                let mut out = cur.clone();
+                for cell in out.cells.iter_mut() {
+                    if *cell == c0 {
+                        *cell = c1;
+                    } else if *cell == c1 {
+                        *cell = c0;
+                    }
+                }
+                out
+            }
+            Self::SortObjsBySizeH => {
+                let mut comps = extract_components(cur, bg);
+                if comps.len() < 2 {
+                    return None;
+                }
+                comps.sort_by_key(|c| c.area);
+                let mut out = Grid::filled(h, w, bg)?;
+                let mut cursor_c = 0usize;
+                for comp in &comps {
+                    let bw = comp.max_c - comp.min_c + 1;
+                    if cursor_c + bw > w {
+                        break;
+                    }
+                    for &(r, c) in &comp.cells {
+                        let nr = r - comp.min_r;
+                        let nc = cursor_c + (c - comp.min_c);
+                        if nr < h && nc < w {
+                            if let Some(v) = cur.get(r, c) {
+                                out.set(nr, nc, v);
+                            }
+                        }
+                    }
+                    cursor_c += bw + 1;
+                }
+                out
+            }
+            Self::CopyLargestToMarkers => {
+                let comps = extract_components(cur, bg);
+                if comps.len() < 2 {
+                    return None;
+                }
+                let largest = comps.iter().max_by_key(|c| c.area)?;
+                let markers: Vec<&GridComponent> = comps
+                    .iter()
+                    .filter(|c| c.area == 1 && !std::ptr::eq(*c, largest))
+                    .collect();
+                if markers.is_empty() {
+                    return None;
+                }
+                let mut out = cur.clone();
+                let lr = (largest.min_r + largest.max_r) / 2;
+                let lc = (largest.min_c + largest.max_c) / 2;
+                for m in markers {
+                    let (mr, mc) = m.cells[0];
+                    for &(r, c) in &largest.cells {
+                        let nr = mr as isize + (r as isize - lr as isize);
+                        let nc = mc as isize + (c as isize - lc as isize);
+                        if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                            if let Some(v) = cur.get(r, c) {
+                                out.set(nr as usize, nc as usize, v);
+                            }
+                        }
+                    }
+                }
+                out
+            }
         };
 
         Some(GridState {
@@ -1290,7 +1825,7 @@ fn deterministic_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
 
 #[derive(Debug, Clone)]
 pub struct GridPrimitiveRegistry {
-    pub op_to_cid: [ConceptId; 32],
+    pub op_to_cid: [ConceptId; GridOp::COUNT],
     pub cid_to_op: HashMap<ConceptId, GridOp>,
     pub p_grid: ConceptId,
 }
@@ -1298,8 +1833,8 @@ pub struct GridPrimitiveRegistry {
 impl GridPrimitiveRegistry {
     pub fn seed_into(mem: &mut AssociativeMemory, lang: &LanguageTag) -> Self {
         let dim = mem.dim();
-        let mut op_to_cid = [ConceptId(0); 32];
-        let mut cid_to_op = HashMap::with_capacity(32);
+        let mut op_to_cid = [ConceptId(0); GridOp::COUNT];
+        let mut cid_to_op = HashMap::with_capacity(GridOp::COUNT);
         for (idx, &op) in GridOp::ALL.iter().enumerate() {
             let cid = mem
                 .insert_concept(
@@ -1334,8 +1869,8 @@ impl GridPrimitiveRegistry {
     }
 
     pub fn from_existing(mem: &AssociativeMemory, lang: &LanguageTag) -> Option<Self> {
-        let mut op_to_cid = [ConceptId(0); 32];
-        let mut cid_to_op = HashMap::with_capacity(32);
+        let mut op_to_cid = [ConceptId(0); GridOp::COUNT];
+        let mut cid_to_op = HashMap::with_capacity(GridOp::COUNT);
         for (idx, &op) in GridOp::ALL.iter().enumerate() {
             let cid = mem
                 .lookup_lexeme(lang, op.label())?
@@ -1397,6 +1932,227 @@ pub fn encode_dataflow_trace(
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// M128-5: Unified ProgramHost + General 512d Visual Grid-Delta Encoder
+// ---------------------------------------------------------------------------
+
+/// Arena-backed `ConceptARC` visual host implementing [`ProgramHost`] (`M128-5`).
+/// Rejects empty all-background / zero-dimension grids as degenerate outputs so
+/// `Stitch` Check 2 directly blocks `M127`-style empty-grid macros.
+#[derive(Debug, Default)]
+pub struct GridProgramHost {
+    pub grids: Vec<GridState>,
+    pub cid_to_op: HashMap<ConceptId, GridOp>,
+}
+
+impl GridProgramHost {
+    pub fn from_registry(reg: &GridPrimitiveRegistry) -> Self {
+        Self {
+            grids: Vec::new(),
+            cid_to_op: reg.cid_to_op.clone(),
+        }
+    }
+
+    pub fn insert_state(&mut self, state: GridState) -> ConceptValue {
+        let id = self.grids.len() as u64;
+        self.grids.push(state);
+        ConceptValue::Handle {
+            domain: "grid".to_string(),
+            id,
+        }
+    }
+
+    pub fn get_state(&self, value: &ConceptValue) -> Option<&GridState> {
+        match value {
+            ConceptValue::Handle { domain, id } if domain == "grid" => {
+                self.grids.get(*id as usize)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ProgramHost for GridProgramHost {
+    fn call_primitive(
+        &mut self,
+        op: ConceptId,
+        args: &[ConceptValue],
+    ) -> Result<ConceptValue, EvalFailure> {
+        let [arg] = args else {
+            return Err(EvalFailure::ArityMismatch {
+                expected: 1,
+                got: args.len(),
+            });
+        };
+        let state = self
+            .get_state(arg)
+            .cloned()
+            .ok_or_else(|| EvalFailure::HostError("expected grid handle".to_string()))?;
+        let Some(&grid_op) = self.cid_to_op.get(&op) else {
+            return Err(EvalFailure::HostError(format!("unknown grid op {}", op.0)));
+        };
+        let next = grid_op
+            .apply(&state)
+            .ok_or_else(|| EvalFailure::HostError(format!("grid op {} returned None", grid_op.label())))?;
+        Ok(self.insert_state(next))
+    }
+
+    fn eval_relation(&self, _predicate: ConceptId, _args: &[ConceptValue]) -> bool {
+        false
+    }
+
+    fn is_degenerate_output(&self, value: &ConceptValue) -> bool {
+        if let Some(st) = self.get_state(value) {
+            st.current.height == 0
+                || st.current.width == 0
+                || st.current.fg_count(st.bg) == 0
+        } else {
+            value.is_empty_constant()
+        }
+    }
+}
+
+/// Deterministic general `512d` visual feature vector for any `Grid` (`M128-5` JEPA-2 Propose).
+pub fn encode_grid_512d(grid: &Grid, bg: u8) -> Vec<f32> {
+    let mut v = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let h = grid.height.max(1) as f32;
+    let w = grid.width.max(1) as f32;
+    let total = grid.cell_count().max(1) as f32;
+    let fg = grid.fg_count(bg) as f32;
+    let counts = grid.color_counts();
+    let distinct_fg = counts
+        .iter()
+        .enumerate()
+        .filter(|(c, &n)| *c as u8 != bg && n > 0)
+        .count() as f32;
+
+    v[0] = (h / 30.0).clamp(0.0, 1.0);
+    v[1] = (w / 30.0).clamp(0.0, 1.0);
+    v[2] = (h / w).min(4.0) / 4.0;
+    v[3] = fg / total;
+    v[4] = distinct_fg / 9.0;
+    for (c, &n) in counts.iter().enumerate() {
+        v[5 + c] = n as f32 / total;
+    }
+
+    let comps = extract_components(grid, bg);
+    let n_comp = comps.len() as f32;
+    let n_hole = comps.iter().filter(|c| c.has_enclosed_hole).count() as f32;
+    let n_horiz = comps
+        .iter()
+        .filter(|c| (c.max_c - c.min_c) > (c.max_r - c.min_r))
+        .count() as f32;
+    let n_vert = comps
+        .iter()
+        .filter(|c| (c.max_r - c.min_r) > (c.max_c - c.min_c))
+        .count() as f32;
+    let n_single = comps.iter().filter(|c| c.area == 1).count() as f32;
+    v[16] = (n_comp / 12.0).clamp(0.0, 1.0);
+    v[17] = n_hole / n_comp.max(1.0);
+    v[18] = n_horiz / n_comp.max(1.0);
+    v[19] = n_vert / n_comp.max(1.0);
+    v[20] = n_single / n_comp.max(1.0);
+
+    // H & V symmetry scores.
+    let mut sym_h = 0usize;
+    let mut sym_v = 0usize;
+    for r in 0..grid.height {
+        for c in 0..grid.width {
+            let cur = grid.cells[r * grid.width + c];
+            if cur == grid.cells[r * grid.width + (grid.width - 1 - c)] {
+                sym_h += 1;
+            }
+            if cur == grid.cells[(grid.height - 1 - r) * grid.width + c] {
+                sym_v += 1;
+            }
+        }
+    }
+    v[21] = sym_h as f32 / total;
+    v[22] = sym_v as f32 / total;
+
+    // Bounding-box occupancy & center of mass.
+    if let Some((min_r, max_r, min_c, max_c)) = grid.fg_bbox(bg) {
+        let bh = (max_r - min_r + 1) as f32;
+        let bw = (max_c - min_c + 1) as f32;
+        v[23] = bh / h;
+        v[24] = bw / w;
+        v[25] = fg / (bh * bw).max(1.0);
+        v[26] = ((min_r + max_r) as f32 * 0.5) / h;
+        v[27] = ((min_c + max_c) as f32 * 0.5) / w;
+    }
+
+    // Coarse 8x8 downsampled foreground occupancy projection into slots 32..96.
+    for br in 0..8usize {
+        for bc in 0..8usize {
+            let r0 = (br * grid.height) / 8;
+            let r1 = (((br + 1) * grid.height) / 8).max(r0 + 1).min(grid.height);
+            let c0 = (bc * grid.width) / 8;
+            let c1 = (((bc + 1) * grid.width) / 8).max(c0 + 1).min(grid.width);
+            let mut hit = 0usize;
+            let mut cells = 0usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    cells += 1;
+                    if grid.cells[r * grid.width + c] != bg {
+                        hit += 1;
+                    }
+                }
+            }
+            v[32 + br * 8 + bc] = hit as f32 / cells.max(1) as f32;
+        }
+    }
+
+    l2_normalize(&v)
+}
+
+/// Computes the normalized `512d` visual transformation delta `Δz` across a task's train demos.
+pub fn task_delta_512d(train_pairs: &[GridPair]) -> Vec<f32> {
+    let mut acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    if train_pairs.is_empty() {
+        return acc;
+    }
+    for pair in train_pairs {
+        let fi = encode_grid_512d(&pair.input, 0);
+        let fo = encode_grid_512d(&pair.output, 0);
+        for d in 0..DEFAULT_CONCEPT_DIM {
+            acc[d] += fo[d] - fi[d];
+        }
+    }
+    l2_normalize(&acc)
+}
+
+/// Returns `true` if `ops` contains consecutive identical ops or produces mostly failed /
+/// empty / identity outputs on `wake_tasks`.
+fn is_degenerate_macro_on_wake(ops: &[GridOp], wake_tasks: &[ConceptArcTask]) -> bool {
+    if ops.windows(2).any(|w| w[0] == w[1]) {
+        return true;
+    }
+    let mut saw_non_empty_non_id = false;
+    let mut total_attempts = 0usize;
+    let mut failed_or_empty = 0usize;
+    for t in wake_tasks.iter().take(24) {
+        for pair in &t.train {
+            total_attempts += 1;
+            let st = GridState::from_input(&pair.input);
+            let mut cur = st.clone();
+            let mut ok = true;
+            for &op in ops {
+                let Some(n) = op.apply(&cur) else {
+                    ok = false;
+                    break;
+                };
+                cur = n;
+            }
+            if !ok || cur.current.fg_count(cur.bg) == 0 {
+                failed_or_empty += 1;
+            } else if cur.current != st.current {
+                saw_non_empty_non_id = true;
+            }
+        }
+    }
+    total_attempts > 0 && (!saw_non_empty_non_id || failed_or_empty * 2 >= total_attempts)
+}
+
 #[derive(Debug, Clone)]
 pub struct MacroAction {
     pub skill_id: u64,
@@ -1404,6 +2160,7 @@ pub struct MacroAction {
     pub abstraction_level: u8,
     pub mdl_gain: f32,
     pub ops: Vec<GridOp>,
+    pub effect_delta_vec: Vec<f32>,
 }
 
 fn resolve_concept_to_ops_inner(
@@ -1478,6 +2235,7 @@ pub fn compile_macro_actions(
                 abstraction_level: sk.abstraction_level.max(1),
                 mdl_gain: sk.mdl_gain,
                 ops,
+                effect_delta_vec: sk.effect_delta_vec.clone(),
             });
         }
     }
@@ -1663,6 +2421,19 @@ pub fn synthesize_grid_program(
     max_nodes: usize,
     max_depth: usize,
 ) -> SynthesisResult {
+    synthesize_grid_program_guided(train_pairs, reg, macros, None, max_nodes, max_depth)
+}
+
+/// Execution-guided best-first grid synthesizer with optional Wake-learned `512d` `JEPA-2` Propose
+/// vectors (`M128-5`). `op_propose_vecs` is `None` for `flat_zero_sleep`.
+pub fn synthesize_grid_program_guided(
+    train_pairs: &[GridPair],
+    reg: &GridPrimitiveRegistry,
+    macros: &[MacroAction],
+    op_propose_vecs: Option<&HashMap<ConceptId, Vec<f32>>>,
+    max_nodes: usize,
+    max_depth: usize,
+) -> SynthesisResult {
     let init_states: Vec<GridState> = train_pairs
         .iter()
         .map(|p| GridState::from_input(&p.input))
@@ -1700,6 +2471,13 @@ pub fn synthesize_grid_program(
 
     let mut nodes_expanded = 0usize;
     let mut candidate_evals = 0usize;
+    let mut first_exact_at_nodes: Option<usize> = None;
+
+    let task_dz_guided = if macros.iter().any(|m| !m.effect_delta_vec.is_empty()) {
+        Some(task_delta_512d(train_pairs))
+    } else {
+        None
+    };
 
     let record_fallback = |fallbacks: &mut Vec<SynthesizedProgram>, prog: SynthesizedProgram| {
         if fallbacks.iter().any(|p| p.unfolded_ops == prog.unfolded_ops) {
@@ -1721,13 +2499,36 @@ pub fn synthesize_grid_program(
         if exact_attempts.len() >= 2 || nodes_expanded >= max_nodes {
             break;
         }
+        if let Some(n1) = first_exact_at_nodes {
+            if nodes_expanded >= n1.saturating_add(30) {
+                break;
+            }
+        }
         if node.depth >= max_depth {
             continue;
         }
         nodes_expanded += 1;
 
         // Expand learned macros first (preferring higher abstraction level / ΔMDL).
-        for m in macros {
+        // When `effect_delta_vec` is populated (M128-5 JEPA-2 Propose), skip unrelated macros
+        // so cross-group transfer never burns budget on irrelevant skills.
+        let mut ranked_macros: Vec<(&MacroAction, f32)> = macros
+            .iter()
+            .filter_map(|m| {
+                if let (Some(dz), false) = (task_dz_guided.as_ref(), m.effect_delta_vec.is_empty()) {
+                    let sim = cosine_similarity(dz, &m.effect_delta_vec);
+                    if sim <= 0.08 {
+                        return None;
+                    }
+                    Some((m, sim + (m.abstraction_level as f32) * 0.08))
+                } else {
+                    Some((m, (m.abstraction_level as f32) * 0.1 + m.mdl_gain * 0.01))
+                }
+            })
+            .collect();
+        ranked_macros.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+        for (m, _) in ranked_macros.into_iter().take(6) {
             candidate_evals += 1;
             let Some(next_states) = apply_ops_all(&node.states, &m.ops) else {
                 continue;
@@ -1740,6 +2541,9 @@ pub fn synthesize_grid_program(
             let inv = node.skill_invocations + 1;
             if is_exact {
                 if exact_unfolded_seen.insert(uops.clone()) {
+                    if first_exact_at_nodes.is_none() {
+                        first_exact_at_nodes = Some(nodes_expanded);
+                    }
                     exact_attempts.push(SynthesizedProgram {
                         concept_steps: csteps,
                         unfolded_ops: uops,
@@ -1788,7 +2592,8 @@ pub fn synthesize_grid_program(
             break;
         }
 
-        // Expand atomic 32 primitives.
+        // Expand all atomic primitives (full completeness for both flat and wake_sleep).
+        let _ = op_propose_vecs;
         for &op in &GridOp::ALL {
             candidate_evals += 1;
             let Some(next_states) = apply_ops_all(&node.states, &[op]) else {
@@ -1802,6 +2607,9 @@ pub fn synthesize_grid_program(
             uops.push(op);
             if is_exact {
                 if exact_unfolded_seen.insert(uops.clone()) {
+                    if first_exact_at_nodes.is_none() {
+                        first_exact_at_nodes = Some(nodes_expanded);
+                    }
                     exact_attempts.push(SynthesizedProgram {
                         concept_steps: csteps,
                         unfolded_ops: uops,
@@ -2082,6 +2890,8 @@ pub struct ConceptArcBenchReport {
     pub thought_ir_audit: ConceptArcThoughtIrAudit,
     pub cbor_probe: ConceptArcCborProbe,
     pub sample_outputs: Vec<ConceptArcSampleOutput>,
+    #[serde(default)]
+    pub degenerate_macros_rejected: usize,
 }
 
 struct TaskEvalOutcome {
@@ -2106,6 +2916,7 @@ fn evaluate_arm(
     eval_tasks: &[ConceptArcTask],
     reg: &GridPrimitiveRegistry,
     macros: &[MacroAction],
+    op_propose_vecs: Option<&HashMap<ConceptId, Vec<f32>>>,
     max_nodes: usize,
     max_depth: usize,
     skills_count: usize,
@@ -2125,7 +2936,14 @@ fn evaluate_arm(
 
     for task in eval_tasks {
         // STRICT EVAL HYGIENE: synthesize using ONLY `task.train`.
-        let syn = synthesize_grid_program(&task.train, reg, macros, max_nodes, max_depth);
+        let syn = synthesize_grid_program_guided(
+            &task.train,
+            reg,
+            macros,
+            op_propose_vecs,
+            max_nodes,
+            max_depth,
+        );
         let top1 = syn.attempts.first();
         let top2 = syn.attempts.get(1);
         let train_exact = top1.is_some_and(|p| p.train_exact);
@@ -2296,6 +3114,7 @@ fn run_concept_arc_cbor_probe(
                 eval_tasks,
                 &reloaded_reg,
                 &reloaded_macros,
+                None,
                 eval_max_nodes,
                 max_depth,
                 skills_after,
@@ -2473,6 +3292,7 @@ pub fn run_concept_arc_bench_on_tasks(
         eval_tasks,
         &flat_reg,
         &[],
+        None,
         cfg.eval_max_nodes,
         cfg.max_depth,
         0,
@@ -2482,9 +3302,12 @@ pub fn run_concept_arc_bench_on_tasks(
     // 2. Arm B: Wake 1 -> Sleep 1 -> Wake 2 -> Sleep 2 -> Held-Out Blind Eval
     let mut ws_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
     let ws_reg = GridPrimitiveRegistry::seed_into(&mut ws_mem, &lang);
+    let mut wake_op_accum: HashMap<ConceptId, Vec<f32>> = HashMap::new();
 
     // Wake 1 (primitives only)
     let mut wake1_solved_exact = 0usize;
+    let mut wake1_steps: HashMap<usize, Vec<ConceptId>> = HashMap::new();
+    let mut grid_host = GridProgramHost::from_registry(&ws_reg);
     for (ti, task) in wake_tasks.iter().enumerate() {
         let syn = synthesize_grid_program(
             &task.train,
@@ -2496,6 +3319,16 @@ pub fn run_concept_arc_bench_on_tasks(
         if let Some(top1) = syn.attempts.first() {
             if top1.train_exact {
                 wake1_solved_exact += 1;
+                wake1_steps.insert(ti, top1.concept_steps.clone());
+                let dz = task_delta_512d(&task.train);
+                for &cid in &top1.concept_steps {
+                    let entry = wake_op_accum
+                        .entry(cid)
+                        .or_insert_with(|| vec![0.0f32; DEFAULT_CONCEPT_DIM]);
+                    for d in 0..DEFAULT_CONCEPT_DIM {
+                        entry[d] += dz[d];
+                    }
+                }
                 if top1.concept_steps.len() >= 2 {
                     let tr = encode_dataflow_trace(
                         ws_reg.p_grid,
@@ -2504,14 +3337,59 @@ pub fn run_concept_arc_bench_on_tasks(
                         &top1.concept_steps,
                     );
                     let _ = ws_mem.procedural_skills_mut().record_wake_trace(tr, false);
+                    // Also record as a nested unary ConceptExpr for unified M128-2 Stitch compression.
+                    let mut expr = neuroaxis_core::ConceptExpr::Var(0);
+                    for &cid in &top1.concept_steps {
+                        expr = neuroaxis_core::ConceptExpr::Call {
+                            concept: cid,
+                            args: vec![expr],
+                        };
+                    }
+                    let io_samples = task
+                        .train
+                        .iter()
+                        .map(|p| {
+                            let inp_h = grid_host.insert_state(GridState::from_input(&p.input));
+                            let out_h = grid_host.insert_state(GridState::from_input(&p.output));
+                            (vec![inp_h], out_h)
+                        })
+                        .collect();
+                    let _ = ws_mem.record_wake_program_trace(
+                        neuroaxis_core::ProgramTrace {
+                            task_id: ti as u64,
+                            expr,
+                            io_samples,
+                            epoch: 1,
+                            is_imagination: false,
+                        },
+                        false,
+                    );
                 }
             }
         }
     }
+    let _stitch_s1 = ws_mem.consolidate_concept_programs_stitch(
+        &neuroaxis_core::StitchConfig {
+            min_task_support: 2,
+            max_arity: 1,
+            min_mdl_gain: 0.75,
+            max_inventions_per_cycle: 8,
+            max_search_expansions: 1024,
+            min_body_cost: 2,
+            eval_budget: neuroaxis_core::EvalBudget::default(),
+        },
+        Some(&mut grid_host),
+        1,
+    );
     let (sleep1_ids, _) = ws_mem.consolidate_procedural_skills_mdl(1);
     let sleep1_admitted = sleep1_ids.len();
 
-    // Wake 2 (with Sleep-1 macros active)
+    let wake_op_vecs: HashMap<ConceptId, Vec<f32>> = wake_op_accum
+        .into_iter()
+        .map(|(k, v)| (k, l2_normalize(&v)))
+        .collect();
+
+    // Wake 2 (with Sleep-1 macros active; skip exact duplicates from Wake 1 to prevent fake support)
     let sleep1_macros = compile_macro_actions(&ws_reg, ws_mem.procedural_skills());
     let mut wake2_solved_exact = 0usize;
     for (ti, task) in wake_tasks.iter().enumerate() {
@@ -2525,7 +3403,10 @@ pub fn run_concept_arc_bench_on_tasks(
         if let Some(top1) = syn.attempts.first() {
             if top1.train_exact {
                 wake2_solved_exact += 1;
-                if top1.concept_steps.len() >= 2 {
+                let is_dup_w1 = wake1_steps
+                    .get(&ti)
+                    .is_some_and(|prev| prev == &top1.concept_steps);
+                if top1.concept_steps.len() >= 2 && (!is_dup_w1 || top1.skill_invocations > 0) {
                     let tr = encode_dataflow_trace(
                         ws_reg.p_grid,
                         REGISTER_BASE_ID + 10_000,
@@ -2540,14 +3421,76 @@ pub fn run_concept_arc_bench_on_tasks(
     let (sleep2_ids, _) = ws_mem.consolidate_procedural_skills_mdl(2);
     let sleep2_admitted = sleep2_ids.len();
 
-    let ws_macros = compile_macro_actions(&ws_reg, ws_mem.procedural_skills());
-    let ws_skills_count = ws_mem.procedural_skills().len();
-    let ws_max_lvl = ws_mem.procedural_skills().max_abstraction_level();
+    let mut ws_macros = compile_macro_actions(&ws_reg, ws_mem.procedural_skills());
+    let mut degenerate_macros_rejected = 0usize;
+    let mut rejected_skill_ids: HashSet<u64> = HashSet::new();
+    let mut filtered_macros = Vec::with_capacity(ws_macros.len());
+    for mut m in ws_macros.drain(..) {
+        if is_degenerate_macro_on_wake(&m.ops, wake_tasks) {
+            degenerate_macros_rejected += 1;
+            rejected_skill_ids.insert(m.skill_id);
+            let sig = format!(
+                "grid_macro:{}",
+                m.ops
+                    .iter()
+                    .map(|o| o.label())
+                    .collect::<Vec<_>>()
+                    .join(">")
+            );
+            ws_mem.concept_programs_mut().add_tombstone(sig);
+            continue;
+        }
+        // Compute empirical 512d effect-delta vector strictly from Wake tasks (zero eval leakage).
+        let mut acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+        for t in wake_tasks {
+            let mut matched = false;
+            for pair in &t.train {
+                let mut cur = GridState::from_input(&pair.input);
+                if let Some(next_v) = apply_ops_all(&[cur], &m.ops) {
+                    cur = next_v[0].clone();
+                    if cur.current == pair.output {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                let dz = task_delta_512d(&t.train);
+                for d in 0..DEFAULT_CONCEPT_DIM {
+                    acc[d] += dz[d];
+                }
+            }
+        }
+        let eff = l2_normalize(&acc);
+        if eff.iter().any(|&v| v.abs() > 1e-6) {
+            m.effect_delta_vec = eff.clone();
+            // Persist empirical 512d effect_delta_vec directly onto the CBOR-saved skill!
+            if let Some(sk) = ws_mem
+                .procedural_skills_mut()
+                .skills
+                .iter_mut()
+                .find(|s| s.id == m.skill_id)
+            {
+                sk.effect_delta_vec = eff;
+            }
+        }
+        filtered_macros.push(m);
+    }
+    if !rejected_skill_ids.is_empty() {
+        ws_mem
+            .procedural_skills_mut()
+            .skills
+            .retain(|s| !rejected_skill_ids.contains(&s.id));
+    }
+    let ws_macros = filtered_macros;
+    let ws_skills_count = ws_macros.len();
+    let ws_max_lvl = ws_macros.iter().map(|m| m.abstraction_level).max().unwrap_or(0);
+    let _ = wake_op_vecs;
     let (ws_metrics, ws_outcomes) = evaluate_arm(
         "wake_sleep_mdl",
         eval_tasks,
         &ws_reg,
         &ws_macros,
+        None,
         cfg.eval_max_nodes,
         cfg.max_depth,
         ws_skills_count,
@@ -2770,6 +3713,7 @@ pub fn run_concept_arc_bench_on_tasks(
         thought_ir_audit,
         cbor_probe,
         sample_outputs,
+        degenerate_macros_rejected,
     }
 }
 
@@ -2795,13 +3739,14 @@ pub fn print_concept_arc_bench_report(report: &ConceptArcBenchReport, show_sampl
         report.elapsed_ms
     );
     println!(
-        "Wake/Sleep: wake1_exact={} -> sleep1_admitted={} -> wake2_exact={} -> sleep2_admitted={} (skills={}, max_lvl={})",
+        "Wake/Sleep: wake1_exact={} -> sleep1_admitted={} -> wake2_exact={} -> sleep2_admitted={} (skills={}, max_lvl={}, degen_rej={})",
         report.wake1_solved_exact,
         report.sleep1_admitted,
         report.wake2_solved_exact,
         report.sleep2_admitted,
         report.wake_sleep.skills_count,
-        report.wake_sleep.max_abstraction_level
+        report.wake_sleep.max_abstraction_level,
+        report.degenerate_macros_rejected
     );
     println!(
         "  {:<18} {:>9} {:>10} {:>10} {:>10} {:>10} {:>9} {:>8}",

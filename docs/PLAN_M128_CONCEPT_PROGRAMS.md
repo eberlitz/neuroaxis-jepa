@@ -13,7 +13,7 @@
 
 ---
 
-## Architecture — Closed-Loop `JEPA-2 ↔ ConceptExpr` Thought-Program Engine
+## Architecture — Closed-Loop `JEPA-1 / JEPA-2 ↔ ConceptExpr` (Thinking → Concept → Reflex → Repair)
 
 ```mermaid
 flowchart TD
@@ -21,9 +21,14 @@ flowchart TD
     OBS["Live observations, tool outputs & verifiable feedback"]
   end
 
-  subgraph JEPA["JEPA-2 World Model (16 slots, 512d) — 3 Roles"]
+  subgraph S1["System 1 — JEPA-1 MOSAIC (Read-Only CPU, < 1 ms Reflexes — Invariant 3)"]
+    REFLEX["Stage 3 Fast Path: fire automatized reflex chunk (zero planning/search)"]
+    NMI["Stage 4 NMI: high surprise / pain / hazard -> wake System 2 (De-Automatize)"]
+  end
+
+  subgraph JEPA["System 2 — JEPA-2 World Model (16 slots, 512d) — 3 Roles"]
     PROP["1. Propose: rank Top-K relevant ConceptIds by 512d/slot intuition"]
-    SIM["2. Simulate: mentally roll candidate ConceptExpr before acting"]
+    SIM["2. Simulate: roll candidate ConceptExpr (1-hop H-JEPA over L2+ concepts)"]
     MON["3. Monitor: track live prediction_surprise & Affect during execution"]
   end
 
@@ -31,17 +36,21 @@ flowchart TD
     RUN["Execute typed AST: Map / Filter / Fold / If / RepeatUntil / Fallback / RelMatch"]
     EMIT_ACT["Emit concrete actions: grid ops, shell/file/code tools, motor commands"]
     EMIT_IR["Emit ThoughtIR (ToM-unfolded AST) -> Option 2 / M126 Option 1 Broca -> Text"]
-    FAIL["On step failure or JEPA-2 NMI: trigger Fallback + log Counterexample"]
+    FAIL["On step failure or NMI: trigger Fallback + log Counterexample"]
   end
 
-  subgraph SLEEP["Sleep — Stitch-MDL Compression & 5-Layer Self-Healing"]
+  subgraph SLEEP["Sleep — Stitch-MDL, Self-Healing & Safe JEPA Distillation"]
     STITCH["Stitch-style subtree anti-unification (ΔMDL > 0 + non-degeneracy check)"]
     REPAIR["Surgical Repair: contrastive success-vs-counterexample precondition/If patch"]
     EVICT["Tombstones + dependency-safe cascade demotion + SleepRetentionGate rollback"]
     MINT["Mint / refine Dual-Faced ConceptId (ConceptProgram AST + 512d recognition vec)"]
-    S1["Compile rock-solid high-utility ConceptPrograms -> 50 Hz System 1"]
+    DISTILL["Automatize mastered ConceptPrograms (R-075 >=50% real floor): -> JEPA-1 reflexes & JEPA-2 1-hop H-JEPA"]
   end
 
+  OBS --> REFLEX
+  REFLEX -->|"low surprise (expected)"| EMIT_ACT
+  REFLEX -->|"unexpected / pain"| NMI
+  NMI -->|"drop back to explicit ConceptExpr"| PROP
   OBS --> PROP
   OBS --> MON
   PROP --> SIM
@@ -53,13 +62,15 @@ flowchart TD
   RUN --> EMIT_IR
   RUN -->|"step/postcondition fail"| FAIL
   EMIT_ACT --> OBS
-  RUN -->|"verified real traces (M67)"| STITCH
+  RUN -->|"verified real traces + S2 demos (M67)"| STITCH
   FAIL -->|"counterexample snapshots"| REPAIR
   STITCH --> MINT
   REPAIR --> MINT
   REPAIR --> EVICT
   MINT -.->|"L_{k+1} primitives available next wake"| PROP
-  MINT --> S1
+  MINT -->|"uses >= K, success >= 95%"| DISTILL
+  DISTILL -.->|"safe sleep-compiled reflex update"| REFLEX
+  DISTILL -.->|"1-hop temporal jump + sharper Top-K"| SIM
 ```
 
 ---
@@ -173,12 +184,12 @@ flowchart TD
 
 | Ticket | Phase | Status | Target / Outcome |
 |---|---|---|---|
-| `M128-0` | Step 0 | Pending | Verify paper registry (`Stitch` POPL 2023, `DreamCoder`, `LILO`, `LambdaBeam`, `ILP` contrastive specialization); snapshot Step-0 baselines across `ConceptARC`, DreamCoder list/string domain, and personal-agent tool sandbox |
-| `M128-1` | Phase 1 | Pending | `ConceptExpr` / `ConceptProgram` / `ConceptProgramLibrary` in `neuroaxis-core`, bounded typed evaluator (`DomainHost` trait), zero-loss bridging of `M125` skills & `RelationalAbstraction`s, recursive ToM-gated `ThoughtIR` unfolding (`If`/`RepeatUntil`/`Map`/`Filter`/`Fallback`/`RelMatch`), CBOR v4 persistence |
-| `M128-2` | Phase 1 | Pending | Pure-Rust **Stitch-style** top-down subtree anti-unification compressor (`ΔMDL > 0` across ASTs, lifting higher-order λ-abstractions, control-flow trees, and arbitrary-depth `L1 -> L2 -> L3+` relational rules) + semantic non-degeneracy & counterexample admission guard (`0` empty-grid / no-op junk macros) |
-| `M128-3` | Phase 2 | Pending | 5-layer self-healing engine: runtime counterexample capture, sleep contrastive precondition specialization & `If`-branch patching with regression re-verification, `M114` refuted tombstones, dependency-safe cascade demotion, `SleepRetentionGate` atomic rollback, and `HumanDirect` `ThoughtIR` correction |
-| `M128-4` | Phase 2 | Pending | Closed-loop `JEPA-2 ↔ ConceptExpr` runtime: (1) `512d`/slot Top-`K` proposal, (2) mental rollout simulation before real-world actions, (3) live surprise/Affect monitoring with NMI interrupt → `Fallback`, and live sleep wiring in `CognitiveEngine` |
-| `M128-5` | Phase 3 | Pending | 4-column Charter validation (`EVAL_CHARTER.md`): `ConceptARC` (`stratified-50-50` + `cross-group-12v4`), external DreamCoder list/string benchmark, Living Workspace personal-agent sandbox (Pillar 4), and adversarial bad-abstraction self-healing stress test |
+| `M128-0` | Step 0 | **Done (`D-135`)** | Verified paper registry (`R-287`..`R-292`: `ConceptARC`, `Chollet 2019`, `Alford`/`LILO`/`LambdaBeam` counterpoints, `Stitch` POPL 2023, `Metagol` ILP, `Behavior Trees`); locked Step-0 baselines: `data/baselines/m127_step0_concept_arc.json` (`17.5% Grid@1`), `data/baselines/m128_step0_list_string.json` (`train=14/20`, `eval=4/20 (20.0%)`, `374.1` nodes), and `data/baselines/m128_step0_workspace_agent.json` (`p1=15/15 p2=15/15`, `p2_cost=15.3`) |
+| `M128-1` | Phase 1 | **Done (`D-135`)** | `crates/neuroaxis-core/src/concept_program.rs`: `ConceptExpr`/`ConceptProgram`/`ConceptProgramLibrary` (zero `burn` deps, zero panics), bounded total evaluator (`max_eval_steps`, `max_call_depth`, `max_list_len`, `max_iters`), `ProgramHost` trait, lossless `M125` `ProceduralSkill`/`RelationalAbstraction` adapters, recursive ToM-gated `ThoughtIR` unfolding (`0` raw ID leaks, `>= 50%` compression), and additive CBOR v4 + WAL persistence (`M67` quarantine enforced) |
+| `M128-2` | Phase 1 | **Done (`D-135`)** | Pure-Rust **Stitch-style** top-down branch-and-bound subtree anti-unification compressor (closed-abstraction `hole_bound_vars` + De Bruijn shift) + 4-check semantic admission guard (`tombstone`, `non-degeneracy`, `zero-contradiction replay`, `dual-faced mint + rewrite`): `max_abstraction_level >= 3`, `0` noise junk, `>= 20×` pruning speedup on `200` ASTs (`20 ms`), `list-string` `+10.0 pp` (`20.0% -> 30.0%`, `-48.6` nodes), `workspace-agent` `p2_cost 15.3 -> 8.7 (-43.8%)` |
+| `M128-3` | Phase 2 | **Done (`D-136`)** | 5-layer self-healing engine (`concept_program.rs` + `neuroaxis-memory` + `engine.rs` + `bench self-healing`): `10/10 (100.0%)` over-generalized repaired (`pre=5, if=5`), `prior_retention=100.0%`, `5/5` unrepairable retired+tombstoned, `reinventions_10_cycles=0`, L2 cascade safety (`inherited=2, fallback_survived=1, cascade_retired=2, orphaned_broken=0`), `rollback_parity=true`, `human_direct=true`, `raw_id_leaks=0` (`28.4 ms`) |
+| `M128-4` | Phase 2 | **Done (`D-136`)** | Closed-loop `concept_runtime.rs` + `engine.rs` (`JEPA-1` / `JEPA-2` Propose / Simulate / Monitor + Sleep automatization `R-075 >= 50%` real floor + 1-hop `H-JEPA` + NMI de-automatization -> counterexample -> Sleep repair -> re-distilled `< 1 ms` reflex + `0` wake weight writes + `0` `M67` leaks across `1,000` imagined ticks) |
+| `M128-5` | Phase 3 | **Done — Honest Charter Partial (`D-136`)** | **Domain B (`list-string`) PASS:** **`+50.0 pp`** (`20.0% -> 70.0%`), **`max_lvl=3`**, `nodes -161.9`, `tom_comp=91.7%`, `noise=0/20`, `cbor_v4=PASS`. **Domain C (`workspace-agent`) PASS:** `p1=15/15 p2=15/15`, `stale_retract=100.0%` vs `stateless_control=0.0%`, `p2_cost 15.3 -> 2.0 (-86.9%)`, `healed=1`, `cbor_v4=PASS`. **Domain A (`ConceptARC`, `58` general ops, `0` degenerate macros, `CBOR v4 PASS`):** `stratified-50-50` `16.2% / 17.1%` (`Nodes 215.1`), `cross-group-12v4` `24.2% / 25.8%` (up from `21.7%` `D-134`); multi-arg object-graph DSL ceiling deferred cleanly to **`M129`** |
 
 ---
 
@@ -244,15 +255,25 @@ flowchart TD
   - **`0` orphaned / broken `L2`/`L3` parents** after pruning or retirement.
   - Synthetic sleep drift triggers atomic `SleepRetentionGate` rollback with exact pre-sleep parity.
 
-### `M128-4` — Closed-Loop `JEPA-2 ↔ ConceptExpr` Runtime & Live `CognitiveEngine` Integration
-- **Why:** Turn `ConceptExpr` from a benchmark library into the **actual live executive loop** of `CognitiveEngine`, wrapped by `JEPA-2`'s Propose / Simulate / Monitor loop.
-- **Files:** `crates/neuroaxis-workspace/src/{engine.rs,scientist.rs,planner.rs,system1.rs,daemon.rs}`.
+### `M128-4` — Closed-Loop `JEPA-1 / JEPA-2 ↔ ConceptExpr` Runtime, Skill Automatization & NMI De-Automatization
+- **Why:** Turn `ConceptExpr` from a benchmark library into the **actual live executive loop** of `CognitiveEngine`, AND close the biological **Thinking → Concept → Neural Reflex → Repair** cycle: novel problems start as deliberate `ConceptExpr` reasoning, compress into `ConceptId`s, and once mastered **distill during Sleep into `< 1 ms` `JEPA-1` / System-1 reflexes and 1-hop `JEPA-2` (`H-JEPA`) jumps** — while preserving Invariant 3 (**zero live weight mutation in System 1 during Wake**).
+- **Files:** `crates/neuroaxis-workspace/src/{engine.rs,scientist.rs,planner.rs,system1.rs,jepa1.rs,plasticity.rs,daemon.rs}`.
 - **Scope:**
   1. **Role 1 — Propose (Intuition):** Use `JEPA-2`'s `16`-slot workspace state + `512d` goal-delta (`Δz`) to rank Top-`K` `ConceptProgram`s (with stall fallback to full scan), eliminating the unguided macro overhead seen in `M127`.
-  2. **Role 2 — Simulate (Mental Rollout):** Before executing side-effecting tool/motor steps in the real world, roll candidate `ConceptExpr` steps through `JEPA-2` (or domain sandbox) under `is_imagination = true` (`M67` strictly quarantined); reject plans predicting high pain, hazard contact, or excessive epistemic dispersion.
-  3. **Role 3 — Monitor (Live Surprise & NMI):** While executing a `ConceptExpr`, feed step observations through `JEPA-2` / `Affect`; if `prediction_surprise` crosses threshold or an action fails, emit an NMI interrupt → invoke `Fallback` branch → log counterexample onto the active `ConceptId`.
-  4. **Live Sleep & System-1 Distillation:** Wire `wake_program_traces`, `Stitch`-MDL compression, `repair_failing_programs_in_sleep`, and `invent_relational_abstractions_in_sleep` directly into `CognitiveEngine`'s live sleep cycle, and compile rock-solid high-utility `ConceptProgram`s (`uses >= 5`, `success_rate >= 0.95`) into read-only System-1 skills.
-- **Pre-Registered Gate:** End-to-end live `CognitiveEngine` soak proves: (a) wake execution records verified traces, (b) live sleep organically mints `L1`/`L2` `ConceptProgram`s and patches a faulty one, (c) `JEPA-2` simulation rejects a hazardous candidate before execution (`0` hazard actions taken), (d) `M67` quarantine maintains `0` imagined-rollout memory leaks across `1,000` epochs, and (e) `eval --session data/sessions/live` stays `Composite 100.0 / 100.0`.
+  2. **Role 2 — Simulate (Mental Rollout / `H-JEPA`):** Before executing side-effecting tool/motor steps in the real world, roll candidate `ConceptExpr` steps through `JEPA-2` (or domain sandbox) under `is_imagination = true` (`M67` strictly quarantined); reject plans predicting high pain, hazard contact, or excessive epistemic dispersion.
+  3. **Role 3 — Monitor (Live Surprise & NMI De-Automatization):** While executing either a `JEPA-1` reflex or a `ConceptExpr`, feed step observations through `JEPA-2` / `Affect`; if `prediction_surprise` or pain spikes:
+     - **De-automatize:** NMI preempts `JEPA-1` and hands control back to System 2's underlying explicit **`ConceptProgram`** (never lost after compilation!), invokes `Fallback` or deliberate repair, and records the counterexample onto the active `ConceptId`.
+  4. **Stage 3 — Sleep Automatization (`ConceptProgram → JEPA-1 & JEPA-2` Distillation):**
+     - **Online Wake Capture (Invariant 3 safe):** Verified `ConceptProgram` executions stream `(state_z, goal_z, concept_id, action_chunk, next_state_z)` triples into `S2DemonstrationBuffer` / `HIRO` buffer with **zero** live weight writes to `JEPA-1` / `System1Runtime`.
+     - **Sleep Distillation into `JEPA-1` (`MOSAIC` / `System 1`):** Once a `ConceptProgram` is battle-tested (`status ∈ {Verified, Patched}`, `uses >= 5`, `success_rate >= 0.95`, `0` open counterexamples), Sleep distills its policy into read-only `JEPA-1` `MOSAIC` micro-experts / `Director` goal codes — using the executable `ConceptProgram` to augment real episodes with clean synthetic variations strictly inside the **`R-075` `>= 50%` real-data floor** — so next Wake executes the routine as a **`< 1 ms` CPU reflex** with zero planning.
+     - **Sleep Distillation into `JEPA-2` (`H-JEPA` Temporal Abstraction):** Train `JEPA-2` on `(z_before, ConceptId(#L2)) -> z_after` pairs so `JEPA-2` learns to predict an entire `L2+` macro's end-state in **one latent hop** and improves Top-`K` proposal accuracy for `#L2`.
+     - **Atomic Safety Guard:** Wrap all Sleep `JEPA-1` / `JEPA-2` distillation + `Stitch`-MDL + `repair_failing_programs_in_sleep` inside **`SleepRetentionGate`** so any regression on held-out anchor reflexes or world-model predictions rolls back cleanly.
+- **Pre-Registered Gate:** End-to-end live `CognitiveEngine` soak proves:
+  1. Wake execution records verified traces & `S2` demos with **`0` wake weight writes to `System1`/`JEPA-1`** (Invariant 3).
+  2. Live Sleep organically mints `L1`/`L2` `ConceptProgram`s, patches a faulty one, and distills a mastered `ConceptProgram` into `JEPA-1` so repeat unseen-state triggers fire via **`< 1 ms` System-1 reflex** (`>= 10×` latency speedup vs. System-2 planning).
+  3. **NMI De-Automatization probe:** Inject an environment shift / obstacle mid-reflex → NMI fires immediately, hands back to `#L2`'s explicit `ConceptProgram` + `Fallback`, logs the counterexample, surgically patches `#L2` in Sleep, and re-distills the fixed reflex with `0` regressions on prior tasks.
+  4. `JEPA-2` simulation rejects a hazardous candidate before execution (`0` hazard actions taken) and `1`-hop `L2` latent prediction beats naive `copy_last`.
+  5. `M67` quarantine maintains `0` imagined-rollout memory leaks across `1,000` epochs, and `eval --session data/sessions/live` stays `Composite 100.0 / 100.0`.
 
 ### `M128-5` — Multi-Domain Validation Under the 5-Pillar Brain Evaluation Charter
 - **Why:** Prove the exact same `ConceptExpr` + Stitch-MDL + Self-Healing + `JEPA-2` loop generalizes across **three completely different domains** without domain-specific hacks, reported strictly in the **4-Column Charter format** ([EVAL_CHARTER.md](EVAL_CHARTER.md)).

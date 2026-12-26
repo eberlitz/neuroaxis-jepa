@@ -1187,6 +1187,11 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
             })
         }
     }
+
+    fn concept_program(&self, concept: ConceptId) -> Option<&neuroaxis_core::ConceptProgram> {
+        self.memory
+            .concept_program_by_concept_id(self.memory.canonical_id(concept))
+    }
 }
 
 fn rel_label_for_lang(rel: SemanticRelationKind, lang: &LanguageTag) -> &'static str {

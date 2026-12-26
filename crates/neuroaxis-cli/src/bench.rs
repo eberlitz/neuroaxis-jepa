@@ -3178,6 +3178,223 @@ pub(crate) fn run_concept_arc_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_list_string_bench_cli(args: &[String]) -> Result<(), String> {
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let max_nodes = parse_usize_flag(args, "--max-nodes", 400)?;
+    let seed = parse_usize_flag(args, "--seed", 128)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let report =
+        neuroaxis_workspace::list_string_bench::run_list_string_bench(step0_only, max_nodes, seed, show_samples);
+
+    println!("=== M128 List/String ConceptExpr Benchmark (suite={}, seed={}, max_nodes={}) ===", report.suite, report.seed, report.max_nodes);
+    let f = &report.flat_zero_sleep;
+    println!(
+        "  flat_zero_sleep  : train={}/{} | eval={}/{} ({:.1}%) | mean_nodes={:.1} | invented={} max_lvl={} | {:.1}ms",
+        f.train_solved, f.train_total, f.eval_solved, f.eval_total, f.eval_solve_pct, f.mean_eval_nodes, f.invented_programs, f.max_abstraction_level, f.elapsed_ms
+    );
+    if let Some(ws) = &report.wake_sleep_stitch {
+        println!(
+            "  wake_sleep_stitch: train={}/{} | eval={}/{} ({:.1}%) | mean_nodes={:.1} | invented={} max_lvl={} mdl={:.2} | {:.1}ms",
+            ws.train_solved, ws.train_total, ws.eval_solved, ws.eval_total, ws.eval_solve_pct, ws.mean_eval_nodes, ws.invented_programs, ws.max_abstraction_level, ws.total_mdl_gain, ws.elapsed_ms
+        );
+        println!(
+            "  delta (ws - flat): eval={:+.1} pp | nodes={:+.1}",
+            ws.eval_solve_pct - f.eval_solve_pct,
+            ws.mean_eval_nodes - f.mean_eval_nodes
+        );
+    }
+    println!(
+        "  hygiene          : noise_junk={}/20 | raw_id_leaks={} | tom_comp={:.1}% | cbor_v4={}",
+        report.noise_junk_minted,
+        report.thought_ir_raw_id_leaks,
+        report.tom_compression_pct,
+        if report.cbor_roundtrip_pass { "PASS" } else { "FAIL" }
+    );
+    if show_samples && !report.sample_programs.is_empty() {
+        println!("  sample invented programs:");
+        for s in &report.sample_programs {
+            println!("    - {s}");
+        }
+    }
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::list_string_bench::ListStringBenchReport =
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        let cur = report
+            .wake_sleep_stitch
+            .as_ref()
+            .unwrap_or(&report.flat_zero_sleep);
+        println!(
+            "  vs baseline ({}): eval {:+.1} pp ({:.1}% -> {:.1}%), nodes {:+.1}",
+            base_path.display(),
+            cur.eval_solve_pct - base.flat_zero_sleep.eval_solve_pct,
+            base.flat_zero_sleep.eval_solve_pct,
+            cur.eval_solve_pct,
+            cur.mean_eval_nodes - base.flat_zero_sleep.mean_eval_nodes
+        );
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M128 List/String benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_self_healing_bench_cli(args: &[String]) -> Result<(), String> {
+    let seed = parse_usize_flag(args, "--seed", 128)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let report = neuroaxis_workspace::self_healing_bench::run_self_healing_bench(seed, show_samples);
+
+    println!(
+        "=== M128-3 Adversarial 5-Layer Self-Healing Probe (suite={}, seed={}) ===",
+        report.suite, report.seed
+    );
+    println!(
+        "  over-generalized : {}/{} ({:.1}%) repaired [pre={}, if={}] | prior_retention={:.1}%",
+        report.overgen_repaired,
+        report.overgen_total,
+        report.overgen_repaired_pct,
+        report.patched_precondition,
+        report.patched_if_branch,
+        report.prior_success_retention_pct
+    );
+    println!(
+        "  unrepairable     : {}/{} retired+tombstoned | reinventions_10_cycles={}",
+        report.unrepairable_retired_tombstoned,
+        report.unrepairable_total,
+        report.reinventions_over_10_cycles
+    );
+    println!(
+        "  L2 cascade safety: inherited={} fallback_survived={} cascade_retired={} | orphaned_broken={}",
+        report.l2_parents_inherited_fix,
+        report.l2_parents_fallback_survived,
+        report.l2_parents_cascade_retired,
+        report.orphaned_broken_parents
+    );
+    println!(
+        "  safety & human   : rollback_parity={} human_direct={} raw_id_leaks={} | gate={} | {:.1}ms",
+        report.rollback_parity,
+        report.human_direct_pass,
+        report.thought_ir_raw_id_leaks,
+        if report.gate_passed { "PASS" } else { "FAIL" },
+        report.elapsed_ms
+    );
+    if show_samples && !report.samples.is_empty() {
+        println!("  samples:");
+        for s in &report.samples {
+            println!("    - {s}");
+        }
+    }
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M128-3 Self-Healing report JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), String> {
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let seed = parse_usize_flag(args, "--seed", 128)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let report =
+        neuroaxis_workspace::workspace_agent_bench::run_workspace_agent_bench(step0_only, seed, show_samples);
+
+    println!("=== M128 Living Workspace Agent Sandbox (suite={}, seed={}) ===", report.suite, report.seed);
+    let f = &report.flat_zero_sleep;
+    println!(
+        "  flat_zero_sleep  : p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | {:.1}ms",
+        f.phase1_solved, f.phase1_total, f.phase2_solved, f.phase2_total, f.stale_retraction_pct, f.fallback_recovery_pct, f.mean_phase1_cost, f.mean_phase2_cost, f.elapsed_ms
+    );
+    if let Some(st) = &report.stateless_control {
+        println!(
+            "  stateless_control: p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | {:.1}ms",
+            st.phase1_solved, st.phase1_total, st.phase2_solved, st.phase2_total, st.stale_retraction_pct, st.fallback_recovery_pct, st.mean_phase1_cost, st.mean_phase2_cost, st.elapsed_ms
+        );
+    }
+    if let Some(ws) = &report.wake_sleep_stitch {
+        println!(
+            "  wake_sleep_stitch: p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | invented={} max_lvl={} healed={} | {:.1}ms",
+            ws.phase1_solved, ws.phase1_total, ws.phase2_solved, ws.phase2_total, ws.stale_retraction_pct, ws.fallback_recovery_pct, ws.mean_phase1_cost, ws.mean_phase2_cost, ws.invented_programs, ws.max_abstraction_level, report.self_healed_programs, ws.elapsed_ms
+        );
+    }
+    println!(
+        "  hygiene          : raw_id_leaks={} | cbor_v4={}",
+        report.thought_ir_raw_id_leaks,
+        if report.cbor_roundtrip_pass { "PASS" } else { "FAIL" }
+    );
+    if show_samples && !report.sample_programs.is_empty() {
+        println!("  sample invented programs:");
+        for s in &report.sample_programs {
+            println!("    - {s}");
+        }
+    }
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::workspace_agent_bench::WorkspaceAgentBenchReport =
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        let cur = report
+            .wake_sleep_stitch
+            .as_ref()
+            .unwrap_or(&report.flat_zero_sleep);
+        println!(
+            "  vs baseline ({}): p2_cost {:+.1} ({:.1} -> {:.1}), invented={}",
+            base_path.display(),
+            cur.mean_phase2_cost - base.flat_zero_sleep.mean_phase2_cost,
+            base.flat_zero_sleep.mean_phase2_cost,
+            cur.mean_phase2_cost,
+            cur.invented_programs
+        );
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M128 Workspace Agent benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let compare_path = parse_optional_path_flag(args, "--compare")?;

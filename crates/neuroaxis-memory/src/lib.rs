@@ -31,11 +31,14 @@ pub use tom::{
 };
 
 use neuroaxis_core::{
-    CategoryId, ConceptId, ConceptNode, EmergentCategory, EpisodeRoles, LanguageTag, ModalityId,
-    PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, RelationalAbstraction, SemanticCategory,
-    SemanticRelationKind, blend_unit_vecs, cosine_similarity, deterministic_unit_vec,
-    english_lemma_candidates_with_pos, l2_norm, l2_normalize, normalize_token,
-    portuguese_lemma_candidates_with_pos, stable_hash,
+    CategoryId, ConceptId, ConceptNode, ConceptProgram, ConceptProgramLibrary, EmergentCategory,
+    EpisodeRoles, EvalBudget, HumanCorrectionReport, HumanProgramCorrection, LanguageTag,
+    ModalityId, PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, ProgramHost, ProgramTrace,
+    RelationalAbstraction, RepairConfig, RepairReport, SemanticCategory, SemanticRelationKind,
+    StitchConfig, StitchConsolidationReport, blend_unit_vecs, cosine_similarity,
+    deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
+    normalize_token, portuguese_lemma_candidates_with_pos, repair_concept_programs_in_sleep,
+    stable_hash, stitch_compress_traces,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -895,6 +898,8 @@ struct AssociativeMemorySnapshot {
     speaker_memory: Option<SpeakerMemory>,
     #[serde(default)]
     relational_abstractions: Vec<RelationalAbstraction>,
+    #[serde(default)]
+    concept_programs: Option<ConceptProgramLibrary>,
 }
 
 #[derive(Debug, Clone)]
@@ -920,6 +925,7 @@ struct MemoryChangeTracker {
     chapters_override_needed: bool,
     procedural_skills_dirty: bool,
     relational_abstractions_dirty: bool,
+    concept_programs_dirty: bool,
     epistemic_dirty: bool,
     needs_compaction: bool,
 }
@@ -948,6 +954,7 @@ impl Default for MemoryChangeTracker {
             chapters_override_needed: false,
             procedural_skills_dirty: false,
             relational_abstractions_dirty: false,
+            concept_programs_dirty: false,
             epistemic_dirty: false,
             needs_compaction: false,
         }
@@ -1230,6 +1237,8 @@ pub struct AssociativeMemory {
     speaker_memory: SpeakerMemory,
     /// MDL-gated invented relational predicates and property bundles (`M125-6`).
     relational_abstractions: Vec<RelationalAbstraction>,
+    /// Unified dual-faced `ConceptProgram` AST library (`M128-1`, CBOR/WAL backwards-compatible).
+    concept_programs: ConceptProgramLibrary,
 }
 
 impl AssociativeMemory {
@@ -1286,6 +1295,7 @@ impl AssociativeMemory {
             learned_morphology_suffixes: HashMap::new(),
             speaker_memory: SpeakerMemory::default(),
             relational_abstractions: Vec::new(),
+            concept_programs: ConceptProgramLibrary::default(),
         }
     }
 
@@ -1642,6 +1652,143 @@ impl AssociativeMemory {
     pub fn set_relational_abstractions(&mut self, abs: Vec<RelationalAbstraction>) {
         self.relational_abstractions = abs;
         self.change_tracker.relational_abstractions_dirty = true;
+    }
+
+    /// Returns a read-only reference to the unified [`ConceptProgramLibrary`] (`M128-1`).
+    pub fn concept_programs(&self) -> &ConceptProgramLibrary {
+        &self.concept_programs
+    }
+
+    /// Returns a mutable reference to the unified [`ConceptProgramLibrary`] (`M128-1`).
+    pub fn concept_programs_mut(&mut self) -> &mut ConceptProgramLibrary {
+        self.change_tracker.concept_programs_dirty = true;
+        &mut self.concept_programs
+    }
+
+    /// Replaces the full [`ConceptProgramLibrary`] (used for atomic sleep rollback).
+    pub fn set_concept_programs(&mut self, lib: ConceptProgramLibrary) {
+        self.concept_programs = lib;
+        self.change_tracker.concept_programs_dirty = true;
+    }
+
+    /// Finds a [`ConceptProgram`] by canonical [`ConceptId`] (`M128-1`).
+    pub fn concept_program_by_concept_id(&self, cid: ConceptId) -> Option<&ConceptProgram> {
+        let canon = self.canonical_id(cid);
+        self.concept_programs
+            .programs
+            .iter()
+            .find(|p| self.canonical_id(p.concept_id) == canon)
+    }
+
+    /// Computes a `dim`-dimensional normalized recognition embedding for a [`ConceptProgram`]
+    /// from its referenced dependency concepts (`M128-3` / `M128-4`).
+    pub fn compute_program_effect_delta_vec(&self, prog: &ConceptProgram) -> Vec<f32> {
+        let mut acc = vec![0.0f32; self.dim];
+        for (i, &dep) in prog.dependencies.iter().enumerate() {
+            let canon = self.canonical_id(dep);
+            let scale = 1.0 / (1.0 + i as f32 * 0.1);
+            if let Some(emb) = self.concept_embedding(canon) {
+                if emb.len() == self.dim {
+                    for (a, &e) in acc.iter_mut().zip(emb.iter()) {
+                        *a += e * scale;
+                    }
+                    continue;
+                }
+            }
+            let fallback = deterministic_unit_vec((dep.0 as u64) ^ 0xC09C_E970_1280, self.dim);
+            for (a, &e) in acc.iter_mut().zip(fallback.iter()) {
+                *a += e * scale;
+            }
+        }
+        l2_normalize(&acc)
+    }
+
+    /// Registers/updates a dual-faced [`ConceptProgram`] in memory (`M128-1`).
+    pub fn register_concept_program(&mut self, mut program: ConceptProgram) {
+        if program.effect_delta_vec.len() != self.dim {
+            program.effect_delta_vec = self.compute_program_effect_delta_vec(&program);
+        }
+        self.concept_programs.upsert(program);
+        self.change_tracker.concept_programs_dirty = true;
+    }
+
+    /// Records a verified wake `ConceptExpr` trace for Sleep Stitch compression (`M67` enforced).
+    pub fn record_wake_program_trace(&mut self, trace: ProgramTrace, is_imagination: bool) -> bool {
+        let stored = self.concept_programs.record_wake_trace(trace, is_imagination);
+        if stored {
+            self.change_tracker.concept_programs_dirty = true;
+        }
+        stored
+    }
+
+    /// Runs pure-Rust Stitch-style top-down MDL compression over buffered wake `ProgramTrace`s,
+    /// minting dual-faced nameless `ConceptId`s with compositional `512d` embeddings and
+    /// `DependsOn`/`Holonym` edges (`M128-2`).
+    pub fn consolidate_concept_programs_stitch(
+        &mut self,
+        cfg: &StitchConfig,
+        host: Option<&mut dyn ProgramHost>,
+        epoch: u64,
+    ) -> StitchConsolidationReport {
+        let mut lib = std::mem::take(&mut self.concept_programs);
+        let mut traces: Vec<ProgramTrace> = lib.wake_traces.drain(..).collect();
+        let report = stitch_compress_traces(&mut lib, &mut traces, cfg, epoch, host, |children| {
+            self.mint_abstraction_concept(children, None, epoch).ok()
+        });
+        for tr in traces {
+            let _ = lib.record_wake_trace(tr, false);
+        }
+        self.concept_programs = lib;
+        for cid in &report.admitted_concepts {
+            if let Some(prog) = self.concept_programs.get(*cid) {
+                if prog.effect_delta_vec.len() != self.dim {
+                    let vec = self.compute_program_effect_delta_vec(prog);
+                    if let Some(pm) = self.concept_programs.get_mut(*cid) {
+                        pm.effect_delta_vec = vec;
+                    }
+                }
+            }
+        }
+        self.change_tracker.concept_programs_dirty = true;
+        report
+    }
+
+    /// Runs Sleep 5-layer self-healing repair & cascade retirement over `concept_programs` (`M128-3`).
+    pub fn repair_concept_programs_in_sleep(
+        &mut self,
+        cfg: &RepairConfig,
+        candidate_predicates: &[ConceptId],
+        host: &mut dyn ProgramHost,
+        epoch: u64,
+    ) -> RepairReport {
+        let mut lib = std::mem::take(&mut self.concept_programs);
+        let report =
+            repair_concept_programs_in_sleep(&mut lib, cfg, candidate_predicates, host, epoch);
+        self.concept_programs = lib;
+        self.change_tracker.concept_programs_dirty = true;
+        report
+    }
+
+    /// Applies an explicit `HumanDirect` correction to an invented abstraction (`M128-3` Layer 5).
+    /// Rejects non-`RelationSource::HumanDirect` sources.
+    pub fn correct_abstraction(
+        &mut self,
+        cid: ConceptId,
+        correction: HumanProgramCorrection,
+        source: RelationSource,
+        host: Option<&mut dyn ProgramHost>,
+    ) -> Result<HumanCorrectionReport, String> {
+        if source != RelationSource::HumanDirect {
+            return Err("correct_abstraction requires RelationSource::HumanDirect".to_string());
+        }
+        let report = self.concept_programs.apply_human_correction(
+            cid,
+            correction,
+            host,
+            EvalBudget::default(),
+        )?;
+        self.change_tracker.concept_programs_dirty = true;
+        Ok(report)
     }
 
     /// Returns a read-only reference to the multi-agent [`EpistemicWorldState`] (`M62`).
@@ -7887,6 +8034,14 @@ impl AssociativeMemory {
                 Some(self.speaker_memory.clone())
             },
             relational_abstractions: self.relational_abstractions.clone(),
+            concept_programs: if self.concept_programs.programs.is_empty()
+                && self.concept_programs.wake_traces.is_empty()
+                && self.concept_programs.refuted_tombstones.is_empty()
+            {
+                None
+            } else {
+                Some(self.concept_programs.clone())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -8114,6 +8269,7 @@ impl AssociativeMemory {
             learned_morphology_suffixes: snap.learned_morphology_suffixes.unwrap_or_default(),
             speaker_memory: snap.speaker_memory.unwrap_or_default(),
             relational_abstractions: snap.relational_abstractions,
+            concept_programs: snap.concept_programs.unwrap_or_default(),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
@@ -8605,6 +8761,10 @@ impl AssociativeMemory {
             .change_tracker
             .relational_abstractions_dirty
             .then(|| self.relational_abstractions.clone());
+        let concept_programs_override = self
+            .change_tracker
+            .concept_programs_dirty
+            .then(|| self.concept_programs.clone());
         let epistemic_snapshot_override = self
             .change_tracker
             .epistemic_dirty
@@ -8638,6 +8798,7 @@ impl AssociativeMemory {
             total_evicted_episodes: self.total_evicted_episodes,
             procedural_skills_override,
             relational_abstractions_override,
+            concept_programs_override,
             epistemic_snapshot_override,
         }
     }
@@ -8848,6 +9009,9 @@ impl AssociativeMemory {
         }
         if let Some(ref rel_abs) = frame.relational_abstractions_override {
             self.relational_abstractions = rel_abs.clone();
+        }
+        if let Some(ref progs) = frame.concept_programs_override {
+            self.concept_programs = progs.clone();
         }
         if let Some(ref ep_snap) = frame.epistemic_snapshot_override {
             self.epistemic_state = EpistemicWorldState::from_snapshot(ep_snap.clone());
@@ -14847,5 +15011,100 @@ mod m97_priming_tests {
                 .agent_knows_concept(agent, target),
             Some(true)
         );
+    }
+
+    #[test]
+    fn m128_1_concept_program_library_roundtrips_cbor_v4_and_wal() {
+        use neuroaxis_core::{AbstractionStatus, ConceptExpr, ConceptType, ConceptValue};
+
+        let mut mem = AssociativeMemory::new(16);
+        let op_a = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(1, 16),
+                None,
+                1,
+            )
+            .expect("op_a");
+        let op_b = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(2, 16),
+                None,
+                1,
+            )
+            .expect("op_b");
+        let base_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_m128_cbor_wal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).expect("mkdir");
+        let base_cbor = base_dir.join("memory.cbor");
+        mem.save_cbor(&base_cbor).expect("save base");
+
+        let make_trace = |task_id: u64| ProgramTrace {
+            task_id,
+            expr: ConceptExpr::Seq(vec![
+                ConceptExpr::Call {
+                    concept: op_a,
+                    args: vec![ConceptExpr::Var(0)],
+                },
+                ConceptExpr::Call {
+                    concept: op_b,
+                    args: vec![ConceptExpr::Const(ConceptValue::Int(1))],
+                },
+            ]),
+            io_samples: Vec::new(),
+            epoch: 2,
+            is_imagination: false,
+        };
+        assert!(!mem.record_wake_program_trace(make_trace(99), true));
+        assert!(mem.record_wake_program_trace(make_trace(1), false));
+        assert!(mem.record_wake_program_trace(make_trace(2), false));
+
+        let rep = mem.consolidate_concept_programs_stitch(
+            &StitchConfig {
+                min_task_support: 2,
+                max_arity: 2,
+                min_mdl_gain: 0.5,
+                max_inventions_per_cycle: 4,
+                max_search_expansions: 512,
+                min_body_cost: 2,
+                eval_budget: neuroaxis_core::EvalBudget::default(),
+            },
+            None,
+            2,
+        );
+        assert!(!rep.admitted_concepts.is_empty());
+        let minted_cid = rep.admitted_concepts[0];
+        mem.concept_programs_mut()
+            .add_tombstone("fn/1:bad_sig".to_string());
+        if let Some(p) = mem.concept_programs_mut().get_mut(minted_cid) {
+            p.status = AbstractionStatus::Verified;
+            p.return_type = ConceptType::Any;
+        }
+
+        // Verify WAL delta round-trip.
+        let _ = IncrementalMemoryStore::append_delta(&base_dir, &mut mem, 2, &WalConfig::default())
+            .expect("append wal");
+        let (wal_reloaded, _) =
+            IncrementalMemoryStore::load_with_wal(&base_dir).expect("load wal");
+        assert_eq!(wal_reloaded.concept_programs().active_count(), 1);
+        assert!(wal_reloaded.concept_programs().is_tombstoned("fn/1:bad_sig"));
+
+        // Verify full CBOR v4 round-trip.
+        let full_cbor = base_dir.join("memory_full.cbor");
+        mem.save_cbor(&full_cbor).expect("save full cbor");
+        let cbor_reloaded = AssociativeMemory::load_cbor(&full_cbor).expect("load full cbor");
+        assert_eq!(cbor_reloaded.concept_programs().active_count(), 1);
+        assert!(cbor_reloaded.concept_program_by_concept_id(minted_cid).is_some());
+        assert!(cbor_reloaded.concept_programs().is_tombstoned("fn/1:bad_sig"));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

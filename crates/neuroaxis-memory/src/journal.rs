@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neuroaxis_core::{
-    ConceptId, ConceptNode, EmergentCategory, LanguageTag, ModalityId, ProceduralSkillLibrary,
-    RelationalAbstraction,
+    ConceptId, ConceptNode, ConceptProgramLibrary, EmergentCategory, LanguageTag, ModalityId,
+    ProceduralSkillLibrary, RelationalAbstraction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +75,8 @@ pub struct MemoryDeltaFrame {
     pub procedural_skills_override: Option<ProceduralSkillLibrary>,
     #[serde(default)]
     pub relational_abstractions_override: Option<Vec<RelationalAbstraction>>,
+    #[serde(default)]
+    pub concept_programs_override: Option<ConceptProgramLibrary>,
     #[serde(default)]
     pub epistemic_snapshot_override: Option<EpistemicWorldSnapshot>,
 }
