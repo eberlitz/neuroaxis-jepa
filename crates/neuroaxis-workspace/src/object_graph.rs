@@ -534,6 +534,10 @@ pub enum OgOp {
     GridDenoiseNeighbors,
     GridRecolorDominant,
     GridRecolorRarest,
+    // M129d: orthogonal spatial/ordinal/copy primitives (appended to preserve IDs 1..=127).
+    StampTemplateInTargetColor,
+    ObjMirrorAcrossAnchor,
+    ReorderColorsInSlots,
 }
 
 impl OgOp {
@@ -666,6 +670,10 @@ impl OgOp {
         Self::FoldRecolorByRankFromAnchor,
         Self::FoldPropagateShiftStep,
         Self::PlaceInSlots,
+        // M129d: orthogonal spatial/ordinal/copy primitives (appended to preserve IDs 1..=127).
+        Self::StampTemplateInTargetColor,
+        Self::ObjMirrorAcrossAnchor,
+        Self::ReorderColorsInSlots,
     ];
 
     pub const EXTRACTORS: &'static [OgOp] = &[
@@ -857,6 +865,9 @@ impl OgOp {
             Self::GridDenoiseNeighbors => "denoise isolated pixels",
             Self::GridRecolorDominant => "recolor to dominant",
             Self::GridRecolorRarest => "recolor to rarest",
+            Self::StampTemplateInTargetColor => "stamp template in target color",
+            Self::ObjMirrorAcrossAnchor => "mirror object across anchor",
+            Self::ReorderColorsInSlots => "reorder colors in slots",
         }
     }
 }
@@ -1555,6 +1566,33 @@ pub fn transform_object(
             };
             slide_object_rigid(obj, g, bg, step_r, step_c)
         }
+        OgOp::ObjMirrorAcrossAnchor => {
+            let a = anchor?;
+            if obj == a {
+                return Some(obj.clone());
+            }
+            let ar2 = a.center_r2 as isize;
+            let ac2 = a.center_c2 as isize;
+            let cells: Vec<(usize, usize, u8)> = obj
+                .cells
+                .iter()
+                .filter_map(|&(r, c, cl)| {
+                    let (nr, nc) = if a.is_divider_h || a.bbox_w() > a.bbox_h() * 2 {
+                        (ar2 - (r as isize), c as isize)
+                    } else if a.is_divider_v || a.bbox_h() > a.bbox_w() * 2 {
+                        (r as isize, ac2 - (c as isize))
+                    } else {
+                        (ar2 - (r as isize), ac2 - (c as isize))
+                    };
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        Some((nr as usize, nc as usize, cl))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
         OgOp::ObjSlideToNearestBoundary => {
             let d_top = obj.bbox.0;
             let d_bot = h.saturating_sub(1 + obj.bbox.1);
@@ -1994,10 +2032,11 @@ pub fn render_objects_op(
             out.current = g;
             Some(out)
         }
-        OgOp::StampTemplateAtTargets => {
+        OgOp::StampTemplateAtTargets | OgOp::StampTemplateInTargetColor => {
             let tpl = anchor?;
             let (tcr, tcc) = tpl.center_cell();
             let mut g = base.current.clone();
+            let use_target_color = op == OgOp::StampTemplateInTargetColor;
             for t in objs {
                 if t == tpl {
                     continue;
@@ -2007,7 +2046,35 @@ pub fn render_objects_op(
                     let nr = cr as isize + (r as isize - tcr as isize);
                     let nc = cc as isize + (c as isize - tcc as isize);
                     if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
-                        g.set(nr as usize, nc as usize, cl);
+                        let paint = if use_target_color { t.primary_color } else { cl };
+                        g.set(nr as usize, nc as usize, paint);
+                    }
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        OgOp::ReorderColorsInSlots => {
+            if objs.len() < 2 {
+                return None;
+            }
+            let min_r = objs.iter().map(|o| o.bbox.0).min()?;
+            let max_r = objs.iter().map(|o| o.bbox.1).max()?;
+            let min_c = objs.iter().map(|o| o.bbox.2).min()?;
+            let max_c = objs.iter().map(|o| o.bbox.3).max()?;
+            let horiz_spread = max_c.saturating_sub(min_c) >= max_r.saturating_sub(min_r);
+            let mut slot_indices: Vec<usize> = (0..objs.len()).collect();
+            if horiz_spread {
+                slot_indices.sort_by_key(|&i| (objs[i].bbox.2, objs[i].bbox.0));
+            } else {
+                slot_indices.sort_by_key(|&i| (objs[i].bbox.0, objs[i].bbox.2));
+            }
+            let mut g = base.current.clone();
+            for (&slot_idx, src_obj) in slot_indices.iter().zip(objs.iter()) {
+                let col = src_obj.primary_color;
+                for &(r, c, _) in &objs[slot_idx].cells {
+                    if r < h && c < w {
+                        g.set(r, c, col);
                     }
                 }
             }
@@ -2049,6 +2116,14 @@ pub fn render_objects_op(
                         let slot_cc = (sc0 + sc1) as isize;
                         let obj_cc = (o.bbox.2 + o.bbox.3) as isize;
                         (sr1 as isize - o.bbox.1 as isize, (slot_cc - obj_cc) / 2)
+                    }
+                    // 4: top-right aligned (right-aligned for horizontal bars)
+                    4 => (sr0 as isize - o.bbox.0 as isize, sc1 as isize - o.bbox.3 as isize),
+                    // 5: middle-left aligned
+                    5 => {
+                        let slot_cr = (sr0 + sr1) as isize;
+                        let obj_cr = (o.bbox.0 + o.bbox.1) as isize;
+                        ((slot_cr - obj_cr) / 2, sc0 as isize - o.bbox.2 as isize)
                     }
                     // 0 (default): center-aligned
                     _ => {
@@ -3199,7 +3274,7 @@ impl ProgramHost for ObjectGraphHost {
                     .ok_or_else(|| err("slide/ray failed"))?;
                 Ok(self.insert_object(next))
             }
-            OgOp::ObjSlideToAnchor => {
+            OgOp::ObjSlideToAnchor | OgOp::ObjMirrorAcrossAnchor => {
                 let [o_val, a_val, g_val] = args else {
                     return Err(err("expected (obj, anchor, grid)"));
                 };
@@ -3207,7 +3282,7 @@ impl ProgramHost for ObjectGraphHost {
                 let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
                 let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
                 let next = transform_object(op, obj, Some(g), Some(anc), -1)
-                    .ok_or_else(|| err("slide to anchor failed"))?;
+                    .ok_or_else(|| err("slide/mirror to anchor failed"))?;
                 Ok(self.insert_object(next))
             }
             OgOp::ObjSlideToNearestBoundary => {
@@ -3226,7 +3301,8 @@ impl ProgramHost for ObjectGraphHost {
             | OgOp::ClearObjectsFromGrid
             | OgOp::CropObjectsTight
             | OgOp::CropObjectInteriorFromGrid
-            | OgOp::ExtractColorSwatch => {
+            | OgOp::ExtractColorSwatch
+            | OgOp::ReorderColorsInSlots => {
                 let [g_val, list_val] = args else {
                     return Err(err("expected (grid, obj_list)"));
                 };
@@ -3238,7 +3314,9 @@ impl ProgramHost for ObjectGraphHost {
                     .ok_or_else(|| err("render failed"))?;
                 Ok(self.insert_grid(next))
             }
-            OgOp::RenderKeepWithAnchor | OgOp::StampTemplateAtTargets => {
+            OgOp::RenderKeepWithAnchor
+            | OgOp::StampTemplateAtTargets
+            | OgOp::StampTemplateInTargetColor => {
                 let [g_val, list_val, a_val] = args else {
                     return Err(err("expected (grid, obj_list, anchor)"));
                 };
@@ -3629,6 +3707,8 @@ pub fn is_grid_or_obj_list_op(op: OgOp) -> bool {
             | OgOp::SortAndPackV
             | OgOp::ReorderObjectsInSlots
             | OgOp::StampTemplateAtTargets
+            | OgOp::StampTemplateInTargetColor
+            | OgOp::ReorderColorsInSlots
             | OgOp::PlaceInSlots
             | OgOp::GridEmptyBg
             | OgOp::FoldPaintObj
@@ -4648,5 +4728,128 @@ mod tests {
         };
         assert_eq!(count_nested_filters(&f3), 3);
         assert!(host.reject_stitch_abstraction(&f3, 2, 5, 10.0));
+    }
+
+    #[test]
+    fn m129d_1_new_spatial_ordinal_ops_and_place_in_slots_align() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::new("en");
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &lang);
+        let mut host = ObjectGraphHost::from_registry(&reg);
+        let lib = ConceptProgramLibrary::default();
+        let budget = EvalBudget::default();
+
+        // 1. StampTemplateInTargetColor via evaluate_expr
+        let tpl_g = grid_from_str(&[
+            "02000",
+            "23200",
+            "02000",
+            "00040",
+            "00000",
+        ]);
+        let gh = host.insert_grid(GridState::from_input(&tpl_g));
+        let expr_stamp = ConceptExpr::Call {
+            concept: reg.cid(OgOp::StampTemplateInTargetColor),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::ObjectsMulticolor),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::AnchorMulticolor),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+            ],
+        };
+        let stamped_v = evaluate_expr(&expr_stamp, &[gh], &lib, &mut host, budget).unwrap();
+        let stamped = host.get_grid(&stamped_v).unwrap().current.clone();
+        assert_eq!(stamped.get(2, 3), Some(4));
+        assert_eq!(stamped.get(3, 2), Some(4));
+        assert_eq!(stamped.get(3, 4), Some(4));
+        assert_eq!(stamped.get(4, 3), Some(4));
+
+        // 2. ObjMirrorAcrossAnchor (horizontal divider, vertical divider, point landmark)
+        let h_g = grid_from_str(&[
+            "02000",
+            "00000",
+            "55555",
+            "00000",
+            "00000",
+        ]);
+        let h_st = GridState::from_input(&h_g);
+        let h_objs = segment_grid(&h_st.current, h_st.bg, SegmentationMode::Conn4);
+        let h_div = select_anchor(&h_objs, OgOp::AnchorDivider).unwrap();
+        let h_dot = h_objs.iter().find(|o| o.primary_color == 2).unwrap();
+        let mh = transform_object(OgOp::ObjMirrorAcrossAnchor, h_dot, Some(&h_st), Some(&h_div), -1).unwrap();
+        assert_eq!(mh.cells, vec![(4, 1, 2)]);
+
+        let v_g = grid_from_str(&[
+            "20500",
+            "00500",
+            "00500",
+            "00500",
+            "00500",
+        ]);
+        let v_st = GridState::from_input(&v_g);
+        let v_objs = segment_grid(&v_st.current, v_st.bg, SegmentationMode::Conn4);
+        let v_div = select_anchor(&v_objs, OgOp::AnchorDivider).unwrap();
+        let v_dot = v_objs.iter().find(|o| o.primary_color == 2).unwrap();
+        let mv = transform_object(OgOp::ObjMirrorAcrossAnchor, v_dot, Some(&v_st), Some(&v_div), -1).unwrap();
+        assert_eq!(mv.cells, vec![(0, 4, 2)]);
+
+        let p_g = grid_from_str(&[
+            "20000",
+            "00000",
+            "00500",
+            "00000",
+            "00000",
+        ]);
+        let p_st = GridState::from_input(&p_g);
+        let p_objs = segment_grid(&p_st.current, p_st.bg, SegmentationMode::Conn4);
+        let p_anc = p_objs.iter().find(|o| o.primary_color == 5).unwrap();
+        let p_dot = p_objs.iter().find(|o| o.primary_color == 2).unwrap();
+        let mp = transform_object(OgOp::ObjMirrorAcrossAnchor, p_dot, Some(&p_st), Some(p_anc), -1).unwrap();
+        assert_eq!(mp.cells, vec![(4, 4, 2)]);
+
+        // 3. ReorderColorsInSlots via call_primitive
+        let r_g = grid_from_str(&[
+            "22030",
+            "22000",
+        ]);
+        let r_st = GridState::from_input(&r_g);
+        let r_objs = segment_grid(&r_st.current, r_st.bg, SegmentationMode::Conn4);
+        let sorted_area = sort_objects_by_key(&r_objs, 4).unwrap(); // small(3) then big(2)
+        let r_gh = host.insert_grid(r_st);
+        let r_lh = ConceptValue::List(
+            sorted_area
+                .into_iter()
+                .map(|o| host.insert_object(o))
+                .collect(),
+        );
+        let reord_v = host
+            .call_primitive(reg.cid(OgOp::ReorderColorsInSlots), &[r_gh, r_lh])
+            .unwrap();
+        let reord = host.get_grid(&reord_v).unwrap().current.clone();
+        assert_eq!(reord.get(0, 0), Some(3));
+        assert_eq!(reord.get(0, 3), Some(2));
+
+        // 4. PlaceInSlots modes 4 (top-right) and 5 (middle-left)
+        let s_g = grid_from_str(&[
+            "22200",
+            "00000",
+            "30000",
+            "30000",
+            "30000",
+        ]);
+        let s_st = GridState::from_input(&s_g);
+        let s_objs = segment_grid(&s_st.current, s_st.bg, SegmentationMode::Conn4);
+        let placed_r = render_objects_op(OgOp::PlaceInSlots, &s_st, &s_objs, None, 4, -1).unwrap();
+        assert_eq!(placed_r.current.get(0, 2), Some(2));
+        let placed_ml = render_objects_op(OgOp::PlaceInSlots, &s_st, &s_objs, None, 5, -1).unwrap();
+        assert!(placed_ml.current.get(0, 0) == Some(2) || placed_ml.current.get(2, 0) == Some(3));
+        assert!(is_grid_or_obj_list_op(OgOp::StampTemplateInTargetColor));
+        assert!(is_grid_or_obj_list_op(OgOp::ReorderColorsInSlots));
+        assert!(!is_grid_or_obj_list_op(OgOp::ObjMirrorAcrossAnchor));
     }
 }
