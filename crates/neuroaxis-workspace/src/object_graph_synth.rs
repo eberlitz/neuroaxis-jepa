@@ -207,6 +207,46 @@ fn objs_heuristic(
             if h_clr < h_base - 0.005 {
                 best_h = best_h.min(h_clr);
             }
+            // M129f: conservative active-changed-region isolation (`>= 0.22`, never beats a
+            // near-exact render match, while cleanly surfacing `Filter(Not(anchor))`).
+            if !modified && bg_st.current.height == p.output.height && bg_st.current.width == p.output.width {
+                let mut changed_fg = 0usize;
+                let mut static_fg = 0usize;
+                let mut changed_mask = vec![false; bg_st.current.cell_count()];
+                for idx in 0..bg_st.current.cell_count() {
+                    let ic = bg_st.current.cells[idx];
+                    if ic != bg_st.bg {
+                        if ic != p.output.cells[idx] {
+                            changed_fg += 1;
+                            changed_mask[idx] = true;
+                        } else {
+                            static_fg += 1;
+                        }
+                    }
+                }
+                if changed_fg > 0 && static_fg > 0 {
+                    let mut hit_changed = 0usize;
+                    let mut hit_static = 0usize;
+                    for o in ol {
+                        for &(r, c, _) in &o.cells {
+                            if r < bg_st.current.height && c < w {
+                                if changed_mask[r * w + c] {
+                                    hit_changed += 1;
+                                } else if bg_st.current.cells[r * w + c] != bg_st.bg {
+                                    hit_static += 1;
+                                }
+                            }
+                        }
+                    }
+                    let denom = changed_fg + hit_static;
+                    if denom > 0 {
+                        let jaccard = hit_changed as f32 / (denom as f32);
+                        if jaccard >= 0.85 {
+                            best_h = best_h.min(0.22 + 0.18 * (1.0 - jaccard));
+                        }
+                    }
+                }
+            }
         }
         if !prof.all_same_dims && !prof.all_larger && !ol.is_empty() {
             let mut min_r = bg_st.current.height;
@@ -1492,14 +1532,16 @@ fn build_macro_arg_sets(
                     .collect();
                 if !filtered.iter().any(|l| l.is_empty()) && filtered != seg_lists {
                     let hv = objs_heuristic(&filtered, gs, train, prof);
+                    let body = ConceptExpr::RelMatch {
+                        predicate: reg.cid(op),
+                        args: vec![ConceptExpr::Var(0)],
+                    };
+                    let occ = expr_occam_cost(&body, library, 0);
                     cands.push((
-                        hv - prior_nudge(pr),
+                        hv + 0.006 * occ - prior_nudge(pr),
                         ConceptExpr::Lambda {
                             params: 1,
-                            body: Box::new(ConceptExpr::RelMatch {
-                                predicate: reg.cid(op),
-                                args: vec![ConceptExpr::Var(0)],
-                            }),
+                            body: Box::new(body),
                         },
                     ));
                 }
@@ -1509,14 +1551,16 @@ fn build_macro_arg_sets(
                     .collect();
                 if !neg_filtered.iter().any(|l| l.is_empty()) && neg_filtered != seg_lists {
                     let hv = objs_heuristic(&neg_filtered, gs, train, prof);
+                    let body = ConceptExpr::Not(Box::new(ConceptExpr::RelMatch {
+                        predicate: reg.cid(op),
+                        args: vec![ConceptExpr::Var(0)],
+                    }));
+                    let occ = expr_occam_cost(&body, library, 0);
                     cands.push((
-                        hv - prior_nudge(pr * 0.90),
+                        hv + 0.006 * occ - prior_nudge(pr * 0.90),
                         ConceptExpr::Lambda {
                             params: 1,
-                            body: Box::new(ConceptExpr::Not(Box::new(ConceptExpr::RelMatch {
-                                predicate: reg.cid(op),
-                                args: vec![ConceptExpr::Var(0)],
-                            }))),
+                            body: Box::new(body),
                         },
                     ));
                 }
@@ -1537,14 +1581,16 @@ fn build_macro_arg_sets(
                     .collect();
                 if !filtered.iter().any(|l| l.is_empty()) && filtered != seg_lists {
                     let hv = objs_heuristic(&filtered, gs, train, prof);
+                    let body = ConceptExpr::RelMatch {
+                        predicate: reg.cid(cp),
+                        args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+                    };
+                    let occ = expr_occam_cost(&body, library, 0);
                     cands.push((
-                        hv - prior_nudge(pr),
+                        hv + 0.006 * occ - prior_nudge(pr),
                         ConceptExpr::Lambda {
                             params: 1,
-                            body: Box::new(ConceptExpr::RelMatch {
-                                predicate: reg.cid(cp),
-                                args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
-                            }),
+                            body: Box::new(body),
                         },
                     ));
                 }
@@ -1560,14 +1606,16 @@ fn build_macro_arg_sets(
                     .collect();
                 if !neg_filtered.iter().any(|l| l.is_empty()) && neg_filtered != seg_lists {
                     let hv = objs_heuristic(&neg_filtered, gs, train, prof);
+                    let body = ConceptExpr::Not(Box::new(ConceptExpr::RelMatch {
+                        predicate: reg.cid(cp),
+                        args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+                    }));
+                    let occ = expr_occam_cost(&body, library, 0);
                     cands.push((
-                        hv - prior_nudge(pr * 0.90),
+                        hv + 0.006 * occ - prior_nudge(pr * 0.90),
                         ConceptExpr::Lambda {
                             params: 1,
-                            body: Box::new(ConceptExpr::Not(Box::new(ConceptExpr::RelMatch {
-                                predicate: reg.cid(cp),
-                                args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
-                            }))),
+                            body: Box::new(body),
                         },
                     ));
                 }
@@ -1611,20 +1659,22 @@ fn build_macro_arg_sets(
                             * (prop_scores.get(&reg.cid(rel)).copied().unwrap_or(0.5)
                                 + prop_scores.get(&reg.cid(ao)).copied().unwrap_or(0.5));
                         let hv = objs_heuristic(&filtered, gs, train, prof);
+                        let body = ConceptExpr::RelMatch {
+                            predicate: reg.cid(rel),
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Call {
+                                    concept: reg.cid(ao),
+                                    args: vec![ConceptExpr::Var(1)],
+                                },
+                            ],
+                        };
+                        let occ = expr_occam_cost(&body, library, 0);
                         cands.push((
-                            hv - prior_nudge(pr),
+                            hv + 0.006 * occ - prior_nudge(pr),
                             ConceptExpr::Lambda {
                                 params: 1,
-                                body: Box::new(ConceptExpr::RelMatch {
-                                    predicate: reg.cid(rel),
-                                    args: vec![
-                                        ConceptExpr::Var(0),
-                                        ConceptExpr::Call {
-                                            concept: reg.cid(ao),
-                                            args: vec![ConceptExpr::Var(1)],
-                                        },
-                                    ],
-                                }),
+                                body: Box::new(body),
                             },
                         ));
                     }
@@ -1659,22 +1709,22 @@ fn build_macro_arg_sets(
                                 * (prop_scores.get(&reg.cid(rel)).copied().unwrap_or(0.5)
                                     + prop_scores.get(&reg.cid(ao)).copied().unwrap_or(0.5));
                             let hv = objs_heuristic(&neg_filtered, gs, train, prof);
+                            let body = ConceptExpr::Not(Box::new(ConceptExpr::RelMatch {
+                                predicate: reg.cid(rel),
+                                args: vec![
+                                    ConceptExpr::Var(0),
+                                    ConceptExpr::Call {
+                                        concept: reg.cid(ao),
+                                        args: vec![ConceptExpr::Var(1)],
+                                    },
+                                ],
+                            }));
+                            let occ = expr_occam_cost(&body, library, 0);
                             cands.push((
-                                hv - prior_nudge(pr * 0.90),
+                                hv + 0.006 * occ - prior_nudge(pr * 0.90),
                                 ConceptExpr::Lambda {
                                     params: 1,
-                                    body: Box::new(ConceptExpr::Not(Box::new(
-                                        ConceptExpr::RelMatch {
-                                            predicate: reg.cid(rel),
-                                            args: vec![
-                                                ConceptExpr::Var(0),
-                                                ConceptExpr::Call {
-                                                    concept: reg.cid(ao),
-                                                    args: vec![ConceptExpr::Var(1)],
-                                                },
-                                            ],
-                                        },
-                                    ))),
+                                    body: Box::new(body),
                                 },
                             ));
                         }
@@ -1683,7 +1733,7 @@ fn build_macro_arg_sets(
             }
         }
         cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-        cands.into_iter().take(10).map(|(_, e)| e).collect()
+        cands.into_iter().take(12).map(|(_, e)| e).collect()
     };
 
     let top_map_lambdas = || -> Vec<ConceptExpr> {
@@ -1809,8 +1859,9 @@ fn build_macro_arg_sets(
                     args: vec![ConceptExpr::Var(0)],
                 },
             };
+            let occ = expr_occam_cost(&body, library, 0);
             cands.push((
-                hv - prior_nudge(pr),
+                hv + 0.006 * occ - prior_nudge(pr),
                 ConceptExpr::Lambda {
                     params: 1,
                     body: Box::new(body),
@@ -1818,7 +1869,7 @@ fn build_macro_arg_sets(
             ));
         }
         cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-        cands.into_iter().take(8).map(|(_, e)| e).collect()
+        cands.into_iter().take(12).map(|(_, e)| e).collect()
     };
 
     let mut cache_ref = cache;
@@ -1884,11 +1935,11 @@ fn build_macro_arg_sets(
             ParamSlotKind::IntWidth => vec![ConceptExpr::Const(ConceptValue::Int(
                 prof.all_1x_const_w.unwrap_or(0) as i64,
             ))],
-            ParamSlotKind::IntSortKey => [0i64, 1, 2, 3, 4, 5, 8, 9]
+            ParamSlotKind::IntSortKey => [0i64, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15]
                 .into_iter()
                 .map(|k| ConceptExpr::Const(ConceptValue::Int(k)))
                 .collect(),
-            ParamSlotKind::IntSliceMode => [0i64, 1, 2, 3, 4]
+            ParamSlotKind::IntSliceMode => [0i64, 1, 2, 3, 4, 5, 6, 7, 8, 9]
                 .into_iter()
                 .map(|m| ConceptExpr::Const(ConceptValue::Int(m)))
                 .collect(),
@@ -1909,25 +1960,44 @@ fn build_macro_arg_sets(
     }
 
     let cap = max_combos.max(1);
-    let mut combos: Vec<Vec<ConceptExpr>> = vec![Vec::new()];
-    for choices in slot_choices {
-        let mut next = Vec::new();
-        for prefix in &combos {
-            for c in &choices {
-                if next.len() >= cap {
-                    break;
+    let slot_kinds_for_dedup = infer_program_param_slots(prog, reg, library);
+    // M129f: rank-sum ordered combination generation (avoids starving slot-0 != 0 pairs).
+    let mut indexed_combos: Vec<(usize, Vec<usize>)> = vec![(0, Vec::new())];
+    let max_expand = (cap * 6).max(32);
+    for (si, choices) in slot_choices.iter().enumerate() {
+        let mut next: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (sum, prefix) in &indexed_combos {
+            for (ci, choice) in choices.iter().enumerate() {
+                if let Some(prev_si) = (0..si).find(|&psi| {
+                    matches!(
+                        slot_kinds_for_dedup.get(psi),
+                        Some(ParamSlotKind::MapClosure | ParamSlotKind::PredClosure)
+                    ) && slot_kinds_for_dedup.get(psi) == slot_kinds_for_dedup.get(si)
+                }) {
+                    if *choice == slot_choices[prev_si][prefix[prev_si]] {
+                        continue;
+                    }
                 }
                 let mut row = prefix.clone();
-                row.push(c.clone());
-                next.push(row);
-            }
-            if next.len() >= cap {
-                break;
+                row.push(ci);
+                next.push((sum + ci, row));
             }
         }
-        combos = next;
+        next.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        next.truncate(max_expand);
+        indexed_combos = next;
     }
-    combos
+    indexed_combos.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    indexed_combos
+        .into_iter()
+        .take(cap)
+        .map(|(_, idxs)| {
+            idxs.into_iter()
+                .enumerate()
+                .map(|(si, ci)| slot_choices[si][ci].clone())
+                .collect()
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1946,7 +2016,14 @@ fn synthesize_concept_arc_expr(
     let task_delta = task_pure_delta_128d(train);
     let (prop_scores, jepa_trust) = proposer
         .filter(|p| p.trained)
-        .map(|p| p.propose_scores_calibrated(&task_ctx, &task_delta))
+        .map(|p| {
+            let query_vec = if p.input_dim <= task_delta.len() {
+                &task_delta
+            } else {
+                &task_ctx
+            };
+            p.propose_scores_calibrated(query_vec, &task_delta)
+        })
         .unwrap_or_else(|| (HashMap::new(), 0.0));
     let use_jepa = jepa_trust > 1e-4;
     let val_trust = jepa_trust * proposer.map(|p| p.val_head_trust).unwrap_or(0.0);
@@ -2351,11 +2428,29 @@ fn synthesize_concept_arc_expr(
             break;
         }
         if let Some(n1) = first_exact_at_nodes {
-            let best_cost = exact_attempts
-                .iter()
+            let best_attempt = exact_attempts.iter().min_by(|a, b| {
+                rank_cost(&a.expr)
+                    .partial_cmp(&rank_cost(&b.expr))
+                    .unwrap_or(Ordering::Equal)
+            });
+            let best_cost = best_attempt
                 .map(|a| rank_cost(&a.expr))
-                .fold(f32::INFINITY, f32::min);
-            let window = if exact_struct_counts.len() >= 2 && best_cost <= 5.5 {
+                .unwrap_or(f32::INFINITY);
+            let best_clean_macro = best_attempt.is_some_and(|a| {
+                a.skill_invocations > 0
+                    && best_cost <= 5.5
+                    && expr_fragility_penalty(
+                        &a.expr,
+                        reg,
+                        library,
+                        &prof,
+                        train.len(),
+                        list_slice_cid,
+                    ) <= 1e-4
+            });
+            let window = if n1 <= 2 && best_clean_macro {
+                8
+            } else if exact_struct_counts.len() >= 2 && best_cost <= 5.5 {
                 12
             } else {
                 20
@@ -2376,19 +2471,31 @@ fn synthesize_concept_arc_expr(
             SynthState::Grid(gs) => {
                 let mut macro_cache = MacroArgCache::new();
                 // 1a. Invented multi-arg Grid-returning ConceptPrograms (arity=1 reflexes + arity>=2 schemas).
-                if node.depth <= 1 {
-                    let mut macro_cands: Vec<(f32, Vec<GridState>, ConceptExpr, usize, f32)> =
-                        Vec::new();
+                // M129f: defer non-exact macro frontier pushes until AFTER Stage 2 (`Objects*`) and
+                // Stage 3 (`grid_ops`) so 1-step primitives always claim their `visited` hashes first.
+                let mut pending_grid_macro_cands: Vec<(f32, Vec<GridState>, ConceptExpr, usize, f32)> =
+                    Vec::new();
+                if node.depth <= 2 {
                     let mut hit_cap = false;
                     for &cid in &top_macros {
                         let Some(prog) = library.get(cid) else {
                             continue;
                         };
+                        if node.depth == 2 && prog.arity > 1 {
+                            continue;
+                        }
                         let prior = prop_scores.get(&cid).copied().unwrap_or(0.5);
+                        let slot_kinds_for_cap = infer_program_param_slots(prog, reg, library);
                         let max_combos = if prog.arity == 1 {
                             1
                         } else if node.depth == 0 {
-                            10
+                            if prog.arity == 2
+                                && slot_kinds_for_cap.get(1) == Some(&ParamSlotKind::IntSortKey)
+                            {
+                                14
+                            } else {
+                                12
+                            }
                         } else {
                             6
                         };
@@ -2468,9 +2575,18 @@ fn synthesize_concept_arc_expr(
                                     depth: node.depth + 1,
                                 },
                             );
-                            if node.depth == 0 && h_next < h0 - 0.08 && h_next <= 0.42 {
-                                macro_cands.push((
-                                    h_next,
+                            if node.depth == 0
+                                && h_next < h0 - 0.06
+                                && (h_next <= 0.45 || !prof.all_same_dims)
+                            {
+                                let rk = h_next
+                                    - if use_jepa {
+                                        0.025 * jepa_trust * (prior - 0.5)
+                                    } else {
+                                        0.0
+                                    };
+                                pending_grid_macro_cands.push((
+                                    rk,
                                     next_gs,
                                     call,
                                     node.skill_invocations + 1,
@@ -2482,31 +2598,6 @@ fn synthesize_concept_arc_expr(
                             break;
                         }
                     }
-                    macro_cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-                    let target_depth = 2u8;
-                    for (_, next_gs, call, inv, prior) in macro_cands.into_iter().take(2) {
-                        if push_grid_cand(
-                            &mut heap,
-                            &mut visited,
-                            &mut seq_counter,
-                            &mut exact_attempts,
-                            &mut exact_sigs,
-                            &mut exact_struct_counts,
-                            &mut exact_fine_sigs,
-                            &mut first_exact_at_nodes,
-                            &mut fallback_best,
-                            nodes_expanded,
-                            next_gs,
-                            call,
-                            target_depth,
-                            inv,
-                            prior,
-                            &mut score_node,
-                        ) {
-                            hit_cap = true;
-                            break;
-                        }
-                    }
                     if hit_cap && node.depth > 0 {
                         break;
                     }
@@ -2514,6 +2605,7 @@ fn synthesize_concept_arc_expr(
 
                 // 2. Multi-view Object Extractors -> ObjectList frontier states (RUN BEFORE 1b so
                 // primitive extractors always claim their `visited` hashes cleanly).
+                let mut best_raw_obj_h = f32::INFINITY;
                 let exts: Vec<(OgOp, SegmentationMode, f32)> = vec![
                     (OgOp::Objects4Conn, SegmentationMode::Conn4, op_prior(OgOp::Objects4Conn)),
                     (OgOp::Objects8Conn, SegmentationMode::Conn8, op_prior(OgOp::Objects8Conn)),
@@ -2547,6 +2639,7 @@ fn synthesize_concept_arc_expr(
                         continue;
                     }
                     let h_val = objs_heuristic(&lists, &gs, train, &prof);
+                    best_raw_obj_h = best_raw_obj_h.min(h_val);
                     if (node.depth + 1) as usize <= max_depth {
                         seq_counter += 1;
                         let st = SynthState::Objects {
@@ -2577,15 +2670,26 @@ fn synthesize_concept_arc_expr(
                     }
                 }
 
-                // 1b. Invented Grid -> ObjList macros at depth 0 (exact-render shortcuts only so
-                // `ws_nodes` stays <= `flat_nodes` without inflating ObjList frontier).
+                // 1b. Invented Grid -> ObjList macros at depth 0: exact-render shortcuts PLUS
+                // depth-compressing composable frontier pushes when strictly beating raw extractors.
                 if node.depth == 0 && !top_obj_macros.is_empty() {
                     let count_w = prof.all_1x_const_w.unwrap_or(0) as i64;
                     let mut hit_cap = false;
+                    type ObjMacroCand = (
+                        f32,
+                        f32,
+                        Vec<Vec<VisualObject>>,
+                        ConceptExpr,
+                        SegmentationMode,
+                        f32,
+                    );
+                    let mut obj_macro_cands: Vec<ObjMacroCand> = Vec::new();
                     for &cid in &top_obj_macros {
                         let Some(prog) = library.get(cid) else {
                             continue;
                         };
+                        let macro_seg = infer_macro_seg_mode(&prog.body, reg, library, 0);
+                        let macro_prior = prop_scores.get(&cid).copied().unwrap_or(0.5);
                         let slot_kinds = infer_program_param_slots(prog, reg, library);
                         if slot_kinds.first() != Some(&ParamSlotKind::Grid) {
                             continue;
@@ -2730,9 +2834,57 @@ fn synthesize_concept_arc_expr(
                             if hit_cap {
                                 break;
                             }
+                            let hv = objs_heuristic(&next_lists, &gs, train, &prof);
+                            if hv < best_raw_obj_h - 0.06 && hv <= 0.50 {
+                                let rk = hv
+                                    - if use_jepa {
+                                        0.025 * jepa_trust * (macro_prior - 0.5)
+                                    } else {
+                                        0.0
+                                    };
+                                obj_macro_cands.push((
+                                    rk,
+                                    hv,
+                                    next_lists,
+                                    call,
+                                    macro_seg,
+                                    macro_prior,
+                                ));
+                            }
                         }
                         if hit_cap {
                             break;
+                        }
+                    }
+                    if !hit_cap {
+                        obj_macro_cands
+                            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                        for (_, h_val, lists, expr, seg_m, prior) in
+                            obj_macro_cands.into_iter().take(1)
+                        {
+                            let hk = hash_obj_lists(&lists);
+                            if !visited.insert(hk) {
+                                continue;
+                            }
+                            seq_counter += 1;
+                            let st = SynthState::Objects {
+                                base_grid_expr: node.expr.clone(),
+                                base_grids: gs.clone(),
+                                lists,
+                                seg_mode: seg_m,
+                            };
+                            // Decouple depth compression (`depth = 1`) from heap priority (`2`)
+                            // so macro intermediates never cut ahead of better primitive states.
+                            let f = score_node(&st, h_val, 2, prior);
+                            heap.push(FrontierNode {
+                                f_bits: f.to_bits(),
+                                depth: 1,
+                                seq_id: seq_counter,
+                                state: st,
+                                expr,
+                                skill_invocations: node.skill_invocations + 1,
+                                h_val,
+                            });
                         }
                     }
                     if hit_cap && node.depth > 0 {
@@ -2887,6 +3039,59 @@ fn synthesize_concept_arc_expr(
                         &mut score_node,
                     ) {
                         break;
+                    }
+                }
+                // M129f: push at most 1 deferred non-exact Grid->Grid macro intermediate at depth 1
+                // with priority depth 2 (depth compression without heap flooding).
+                if !pending_grid_macro_cands.is_empty() && exact_attempts.len() < 16 {
+                    pending_grid_macro_cands
+                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                    for (_, next_gs, call, inv, prior) in
+                        pending_grid_macro_cands.into_iter().take(1)
+                    {
+                        if grids_exact(&next_gs, train) {
+                            let _ = record_exact(
+                                &mut exact_attempts,
+                                &mut exact_sigs,
+                                &mut exact_struct_counts,
+                                &mut exact_fine_sigs,
+                                &mut first_exact_at_nodes,
+                                nodes_expanded,
+                                call,
+                                inv,
+                                1,
+                            );
+                            break;
+                        }
+                        let hk = hash_grids(&next_gs);
+                        if !visited.insert(hk) {
+                            continue;
+                        }
+                        let h_val = grids_heuristic(&next_gs, train);
+                        record_fb(
+                            &mut fallback_best,
+                            SynthAttempt {
+                                expr: call.clone(),
+                                train_exact: false,
+                                train_heuristic: h_val,
+                                skill_invocations: inv,
+                                depth: 1,
+                            },
+                        );
+                        if 1 < max_depth {
+                            seq_counter += 1;
+                            let st = SynthState::Grid(next_gs);
+                            let f = score_node(&st, h_val, 2, prior);
+                            heap.push(FrontierNode {
+                                f_bits: f.to_bits(),
+                                depth: 1,
+                                seq_id: seq_counter,
+                                state: st,
+                                expr: call,
+                                skill_invocations: inv,
+                                h_val,
+                            });
+                        }
                     }
                 }
             }
@@ -3318,22 +3523,43 @@ fn synthesize_concept_arc_expr(
                                     }
                                 }
                                 if ok {
+                                    let se = ConceptExpr::Call {
+                                        concept: reg.cid(OgOp::SortByAnchorColorOrder),
+                                        args: vec![
+                                            node.expr.clone(),
+                                            ConceptExpr::Call {
+                                                concept: reg.cid(ao),
+                                                args: vec![base_grid_expr.clone()],
+                                            },
+                                        ],
+                                    };
                                     let h_ord = hash_obj_lists(&sls);
                                     if seen_orders.insert(h_ord) {
-                                        let se = ConceptExpr::Call {
-                                            concept: reg.cid(OgOp::SortByAnchorColorOrder),
-                                            args: vec![
-                                                node.expr.clone(),
-                                                ConceptExpr::Call {
-                                                    concept: reg.cid(ao),
-                                                    args: vec![base_grid_expr.clone()],
-                                                },
-                                            ],
+                                        sorted_variants.push((
+                                            sls.clone(),
+                                            se.clone(),
+                                            op_prior(OgOp::SortByAnchorColorOrder),
+                                            true,
+                                        ));
+                                    }
+                                    // M129f: also consider reversed anchor-color ordering via ListSlice(9).
+                                    let rev_sls: Vec<Vec<VisualObject>> = sls
+                                        .into_iter()
+                                        .map(|mut v| {
+                                            v.reverse();
+                                            v
+                                        })
+                                        .collect();
+                                    let h_rev = hash_obj_lists(&rev_sls);
+                                    if seen_orders.insert(h_rev) {
+                                        let rse = ConceptExpr::Call {
+                                            concept: reg.cid(OgOp::ListSlice),
+                                            args: vec![se, ConceptExpr::Const(ConceptValue::Int(9))],
                                         };
                                         sorted_variants.push((
-                                            sls,
-                                            se,
-                                            op_prior(OgOp::SortByAnchorColorOrder),
+                                            rev_sls,
+                                            rse,
+                                            op_prior(OgOp::SortByAnchorColorOrder) * 0.95,
                                             true,
                                         ));
                                     }
@@ -3341,7 +3567,7 @@ fn synthesize_concept_arc_expr(
                             }
                         }
                     }
-                    for key in [0i64, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 6, 7] {
+                    for key in [0i64, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7] {
                         let mut sls = Vec::with_capacity(lists.len());
                         let mut ok = true;
                         for ol in &lists {
@@ -3491,6 +3717,42 @@ fn synthesize_concept_arc_expr(
                                     if check_ordinal(ngs, expr, op_prior(OgOp::ReorderColorsInSlots))
                                     {
                                         ordinal_full = true;
+                                    }
+                                }
+                            }
+                            // M129f: in-place same-dims ordered canvas packing (modes 8..=11).
+                            if !ordinal_full {
+                                for op in [OgOp::SortAndPackH, OgOp::SortAndPackV] {
+                                    for mode in [8i64, 9, 10, 11] {
+                                        let mut ngs = Vec::with_capacity(base_grids.len());
+                                        let mut ok = true;
+                                        for (bg, ol) in base_grids.iter().zip(sls.iter()) {
+                                            if let Some(ng) =
+                                                render_objects_op(op, bg, ol, None, mode, -1)
+                                            {
+                                                ngs.push(ng);
+                                            } else {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if ok && ngs != base_grids {
+                                            let expr = ConceptExpr::Call {
+                                                concept: reg.cid(op),
+                                                args: vec![
+                                                    base_grid_expr.clone(),
+                                                    sort_expr.clone(),
+                                                    ConceptExpr::Const(ConceptValue::Int(mode)),
+                                                ],
+                                            };
+                                            if check_ordinal(ngs, expr, op_prior(op)) {
+                                                ordinal_full = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ordinal_full {
+                                        break;
                                     }
                                 }
                             }
@@ -3900,6 +4162,107 @@ fn synthesize_concept_arc_expr(
                                         break;
                                     }
                                 }
+                                // M129f: ordinal slice recoloring (`ListSlice + ObjRecolor -> RenderOntoGrid`).
+                                if !ordinal_full
+                                    && prof.all_same_dims
+                                    && !prof.inferred_new_colors.is_empty()
+                                {
+                                    for mode in [0i64, 1, 2, 5, 6] {
+                                        let mut sliced = Vec::with_capacity(sls.len());
+                                        let mut sok = true;
+                                        for ol in sls {
+                                            if let Some(sl) = slice_object_list(ol, mode) {
+                                                sliced.push(sl);
+                                            } else {
+                                                sok = false;
+                                                break;
+                                            }
+                                        }
+                                        if !sok {
+                                            continue;
+                                        }
+                                        let slice_expr = ConceptExpr::Call {
+                                            concept: reg.cid(OgOp::ListSlice),
+                                            args: vec![
+                                                sort_expr.clone(),
+                                                ConceptExpr::Const(ConceptValue::Int(mode)),
+                                            ],
+                                        };
+                                        for &c in colors_to_try.iter().take(2) {
+                                            if c < 0 {
+                                                continue;
+                                            }
+                                            let recolored: Vec<Vec<VisualObject>> = sliced
+                                                .iter()
+                                                .map(|ol| {
+                                                    ol.iter()
+                                                        .map(|o| {
+                                                            transform_object(
+                                                                OgOp::ObjRecolor,
+                                                                o,
+                                                                None,
+                                                                None,
+                                                                c,
+                                                            )
+                                                            .unwrap_or_else(|| o.clone())
+                                                        })
+                                                        .collect()
+                                                })
+                                                .collect();
+                                            let mut ngs = Vec::with_capacity(base_grids.len());
+                                            let mut rok = true;
+                                            for (bg, ol) in base_grids.iter().zip(recolored.iter()) {
+                                                if let Some(ng) = render_objects_op(
+                                                    OgOp::RenderOntoGrid,
+                                                    bg,
+                                                    ol,
+                                                    None,
+                                                    -1,
+                                                    -1,
+                                                ) {
+                                                    ngs.push(ng);
+                                                } else {
+                                                    rok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if rok && ngs != base_grids {
+                                                let expr = ConceptExpr::Call {
+                                                    concept: reg.cid(OgOp::RenderOntoGrid),
+                                                    args: vec![
+                                                        base_grid_expr.clone(),
+                                                        ConceptExpr::Map {
+                                                            list: Box::new(slice_expr.clone()),
+                                                            func: Box::new(ConceptExpr::Lambda {
+                                                                params: 1,
+                                                                body: Box::new(ConceptExpr::Call {
+                                                                    concept: reg.cid(OgOp::ObjRecolor),
+                                                                    args: vec![
+                                                                        ConceptExpr::Var(0),
+                                                                        ConceptExpr::Const(
+                                                                            ConceptValue::Int(c),
+                                                                        ),
+                                                                    ],
+                                                                }),
+                                                            }),
+                                                        },
+                                                    ],
+                                                };
+                                                if check_ordinal(
+                                                    ngs,
+                                                    expr,
+                                                    op_prior(OgOp::ListSlice),
+                                                ) {
+                                                    ordinal_full = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if ordinal_full {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -3928,7 +4291,7 @@ fn synthesize_concept_arc_expr(
                         }
                     }
                 }
-                if exact_attempts.len() >= 8 {
+                if exact_attempts.len() >= 16 {
                     break;
                 }
 
@@ -4116,7 +4479,7 @@ fn synthesize_concept_arc_expr(
                         let hk = hash_obj_lists(&filtered);
                         let h_val = objs_heuristic(&filtered, &base_grids, train, &prof);
                         if !visited.insert(hk) {
-                            if h_val <= 0.50 {
+                            if h_val <= 0.60 {
                                 let cost = expr_occam_cost(&expr, library, 0);
                                 record_oe_alt(
                                     &mut oe_obj_alts,
@@ -4307,7 +4670,7 @@ fn synthesize_concept_arc_expr(
                         };
                         let hk = hash_obj_lists(&mapped);
                         if !visited.insert(hk) {
-                            if h_val <= 0.50 {
+                            if h_val <= 0.60 {
                                 let cost = expr_occam_cost(&expr, library, 0);
                                 record_oe_alt(
                                     &mut oe_obj_alts,
@@ -5022,7 +5385,7 @@ fn fit_program_effects_and_hjepa_from_traces(
         let Some(t) = wake_tasks.get(ti) else {
             continue;
         };
-        let dz = task_graph_delta_512d(&t.train);
+        let dz = task_pure_delta_128d(&t.train);
         let mut refs = collect_expr_concepts(&tr.expr);
         let mut queue: Vec<(ConceptId, u8)> = refs.iter().map(|&c| (c, 0)).collect();
         while let Some((cid, dep_depth)) = queue.pop() {
@@ -5047,8 +5410,8 @@ fn fit_program_effects_and_hjepa_from_traces(
             if lib_snapshot.get(cid).is_some_and(|p| p.status != AbstractionStatus::Retired) {
                 let e = effect_accs
                     .entry(cid)
-                    .or_insert_with(|| vec![0.0f32; DEFAULT_CONCEPT_DIM]);
-                for d in 0..DEFAULT_CONCEPT_DIM {
+                    .or_insert_with(|| vec![0.0f32; 128]);
+                for d in 0..128 {
                     e[d] += dz[d];
                 }
                 for p in &t.train {
@@ -5362,11 +5725,10 @@ pub fn run_concept_arc_object_graph_bench(
             }
         }
     }
-    let train_ex1: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_concept_map.values().cloned().collect();
     let delta_ex1: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
     let bal_val1 = balance_val(&value_examples);
-    let mut proposer = JepaProgramProposer::new(DEFAULT_CONCEPT_DIM, 96, cfg.seed);
-    proposer.train_on_wake_examples_regularized(&train_ex1, &bal_val1, 14, 0.05, 8e-3, 0.08);
+    let mut proposer = JepaProgramProposer::new(128, 48, cfg.seed);
+    proposer.train_on_wake_examples_regularized(&delta_ex1, &bal_val1, 14, 0.05, 8e-3, 0.08);
     proposer.fit_knn_ood_and_calibrate(&delta_ex1, &bal_val1);
 
     // Wake 2 (with Sleep-1 ConceptPrograms + JEPA-2 proposer active)
@@ -5401,7 +5763,36 @@ pub fn run_concept_arc_object_graph_bench(
                 let cids = collect_expr_concepts(&top1.expr);
                 merge_concept_ex(&mut wake_concept_map, ti, ctx, cids.clone());
                 merge_concept_ex(&mut wake_delta_map, ti, d128, cids);
-                if !is_dup || top1.skill_invocations > 0 {
+                // M129f: never fabricate duplicate `10_000 + ti` task_ids; replace the task's
+                // canonical Wake trace in-place only if strictly cheaper (or macro tie).
+                let inv_count_in = |e: &ConceptExpr| -> usize {
+                    collect_expr_concepts(e)
+                        .into_iter()
+                        .filter(|cid| lib_after_s1.get(*cid).is_some())
+                        .count()
+                };
+                if let Some(pos) = ws_mem
+                    .concept_programs()
+                    .wake_traces
+                    .iter()
+                    .position(|tr| tr.task_id == ti as u64)
+                {
+                    let existing_cost = expr_occam_cost(
+                        &ws_mem.concept_programs().wake_traces[pos].expr,
+                        &lib_after_s1,
+                        0,
+                    );
+                    let existing_inv =
+                        inv_count_in(&ws_mem.concept_programs().wake_traces[pos].expr);
+                    if !is_dup
+                        && (cost < existing_cost - 1e-4
+                            || ((cost - existing_cost).abs() < 1e-4
+                                && top1.skill_invocations > existing_inv))
+                    {
+                        ws_mem.concept_programs_mut().wake_traces[pos].expr = top1.expr.clone();
+                        ws_mem.concept_programs_mut().wake_traces[pos].epoch = 2;
+                    }
+                } else {
                     let io_samples = task
                         .train
                         .iter()
@@ -5413,7 +5804,7 @@ pub fn run_concept_arc_object_graph_bench(
                         .collect();
                     let _ = ws_mem.record_wake_program_trace(
                         ProgramTrace {
-                            task_id: 10_000 + ti as u64,
+                            task_id: ti as u64,
                             expr: top1.expr.clone(),
                             io_samples,
                             epoch: 2,
@@ -5449,11 +5840,10 @@ pub fn run_concept_arc_object_graph_bench(
             }
         }
     }
-    let train_ex2: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_concept_map.values().cloned().collect();
     let delta_ex2: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
     let bal_val2 = balance_val(&value_examples);
-    proposer = JepaProgramProposer::new(DEFAULT_CONCEPT_DIM, 96, cfg.seed);
-    proposer.train_on_wake_examples_regularized(&train_ex2, &bal_val2, 16, 0.05, 8e-3, 0.08);
+    proposer = JepaProgramProposer::new(128, 48, cfg.seed);
+    proposer.train_on_wake_examples_regularized(&delta_ex2, &bal_val2, 16, 0.05, 8e-3, 0.08);
     proposer.fit_knn_ood_and_calibrate(&delta_ex2, &bal_val2);
 
     // Ablation arm: Stitch-only without JepaProgramProposer (Column 2 attribution!)
@@ -6283,5 +6673,166 @@ mod tests {
         );
         let cache = MacroArgCache::new();
         assert!(cache.preds.is_empty() && cache.maps.is_empty());
+    }
+
+    #[test]
+    fn m129f_3_composable_objlist_macro_frontier_and_no_grid_shadowing() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::new("en");
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &lang);
+
+        // Register a Grid -> ObjList macro: filter(objects_4conn(?0), lam(1, is_largest(?0, ?1)))
+        let macro_cid = ConceptId(500);
+        let macro_body = ConceptExpr::Filter {
+            list: Box::new(ConceptExpr::Call {
+                concept: reg.cid(OgOp::Objects4Conn),
+                args: vec![ConceptExpr::Var(0)],
+            }),
+            pred: Box::new(ConceptExpr::Lambda {
+                params: 1,
+                body: Box::new(ConceptExpr::RelMatch {
+                    predicate: reg.cid(OgOp::IsLargest),
+                    args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+                }),
+            }),
+        };
+        mem.concept_programs_mut().upsert(neuroaxis_core::ConceptProgram {
+            concept_id: macro_cid,
+            name_hint: "largest_obj".to_string(),
+            arity: 1,
+            param_types: vec![neuroaxis_core::ConceptType::Any],
+            return_type: neuroaxis_core::ConceptType::Any,
+            preconditions: Vec::new(),
+            body: macro_body,
+            abstraction_level: 1,
+            status: AbstractionStatus::Verified,
+            mdl_gain: 5.0,
+            support: 3,
+            stats: Default::default(),
+            effect_delta_vec: Vec::new(),
+            dependencies: Vec::new(),
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        });
+
+        // 1. Grid -> ObjList macro composes cleanly with Map/Recolor + RenderOnBg.
+        let p_in = grid_from_str(&[
+            "2 2 . 3",
+            "2 2 . .",
+            ". . . .",
+        ]);
+        let p_out = grid_from_str(&[
+            "4 4 . .",
+            "4 4 . .",
+            ". . . .",
+        ]);
+        let syn = synthesize_concept_arc_expr(
+            &[GridPair {
+                input: p_in,
+                output: p_out,
+            }],
+            &reg,
+            mem.concept_programs(),
+            None,
+            None,
+            120,
+            5,
+            false,
+        );
+        assert!(
+            syn.attempts.first().is_some_and(|a| a.train_exact),
+            "expected Grid->ObjList macro to compose cleanly with recolor+render"
+        );
+
+        // 2. Does NOT shadow a 1-step primitive grid op (GridFlipH).
+        let f_in = grid_from_str(&["2 . .", "2 3 ."]);
+        let f_out = grid_from_str(&[". . 2", ". 3 2"]);
+        let syn_flip = synthesize_concept_arc_expr(
+            &[GridPair {
+                input: f_in,
+                output: f_out,
+            }],
+            &reg,
+            mem.concept_programs(),
+            None,
+            None,
+            120,
+            5,
+            false,
+        );
+        let top = syn_flip.attempts.first().expect("flip solved");
+        assert!(top.train_exact);
+        assert_eq!(top.skill_invocations, 0);
+    }
+
+    #[test]
+    fn m129f_4_active_region_heuristic_inplace_pack_and_ordinal_recolor() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::new("en");
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &lang);
+        let lib = mem.concept_programs();
+
+        // 1. Active-changed-region heuristic scores isolated moving objects <= 0.25 without
+        // claiming exact match (0.0).
+        let g_in = grid_from_str(&[
+            "5 5 5 5 5",
+            ". . . . .",
+            ". 2 2 . .",
+            ". . . . .",
+        ]);
+        let g_out = grid_from_str(&[
+            "5 5 5 5 5",
+            ". . . . .",
+            ". . . 2 2",
+            ". . . . .",
+        ]);
+        let pair = GridPair {
+            input: g_in.clone(),
+            output: g_out.clone(),
+        };
+        let prof = TaskConstraintProfile::from_train_pairs(std::slice::from_ref(&pair));
+        let st = GridState::from_input(&g_in);
+        let all_objs = segment_grid(&st.current, st.bg, SegmentationMode::Conn4);
+        let only_moving: Vec<VisualObject> = all_objs
+            .iter()
+            .filter(|o| o.primary_color == 2)
+            .cloned()
+            .collect();
+        let h_all = objs_heuristic(&[all_objs], std::slice::from_ref(&st), std::slice::from_ref(&pair), &prof);
+        let h_iso = objs_heuristic(&[only_moving], &[st], &[pair], &prof);
+        assert!(
+            h_iso > 0.0 && h_iso <= 0.26 && h_iso < h_all,
+            "expected isolated active-region score in (0, 0.26] and < h_all ({h_all}), got {h_iso}"
+        );
+
+        // 2. Ordinal recolor: recolor the largest object to 4 on the original canvas.
+        let r_in = grid_from_str(&[
+            "2 2 . 3",
+            "2 2 . .",
+            ". . . .",
+        ]);
+        let r_out = grid_from_str(&[
+            "4 4 . 3",
+            "4 4 . .",
+            ". . . .",
+        ]);
+        let syn_rec = synthesize_concept_arc_expr(
+            &[GridPair {
+                input: r_in,
+                output: r_out,
+            }],
+            &reg,
+            lib,
+            None,
+            None,
+            120,
+            5,
+            false,
+        );
+        assert!(
+            syn_rec.attempts.first().is_some_and(|a| a.train_exact),
+            "expected ordinal slice recolor task solved"
+        );
     }
 }

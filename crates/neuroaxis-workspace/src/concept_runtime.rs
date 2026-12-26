@@ -691,6 +691,9 @@ pub struct JepaProgramProposer {
     pub wake_deltas: Vec<Vec<f32>>,
     #[serde(default)]
     pub wake_delta_concepts: Vec<Vec<ConceptId>>,
+    /// Empirical per-concept base rates (`q_c`) over Wake traces for BSS & log-odds lift (`M129f`).
+    #[serde(default)]
+    pub concept_base_rates: Vec<f32>,
     #[serde(default = "default_proposer_one")]
     pub concept_calibration: f32,
     #[serde(default)]
@@ -745,6 +748,7 @@ impl JepaProgramProposer {
             b_val2: 0.0,
             wake_deltas: Vec::new(),
             wake_delta_concepts: Vec::new(),
+            concept_base_rates: Vec::new(),
             concept_calibration: 1.0,
             val_head_trust: 0.0,
             id_sim_floor: default_ood_floor(),
@@ -780,6 +784,7 @@ impl JepaProgramProposer {
             self.w_prop.push(proposer_rand_sym(&mut st, scale));
         }
         self.b_prop.push(-0.5);
+        self.concept_base_rates.push(0.25);
         idx
     }
 
@@ -856,10 +861,27 @@ impl JepaProgramProposer {
             self.id_sim_ceil = 0.78;
         }
 
-        // LOO k-NN Brier calibration across all known concepts (`R-330`).
-        if n >= 6 && !self.concept_ids.is_empty() {
+        // Empirical per-concept base rates (`q_c`) & LOO Brier Skill Score (`R-333`/`R-334`).
+        let num_c = self.concept_ids.len();
+        self.concept_base_rates.resize(num_c, 0.25);
+        let mut pos_counts = vec![0usize; num_c];
+        for (ci, &cid) in self.concept_ids.iter().enumerate() {
+            let cnt = self
+                .wake_delta_concepts
+                .iter()
+                .filter(|cids| cids.contains(&cid))
+                .count();
+            pos_counts[ci] = cnt;
+            self.concept_base_rates[ci] = if n > 0 {
+                (cnt as f32 + 0.5) / (n as f32 + 1.0)
+            } else {
+                0.25
+            };
+        }
+
+        if n >= 6 && num_c > 0 {
             let mut brier_sum = 0.0f32;
-            let mut brier_cnt = 0usize;
+            let mut brier_clim_sum = 0.0f32;
             for i in 0..n {
                 let mut nbrs: Vec<(f32, usize)> = (0..n)
                     .filter(|&j| j != i)
@@ -870,33 +892,37 @@ impl JepaProgramProposer {
                 nbrs.truncate(5);
                 let w_sum: f32 = nbrs.iter().map(|(s, _)| s * s).sum();
                 let target_cids = &self.wake_delta_concepts[i];
-                for &cid in &self.concept_ids {
-                    let y = if target_cids.contains(&cid) { 1.0f32 } else { 0.0f32 };
+                for (ci, &cid) in self.concept_ids.iter().enumerate() {
+                    if pos_counts[ci] < 2 {
+                        continue;
+                    }
+                    let is_pos = target_cids.contains(&cid);
+                    let y = if is_pos { 1.0f32 } else { 0.0f32 };
+                    let q_loo = (((pos_counts[ci].saturating_sub(usize::from(is_pos))) as f32)
+                        + 0.5)
+                        / (n as f32);
                     let p_knn = if w_sum > 1e-6 {
                         let pos_w: f32 = nbrs
                             .iter()
                             .filter(|(_, j)| self.wake_delta_concepts[*j].contains(&cid))
                             .map(|(s, _)| s * s)
                             .sum();
-                        (pos_w + 0.5) / (w_sum + 1.0)
+                        (pos_w + 1.5 * q_loo) / (w_sum + 1.5)
                     } else {
-                        0.5
+                        q_loo
                     };
                     let err = p_knn - y;
+                    let clim_err = q_loo - y;
                     brier_sum += err * err;
-                    brier_cnt += 1;
+                    brier_clim_sum += clim_err * clim_err;
                 }
             }
-            if brier_cnt > 0 {
-                let brier_knn = brier_sum / (brier_cnt as f32);
-                self.concept_calibration = if brier_knn >= 0.25 {
-                    0.0
-                } else {
-                    ((0.25 - brier_knn) / 0.08).clamp(0.25, 1.0)
-                };
+            let bss = if brier_clim_sum > 1e-6 {
+                1.0 - (brier_sum / brier_clim_sum)
             } else {
-                self.concept_calibration = 0.0;
-            }
+                0.0
+            };
+            self.concept_calibration = (bss / 0.12).clamp(0.0, 1.0);
         } else if n == 0 {
             self.concept_calibration = 0.0;
         } else {
@@ -1004,20 +1030,31 @@ impl JepaProgramProposer {
         nbrs.truncate(5);
         let w_sum: f32 = nbrs.iter().map(|(s, _)| s * s).sum();
         let mut out = HashMap::with_capacity(self.concept_ids.len());
-        for &cid in &self.concept_ids {
-            let p_mlp = mlp_scores.get(&cid).copied().unwrap_or(0.5);
+        let proposer_logit = |p: f32| -> f32 {
+            let c = p.clamp(1e-3, 1.0 - 1e-3);
+            (c / (1.0 - c)).ln()
+        };
+        for (ci, &cid) in self.concept_ids.iter().enumerate() {
+            let q_c = self
+                .concept_base_rates
+                .get(ci)
+                .copied()
+                .unwrap_or(0.25)
+                .clamp(1e-3, 1.0 - 1e-3);
+            let p_mlp = mlp_scores.get(&cid).copied().unwrap_or(q_c);
             let p_knn = if w_sum > 1e-6 {
                 let pos_w: f32 = nbrs
                     .iter()
                     .filter(|(_, j)| self.wake_delta_concepts[*j].contains(&cid))
                     .map(|(s, _)| s * s)
                     .sum();
-                (pos_w + 0.5) / (w_sum + 1.0)
+                (pos_w + 1.5 * q_c) / (w_sum + 1.5)
             } else {
-                0.5
+                q_c
             };
-            let p_blend = 0.45 * p_mlp + 0.55 * p_knn;
-            let p_cal = (0.5 + trust * (p_blend - 0.5)).clamp(0.48, 0.92);
+            let p_blend = (0.35 * p_mlp + 0.65 * p_knn).clamp(1e-3, 1.0 - 1e-3);
+            let lift = proposer_logit(p_blend) - proposer_logit(q_c);
+            let p_cal = (0.5 + trust * (proposer_sigmoid(0.55 * lift) - 0.5)).clamp(0.48, 0.92);
             out.insert(cid, p_cal);
         }
         (out, trust)
@@ -1354,5 +1391,74 @@ mod tests {
         assert_eq!(prop.concept_calibration, reloaded.concept_calibration);
         assert_eq!(prop.val_head_trust, reloaded.val_head_trust);
         assert_eq!(prop.wake_deltas, reloaded.wake_deltas);
+    }
+
+    #[test]
+    fn m129f_1_bss_calibration_and_log_odds_lift_boosts_rare_concept() {
+        let c_rare = ConceptId(201);
+        let c_common = ConceptId(202);
+
+        // 1. Uninformative sparse labels (5% positive rate independent of delta) -> BSS <= 0 -> cal == 0.0.
+        let mut noisy = JepaProgramProposer::new(16, 16, 129);
+        let mut uninf_ex = Vec::new();
+        for i in 0..20 {
+            let mut d = vec![0.0f32; 16];
+            d[i % 4] = 1.0;
+            d[8 + (i % 2)] = 0.25;
+            let cids = if i == 0 || i == 10 {
+                vec![c_rare]
+            } else {
+                vec![]
+            };
+            uninf_ex.push((d, cids));
+        }
+        noisy.train_on_wake_examples_regularized(&uninf_ex, &[], 8, 0.05, 8e-3, 0.08);
+        noisy.fit_knn_ood_and_calibrate(&uninf_ex, &[]);
+        assert!(
+            noisy.concept_calibration <= 0.05,
+            "sparse uninformative BSS calibration should be near 0, got {}",
+            noisy.concept_calibration
+        );
+
+        // 2. Separable rare concept (q_c ~ 0.15) vs ubiquitous base-rate concept (q_c ~ 0.85).
+        let mut prop = JepaProgramProposer::new(16, 16, 129);
+        let mut delta_ex = Vec::new();
+        for i in 0..20 {
+            let mut d = vec![0.0f32; 16];
+            if i < 3 {
+                d[0] = 1.0;
+                d[2] = (i as f32) * 0.02;
+                delta_ex.push((d, vec![c_rare, c_common]));
+            } else {
+                d[1 + (i % 3)] = 1.0;
+                d[4] = (i as f32) * 0.01;
+                let cids = if i < 17 { vec![c_common] } else { vec![] };
+                delta_ex.push((d, cids));
+            }
+        }
+        prop.train_on_wake_examples_regularized(&delta_ex, &[], 14, 0.05, 8e-3, 0.08);
+        prop.fit_knn_ood_and_calibrate(&delta_ex, &[]);
+        assert!(
+            prop.concept_calibration > 0.5,
+            "separable recurrent concept should have strong BSS calibration (>0.5), got {}",
+            prop.concept_calibration
+        );
+        let mut q = vec![0.0f32; 16];
+        q[0] = 1.0;
+        let (scores, trust) = prop.propose_scores_calibrated(&q, &q);
+        assert!(trust > 0.5, "expected high trust on ID cluster, got {trust}");
+        let p_rare = scores.get(&c_rare).copied().unwrap_or(0.0);
+        let p_common = scores.get(&c_common).copied().unwrap_or(0.0);
+        assert!(
+            p_rare > 0.60,
+            "rare positive concept should get strong lift (>0.60), got {p_rare}"
+        );
+        assert!(
+            p_rare > p_common + 0.05,
+            "rare lift ({p_rare}) should exceed common base-rate ({p_common})"
+        );
+        let json = serde_json::to_vec(&prop).unwrap();
+        let reloaded: JepaProgramProposer = serde_json::from_slice(&json).unwrap();
+        assert_eq!(prop.concept_base_rates, reloaded.concept_base_rates);
     }
 }

@@ -1118,7 +1118,7 @@ impl TaskConstraintProfile {
             .collect();
 
         let inferred_color_swap = swap_candidates
-            .and_then(|s| s.into_iter().next())
+            .and_then(|s| s.into_iter().min())
             .map(|(a, b)| (a as i64, b as i64));
 
         Self {
@@ -1946,6 +1946,57 @@ pub fn render_objects_op(
             if objs.is_empty() {
                 return None;
             }
+            // M129f: modes 8..=11 pack `objs` in-place on the original canvas, preserving
+            // unmoved anchors/dividers (same dims, no silent clipping).
+            if (8..=11).contains(&param1) {
+                let gap = if matches!(param1, 9 | 11) { 0usize } else { 1usize };
+                let far_align = matches!(param1, 10 | 11);
+                let min_r = objs.iter().map(|o| o.bbox.0).min()?;
+                let max_r = objs.iter().map(|o| o.bbox.1).max()?;
+                let min_c = objs.iter().map(|o| o.bbox.2).min()?;
+                let max_c = objs.iter().map(|o| o.bbox.3).max()?;
+                let mut g = base.current.clone();
+                for o in objs {
+                    for &(r, c, _) in &o.cells {
+                        g.set(r, c, bg);
+                    }
+                }
+                if op == OgOp::SortAndPackH {
+                    let mut cursor = min_c;
+                    for o in objs {
+                        if cursor + o.bbox_w() > w {
+                            return None;
+                        }
+                        let r_off = if far_align {
+                            (max_r + 1).saturating_sub(o.bbox_h())
+                        } else {
+                            min_r
+                        };
+                        for &(r, c, cl) in &o.cells {
+                            g.set(r_off + (r - o.bbox.0), cursor + (c - o.bbox.2), cl);
+                        }
+                        cursor += o.bbox_w() + gap;
+                    }
+                } else {
+                    let mut cursor = min_r;
+                    for o in objs {
+                        if cursor + o.bbox_h() > h {
+                            return None;
+                        }
+                        let c_off = if far_align {
+                            (max_c + 1).saturating_sub(o.bbox_w())
+                        } else {
+                            min_c
+                        };
+                        for &(r, c, cl) in &o.cells {
+                            g.set(cursor + (r - o.bbox.0), c_off + (c - o.bbox.2), cl);
+                        }
+                        cursor += o.bbox_h() + gap;
+                    }
+                }
+                out.current = g;
+                return Some(out);
+            }
             let preserve_order = (4..=7).contains(&param1);
             let gap = if matches!(param1, 5 | 7) { 0usize } else { 1usize };
             let far_align = matches!(param1, 6 | 7);
@@ -2259,6 +2310,27 @@ pub fn sort_objects_by_key(objs: &[VisualObject], key: i64) -> Option<Vec<Visual
                 });
             }
         }
+        14 | 15 => {
+            let gr = objs[0].grid_h as i64;
+            let gc = objs[0].grid_w as i64;
+            let dist2 = |o: &VisualObject| {
+                let dr = o.center_r2 as i64 - (gr - 1);
+                let dc = o.center_c2 as i64 - (gc - 1);
+                dr * dr + dc * dc
+            };
+            if key == 14 {
+                out.sort_by_key(|o| (dist2(o), o.area, o.center_r2, o.center_c2));
+            } else {
+                out.sort_by_key(|o| {
+                    (
+                        std::cmp::Reverse(dist2(o)),
+                        std::cmp::Reverse(o.area),
+                        o.center_r2,
+                        o.center_c2,
+                    )
+                });
+            }
+        }
         _ => return None,
     }
     Some(out)
@@ -2317,6 +2389,7 @@ pub fn slice_object_list(objs: &[VisualObject], mode: i64) -> Option<Vec<VisualO
         ),
         7 if n >= 2 => Some(vec![objs[1].clone()]),
         8 if n >= 3 => Some(vec![objs[n - 2].clone()]),
+        9 if n >= 2 => Some(objs.iter().rev().cloned().collect()),
         _ => None,
     }
 }
@@ -4907,5 +4980,56 @@ mod tests {
         assert!(is_grid_or_obj_list_op(OgOp::StampTemplateInTargetColor));
         assert!(is_grid_or_obj_list_op(OgOp::ReorderColorsInSlots));
         assert!(!is_grid_or_obj_list_op(OgOp::ObjMirrorAcrossAnchor));
+    }
+
+    #[test]
+    fn m129f_2_inplace_pack_radial_sort_and_reverse_slice() {
+        // 1. SortAndPackH in-place mode 8 (top-aligned, gap=1) and 10 (bottom-aligned, gap=1)
+        // preserves canvas dimensions and untouched anchor row.
+        let g = grid_from_str(&[
+            "5555555",
+            "0000000",
+            "0200300",
+            "0200300",
+            "0000300",
+        ]);
+        let st = GridState::from_input(&g);
+        let objs: Vec<VisualObject> = segment_grid(&st.current, st.bg, SegmentationMode::Conn4)
+            .into_iter()
+            .filter(|o| !o.is_divider())
+            .collect();
+        let sorted_desc = sort_objects_by_key(&objs, 5).unwrap(); // 3 (h=3) then 2 (h=2)
+        let p_top = render_objects_op(OgOp::SortAndPackH, &st, &sorted_desc, None, 8, -1).unwrap();
+        assert_eq!((p_top.current.height, p_top.current.width), (5, 7));
+        assert_eq!(p_top.current.get(0, 0), Some(5)); // anchor preserved
+        assert_eq!(p_top.current.get(2, 1), Some(3));
+        assert_eq!(p_top.current.get(2, 3), Some(2));
+        assert_eq!(p_top.current.get(4, 3), Some(0));
+
+        let p_bot = render_objects_op(OgOp::SortAndPackH, &st, &sorted_desc, None, 10, -1).unwrap();
+        assert_eq!((p_bot.current.height, p_bot.current.width), (5, 7));
+        assert_eq!(p_bot.current.get(0, 6), Some(5)); // anchor preserved
+        assert_eq!(p_bot.current.get(4, 1), Some(3));
+        assert_eq!(p_bot.current.get(4, 3), Some(2));
+        assert_eq!(p_bot.current.get(2, 3), Some(0));
+
+        // 2. Radial sort keys 14 (inner-to-outer) and 15 (outer-to-inner)
+        let rg = grid_from_str(&[
+            "20000",
+            "00000",
+            "00300",
+            "00000",
+            "00000",
+        ]);
+        let r_objs = segment_grid(&rg, 0, SegmentationMode::Conn4);
+        let inner = sort_objects_by_key(&r_objs, 14).unwrap();
+        let outer = sort_objects_by_key(&r_objs, 15).unwrap();
+        assert_eq!(inner[0].primary_color, 3);
+        assert_eq!(outer[0].primary_color, 2);
+
+        // 3. Reverse slice mode 9
+        let rev = slice_object_list(&inner, 9).unwrap();
+        assert_eq!(rev[0].primary_color, 2);
+        assert_eq!(rev[1].primary_color, 3);
     }
 }

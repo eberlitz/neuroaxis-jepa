@@ -3020,12 +3020,38 @@ struct StitchMatch {
     param_bindings: Vec<ConceptExpr>,
 }
 
+fn head_key_sort_key(hk: &HeadKey) -> String {
+    match hk {
+        HeadKey::Var(v) => format!("00:var:{v}"),
+        HeadKey::Const(val) => {
+            let mut s = String::from("01:const:");
+            val.canonical_key(&mut s);
+            s
+        }
+        HeadKey::Call(cid, arity) => format!("02:call:{:010}:{arity}", cid.0),
+        HeadKey::Lambda(p) => format!("03:lam:{p}"),
+        HeadKey::Map => "04:map".to_string(),
+        HeadKey::Filter => "05:filter".to_string(),
+        HeadKey::Fold => "06:fold".to_string(),
+        HeadKey::Compose => "07:compose".to_string(),
+        HeadKey::Seq(n) => format!("08:seq:{n}"),
+        HeadKey::If => "09:if".to_string(),
+        HeadKey::RepeatUntil(n) => format!("10:repeat:{n}"),
+        HeadKey::Fallback(n) => format!("11:fallback:{n}"),
+        HeadKey::RelMatch(cid, arity) => format!("12:rel:{:010}:{arity}", cid.0),
+        HeadKey::And(n) => format!("13:and:{n}"),
+        HeadKey::Not => "14:not".to_string(),
+        HeadKey::Cmp(op) => format!("15:cmp:{}", op.as_str()),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SearchState {
     upper_bound: f32,
     template: TemplateExpr,
     next_hole: u8,
     next_param: u8,
+    seq_id: u64,
     /// Number of enclosing `Lambda`-bound variables in scope at each open hole.
     hole_bound_vars: BTreeMap<u8, u8>,
     matches: Vec<StitchMatch>,
@@ -3035,6 +3061,7 @@ impl PartialEq for SearchState {
     fn eq(&self, other: &Self) -> bool {
         self.upper_bound.to_bits() == other.upper_bound.to_bits()
             && self.next_param == other.next_param
+            && self.seq_id == other.seq_id
     }
 }
 
@@ -3051,6 +3078,7 @@ impl Ord for SearchState {
         self.upper_bound
             .total_cmp(&other.upper_bound)
             .then_with(|| other.next_param.cmp(&self.next_param))
+            .then_with(|| other.seq_id.cmp(&self.seq_id))
     }
 }
 
@@ -3288,11 +3316,13 @@ fn find_best_stitch_candidate(
     let root_ub = compute_upper_bound(&root, &initial_matches, &occs, 0);
     let mut root_bounds = BTreeMap::new();
     root_bounds.insert(0u8, 0u8);
+    let mut next_seq: u64 = 0;
     heap.push(SearchState {
         upper_bound: root_ub,
         template: root,
         next_hole: 1,
         next_param: 0,
+        seq_id: next_seq,
         hole_bound_vars: root_bounds,
         matches: initial_matches,
     });
@@ -3344,7 +3374,21 @@ fn find_best_stitch_candidate(
             }) {
                 continue;
             }
-            if mdl_gain > best_gain && mdl_gain >= cfg.min_mdl_gain {
+            let is_better = match &best {
+                None => mdl_gain >= cfg.min_mdl_gain,
+                Some(prev) => {
+                    if mdl_gain > best_gain + 1e-5 {
+                        true
+                    } else if (mdl_gain - best_gain).abs() <= 1e-5 {
+                        state.next_param > prev.arity
+                            || (state.next_param == prev.arity
+                                && sig < prev.body.canonical_signature(prev.arity))
+                    } else {
+                        false
+                    }
+                }
+            };
+            if is_better && mdl_gain >= cfg.min_mdl_gain {
                 best_gain = mdl_gain;
                 let _ = chosen;
                 best = Some(FoundCandidate {
@@ -3361,17 +3405,22 @@ fn find_best_stitch_candidate(
         // Branch 1: Specialize `hole_id` by concrete AST head constructor.
         // Free variables (idx >= bound_at_hole) must be abstracted via Branch 2/3, never left unbound.
         let bound_at_hole = state.hole_bound_vars.get(&hole_id).copied().unwrap_or(0);
-        let mut by_head: HashMap<HeadKey, Vec<usize>> = HashMap::new();
+        let mut by_head: BTreeMap<String, (HeadKey, Vec<usize>)> = BTreeMap::new();
         for (m_idx, m) in state.matches.iter().enumerate() {
             if let Some(sub) = m.hole_nodes.get(&hole_id) {
                 let hk = head_key_of(sub);
                 if matches!(hk, HeadKey::Var(v) if v >= bound_at_hole) {
                     continue;
                 }
-                by_head.entry(hk).or_default().push(m_idx);
+                let sort_k = head_key_sort_key(&hk);
+                by_head
+                    .entry(sort_k)
+                    .or_insert_with(|| (hk, Vec::new()))
+                    .1
+                    .push(m_idx);
             }
         }
-        for (head, group_indices) in by_head {
+        for (_k, (head, group_indices)) in by_head {
             let mut next_hole = state.next_hole;
             let (head_tpl, new_holes) = template_from_head(&head, &mut next_hole);
             let new_tpl = state.template.replace_hole(hole_id, &head_tpl);
@@ -3415,11 +3464,13 @@ fn find_best_stitch_candidate(
             }
             let ub = compute_upper_bound(&new_tpl, &child_matches, &occs, state.next_param);
             if ub > best_gain {
+                next_seq += 1;
                 heap.push(SearchState {
                     upper_bound: ub,
                     template: new_tpl,
                     next_hole,
                     next_param: state.next_param,
+                    seq_id: next_seq,
                     hole_bound_vars: child_bounds,
                     matches: child_matches,
                 });
@@ -3450,11 +3501,13 @@ fn find_best_stitch_candidate(
                 let ub =
                     compute_upper_bound(&new_tpl, &child_matches, &occs, state.next_param + 1);
                 if ub > best_gain {
+                    next_seq += 1;
                     heap.push(SearchState {
                         upper_bound: ub,
                         template: new_tpl,
                         next_hole: state.next_hole,
                         next_param: state.next_param + 1,
+                        seq_id: next_seq,
                         hole_bound_vars: child_bounds,
                         matches: child_matches,
                     });
@@ -3494,11 +3547,13 @@ fn find_best_stitch_candidate(
                 child_bounds.remove(&hole_id);
                 let ub = compute_upper_bound(&new_tpl, &child_matches, &occs, state.next_param);
                 if ub > best_gain {
+                    next_seq += 1;
                     heap.push(SearchState {
                         upper_bound: ub,
                         template: new_tpl,
                         next_hole: state.next_hole,
                         next_param: state.next_param,
+                        seq_id: next_seq,
                         hole_bound_vars: child_bounds,
                         matches: child_matches,
                     });
@@ -5435,5 +5490,83 @@ mod tests {
             epoch: 1,
         };
         assert!(!ir.has_raw_unnamed_id_leak());
+    }
+
+    #[test]
+    fn m129f_0_stitch_deterministic_across_runs() {
+        let make_traces = || -> Vec<ProgramTrace> {
+            let wrap = |outer: u32, inner: u32, leaf: u32, k: i64| ConceptExpr::Call {
+                concept: ConceptId(outer),
+                args: vec![ConceptExpr::Call {
+                    concept: ConceptId(inner),
+                    args: vec![
+                        ConceptExpr::Call {
+                            concept: ConceptId(leaf),
+                            args: vec![ConceptExpr::Var(0)],
+                        },
+                        ConceptExpr::Const(ConceptValue::Int(k)),
+                    ],
+                }],
+            };
+            vec![
+                ProgramTrace {
+                    task_id: 1,
+                    expr: wrap(1, 2, 5, 1),
+                    io_samples: Vec::new(),
+                    epoch: 1,
+                    is_imagination: false,
+                },
+                ProgramTrace {
+                    task_id: 2,
+                    expr: wrap(1, 2, 5, 2),
+                    io_samples: Vec::new(),
+                    epoch: 1,
+                    is_imagination: false,
+                },
+                ProgramTrace {
+                    task_id: 3,
+                    expr: wrap(3, 4, 6, 1),
+                    io_samples: Vec::new(),
+                    epoch: 1,
+                    is_imagination: false,
+                },
+                ProgramTrace {
+                    task_id: 4,
+                    expr: wrap(3, 4, 6, 2),
+                    io_samples: Vec::new(),
+                    epoch: 1,
+                    is_imagination: false,
+                },
+            ]
+        };
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            max_arity: 3,
+            min_mdl_gain: 0.5,
+            max_inventions_per_cycle: 6,
+            max_search_expansions: 2048,
+            min_body_cost: 2,
+            eval_budget: EvalBudget::default(),
+        };
+        let run_once = || -> Vec<(String, u8, u32)> {
+            let mut lib = ConceptProgramLibrary::default();
+            let mut traces = make_traces();
+            let mut next_cid = 100u32;
+            let _ = stitch_compress_traces(&mut lib, &mut traces, &cfg, 1, None, |_| {
+                let c = ConceptId(next_cid);
+                next_cid += 1;
+                Some(c)
+            });
+            lib.programs
+                .into_iter()
+                .map(|p| (p.canonical_signature(), p.arity, p.mdl_gain.to_bits()))
+                .collect()
+        };
+        let r1 = run_once();
+        let r2 = run_once();
+        let r3 = run_once();
+        assert!(!r1.is_empty());
+        assert_eq!(r1, r2);
+        assert_eq!(r2, r3);
     }
 }
