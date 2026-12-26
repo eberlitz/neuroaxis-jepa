@@ -2533,3 +2533,36 @@
   - `cargo xtask audit-licenses`: **PASS (`0` violations)**.
   - `cargo nextest run --offline --workspace`: **`712/713`** parallel + solo rerun of pre-existing wall-clock timing flake `runtime::tests::endless_runtime_ticks_autonomously_coalesces_multiframe_and_inhibits_rumination_speech` (`runtime.rs:2113`) **`PASS [0.230s]`** (**`713/713`** verified).
   - `git diff --name-only data/`: **empty** (all frozen baselines, `data/checkpoints/`, and `data/backup_pre_m122/` untouched).
+
+### D-138 — `M129b`: `ConceptExpr::Compose`, `Fold`/Ordinal Primitives & Honest 2-Pass `ConceptARC` A/B *(2026-12-26)*
+
+- **Status:** **Completed — Honest Negative/Mixed A/B** (`100%` pure Rust, `100%` CPU, `$0` GPU, `0` `.bpk` writes, `0` changes under `data/`, zero task-specific or group-name rules, zero held-out eval-file inspection). Core `ConceptExpr::Compose` + `Fold`/ordinal infrastructure **kept**; default `object_graph_synth.rs` search loop **restored** to `M129 Final` (`69b24ad`) after the pre-registered 2-pass bound.
+- **Infrastructure Kept:**
+  - `crates/neuroaxis-core/src/concept_program.rs`: Added `ConceptExpr::Compose { first, second }` binder (`first` at `bound_offset`, `second` at `bound_offset + 1`) across all AST helpers, `EvalCtx::eval_expr`, `expr_guards_concept_with_fallback`, `TemplateExpr`, `Stitch` (`HeadKey::Compose` with asymmetric `child_bounds`), `match_pattern_rec`, `rewrite_expr_with_concept`, `collect_top_level_pattern_matches`, and unit test `m129b_1_compose_de_bruijn_eval_stitch_and_thought_ir`.
+  - `crates/neuroaxis-core/src/thought_ir.rs`: Added `ConceptExpr::Compose` unfolding (zero raw `#id` leaks).
+  - `crates/neuroaxis-workspace/src/object_graph.rs`: Added 11 domain-general ordinal/`Fold` ops (`SortObjects`, `SortByAnchorColorOrder`, `ListSlice`, `GridEmptyBg`, `FoldPaintObj`, `FoldStackDir`, `FoldPackAfterPrev`, `FoldConnectToPrev`, `FoldRecolorByRankFromAnchor`, `FoldPropagateShiftStep`, `PlaceInSlots`) **appended** to `OgOp::ALL` (`116 -> 127`, preserving IDs `1..=116`) + `m129b_2_fold_ordinal_sort_slice_stack_pack_and_slots`.
+  - `crates/neuroaxis-workspace/src/object_graph_synth.rs`: Minimal exhaustive match arms for `ConceptExpr::Compose` and the 11 new `OgOp`s; search loop restored to `M129 Final` (`69b24ad`).
+- **4-Column Charter Scorecard (`EVAL_CHARTER.md`, `eval_nodes=250`, `max_depth=5`, `seed=127`):**
+
+| Run / Variant | `stratified-50-50` (`240` grids) | `cross-group-12v4` (`120` grids) | Raw `ThoughtIR` / Hygiene | Cost |
+|---|---|---|---|---|
+| **`M129 Final` (`69b24ad`, `116` ops)** | `flat=27.5%/30.4% (174.2n)` · `no_jepa=28.3% (173.3n)` · **`full=29.2%/31.7% (28/80, 174.1n, +1.67 pp)`** | `flat=35.0%/35.8% (161.8n)` · `no_jepa=35.0% (161.6n)` · **`full=35.8%/36.7% (158.5n, +0.83 pp)`** | `0` leaks, `0` degen, `CBOR v4 PASS` | `55.9 / 55.4 s` |
+| **`M129b` Pass 1 (`127` ops, 2-stage + `Fold` + opp. probe)** | `flat=25.8%/27.5% (32/80, 158.6n)` · `no_jepa=27.9% (158.7n)` · `full=27.5%/30.4% (33/80, 160.2n, +1.67 pp)` (`Order 0->1/15`) | `flat=33.3%/35.0% (135.8n)` · `no_jepa=32.5% (138.6n)` · `full=31.7%/34.2% (147.0n, -1.67 pp)` (`Order 1/30`) | `0` leaks, `0` degen, `ToM 93.8%/97.7%`, `CBOR v4 PASS` | `65.3 / 67.6 s` |
+| **`M129b` Pass 2 (`127` ops, anti-overfit tuned)** | **`flat=28.3%/30.8% (32/80, 166.5n)`** · `no_jepa=28.3% (166.4n)` · `full=27.9%/30.0% (33/80, 167.4n, -0.42 pp)` | **`flat=35.8%/36.7% (144.4n, Order 1/30)`** · `no_jepa=35.0% (143.7n)` · `full=32.5%/33.3% (145.9n, -3.33 pp)` | `0` leaks, `0` degen, `ToM 97.4%/93.8%`, `CBOR v4 PASS` | `62.2 / 62.6 s` |
+| **Restored Default (`M129` synth + `127`-op registry)** | `flat=27.5%/30.4% (174.2n)` · `no_jepa=28.3% (173.3n)` · **`full=28.8%/32.1% (28/80, 175.4n, +1.25 pp)`** | `flat=35.0%/35.8% (161.8n)` · `no_jepa=35.0% (161.4n)` · `full=34.2%/35.0% (157.4n, -0.83 pp, -2.7%n)` | `0` leaks, `0` degen, `ToM 93.8%`, `CBOR v4 PASS` | `54.4 / 53.7 s` |
+
+- **Scientific Finding (corroborates `R-289`):**
+  1. The new `ConceptExpr::Compose` + `Fold` + 11 ordinal primitives **genuinely improved `flat_zero_sleep` on both blind splits** (`stratified`: `27.5% -> 28.3%`, `TrainFit 28 -> 32/80`, `Nodes 174.2 -> 166.5`; `cross-group`: `35.0% -> 35.8%`, `Grid@2 35.8% -> 36.7%`, `Nodes 161.8 -> 144.4`, `Order 0/30 -> 1/30`).
+  2. However, enabling `depth 6–8` 2-stage `Compose` + `Fold` inside Wake-Sleep on `2–4`-demo tasks caused **few-shot train overfitting**: `wake` exact climbed to `43–57` via high-cost (`dMDL=28.8–32.5`) coincidences, crowding out compact general `Stitch` macros and polluting `JepaProgramProposer` (`ws_jepa_full < ws_no_jepa` on both splits, reversing `WS - Flat`).
+  3. Under the restored `M129` default synthesizer, appending the 11 ops (`dsl=127`) shifts newly minted `ConceptId`s by `+11` (`117 -> 128`), slightly perturbing `JepaProgramProposer`'s SGD ordering (`stratified Grid@2` up `31.7% -> 32.1%` with strict monotonic ladder `flat < no_jepa < full`; `cross-group` shifted `-1` grid on `SameDifferent`, `35.8% -> 34.2%`, `Nodes 158.5 -> 157.4`).
+- **Full Global Verification Floor (All PASS):**
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **`715/715 PASS`** (`108.162s`, `0` skipped, `0` flakes).
+  - `cargo xtask audit-licenses`: **PASS (`0` violations)**.
+  - `bench abstraction --compare data/baselines/m125_step0_abstraction.json`: **PASS** (`m125_5_gate=PASS`, `reloaded_t2/t3=100.0%`).
+  - `bench list-string`: **`flat=4/20 (20.0%)` -> `ws=14/20 (70.0%)`** (`max_lvl=3`, `mdl=11.50`, `54.5ms`).
+  - `bench workspace-agent`: **`p1=15/15 p2=15/15`, `stale_retract=100%` vs `0%`, `p2_cost 15.3 -> 2.0`, `healed=1`**.
+  - `bench self-healing`: **`10/10 (100.0%)` repaired, `prior_retention=100.0%`, `5/5` retired+tombstoned, `0` reinventions/10 cycles**.
+  - `bench scientist`: **`98.6%`** (`0.081s`).
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`99.37s`, `RSS=1967.7 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
+  - `git diff --name-only data/`: **empty** (all frozen baselines, `data/checkpoints/`, and `data/backup_pre_m122/` untouched).

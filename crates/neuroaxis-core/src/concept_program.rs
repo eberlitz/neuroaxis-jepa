@@ -263,6 +263,12 @@ pub enum ConceptExpr {
     },
 
     // 2. Control Flow & Recovery (Behavior Trees / Personal Agents / Robotics)
+    /// Functional 2-stage composition (`let mid = first in second`), binding `first`'s result at
+    /// De Bruijn index `0` inside `second` and shifting outer bindings by `+1` (like `Lambda { params: 1 }`).
+    Compose {
+        first: Box<ConceptExpr>,
+        second: Box<ConceptExpr>,
+    },
     Seq(Vec<ConceptExpr>),
     If {
         cond: Box<ConceptExpr>,
@@ -305,6 +311,7 @@ impl ConceptExpr {
             Self::Fold { list, init, func } => {
                 1 + list.ast_cost() + init.ast_cost() + func.ast_cost()
             }
+            Self::Compose { first, second } => 1 + first.ast_cost() + second.ast_cost(),
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => {
                 1 + items.iter().map(Self::ast_cost).sum::<usize>()
             }
@@ -351,6 +358,9 @@ impl ConceptExpr {
                 .max_var_index_inner(bound_offset)
                 .max(init.max_var_index_inner(bound_offset))
                 .max(func.max_var_index_inner(bound_offset)),
+            Self::Compose { first, second } => first
+                .max_var_index_inner(bound_offset)
+                .max(second.max_var_index_inner(bound_offset.saturating_add(1))),
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => items
                 .iter()
                 .filter_map(|i| i.max_var_index_inner(bound_offset))
@@ -400,6 +410,10 @@ impl ConceptExpr {
                 list.has_free_var_below_inner(local_binders, bound)
                     || init.has_free_var_below_inner(local_binders, bound)
                     || func.has_free_var_below_inner(local_binders, bound)
+            }
+            Self::Compose { first, second } => {
+                first.has_free_var_below_inner(local_binders, bound)
+                    || second.has_free_var_below_inner(local_binders.saturating_add(1), bound)
             }
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => items
                 .iter()
@@ -477,6 +491,12 @@ impl ConceptExpr {
                 list: Box::new(list.unshift_free_vars_inner(local_binders, delta)),
                 init: Box::new(init.unshift_free_vars_inner(local_binders, delta)),
                 func: Box::new(func.unshift_free_vars_inner(local_binders, delta)),
+            },
+            Self::Compose { first, second } => Self::Compose {
+                first: Box::new(first.unshift_free_vars_inner(local_binders, delta)),
+                second: Box::new(
+                    second.unshift_free_vars_inner(local_binders.saturating_add(1), delta),
+                ),
             },
             Self::Seq(items) => Self::Seq(
                 items
@@ -565,6 +585,10 @@ impl ConceptExpr {
                 init.collect_concepts(out, seen);
                 func.collect_concepts(out, seen);
             }
+            Self::Compose { first, second } => {
+                first.collect_concepts(out, seen);
+                second.collect_concepts(out, seen);
+            }
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => {
                 for item in items {
                     item.collect_concepts(out, seen);
@@ -641,6 +665,13 @@ impl ConceptExpr {
                 init.write_signature(out);
                 out.push(',');
                 func.write_signature(out);
+                out.push(')');
+            }
+            Self::Compose { first, second } => {
+                out.push_str("compose(");
+                first.write_signature(out);
+                out.push(',');
+                second.write_signature(out);
                 out.push(')');
             }
             Self::Seq(items) => {
@@ -1023,6 +1054,13 @@ impl<'a> EvalCtx<'a> {
                     acc = self.apply_callable(&func_val, &[acc, item])?;
                 }
                 Ok(acc)
+            }
+            ConceptExpr::Compose { first, second } => {
+                let mid = self.eval_expr(first, env)?;
+                let mut next_env = Vec::with_capacity(env.len() + 1);
+                next_env.push(mid);
+                next_env.extend_from_slice(env);
+                self.eval_expr(second, &next_env)
             }
             ConceptExpr::Seq(items) => {
                 let mut last = ConceptValue::Unit;
@@ -1962,6 +2000,10 @@ pub fn expr_guards_concept_with_fallback(expr: &ConceptExpr, target: ConceptId) 
         ConceptExpr::RelMatch { predicate, args } => {
             *predicate != target && args.iter().all(|a| expr_guards_concept_with_fallback(a, target))
         }
+        ConceptExpr::Compose { first, second } => {
+            expr_guards_concept_with_fallback(first, target)
+                && expr_guards_concept_with_fallback(second, target)
+        }
         ConceptExpr::Seq(items) => items.iter().all(|it| expr_guards_concept_with_fallback(it, target)),
         ConceptExpr::If {
             cond,
@@ -2536,6 +2578,10 @@ enum TemplateExpr {
         init: Box<TemplateExpr>,
         func: Box<TemplateExpr>,
     },
+    Compose {
+        first: Box<TemplateExpr>,
+        second: Box<TemplateExpr>,
+    },
     Seq(Vec<TemplateExpr>),
     If {
         cond: Box<TemplateExpr>,
@@ -2570,6 +2616,7 @@ enum HeadKey {
     Map,
     Filter,
     Fold,
+    Compose,
     Seq(usize),
     If,
     RepeatUntil(u8),
@@ -2589,6 +2636,7 @@ fn head_key_of(expr: &ConceptExpr) -> HeadKey {
         ConceptExpr::Map { .. } => HeadKey::Map,
         ConceptExpr::Filter { .. } => HeadKey::Filter,
         ConceptExpr::Fold { .. } => HeadKey::Fold,
+        ConceptExpr::Compose { .. } => HeadKey::Compose,
         ConceptExpr::Seq(items) => HeadKey::Seq(items.len()),
         ConceptExpr::If { .. } => HeadKey::If,
         ConceptExpr::RepeatUntil { max_iters, .. } => HeadKey::RepeatUntil(*max_iters),
@@ -2612,6 +2660,7 @@ fn children_of(expr: &ConceptExpr) -> Vec<&ConceptExpr> {
         ConceptExpr::Fold { list, init, func } => {
             vec![list.as_ref(), init.as_ref(), func.as_ref()]
         }
+        ConceptExpr::Compose { first, second } => vec![first.as_ref(), second.as_ref()],
         ConceptExpr::Seq(items) | ConceptExpr::Fallback(items) | ConceptExpr::And(items) => {
             items.iter().collect()
         }
@@ -2657,6 +2706,10 @@ fn template_from_head(head: &HeadKey, next_hole: &mut u8) -> (TemplateExpr, Vec<
             init: Box::new(mk()),
             func: Box::new(mk()),
         },
+        HeadKey::Compose => TemplateExpr::Compose {
+            first: Box::new(mk()),
+            second: Box::new(mk()),
+        },
         HeadKey::Seq(n) => TemplateExpr::Seq((0..*n).map(|_| mk()).collect()),
         HeadKey::If => TemplateExpr::If {
             cond: Box::new(mk()),
@@ -2699,6 +2752,7 @@ impl TemplateExpr {
                 .first_hole()
                 .or_else(|| init.first_hole())
                 .or_else(|| func.first_hole()),
+            Self::Compose { first, second } => first.first_hole().or_else(|| second.first_hole()),
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => {
                 items.iter().find_map(Self::first_hole)
             }
@@ -2747,6 +2801,10 @@ impl TemplateExpr {
                 list: Box::new(list.replace_hole(target, replacement)),
                 init: Box::new(init.replace_hole(target, replacement)),
                 func: Box::new(func.replace_hole(target, replacement)),
+            },
+            Self::Compose { first, second } => Self::Compose {
+                first: Box::new(first.replace_hole(target, replacement)),
+                second: Box::new(second.replace_hole(target, replacement)),
             },
             Self::Seq(items) => Self::Seq(
                 items
@@ -2812,6 +2870,7 @@ impl TemplateExpr {
             Self::Fold { list, init, func } => {
                 1 + list.ast_cost() + init.ast_cost() + func.ast_cost()
             }
+            Self::Compose { first, second } => 1 + first.ast_cost() + second.ast_cost(),
             Self::Seq(items) | Self::Fallback(items) | Self::And(items) => {
                 1 + items.iter().map(Self::ast_cost).sum::<usize>()
             }
@@ -2861,6 +2920,10 @@ impl TemplateExpr {
                 list: Box::new(list.to_concept_expr_inner(bound_offset)?),
                 init: Box::new(init.to_concept_expr_inner(bound_offset)?),
                 func: Box::new(func.to_concept_expr_inner(bound_offset)?),
+            }),
+            Self::Compose { first, second } => Some(ConceptExpr::Compose {
+                first: Box::new(first.to_concept_expr_inner(bound_offset)?),
+                second: Box::new(second.to_concept_expr_inner(bound_offset.saturating_add(1))?),
             }),
             Self::Seq(items) => Some(ConceptExpr::Seq(
                 items
@@ -3295,12 +3358,27 @@ fn find_best_stitch_candidate(
             let new_tpl = state.template.replace_hole(hole_id, &head_tpl);
             let mut child_bounds = state.hole_bound_vars.clone();
             child_bounds.remove(&hole_id);
-            let child_bound = match head {
-                HeadKey::Lambda(p) => bound_at_hole.saturating_add(p),
-                _ => bound_at_hole,
-            };
-            for &h in &new_holes {
-                child_bounds.insert(h, child_bound);
+            match head {
+                HeadKey::Lambda(p) => {
+                    let child_bound = bound_at_hole.saturating_add(p);
+                    for &h in &new_holes {
+                        child_bounds.insert(h, child_bound);
+                    }
+                }
+                HeadKey::Compose => {
+                    // `Compose`'s `first` sees `bound_at_hole`; `second` sees `mid` at Var(0).
+                    if let Some(&h_first) = new_holes.first() {
+                        child_bounds.insert(h_first, bound_at_hole);
+                    }
+                    if let Some(&h_second) = new_holes.get(1) {
+                        child_bounds.insert(h_second, bound_at_hole.saturating_add(1));
+                    }
+                }
+                _ => {
+                    for &h in &new_holes {
+                        child_bounds.insert(h, bound_at_hole);
+                    }
+                }
             }
             let mut child_matches = Vec::with_capacity(group_indices.len());
             for m_idx in group_indices {
@@ -3515,6 +3593,19 @@ fn match_pattern_rec(
                 && match_pattern_rec(ia, ib, bound_offset, bindings)
                 && match_pattern_rec(fa, fb, bound_offset, bindings)
         }
+        (
+            ConceptExpr::Compose {
+                first: fa,
+                second: sa,
+            },
+            ConceptExpr::Compose {
+                first: fb,
+                second: sb,
+            },
+        ) => {
+            match_pattern_rec(fa, fb, bound_offset, bindings)
+                && match_pattern_rec(sa, sb, bound_offset.saturating_add(1), bindings)
+        }
         (ConceptExpr::Seq(a), ConceptExpr::Seq(b))
         | (ConceptExpr::Fallback(a), ConceptExpr::Fallback(b))
         | (ConceptExpr::And(a), ConceptExpr::And(b)) => {
@@ -3709,6 +3800,22 @@ pub fn rewrite_expr_with_concept(
                 is_relational,
             )),
         },
+        ConceptExpr::Compose { first, second } => ConceptExpr::Compose {
+            first: Box::new(rewrite_expr_with_concept(
+                first,
+                pattern,
+                arity,
+                new_concept,
+                is_relational,
+            )),
+            second: Box::new(rewrite_expr_with_concept(
+                second,
+                pattern,
+                arity,
+                new_concept,
+                is_relational,
+            )),
+        },
         ConceptExpr::Seq(items) => {
             let rewritten: Vec<ConceptExpr> = items
                 .iter()
@@ -3886,6 +3993,10 @@ fn collect_top_level_pattern_matches(
             collect_top_level_pattern_matches(list, pattern, arity, out);
             collect_top_level_pattern_matches(init, pattern, arity, out);
             collect_top_level_pattern_matches(func, pattern, arity, out);
+        }
+        ConceptExpr::Compose { first, .. } => {
+            // Do not descend into `second`: it executes under `Compose`'s bound `mid` at Var(0).
+            collect_top_level_pattern_matches(first, pattern, arity, out);
         }
         ConceptExpr::Seq(items) | ConceptExpr::Fallback(items) | ConceptExpr::And(items) => {
             for i in items {
@@ -5157,5 +5268,148 @@ mod tests {
         });
         assert!(bad_rep.admitted_concepts.is_empty());
         assert!(bad_rep.rejected_contradiction >= 1);
+    }
+
+    #[test]
+    fn m129b_1_compose_de_bruijn_eval_stitch_and_thought_ir() {
+        #[derive(Default)]
+        struct MathHost;
+        impl ProgramHost for MathHost {
+            fn call_primitive(
+                &mut self,
+                op: ConceptId,
+                args: &[ConceptValue],
+            ) -> Result<ConceptValue, EvalFailure> {
+                match (op.0, args) {
+                    (10, [ConceptValue::Int(x)]) => Ok(ConceptValue::Int(x + 1)),
+                    (11, [ConceptValue::Int(x), ConceptValue::Int(y)]) => {
+                        Ok(ConceptValue::Int(x * y))
+                    }
+                    _ => Err(EvalFailure::HostError("bad op".to_string())),
+                }
+            }
+            fn eval_relation(&self, _: ConceptId, _: &[ConceptValue]) -> bool {
+                false
+            }
+        }
+
+        let mut host = MathHost;
+        let lib = ConceptProgramLibrary::default();
+        // compose(inc(?0), mul(?0, ?1)) => (x + 1) * x
+        let expr = ConceptExpr::Compose {
+            first: Box::new(ConceptExpr::Call {
+                concept: ConceptId(10),
+                args: vec![ConceptExpr::Var(0)],
+            }),
+            second: Box::new(ConceptExpr::Call {
+                concept: ConceptId(11),
+                args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+            }),
+        };
+        let res = evaluate_expr(
+            &expr,
+            &[ConceptValue::Int(4)],
+            &lib,
+            &mut host,
+            EvalBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(res, ConceptValue::Int(20));
+
+        // Verify De Bruijn shifting inside Stitch across two traces using Compose.
+        let mk_trace = |task_id: u64, k: i64| ProgramTrace {
+            task_id,
+            expr: ConceptExpr::Compose {
+                first: Box::new(ConceptExpr::Call {
+                    concept: ConceptId(10),
+                    args: vec![ConceptExpr::Var(0)],
+                }),
+                second: Box::new(ConceptExpr::Call {
+                    concept: ConceptId(11),
+                    args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(k))],
+                }),
+            },
+            io_samples: vec![
+                (vec![ConceptValue::Int(2)], ConceptValue::Int(3 * k)),
+                (vec![ConceptValue::Int(5)], ConceptValue::Int(6 * k)),
+            ],
+            epoch: 1,
+            is_imagination: false,
+        };
+        let mut traces = vec![mk_trace(1, 3), mk_trace(2, 7)];
+        let mut slib = ConceptProgramLibrary::default();
+        let mut next_id = 50u32;
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            max_arity: 3,
+            min_mdl_gain: 0.25,
+            max_inventions_per_cycle: 3,
+            max_search_expansions: 1024,
+            min_body_cost: 2,
+            eval_budget: EvalBudget::default(),
+        };
+        let rep = stitch_compress_traces(&mut slib, &mut traces, &cfg, 1, Some(&mut host), |_| {
+            let cid = ConceptId(next_id);
+            next_id += 1;
+            Some(cid)
+        });
+        assert_eq!(rep.rejected_contradiction, 0);
+        assert!(!rep.admitted_concepts.is_empty());
+        let r0 = evaluate_expr(
+            &traces[0].expr,
+            &[ConceptValue::Int(4)],
+            &slib,
+            &mut host,
+            EvalBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(r0, ConceptValue::Int(15));
+        let r1 = evaluate_expr(
+            &traces[1].expr,
+            &[ConceptValue::Int(4)],
+            &slib,
+            &mut host,
+            EvalBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(r1, ConceptValue::Int(35));
+
+        // Verify ThoughtIR unfolding has zero raw unnamed ID leaks.
+        struct TestResolver;
+        impl crate::ConceptUnfoldResolver for TestResolver {
+            fn listener_known_surface(
+                &self,
+                cid: ConceptId,
+                _: &crate::LanguageTag,
+                _: Option<ConceptId>,
+            ) -> Option<String> {
+                match cid.0 {
+                    10 => Some("increment".to_string()),
+                    11 => Some("multiply".to_string()),
+                    _ => None,
+                }
+            }
+            fn concept_definition(
+                &self,
+                _: ConceptId,
+                _: &crate::LanguageTag,
+            ) -> Option<crate::ConceptUnfoldDefinition> {
+                None
+            }
+        }
+        let lang = crate::LanguageTag::new("en");
+        let node = crate::unfold_concept_expr_for_listener(&expr, &lang, None, &TestResolver, 8);
+        let ir = crate::ThoughtIR {
+            schema_version: crate::THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: crate::ThoughtSpeechAct::DescribePlan,
+            target_lang: lang,
+            listener_id: None,
+            nodes: vec![node],
+            verbatim_spans: Vec::new(),
+            affect_tone_hint: crate::AffectToneHint::default(),
+            expected_polarity: None,
+            epoch: 1,
+        };
+        assert!(!ir.has_raw_unnamed_id_leak());
     }
 }

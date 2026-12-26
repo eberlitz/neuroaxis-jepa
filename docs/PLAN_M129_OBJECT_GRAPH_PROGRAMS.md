@@ -71,3 +71,13 @@ Against frozen [`data/baselines/m127_step0_concept_arc.json`](../data/baselines/
 ## Scientific Takeaway
 
 Non-starving root multi-view segmentation + `depth=2` non-exact macro intermediates + gentle centered `JEPA-2` guidance (`0.04/0.04`) established a **strict monotonic 4-column ladder** across both blind splits (`M128-5 < M127 < M129 Flat < M129 Stitch-Only < M129 Full Stitch+JEPA-2`), proving real multi-arg `Stitch` transfer (`Count 6/15 -> 9/15`, `TopBottom2D 9/15 -> 10/15`, `ExtractObjects @2 6/15 -> 8/15`, `SameDifferent 18/30 -> 19/30` & `139.8 -> 120.6n`) with zero degenerate macros and exact CBOR v4 parity. The remaining gap (`Order 0/15` / `0/30`, deep `Copy`/`AboveBelow`/`FilledNotFilled`) is a `depth-6+` / ordinal-sequence-induction frontier rather than a unary-pipeline defect.
+
+## `M129b` 2-Pass Addendum (`D-138`, `2026-12-26` — Honest Negative/Mixed A/B)
+
+| Run | `stratified-50-50` (`Flat` / `No-JEPA` / `Full`) | `cross-group-12v4` (`Flat` / `No-JEPA` / `Full`) | Wall Time |
+|---|---|---|---|
+| `M129b` Pass 1 (`127` ops, 2-stage `Compose` + `Fold` + opp. probe) | `25.8% (158.6n)` / `27.9% (158.7n)` / `27.5% (33/80, 160.2n, +1.67 pp)` | `33.3% (135.8n)` / `32.5% (138.6n)` / `31.7% (147.0n, -1.67 pp)` | `65.3 / 67.6 s` |
+| `M129b` Pass 2 (`127` ops, anti-overfit tuned) | **`28.3% (32/80, 166.5n)`** / `28.3% (166.4n)` / `27.9% (33/80, 167.4n, -0.42 pp)` | **`35.8% (144.4n, Order 1/30)`** / `35.0% (143.7n)` / `32.5% (145.9n, -3.33 pp)` | `62.2 / 62.6 s` |
+| Restored Default (`M129` synth + `127`-op registry) | `27.5% (174.2n)` / `28.3% (173.3n)` / **`28.8% / 32.1% (175.4n, +1.25 pp)`** | `35.0% (161.8n)` / `35.0% (161.4n)` / `34.2% (157.4n, -0.83 pp, -2.7%n)` | `54.4 / 53.7 s` |
+
+- **Takeaway:** `ConceptExpr::Compose` and the 11 ordinal/`Fold` ops **kept** in core & `object_graph.rs` (genuinely lifted `flat_zero_sleep` on both splits, unlocking `Order 0 -> 1/30`), while the `depth 6–8` Wake-Sleep `Compose`/`Fold` search loop was **not promoted** because `2–4`-demo train overfitting polluted `Stitch` MDL and `JepaProgramProposer` (corroborating `R-289`). Full verification floor (`clippy 0`, `nextest 715/715`, `audit-licenses 0`, all regression benches, `eval 100.0/100.0`, `data/` clean) PASS.

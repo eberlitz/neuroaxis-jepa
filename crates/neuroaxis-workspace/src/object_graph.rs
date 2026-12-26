@@ -471,7 +471,7 @@ pub enum OgOp {
     ObjExtendRays4Dir,
     ObjExtendAxisH,
     ObjExtendAxisV,
-    // Object-list renderers / aggregators (11)
+    // Object-list renderers / aggregators / ordinal & Fold ops (23)
     RenderOnBg,
     RenderOntoGrid,
     ClearObjectsFromGrid,
@@ -484,6 +484,17 @@ pub enum OgOp {
     SortAndPackV,
     ReorderObjectsInSlots,
     StampTemplateAtTargets,
+    SortObjects,
+    SortByAnchorColorOrder,
+    ListSlice,
+    GridEmptyBg,
+    FoldPaintObj,
+    FoldStackDir,
+    FoldPackAfterPrev,
+    FoldConnectToPrev,
+    FoldRecolorByRankFromAnchor,
+    FoldPropagateShiftStep,
+    PlaceInSlots,
     // Grid-level & binary grid ops (26)
     GridFlipH,
     GridFlipV,
@@ -643,6 +654,18 @@ impl OgOp {
         Self::GridDenoiseNeighbors,
         Self::GridRecolorDominant,
         Self::GridRecolorRarest,
+        // M129b: ordinal-sequence & ConceptExpr::Fold primitives (appended to preserve IDs 1..=116).
+        Self::SortObjects,
+        Self::SortByAnchorColorOrder,
+        Self::ListSlice,
+        Self::GridEmptyBg,
+        Self::FoldPaintObj,
+        Self::FoldStackDir,
+        Self::FoldPackAfterPrev,
+        Self::FoldConnectToPrev,
+        Self::FoldRecolorByRankFromAnchor,
+        Self::FoldPropagateShiftStep,
+        Self::PlaceInSlots,
     ];
 
     pub const EXTRACTORS: &'static [OgOp] = &[
@@ -785,6 +808,17 @@ impl OgOp {
             Self::SortAndPackV => "sort objects vertically",
             Self::ReorderObjectsInSlots => "reorder objects in slots",
             Self::StampTemplateAtTargets => "stamp template at targets",
+            Self::SortObjects => "sort objects",
+            Self::SortByAnchorColorOrder => "sort objects by anchor color order",
+            Self::ListSlice => "slice object list",
+            Self::GridEmptyBg => "empty background grid",
+            Self::FoldPaintObj => "fold paint object",
+            Self::FoldStackDir => "fold stack object",
+            Self::FoldPackAfterPrev => "fold pack after previous",
+            Self::FoldConnectToPrev => "fold connect to previous",
+            Self::FoldRecolorByRankFromAnchor => "fold recolor by anchor rank",
+            Self::FoldPropagateShiftStep => "fold propagate rank step",
+            Self::PlaceInSlots => "place ordered objects in slots",
             Self::GridFlipH => "flip grid horizontally",
             Self::GridFlipV => "flip grid vertically",
             Self::GridRot90 => "rotate grid 90",
@@ -1940,6 +1974,387 @@ pub fn render_objects_op(
             out.current = g;
             Some(out)
         }
+        OgOp::PlaceInSlots => {
+            if objs.len() < 2 {
+                return None;
+            }
+            // Collect original bounding boxes as spatial slots sorted along dominant spread axis.
+            let mut slots: Vec<(usize, usize, usize, usize)> =
+                objs.iter().map(|o| o.bbox).collect();
+            let min_r = slots.iter().map(|s| s.0).min()?;
+            let max_r = slots.iter().map(|s| s.1).max()?;
+            let min_c = slots.iter().map(|s| s.2).min()?;
+            let max_c = slots.iter().map(|s| s.3).max()?;
+            let horiz_spread = max_c.saturating_sub(min_c) >= max_r.saturating_sub(min_r);
+            if horiz_spread {
+                slots.sort_by_key(|&(sr0, _, sc0, _)| (sc0, sr0));
+            } else {
+                slots.sort_by_key(|&(sr0, _, sc0, _)| (sr0, sc0));
+            }
+            // Clear only `objs`' cells so unmoved anchors/dividers/legends stay intact.
+            let mut g = base.current.clone();
+            for o in objs {
+                for &(r, c, _) in &o.cells {
+                    g.set(r, c, bg);
+                }
+            }
+            for (o, &(sr0, sr1, sc0, sc1)) in objs.iter().zip(slots.iter()) {
+                let (dr, dc): (isize, isize) = match param1 {
+                    // 1: bottom-left aligned (baseline-preserving for vertical bars/towers)
+                    1 => (sr1 as isize - o.bbox.1 as isize, sc0 as isize - o.bbox.2 as isize),
+                    // 2: top-left aligned (margin-preserving for horizontal bars/rows)
+                    2 => (sr0 as isize - o.bbox.0 as isize, sc0 as isize - o.bbox.2 as isize),
+                    // 3: bottom-center aligned (baseline-centered for varying-width shapes)
+                    3 => {
+                        let slot_cc = (sc0 + sc1) as isize;
+                        let obj_cc = (o.bbox.2 + o.bbox.3) as isize;
+                        (sr1 as isize - o.bbox.1 as isize, (slot_cc - obj_cc) / 2)
+                    }
+                    // 0 (default): center-aligned
+                    _ => {
+                        let slot_cr = (sr0 + sr1) as isize;
+                        let slot_cc = (sc0 + sc1) as isize;
+                        let obj_cr = (o.bbox.0 + o.bbox.1) as isize;
+                        let obj_cc = (o.bbox.2 + o.bbox.3) as isize;
+                        ((slot_cr - obj_cr) / 2, (slot_cc - obj_cc) / 2)
+                    }
+                };
+                for &(r, c, cl) in &o.cells {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        g.set(nr as usize, nc as usize, cl);
+                    }
+                }
+            }
+            out.current = g;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts ordered distinct colors along `anchor`'s primary axis (column-major if wider,
+/// row-major if taller; first-appearance order).
+pub fn anchor_color_sequence(anchor: &VisualObject) -> Vec<u8> {
+    let mut coords: Vec<(usize, usize, u8)> = anchor.cells.clone();
+    if anchor.bbox_w() >= anchor.bbox_h() {
+        coords.sort_by_key(|&(r, c, _)| (c, r));
+    } else {
+        coords.sort_by_key(|&(r, c, _)| (r, c));
+    }
+    let mut seq = Vec::new();
+    for (_, _, col) in coords {
+        if !seq.contains(&col) {
+            seq.push(col);
+        }
+    }
+    seq
+}
+
+/// Domain-general ordering of objects by spatial or geometric keys (`0..=7`).
+pub fn sort_objects_by_key(objs: &[VisualObject], key: i64) -> Option<Vec<VisualObject>> {
+    if objs.len() < 2 {
+        return None;
+    }
+    let mut out = objs.to_vec();
+    match key {
+        0 => out.sort_by_key(|o| (o.center_c2, o.center_r2, o.bbox.2, o.bbox.0)),
+        1 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.center_c2),
+                o.center_r2,
+                std::cmp::Reverse(o.bbox.3),
+                o.bbox.0,
+            )
+        }),
+        2 => out.sort_by_key(|o| (o.center_r2, o.center_c2, o.bbox.0, o.bbox.2)),
+        3 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.center_r2),
+                o.center_c2,
+                std::cmp::Reverse(o.bbox.1),
+                o.bbox.2,
+            )
+        }),
+        4 => out.sort_by_key(|o| (o.area, o.bbox_h().max(o.bbox_w()), o.center_r2, o.center_c2)),
+        5 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.area),
+                std::cmp::Reverse(o.bbox_h().max(o.bbox_w())),
+                o.center_r2,
+                o.center_c2,
+            )
+        }),
+        6 => out.sort_by_key(|o| (o.bbox_h().max(o.bbox_w()), o.area, o.center_r2, o.center_c2)),
+        7 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.bbox_h().max(o.bbox_w())),
+                std::cmp::Reverse(o.area),
+                o.center_r2,
+                o.center_c2,
+            )
+        }),
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Stably sorts `objs` by their primary color's rank in `anchor`'s ordered color sequence.
+pub fn sort_objects_by_anchor_colors(
+    objs: &[VisualObject],
+    anchor: &VisualObject,
+) -> Option<Vec<VisualObject>> {
+    let seq = anchor_color_sequence(anchor);
+    if seq.len() < 2 {
+        return None;
+    }
+    let matched = objs
+        .iter()
+        .filter(|o| seq.contains(&o.primary_color))
+        .count();
+    if matched < 2 {
+        return None;
+    }
+    let mut out = objs.to_vec();
+    out.sort_by_key(|o| {
+        seq.iter()
+            .position(|&c| c == o.primary_color)
+            .unwrap_or(seq.len())
+    });
+    Some(out)
+}
+
+/// Positional slice / ordinal selection over an object list (`modes 0..=8`).
+pub fn slice_object_list(objs: &[VisualObject], mode: i64) -> Option<Vec<VisualObject>> {
+    let n = objs.len();
+    if n == 0 {
+        return None;
+    }
+    match mode {
+        0 => Some(vec![objs[0].clone()]),
+        1 => Some(vec![objs[n - 1].clone()]),
+        2 if n >= 3 => Some(vec![objs[n / 2].clone()]),
+        3 if n >= 2 => Some(objs[1..].to_vec()),
+        4 if n >= 2 => Some(objs[..n - 1].to_vec()),
+        5 if n >= 2 => Some(
+            objs.iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, o)| o.clone())
+                .collect(),
+        ),
+        6 if n >= 2 => Some(
+            objs.iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 1)
+                .map(|(_, o)| o.clone())
+                .collect(),
+        ),
+        7 if n >= 2 => Some(vec![objs[1].clone()]),
+        8 if n >= 3 => Some(vec![objs[n - 2].clone()]),
+        _ => None,
+    }
+}
+
+/// Grid-accumulator step used inside `ConceptExpr::Fold`.
+pub fn fold_grid_step(
+    op: OgOp,
+    acc: &GridState,
+    obj: &VisualObject,
+    param: i64,
+) -> Option<GridState> {
+    let mut out = acc.clone();
+    let h = acc.current.height;
+    let w = acc.current.width;
+    match op {
+        OgOp::FoldPaintObj => {
+            for &(r, c, cl) in &obj.cells {
+                if r < h && c < w {
+                    out.current.set(r, c, cl);
+                }
+            }
+            Some(out)
+        }
+        OgOp::FoldStackDir => {
+            let (dr, dc): (isize, isize) = match param {
+                0 => (-1, 0), // up
+                1 => (1, 0),  // down
+                2 => (0, -1), // left
+                _ => (0, 1),  // right
+            };
+            let landed = slide_object_rigid(obj, &acc.current, acc.bg, dr, dc)
+                .unwrap_or_else(|| obj.clone());
+            for &(r, c, cl) in &landed.cells {
+                if r < h && c < w {
+                    out.current.set(r, c, cl);
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Object-list-accumulator step used inside `ConceptExpr::Fold`.
+pub fn fold_list_step(
+    op: OgOp,
+    acc: &[VisualObject],
+    obj: &VisualObject,
+    anchor: Option<&VisualObject>,
+    param: i64,
+) -> Option<Vec<VisualObject>> {
+    let mut out = acc.to_vec();
+    match op {
+        OgOp::FoldPackAfterPrev => {
+            let Some(prev) = acc.last() else {
+                out.push(obj.clone());
+                return Some(out);
+            };
+            let (dr, dc): (isize, isize) = match param {
+                // 0: right of prev, top-aligned
+                0 => (
+                    prev.bbox.0 as isize - obj.bbox.0 as isize,
+                    prev.bbox.3 as isize + 1 - obj.bbox.2 as isize,
+                ),
+                // 1: right of prev, bottom-aligned
+                1 => (
+                    prev.bbox.1 as isize - obj.bbox.1 as isize,
+                    prev.bbox.3 as isize + 1 - obj.bbox.2 as isize,
+                ),
+                // 2: below prev, left-aligned
+                2 => (
+                    prev.bbox.1 as isize + 1 - obj.bbox.0 as isize,
+                    prev.bbox.2 as isize - obj.bbox.2 as isize,
+                ),
+                // 3: right of prev + 1-cell gap, top-aligned
+                3 => (
+                    prev.bbox.0 as isize - obj.bbox.0 as isize,
+                    prev.bbox.3 as isize + 2 - obj.bbox.2 as isize,
+                ),
+                // 4: right of prev + 1-cell gap, bottom-aligned
+                4 => (
+                    prev.bbox.1 as isize - obj.bbox.1 as isize,
+                    prev.bbox.3 as isize + 2 - obj.bbox.2 as isize,
+                ),
+                // 5: below prev + 1-cell gap, left-aligned
+                _ => (
+                    prev.bbox.1 as isize + 2 - obj.bbox.0 as isize,
+                    prev.bbox.2 as isize - obj.bbox.2 as isize,
+                ),
+            };
+            let cells: Vec<(usize, usize, u8)> = obj
+                .cells
+                .iter()
+                .filter_map(|&(r, c, cl)| {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nc >= 0 && (nr as usize) < obj.grid_h && (nc as usize) < obj.grid_w
+                    {
+                        Some((nr as usize, nc as usize, cl))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if let Some(moved) =
+                VisualObject::from_cells_with_mode(cells, obj.grid_h, obj.grid_w, obj.bg, obj.seg_mode)
+            {
+                out.push(moved);
+            }
+            Some(out)
+        }
+        OgOp::FoldConnectToPrev => {
+            let Some(prev) = acc.last() else {
+                out.push(obj.clone());
+                return Some(out);
+            };
+            let (mut r, mut c) = prev.center_cell();
+            let (tr, tc) = obj.center_cell();
+            let obj_set: HashSet<(usize, usize)> =
+                obj.cells.iter().map(|&(rr, cc, _)| (rr, cc)).collect();
+            let prev_set: HashSet<(usize, usize)> =
+                prev.cells.iter().map(|&(rr, cc, _)| (rr, cc)).collect();
+            let mut bridge: Vec<(usize, usize, u8)> = Vec::new();
+            let col = prev.primary_color;
+            let dr_abs = (tr as isize - r as isize).abs();
+            let dc_abs = (tc as isize - c as isize).abs();
+            let step_r = (tr as isize - r as isize).signum();
+            let step_c = (tc as isize - c as isize).signum();
+            if r == tr || c == tc || dr_abs == dc_abs {
+                let mut guard = 0usize;
+                while (r, c) != (tr, tc) && guard < MAX_GRID_DIM * 2 {
+                    r = (r as isize + step_r).max(0) as usize;
+                    c = (c as isize + step_c).max(0) as usize;
+                    if !prev_set.contains(&(r, c)) && !obj_set.contains(&(r, c)) {
+                        bridge.push((r, c, col));
+                    }
+                    guard += 1;
+                }
+            } else {
+                // 1-bend L-path: horizontal then vertical
+                let mut guard = 0usize;
+                while c != tc && guard < MAX_GRID_DIM * 2 {
+                    c = (c as isize + step_c).max(0) as usize;
+                    if !prev_set.contains(&(r, c)) && !obj_set.contains(&(r, c)) {
+                        bridge.push((r, c, col));
+                    }
+                    guard += 1;
+                }
+                while r != tr && guard < MAX_GRID_DIM * 4 {
+                    r = (r as isize + step_r).max(0) as usize;
+                    if !prev_set.contains(&(r, c)) && !obj_set.contains(&(r, c)) {
+                        bridge.push((r, c, col));
+                    }
+                    guard += 1;
+                }
+            }
+            if !bridge.is_empty() {
+                if let Some(bo) = VisualObject::from_cells_with_mode(
+                    bridge,
+                    obj.grid_h,
+                    obj.grid_w,
+                    obj.bg,
+                    obj.seg_mode,
+                ) {
+                    out.push(bo);
+                }
+            }
+            out.push(obj.clone());
+            Some(out)
+        }
+        OgOp::FoldRecolorByRankFromAnchor => {
+            let anc = anchor?;
+            let seq = anchor_color_sequence(anc);
+            if seq.len() < 2 {
+                return None;
+            }
+            let col = seq[acc.len() % seq.len()];
+            let cells: Vec<(usize, usize, u8)> = obj.cells.iter().map(|&(r, c, _)| (r, c, col)).collect();
+            let recolored = VisualObject::from_cells_with_mode(
+                cells,
+                obj.grid_h,
+                obj.grid_w,
+                obj.bg,
+                obj.seg_mode,
+            )?;
+            out.push(recolored);
+            Some(out)
+        }
+        OgOp::FoldPropagateShiftStep => {
+            let keep = match acc.last() {
+                None => true,
+                Some(prev) => match param {
+                    0 => obj.area > prev.area,
+                    1 => obj.area < prev.area,
+                    _ => obj.primary_color != prev.primary_color,
+                },
+            };
+            if keep {
+                out.push(obj.clone());
+            }
+            Some(out)
+        }
         _ => None,
     }
 }
@@ -2557,6 +2972,7 @@ pub fn apply_grid_op(op: OgOp, g: &GridState, other: Option<&GridState>, p1: i64
             }
             dst
         }
+        OgOp::GridEmptyBg => Grid::filled(h, w, bg)?,
         _ => return None,
     };
     Some(out)
@@ -2766,7 +3182,10 @@ impl ProgramHost for ObjectGraphHost {
                     .ok_or_else(|| err("count_to_bar failed"))?;
                 Ok(self.insert_grid(next))
             }
-            OgOp::SortAndPackH | OgOp::SortAndPackV | OgOp::ReorderObjectsInSlots => {
+            OgOp::SortAndPackH
+            | OgOp::SortAndPackV
+            | OgOp::ReorderObjectsInSlots
+            | OgOp::PlaceInSlots => {
                 let [g_val, list_val, ConceptValue::Int(key)] = args else {
                     return Err(err("expected (grid, obj_list, key)"));
                 };
@@ -2775,8 +3194,111 @@ impl ProgramHost for ObjectGraphHost {
                     .get_obj_list(list_val)
                     .ok_or_else(|| err("expected obj list"))?;
                 let next = render_objects_op(op, g, &objs, None, *key, -1)
-                    .ok_or_else(|| err("sort pack failed"))?;
+                    .ok_or_else(|| err("sort/slot pack failed"))?;
                 Ok(self.insert_grid(next))
+            }
+            OgOp::SortObjects => {
+                let [list_val, ConceptValue::Int(key)] = args else {
+                    return Err(err("expected (obj_list, key)"));
+                };
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let sorted = sort_objects_by_key(&objs, *key)
+                    .ok_or_else(|| err("sort objects failed"))?;
+                Ok(ConceptValue::List(
+                    sorted.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
+            }
+            OgOp::SortByAnchorColorOrder => {
+                let [list_val, a_val] = args else {
+                    return Err(err("expected (obj_list, anchor)"));
+                };
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
+                let sorted = sort_objects_by_anchor_colors(&objs, anc)
+                    .ok_or_else(|| err("sort by anchor color order failed"))?;
+                Ok(ConceptValue::List(
+                    sorted.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
+            }
+            OgOp::ListSlice => {
+                let [list_val, ConceptValue::Int(mode)] = args else {
+                    return Err(err("expected (obj_list, mode)"));
+                };
+                let objs = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected obj list"))?;
+                let sliced = slice_object_list(&objs, *mode)
+                    .ok_or_else(|| err("list slice failed"))?;
+                Ok(ConceptValue::List(
+                    sliced.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
+            }
+            OgOp::FoldPaintObj => {
+                let [g_val, o_val] = args else {
+                    return Err(err("expected (grid, obj)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = fold_grid_step(op, g, obj, -1)
+                    .ok_or_else(|| err("fold paint failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::FoldStackDir => {
+                let [g_val, o_val, ConceptValue::Int(dir)] = args else {
+                    return Err(err("expected (grid, obj, dir)"));
+                };
+                let g = self.get_grid(g_val).ok_or_else(|| err("expected grid"))?;
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = fold_grid_step(op, g, obj, *dir)
+                    .ok_or_else(|| err("fold stack failed"))?;
+                Ok(self.insert_grid(next))
+            }
+            OgOp::FoldPackAfterPrev | OgOp::FoldPropagateShiftStep => {
+                let [list_val, o_val, ConceptValue::Int(mode)] = args else {
+                    return Err(err("expected (obj_list, obj, mode)"));
+                };
+                let acc = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected acc obj list"))?;
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = fold_list_step(op, &acc, obj, None, *mode)
+                    .ok_or_else(|| err("fold list step failed"))?;
+                Ok(ConceptValue::List(
+                    next.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
+            }
+            OgOp::FoldConnectToPrev => {
+                let [list_val, o_val] = args else {
+                    return Err(err("expected (obj_list, obj)"));
+                };
+                let acc = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected acc obj list"))?;
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let next = fold_list_step(op, &acc, obj, None, -1)
+                    .ok_or_else(|| err("fold connect failed"))?;
+                Ok(ConceptValue::List(
+                    next.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
+            }
+            OgOp::FoldRecolorByRankFromAnchor => {
+                let [list_val, o_val, a_val] = args else {
+                    return Err(err("expected (obj_list, obj, anchor)"));
+                };
+                let acc = self
+                    .get_obj_list(list_val)
+                    .ok_or_else(|| err("expected acc obj list"))?;
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
+                let next = fold_list_step(op, &acc, obj, Some(anc), -1)
+                    .ok_or_else(|| err("fold recolor by rank failed"))?;
+                Ok(ConceptValue::List(
+                    next.into_iter().map(|o| self.insert_object(o)).collect(),
+                ))
             }
             OgOp::GridOverlay
             | OgOp::GridSubtract
@@ -3630,5 +4152,171 @@ mod tests {
         let cg = &host.get_grid(&cv).unwrap().current;
         assert_eq!((cg.height, cg.width), (1, 1));
         assert_eq!(cg.cells, vec![1]);
+    }
+
+    #[test]
+    fn m129b_2_fold_ordinal_sort_slice_stack_pack_and_slots() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let lib = ConceptProgramLibrary::default();
+        let mut host = ObjectGraphHost::from_registry(&reg);
+
+        // 1) SortObjects (area asc) + PlaceInSlots (bottom-left aligned = 1)
+        let g = grid_from_str(&[
+            ". 2 . . . .",
+            ". 2 . . 4 .",
+            ". 2 . 3 4 .",
+            ". 2 . 3 4 .",
+        ]);
+        let gh = host.insert_grid(GridState::from_input(&g));
+        let sort_slots_expr = ConceptExpr::Call {
+            concept: reg.cid(OgOp::PlaceInSlots),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(OgOp::SortObjects),
+                    args: vec![
+                        ConceptExpr::Call {
+                            concept: reg.cid(OgOp::Objects4Conn),
+                            args: vec![ConceptExpr::Var(0)],
+                        },
+                        ConceptExpr::Const(ConceptValue::Int(4)),
+                    ],
+                },
+                ConceptExpr::Const(ConceptValue::Int(1)),
+            ],
+        };
+        let sv = evaluate_expr(
+            &sort_slots_expr,
+            std::slice::from_ref(&gh),
+            &lib,
+            &mut host,
+            EvalBudget::default(),
+        )
+        .unwrap();
+        let sg = &host.get_grid(&sv).unwrap().current;
+        // Shortest bar (color 3, h=2) lands in leftmost slot (col 1) anchored at bottom row 3.
+        assert_eq!(sg.get(3, 1), Some(3));
+        assert_eq!(sg.get(2, 1), Some(3));
+        assert_eq!(sg.get(1, 1), Some(0));
+        // Tallest bar (color 2, h=4) lands in rightmost slot (col 4).
+        assert_eq!(sg.get(0, 4), Some(2));
+        assert_eq!(sg.get(3, 4), Some(2));
+
+        // 2) ListSlice (median=2, even=5, odd=6, second=7)
+        let objs = segment_grid(&g, 0, SegmentationMode::Conn4);
+        assert_eq!(objs.len(), 3);
+        let sorted = sort_objects_by_key(&objs, 0).unwrap();
+        assert_eq!(slice_object_list(&sorted, 2).unwrap()[0].primary_color, 3);
+        assert_eq!(slice_object_list(&sorted, 5).unwrap().len(), 2);
+        assert_eq!(slice_object_list(&sorted, 6).unwrap()[0].primary_color, 3);
+        assert_eq!(slice_object_list(&sorted, 7).unwrap()[0].primary_color, 3);
+
+        // 3) SortByAnchorColorOrder & FoldRecolorByRankFromAnchor via evaluate_expr
+        let lg = grid_from_str(&[
+            "5 2 3 . . .",
+            "5 2 3 . . .",
+            ". . . . . .",
+            ". 3 . 5 . 2",
+        ]);
+        let lgh = host.insert_grid(GridState::from_input(&lg));
+        let recolor_expr = ConceptExpr::Call {
+            concept: reg.cid(OgOp::RenderOnBg),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Fold {
+                    list: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(OgOp::SortObjects),
+                        args: vec![
+                            ConceptExpr::Filter {
+                                list: Box::new(ConceptExpr::Call {
+                                    concept: reg.cid(OgOp::Objects4Conn),
+                                    args: vec![ConceptExpr::Var(0)],
+                                }),
+                                pred: Box::new(ConceptExpr::Lambda {
+                                    params: 1,
+                                    body: Box::new(ConceptExpr::RelMatch {
+                                        predicate: reg.cid(OgOp::IsSinglePixel),
+                                        args: vec![ConceptExpr::Var(0)],
+                                    }),
+                                }),
+                            },
+                            ConceptExpr::Const(ConceptValue::Int(0)),
+                        ],
+                    }),
+                    init: Box::new(ConceptExpr::Const(ConceptValue::List(Vec::new()))),
+                    func: Box::new(ConceptExpr::Lambda {
+                        params: 2,
+                        body: Box::new(ConceptExpr::Call {
+                            concept: reg.cid(OgOp::FoldRecolorByRankFromAnchor),
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Var(1),
+                                ConceptExpr::Call {
+                                    concept: reg.cid(OgOp::AnchorMulticolor),
+                                    args: vec![ConceptExpr::Var(2)],
+                                },
+                            ],
+                        }),
+                    }),
+                },
+            ],
+        };
+        let rv = evaluate_expr(&recolor_expr, &[lgh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let rg = &host.get_grid(&rv).unwrap().current;
+        assert_eq!(rg.get(3, 1), Some(5));
+        assert_eq!(rg.get(3, 3), Some(2));
+        assert_eq!(rg.get(3, 5), Some(3));
+
+        // 4) Fold + FoldStackDir (gravity stack down onto empty bg)
+        let st_g = grid_from_str(&[
+            ". 1 .",
+            ". . .",
+            ". 2 .",
+            ". . .",
+        ]);
+        let sgh = host.insert_grid(GridState::from_input(&st_g));
+        let stack_expr = ConceptExpr::Fold {
+            list: Box::new(ConceptExpr::Call {
+                concept: reg.cid(OgOp::SortObjects),
+                args: vec![
+                    ConceptExpr::Call {
+                        concept: reg.cid(OgOp::Objects4Conn),
+                        args: vec![ConceptExpr::Var(0)],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int(3)), // bottom-to-top
+                ],
+            }),
+            init: Box::new(ConceptExpr::Call {
+                concept: reg.cid(OgOp::GridEmptyBg),
+                args: vec![ConceptExpr::Var(0)],
+            }),
+            func: Box::new(ConceptExpr::Lambda {
+                params: 2,
+                body: Box::new(ConceptExpr::Call {
+                    concept: reg.cid(OgOp::FoldStackDir),
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Var(1),
+                        ConceptExpr::Const(ConceptValue::Int(1)), // down
+                    ],
+                }),
+            }),
+        };
+        let stv = evaluate_expr(&stack_expr, &[sgh], &lib, &mut host, EvalBudget::default()).unwrap();
+        let st_out = &host.get_grid(&stv).unwrap().current;
+        assert_eq!(st_out.get(3, 1), Some(2));
+        assert_eq!(st_out.get(2, 1), Some(1));
+
+        // 5) FoldPackAfterPrev & FoldPropagateShiftStep
+        let packed = fold_list_step(OgOp::FoldPackAfterPrev, &[], &sorted[0], None, 0).unwrap();
+        let packed = fold_list_step(OgOp::FoldPackAfterPrev, &packed, &sorted[1], None, 0).unwrap();
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[1].bbox.2, packed[0].bbox.3 + 1);
+        let kept = fold_list_step(OgOp::FoldPropagateShiftStep, &[], &sorted[0], None, 0).unwrap();
+        let kept = fold_list_step(OgOp::FoldPropagateShiftStep, &kept, &sorted[1], None, 0).unwrap();
+        assert_eq!(kept.len(), 1); // area(3) == 2 <= area(2) == 4
+        let kept = fold_list_step(OgOp::FoldPropagateShiftStep, &kept, &sorted[2], None, 0).unwrap();
+        assert_eq!(kept.len(), 1);
     }
 }

@@ -848,6 +848,26 @@ fn unfold_concept_expr_inner(
             },
             unfold_concept_expr_inner(init, lang, listener, resolver, depth + 1, max_depth, visiting),
         ]),
+        ConceptExpr::Compose { first, second } => ThoughtNode::Sequence(vec![
+            unfold_concept_expr_inner(
+                first,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            ),
+            unfold_concept_expr_inner(
+                second,
+                lang,
+                listener,
+                resolver,
+                depth + 1,
+                max_depth,
+                visiting,
+            ),
+        ]),
         ConceptExpr::Seq(items) => ThoughtNode::Sequence(
             items
                 .iter()

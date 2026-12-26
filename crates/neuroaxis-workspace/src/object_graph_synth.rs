@@ -289,7 +289,10 @@ fn expr_return_kind(
     }
     match expr {
         ConceptExpr::Var(0) => MacroReturnKind::Grid,
+        ConceptExpr::Const(ConceptValue::List(_)) => MacroReturnKind::ObjList,
         ConceptExpr::Filter { .. } | ConceptExpr::Map { .. } => MacroReturnKind::ObjList,
+        ConceptExpr::Fold { init, .. } => expr_return_kind(init, reg, library, depth + 1),
+        ConceptExpr::Compose { second, .. } => expr_return_kind(second, reg, library, depth + 1),
         ConceptExpr::Call { concept, .. } => {
             if let Some(op) = reg.op(*concept) {
                 if matches!(
@@ -298,6 +301,13 @@ fn expr_return_kind(
                         | OgOp::Objects8Conn
                         | OgOp::ObjectsMulticolor
                         | OgOp::ObjectsByColor
+                        | OgOp::SortObjects
+                        | OgOp::SortByAnchorColorOrder
+                        | OgOp::ListSlice
+                        | OgOp::FoldPackAfterPrev
+                        | OgOp::FoldConnectToPrev
+                        | OgOp::FoldRecolorByRankFromAnchor
+                        | OgOp::FoldPropagateShiftStep
                 ) {
                     MacroReturnKind::ObjList
                 } else if matches!(
@@ -314,6 +324,10 @@ fn expr_return_kind(
                         | OgOp::SortAndPackV
                         | OgOp::ReorderObjectsInSlots
                         | OgOp::StampTemplateAtTargets
+                        | OgOp::PlaceInSlots
+                        | OgOp::GridEmptyBg
+                        | OgOp::FoldPaintObj
+                        | OgOp::FoldStackDir
                         | OgOp::GridFlipH
                         | OgOp::GridFlipV
                         | OgOp::GridRot90
@@ -427,6 +441,22 @@ fn infer_macro_seg_mode(
         ConceptExpr::Filter { list, .. } | ConceptExpr::Map { list, .. } => {
             infer_macro_seg_mode(list, reg, library, depth + 1)
         }
+        ConceptExpr::Fold { list, init, .. } => {
+            let m = infer_macro_seg_mode(list, reg, library, depth + 1);
+            if m != SegmentationMode::Conn4 {
+                m
+            } else {
+                infer_macro_seg_mode(init, reg, library, depth + 1)
+            }
+        }
+        ConceptExpr::Compose { first, second } => {
+            let m = infer_macro_seg_mode(first, reg, library, depth + 1);
+            if m != SegmentationMode::Conn4 {
+                m
+            } else {
+                infer_macro_seg_mode(second, reg, library, depth + 1)
+            }
+        }
         ConceptExpr::Seq(items) | ConceptExpr::Fallback(items) => {
             for e in items {
                 let m = infer_macro_seg_mode(e, reg, library, depth + 1);
@@ -475,6 +505,10 @@ fn expr_occam_cost(expr: &ConceptExpr, library: &ConceptProgramLibrary, depth: u
             1.2 + expr_occam_cost(list, library, depth + 1)
                 + expr_occam_cost(init, library, depth + 1)
                 + expr_occam_cost(func, library, depth + 1)
+        }
+        ConceptExpr::Compose { first, second } => {
+            0.5 + expr_occam_cost(first, library, depth + 1)
+                + expr_occam_cost(second, library, depth + 1)
         }
         ConceptExpr::RelMatch { args, .. } => {
             1.0 + args
@@ -528,6 +562,13 @@ fn collect_structural_ops(
                         | OgOp::Objects8Conn
                         | OgOp::ObjectsMulticolor
                         | OgOp::ObjectsByColor
+                        | OgOp::SortObjects
+                        | OgOp::SortByAnchorColorOrder
+                        | OgOp::ListSlice
+                        | OgOp::FoldPackAfterPrev
+                        | OgOp::FoldConnectToPrev
+                        | OgOp::FoldRecolorByRankFromAnchor
+                        | OgOp::FoldPropagateShiftStep
                 ) {
                     out.insert(format!("{op:?}"));
                 }
@@ -561,6 +602,11 @@ fn collect_structural_ops(
             collect_structural_ops(list, reg, library, out, depth + 1);
             collect_structural_ops(init, reg, library, out, depth + 1);
             collect_structural_ops(func, reg, library, out, depth + 1);
+        }
+        ConceptExpr::Compose { first, second } => {
+            out.insert("Compose".to_string());
+            collect_structural_ops(first, reg, library, out, depth + 1);
+            collect_structural_ops(second, reg, library, out, depth + 1);
         }
         ConceptExpr::Lambda { body, .. } => {
             collect_structural_ops(body, reg, library, out, depth + 1);
@@ -681,6 +727,10 @@ fn infer_slots_rec(
         ConceptExpr::Lambda { body, .. } => {
             // Do not confuse inner lambda-bound variables with outer program parameters.
             let _ = body;
+        }
+        ConceptExpr::Compose { first, second } => {
+            infer_slots_rec(first, reg, slots);
+            let _ = second;
         }
         ConceptExpr::Filter { list, pred } => {
             set_if_var(list, ParamSlotKind::ObjList, slots);
