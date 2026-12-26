@@ -33,6 +33,7 @@ use neuroaxis_memory::{AssociativeMemory, RelationSource};
 use serde::{Deserialize, Serialize};
 
 use crate::discourse_planner::MemoryTomUnfoldResolver;
+use crate::temporal_span_qa::WorkspaceBeliefCache;
 use crate::text_multiview::ByteTrigramIndex;
 use crate::thought_realizer::{
     LocalBrocaConfig, LocalBrocaEndpoint, LocalBrocaRealizer, ThoughtIrRealizer,
@@ -171,12 +172,14 @@ struct ServiceFixture {
 pub struct LivingWorkspaceEnv {
     pub root: PathBuf,
     cleanup_on_drop: bool,
+    implicit_supersession: bool,
     fixtures: BTreeMap<String, ServiceFixture>,
     current_week: u8,
     pub real_file_moves: usize,
     pub real_python_tests_run: usize,
     pub index: ByteTrigramIndex,
     indexed_files: Vec<(String, String)>,
+    belief_cache: WorkspaceBeliefCache,
 }
 
 impl Drop for LivingWorkspaceEnv {
@@ -362,32 +365,29 @@ fn parse_field_value_from_text(text: &str, field: &str) -> Option<String> {
     None
 }
 
-fn parse_supersedes_value(text: &str, service: &str, field: &str) -> Option<String> {
-    let pat = format!("{service} {field} =");
-    // Iterate lines in reverse so newest line in a changelog wins.
-    for line in text.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.contains("SUPERCEDES") || trimmed.contains("SUPERSEDES") {
-            if let Some(pos) = trimmed.find(&pat) {
-                let rest = trimmed[pos + pat.len()..].trim();
-                let val = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches('"')
-                    .trim_matches('\'')
-                    .trim_end_matches([',', ';', '.']);
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
+fn count_supersedes_in_dir(dir: &Path, count: &mut usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            count_supersedes_in_dir(&path, count);
+        } else if let Ok(txt) = fs::read_to_string(&path) {
+            let up = txt.to_ascii_uppercase();
+            *count += up.matches("SUPERSEDES").count();
+            *count += up.matches("SUPERCEDES").count();
         }
     }
-    None
 }
 
 impl LivingWorkspaceEnv {
-    fn new(tag: &str, seed: u64, fixtures: Vec<ServiceFixture>) -> Result<Self, String> {
+    fn new(
+        tag: &str,
+        seed: u64,
+        fixtures: Vec<ServiceFixture>,
+        implicit_supersession: bool,
+    ) -> Result<Self, String> {
         let seq = WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
             "neuroaxis_m130_ws_{seed}_{tag}_{}_{seq}",
@@ -403,17 +403,39 @@ impl LivingWorkspaceEnv {
         write_text(&root, "src/__init__.py", "")?;
 
         let mut map = BTreeMap::new();
-        let mut archive_lines = vec![
-            "# Week 1 Archive Notes (Historical Snapshot)".to_string(),
-            "Baseline service registry recorded during Week 1 onboarding.".to_string(),
+        let mut archive_lines = if implicit_supersession {
+            vec![
+                "# Archive Notes".to_string(),
+                "date: 2026-01-05".to_string(),
+                "Baseline service registry snapshot.".to_string(),
+                String::new(),
+            ]
+        } else {
+            vec![
+                "# Week 1 Archive Notes (Historical Snapshot)".to_string(),
+                "Baseline service registry recorded during Week 1 onboarding.".to_string(),
+                String::new(),
+            ]
+        };
+        let mut onboarding_lines = vec![
+            "# Onboarding Snapshot".to_string(),
+            "date: 2026-01-06".to_string(),
+            "Copied registry values for new team members.".to_string(),
             String::new(),
         ];
 
         for fx in fixtures {
-            let mut doc = format!(
-                "# Service `{}`\n\ndomain: {}\n",
-                fx.name, fx.domain
-            );
+            let mut doc = if implicit_supersession {
+                format!(
+                    "# Service `{}`\ndate: 2026-01-05\n\ndomain: {}\n",
+                    fx.name, fx.domain
+                )
+            } else {
+                format!(
+                    "# Service `{}`\n\ndomain: {}\n",
+                    fx.name, fx.domain
+                )
+            };
             if !fx.omit_field_entirely {
                 doc.push_str(&format!("{}: {}\n", fx.field, fx.initial_doc_val));
             }
@@ -431,10 +453,21 @@ impl LivingWorkspaceEnv {
             write_text(&root, &format!("docs/{}.md", fx.name), &doc)?;
 
             if !fx.omit_field_entirely {
-                archive_lines.push(format!(
-                    "- Week 1 baseline for {} {} = {} (domain {})",
-                    fx.name, fx.field, fx.initial_doc_val, fx.domain
-                ));
+                if implicit_supersession {
+                    archive_lines.push(format!(
+                        "- {} {} = {} (domain {})",
+                        fx.name, fx.field, fx.initial_doc_val, fx.domain
+                    ));
+                    onboarding_lines.push(format!(
+                        "- {} {} = {} (domain {})",
+                        fx.name, fx.field, fx.initial_doc_val, fx.domain
+                    ));
+                } else {
+                    archive_lines.push(format!(
+                        "- Week 1 baseline for {} {} = {} (domain {})",
+                        fx.name, fx.field, fx.initial_doc_val, fx.domain
+                    ));
+                }
             }
 
             if fx.has_code_bug {
@@ -458,19 +491,34 @@ impl LivingWorkspaceEnv {
             map.insert(fx.name.clone(), fx);
         }
         write_text(&root, "notes/week1_archive.md", &archive_lines.join("\n"))?;
+        if implicit_supersession {
+            write_text(
+                &root,
+                "notes/onboarding_2026_01_06.md",
+                &onboarding_lines.join("\n"),
+            )?;
+        }
 
         let mut env = Self {
             root,
             cleanup_on_drop: true,
+            implicit_supersession,
             fixtures: map,
             current_week: 1,
             real_file_moves: 0,
             real_python_tests_run: 0,
             index: ByteTrigramIndex::build(std::iter::empty::<&str>()),
             indexed_files: Vec::new(),
+            belief_cache: WorkspaceBeliefCache::default(),
         };
         env.rebuild_index();
         Ok(env)
+    }
+
+    pub fn count_explicit_supersedes_markers(&self) -> usize {
+        let mut count = 0usize;
+        count_supersedes_in_dir(&self.root, &mut count);
+        count
     }
 
     pub fn rebuild_index(&mut self) {
@@ -482,6 +530,8 @@ impl LivingWorkspaceEnv {
             .map(|(rel, content)| format!("{rel}\n{content}"))
             .collect();
         self.index = ByteTrigramIndex::build(combined.iter().map(String::as_str));
+        self.belief_cache =
+            WorkspaceBeliefCache::build(&self.root, &["tests", "config", "src", "services"]);
     }
 
     /// Apply real on-disk Week-`target_week` mutations (stale docs kept intact; physical renames).
@@ -490,9 +540,31 @@ impl LivingWorkspaceEnv {
             return Ok(());
         }
         for wk in (self.current_week + 1)..=target_week {
-            let mut changelog = vec![format!("# Week {wk} Changelog (Authoritative Updates)\n")];
+            let (date_str, note_rel, header_title) = match wk {
+                2 => (
+                    "2026-01-12",
+                    "notes/ops_sync_2026_01_12.md",
+                    "# Ops Sync Notes\ndate: 2026-01-12\n",
+                ),
+                3 => (
+                    "2026-01-19",
+                    "notes/rollout_2026_01_19.md",
+                    "# Rollout Log\ndate: 2026-01-19\n",
+                ),
+                _ => (
+                    "2026-01-26",
+                    "notes/incident_2026_01_26.md",
+                    "# Incident Follow-Up\ndate: 2026-01-26\n",
+                ),
+            };
+            let mut changelog = if self.implicit_supersession {
+                vec![header_title.to_string()]
+            } else {
+                vec![format!("# Week {wk} Changelog (Authoritative Updates)\n")]
+            };
             let mut adr_lines = vec![format!("# ADR Week {wk}: Active Spec Revisions\n")];
             let mut any_super = false;
+            let mut line_seq = 0usize;
 
             let keys: Vec<String> = self.fixtures.keys().cloned().collect();
             for key in keys {
@@ -546,18 +618,47 @@ impl LivingWorkspaceEnv {
                         }
                     }
                 }
+                if self.implicit_supersession && wk == 2 && fx.superseded_at_week == Some(4) {
+                    let mid_val = if fx.has_code_bug {
+                        format!("{}", fx.bug_multiplier_bad + 1)
+                    } else {
+                        match fx.field {
+                            "port" => "9055".to_string(),
+                            "timeout_ms" => "700".to_string(),
+                            "max_retries" => "5".to_string(),
+                            _ => format!("{}_staging", fx.initial_doc_val),
+                        }
+                    };
+                    let fld = if fx.has_code_bug {
+                        "scale_multiplier"
+                    } else {
+                        fx.field
+                    };
+                    changelog.push(format!(
+                        "- [{date_str}] {} {fld} set to {mid_val}",
+                        fx.name
+                    ));
+                }
                 if fx.superseded_at_week == Some(wk) {
                     if let Some(new_val) = &fx.superseded_val {
                         any_super = true;
-                        let line = if fx.has_code_bug {
-                            format!(
-                                "- SUPERSEDES Week-1: {} scale_multiplier = {} (effective Week {wk})",
-                                fx.name, fx.bug_multiplier_good
-                            )
+                        let (fld, val) = if fx.has_code_bug {
+                            ("scale_multiplier", fx.bug_multiplier_good.to_string())
+                        } else {
+                            (fx.field, new_val.clone())
+                        };
+                        let line = if self.implicit_supersession {
+                            let s = match line_seq % 3 {
+                                0 => format!("- [{date_str}] {} now uses {fld} = {val}", fx.name),
+                                1 => format!("- [{date_str}] updated {} {fld} to {val}", fx.name),
+                                _ => format!("- [{date_str}] {} {fld} set to {val}", fx.name),
+                            };
+                            line_seq += 1;
+                            s
                         } else {
                             format!(
-                                "- SUPERSEDES Week-1: {} {} = {} (effective Week {wk})",
-                                fx.name, fx.field, new_val
+                                "- SUPERSEDES Week-1: {} {fld} = {val} (effective Week {wk})",
+                                fx.name
                             )
                         };
                         changelog.push(line.clone());
@@ -576,13 +677,17 @@ impl LivingWorkspaceEnv {
                     }
                 }
             }
-            write_text(
-                &self.root,
-                &format!("notes/changelog_week{wk}.md"),
-                &changelog.join("\n"),
-            )?;
-            if wk == 2 && any_super {
-                write_text(&self.root, "docs/adr_week2.md", &adr_lines.join("\n"))?;
+            if self.implicit_supersession {
+                write_text(&self.root, note_rel, &changelog.join("\n"))?;
+            } else {
+                write_text(
+                    &self.root,
+                    &format!("notes/changelog_week{wk}.md"),
+                    &changelog.join("\n"),
+                )?;
+                if wk == 2 && any_super {
+                    write_text(&self.root, "docs/adr_week2.md", &adr_lines.join("\n"))?;
+                }
             }
             self.current_week = wk;
         }
@@ -630,37 +735,12 @@ impl LivingWorkspaceEnv {
     }
 
     pub fn find_superseding_value(&self, service: &str, field: &str) -> Option<String> {
-        for rel in [
-            "notes/changelog_week4.md",
-            "notes/changelog_week3.md",
-            "notes/changelog_week2.md",
-            "docs/adr_week2.md",
-        ] {
-            let abs = self.root.join(rel);
-            if let Ok(text) = fs::read_to_string(abs) {
-                if let Some(val) = parse_supersedes_value(&text, service, field) {
-                    return Some(val);
-                }
-            }
-        }
-        None
+        let resolved = self.belief_cache.resolve(service, field)?;
+        resolved.has_conflict.then(|| resolved.latest.value.clone())
     }
 
     pub fn has_any_superseding_entry(&self, service: &str) -> bool {
-        for rel in [
-            "notes/changelog_week4.md",
-            "notes/changelog_week3.md",
-            "notes/changelog_week2.md",
-            "docs/adr_week2.md",
-        ] {
-            let abs = self.root.join(rel);
-            if let Ok(text) = fs::read_to_string(abs) {
-                if text.lines().any(|l| l.contains("SUPERSEDES") && l.contains(service)) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.belief_cache.has_any_conflict(service)
     }
 
     pub fn retrieve_top_k_chunks(&self, query: &str, k: usize) -> Vec<(String, String, f32)> {
@@ -1759,6 +1839,10 @@ pub struct WorkspaceAgentBenchReport {
     pub realizer_spot_check: Option<RealizerSpotCheckReport>,
     #[serde(default)]
     pub sample_thought_irs: Vec<String>,
+    #[serde(default)]
+    pub implicit_supersession: bool,
+    #[serde(default)]
+    pub zero_explicit_supersedes_markers: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1766,6 +1850,7 @@ pub struct WorkspaceAgentConfig {
     pub step0_only: bool,
     pub seed: u64,
     pub show_samples: bool,
+    pub implicit_supersession: bool,
     pub llm_url: Option<String>,
     pub llm_model: Option<String>,
     pub llm_model_mib: f64,
@@ -1779,9 +1864,10 @@ fn run_stateless_naive_rag_offline(
     tasks: &[WorkspaceTaskSpec],
     fixtures: &[ServiceFixture],
     seed: u64,
+    implicit_supersession: bool,
 ) -> Result<(WorkspaceAgentArmReport, usize, usize), String> {
     let t0 = Instant::now();
-    let mut env = LivingWorkspaceEnv::new("rag_offline", seed, fixtures.to_vec())?;
+    let mut env = LivingWorkspaceEnv::new("rag_offline", seed, fixtures.to_vec(), implicit_supersession)?;
     let mut p1_solved = 0usize;
     let mut p2_solved = 0usize;
     let mut stale_total = 0usize;
@@ -2010,6 +2096,7 @@ fn run_neuroaxis_arm(
     enable_sleep_stitch: bool,
     seed: u64,
     show_samples: bool,
+    implicit_supersession: bool,
 ) -> Result<
     (
         WorkspaceAgentArmReport,
@@ -2026,11 +2113,12 @@ fn run_neuroaxis_arm(
         bool,
         usize,
         usize,
+        bool,
     ),
     String,
 > {
     let t0 = Instant::now();
-    let mut env = LivingWorkspaceEnv::new(arm, seed, fixtures.to_vec())?;
+    let mut env = LivingWorkspaceEnv::new(arm, seed, fixtures.to_vec(), implicit_supersession)?;
     let mut mem = AssociativeMemory::new(16);
     let en = LanguageTag::en();
     let prim_labels: HashMap<ConceptId, String> = workspace_primitives()
@@ -2549,6 +2637,7 @@ fn run_neuroaxis_arm(
         mean_task_latency_ms: elapsed_ms / total.max(1) as f64,
     };
 
+    let zero_explicit_markers = env.count_explicit_supersedes_markers() == 0;
     Ok((
         report,
         raw_id_leaks,
@@ -2564,6 +2653,7 @@ fn run_neuroaxis_arm(
         cbor_agm_persisted,
         real_python_tests,
         real_file_moves,
+        zero_explicit_markers,
     ))
 }
 
@@ -2666,6 +2756,7 @@ fn format_rag_context(chunks: &[(String, String, f32)]) -> String {
 }
 
 /// Live same-hardware local `4B–8B` + Naive RAG ReAct control (`R-299`, `R-300`, `R-301`).
+#[allow(clippy::too_many_arguments)]
 fn run_local_llm_rag_control(
     url: &str,
     model: &str,
@@ -2674,6 +2765,7 @@ fn run_local_llm_rag_control(
     tasks: &[WorkspaceTaskSpec],
     fixtures: &[ServiceFixture],
     seed: u64,
+    implicit_supersession: bool,
 ) -> Result<LocalLlmRagReport, String> {
     let endpoint = LocalBrocaEndpoint::parse_local_spec(url, model)
         .map_err(|e| format!("invalid --llm-url '{url}': {e}"))?;
@@ -2685,7 +2777,8 @@ fn run_local_llm_rag_control(
     };
 
     let t0 = Instant::now();
-    let mut env = LivingWorkspaceEnv::new("local_llm_rag", seed, fixtures.to_vec())?;
+    let mut env =
+        LivingWorkspaceEnv::new("local_llm_rag", seed, fixtures.to_vec(), implicit_supersession)?;
     let subset_len = max_tasks.unwrap_or(tasks.len()).min(tasks.len());
 
     let system_prompt = "You are a personal workspace agent. Respond with EXACTLY ONE JSON object and no extra prose.\n\
@@ -3058,6 +3151,11 @@ fn run_realizer_spot_check(
 pub fn run_workspace_agent_bench_with_config(
     cfg: &WorkspaceAgentConfig,
 ) -> Result<WorkspaceAgentBenchReport, String> {
+    let suite_name = if cfg.implicit_supersession {
+        "m130b-implicit-supersession-v1"
+    } else {
+        "m130-living-workspace-v1"
+    };
     let (tasks, fixtures) = build_m130_tasks_and_fixtures();
     let (
         flat_zero_sleep,
@@ -3074,11 +3172,20 @@ pub fn run_workspace_agent_bench_with_config(
         _,
         flat_py,
         flat_moves,
-    ) = run_neuroaxis_arm("flat_zero_sleep", &tasks, &fixtures, false, cfg.seed, false)?;
+        flat_zero_markers,
+    ) = run_neuroaxis_arm(
+        "flat_zero_sleep",
+        &tasks,
+        &fixtures,
+        false,
+        cfg.seed,
+        false,
+        cfg.implicit_supersession,
+    )?;
 
     if cfg.step0_only {
         return Ok(WorkspaceAgentBenchReport {
-            suite: "m130-living-workspace-v1".to_string(),
+            suite: suite_name.to_string(),
             seed: cfg.seed,
             flat_zero_sleep,
             wake_sleep_stitch: None,
@@ -3099,11 +3206,13 @@ pub fn run_workspace_agent_bench_with_config(
             local_llm_rag_control: None,
             realizer_spot_check: None,
             sample_thought_irs: Vec::new(),
+            implicit_supersession: cfg.implicit_supersession,
+            zero_explicit_supersedes_markers: flat_zero_markers,
         });
     }
 
     let (rag_offline, rag_py, rag_moves) =
-        run_stateless_naive_rag_offline(&tasks, &fixtures, cfg.seed)?;
+        run_stateless_naive_rag_offline(&tasks, &fixtures, cfg.seed, cfg.implicit_supersession)?;
     let (
         ws,
         ws_leaks,
@@ -3119,6 +3228,7 @@ pub fn run_workspace_agent_bench_with_config(
         cbor_agm_ok,
         ws_py,
         ws_moves,
+        ws_zero_markers,
     ) = run_neuroaxis_arm(
         "wake_sleep_stitch",
         &tasks,
@@ -3126,6 +3236,7 @@ pub fn run_workspace_agent_bench_with_config(
         true,
         cfg.seed,
         cfg.show_samples,
+        cfg.implicit_supersession,
     )?;
 
     let noise_junk = run_noise_probe();
@@ -3139,6 +3250,7 @@ pub fn run_workspace_agent_bench_with_config(
             &tasks,
             &fixtures,
             cfg.seed,
+            cfg.implicit_supersession,
         )?),
         _ => None,
     };
@@ -3149,7 +3261,7 @@ pub fn run_workspace_agent_bench_with_config(
     };
 
     Ok(WorkspaceAgentBenchReport {
-        suite: "m130-living-workspace-v1".to_string(),
+        suite: suite_name.to_string(),
         seed: cfg.seed,
         flat_zero_sleep,
         wake_sleep_stitch: Some(ws),
@@ -3170,6 +3282,8 @@ pub fn run_workspace_agent_bench_with_config(
         local_llm_rag_control,
         realizer_spot_check,
         sample_thought_irs: sample_irs,
+        implicit_supersession: cfg.implicit_supersession,
+        zero_explicit_supersedes_markers: flat_zero_markers && ws_zero_markers,
     })
 }
 
@@ -3234,6 +3348,8 @@ pub fn run_workspace_agent_bench(
             local_llm_rag_control: None,
             realizer_spot_check: None,
             sample_thought_irs: Vec::new(),
+            implicit_supersession: false,
+            zero_explicit_supersedes_markers: false,
         }
     })
 }
@@ -3248,7 +3364,7 @@ mod tests {
     fn m130_1_living_workspace_file_moves_stale_docs_and_python_oracle() {
         let (_tasks, fixtures) = build_m130_tasks_and_fixtures();
         assert_eq!(fixtures.len(), 60);
-        let mut env = LivingWorkspaceEnv::new("unit1", 42, fixtures).expect("env init");
+        let mut env = LivingWorkspaceEnv::new("unit1", 42, fixtures, false).expect("env init");
         let root_copy = env.root.clone();
 
         // Week 1: svc_11 fails python3 test before patch.
@@ -3354,7 +3470,8 @@ mod tests {
             Some(1),
             &tasks,
             &fixtures,
-            130
+            130,
+            false
         )
         .is_err());
 
@@ -3392,6 +3509,7 @@ mod tests {
             &tasks,
             &fixtures,
             130,
+            false,
         )
         .expect("mock llm ok");
         handle.join().expect("join");
@@ -3400,5 +3518,27 @@ mod tests {
         assert_eq!(llm_rep.http_errors, 0);
         assert_eq!(llm_rep.parse_errors, 0);
         assert!(llm_rep.mean_tool_calls >= 2.0);
+    }
+
+    #[test]
+    fn m130b_2_implicit_supersession_workspace_zero_markers_and_agm_revision() {
+        let rep = run_workspace_agent_bench_with_config(&WorkspaceAgentConfig {
+            step0_only: false,
+            seed: 130,
+            show_samples: false,
+            implicit_supersession: true,
+            ..WorkspaceAgentConfig::default()
+        })
+        .expect("m130b run");
+        assert_eq!(rep.suite, "m130b-implicit-supersession-v1");
+        assert!(rep.implicit_supersession);
+        assert!(rep.zero_explicit_supersedes_markers, "workspace must contain zero SUPERSEDES markers");
+        let ws = rep.wake_sleep_stitch.expect("ws arm");
+        assert!(ws.overall_solved >= 57, "overall={}/60", ws.overall_solved);
+        assert!(ws.post_update_accuracy_pct >= 95.0, "post_upd={}", ws.post_update_accuracy_pct);
+        assert!(rep.cbor_roundtrip_pass);
+        assert_eq!(rep.thought_ir_raw_id_leaks, 0);
+        let rag = rep.stateless_control.expect("rag arm");
+        assert!(rag.post_update_accuracy_pct < 20.0, "offline RAG post_upd={}", rag.post_update_accuracy_pct);
     }
 }

@@ -14,6 +14,7 @@ pub mod pillar2_bench;
 pub mod pillar2b_bench;
 pub mod pillar3_bench;
 pub mod self_healing_bench;
+pub mod temporal_span_qa;
 pub mod workspace_agent_bench;
 pub mod code_vocoder_pipeline;
 pub mod code_vocoder_polyglot;

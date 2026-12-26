@@ -4569,19 +4569,35 @@ impl AssociativeMemory {
             8.0
         };
 
-        let mut q_canons: Vec<(ConceptId, f32)> = Vec::with_capacity(w_map.len());
-        let mut q_w_denom = 0.0f32;
-        for (qc, caller_w) in w_map {
-            let mut df = 0usize;
+        let mut df_map: HashMap<ConceptId, usize> = w_map.keys().map(|&qc| (qc, 0usize)).collect();
+        if !df_map.is_empty() {
+            let no_merges = self.merged_into.is_empty();
+            let mut ep_seen: Vec<ConceptId> = Vec::with_capacity(32);
             for ep in self.episodes.iter().chain(self.evicted_staging.iter()) {
-                if ep
-                    .active_concepts
-                    .iter()
-                    .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == qc)
-                {
-                    df += 1;
+                ep_seen.clear();
+                for &(raw_c, w) in &ep.active_concepts {
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let c = if no_merges {
+                        raw_c
+                    } else {
+                        self.canonical_id(raw_c)
+                    };
+                    if let Some(df_entry) = df_map.get_mut(&c) {
+                        if !ep_seen.contains(&c) {
+                            ep_seen.push(c);
+                            *df_entry += 1;
+                        }
+                    }
                 }
             }
+        }
+
+        let mut q_canon_map: HashMap<ConceptId, f32> = HashMap::with_capacity(w_map.len());
+        let mut q_w_denom = 0.0f32;
+        for (qc, caller_w) in w_map {
+            let mut df = df_map.get(&qc).copied().unwrap_or(0);
             if self.episodic_compression_cfg.enabled {
                 for ch in &self.episodic_chapters {
                     let present = if self.merged_into.is_empty() {
@@ -4599,26 +4615,35 @@ impl AssociativeMemory {
             let idf = ((total_docs + 1.0) / (df as f32 + 1.0)).ln().max(0.25);
             let combined_w = idf * caller_w;
             q_w_denom += combined_w;
-            q_canons.push((qc, combined_w));
+            q_canon_map.insert(qc, combined_w);
         }
 
+        let no_merges = self.merged_into.is_empty();
         let score_ep_bm25 = |ep: &EpisodicTrace| -> f32 {
             let vec_sim = if q_norm.len() == self.dim && ep.context_vec.len() == self.dim {
                 cosine_similarity(&q_norm, &ep.context_vec).max(0.0)
             } else {
                 0.0
             };
-            if q_canons.is_empty() || q_w_denom <= 0.0 {
+            if q_canon_map.is_empty() || q_w_denom <= 0.0 {
                 return vec_sim;
             }
             let mut hit_w = 0.0f32;
-            for &(qc, cw) in &q_canons {
-                if ep
-                    .active_concepts
-                    .iter()
-                    .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == qc)
-                {
-                    hit_w += cw;
+            let mut seen_ep: Vec<ConceptId> = Vec::new();
+            for &(raw_c, w) in &ep.active_concepts {
+                if w <= 0.0 {
+                    continue;
+                }
+                let c = if no_merges {
+                    raw_c
+                } else {
+                    self.canonical_id(raw_c)
+                };
+                if let Some(&cw) = q_canon_map.get(&c) {
+                    if !seen_ep.contains(&c) {
+                        seen_ep.push(c);
+                        hit_w += cw;
+                    }
                 }
             }
             let ep_len = ep.active_concepts.len().max(1) as f32;
@@ -4654,11 +4679,11 @@ impl AssociativeMemory {
                         } else {
                             0.0
                         };
-                        let c_ov = if q_canons.is_empty() || q_w_denom <= 0.0 {
+                        let c_ov = if q_canon_map.is_empty() || q_w_denom <= 0.0 {
                             0.0
                         } else {
                             let mut hit_w = 0.0f32;
-                            for &(qc, cw) in &q_canons {
+                            for (&qc, &cw) in &q_canon_map {
                                 let present = if self.merged_into.is_empty() {
                                     ch.all_concept_ids.binary_search(&qc).is_ok()
                                 } else {
@@ -4672,7 +4697,7 @@ impl AssociativeMemory {
                             }
                             (hit_w / q_w_denom).clamp(0.0, 1.0)
                         };
-                        let sc = if q_canons.is_empty() {
+                        let sc = if q_canon_map.is_empty() {
                             c_sim
                         } else {
                             0.20 * c_sim + 0.80 * c_ov
@@ -15997,5 +16022,49 @@ mod m97_priming_tests {
         let hits = mem.search_episodes_hierarchical_weighted(&qv, &[(rare, 1.0), (subj, 0.6)], 2, 4);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0.origin_epoch, 11, "concise episode should outrank padded monologue");
+    }
+
+    #[test]
+    fn m132c_1_search_episodes_hierarchical_weighted_handles_duplicates_and_merges() {
+        let mut mem = AssociativeMemory::new(16);
+        mem.set_max_episodes(32);
+        let qv = deterministic_unit_vec(7, 16);
+        let en = LanguageTag::en();
+        let make_c = |m: &mut AssociativeMemory, label: &str, seed: u64| {
+            m.induce_anchor_noun(label, en.clone(), &deterministic_unit_vec(seed, 16), 1)
+                .expect("concept")
+        };
+        let a = make_c(&mut mem, "alpha", 1);
+        let a_dup = make_c(&mut mem, "alpha_alias", 2);
+        let b = make_c(&mut mem, "beta", 3);
+        let c = make_c(&mut mem, "gamma", 4);
+
+        // Merge a_dup -> a so canonical_id resolution is exercised.
+        mem.merged_into.insert(a_dup, a);
+
+        // Episode 1 repeats `a` and `a_dup` (should count `a` once in DF and hit_w, never double-count).
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            qv.clone(),
+            vec![(a, 0.9), (a_dup, 0.9), (a, 0.8), (c, 0.5)],
+            0.3,
+            1,
+            vec![ModalityId::text()],
+            100,
+        );
+        // Episode 2 has both distinct query concepts `a` and `b`.
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            qv.clone(),
+            vec![(a, 0.9), (b, 0.9)],
+            0.3,
+            2,
+            vec![ModalityId::text()],
+            200,
+        );
+        let hits = mem.search_episodes_hierarchical_weighted(&qv, &[(a_dup, 1.0), (b, 1.0)], 2, 4);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0.origin_epoch, 2, "distinct (a, b) must outrank duplicated (a, a_dup)");
+        assert!(hits[0].1 > hits[1].1);
+        assert!(hits[0].1.is_finite() && hits[1].1.is_finite());
+        assert!(hits[1].1 <= 1.2, "score must stay bounded");
     }
 }

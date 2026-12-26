@@ -3345,6 +3345,7 @@ fn parse_optional_f64_flag(args: &[String], flag: &str) -> Result<Option<f64>, S
 
 pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), String> {
     let step0_only = args.iter().any(|a| a == "--step0-only");
+    let implicit_supersession = args.iter().any(|a| a == "--implicit-supersession");
     let seed = parse_usize_flag(args, "--seed", 130)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
     let compare_path = parse_optional_path_flag(args, "--compare")?;
@@ -3366,6 +3367,7 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
         step0_only,
         seed,
         show_samples,
+        implicit_supersession,
         llm_url,
         llm_model,
         llm_model_mib,
@@ -3377,8 +3379,8 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
         neuroaxis_workspace::workspace_agent_bench::run_workspace_agent_bench_with_config(&cfg)?;
 
     println!(
-        "=== M130 Pillar 4 Living Workspace Agent (suite={}, seed={}, tasks={}, moves={}, py_tests={}) ===",
-        report.suite, report.seed, report.total_tasks, report.real_file_moves, report.real_python_tests_run
+        "=== {} Living Workspace Agent (seed={}, tasks={}, moves={}, py_tests={}, implicit={}, zero_explicit_markers={}) ===",
+        report.suite, report.seed, report.total_tasks, report.real_file_moves, report.real_python_tests_run, report.implicit_supersession, report.zero_explicit_supersedes_markers
     );
     let print_arm = |label: &str, a: &neuroaxis_workspace::workspace_agent_bench::WorkspaceAgentArmReport| {
         println!(

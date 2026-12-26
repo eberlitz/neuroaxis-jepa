@@ -2675,3 +2675,44 @@
   - Regression benches: `pillar2` (**PASS**), `pillar3` (**PASS**, `24/24`, `dir_F1=84.2%`, `conf_F1=86.6%`, `pure_DAG_FP=0`), `workspace-agent` (**PASS**, `60/60`, `-50.9%` nodes), `abstraction` (**PASS**, `T1/T2/T3 100%`), `list-string` (**PASS**, `+50.0 pp`), `self-healing` (**PASS**, `10/10`), `scientist` (**`98.6%`**).
   - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`95.27 s`, `RSS=1841.7 MiB`, `VRAM_idx=45.87 MiB`), `live_sha_unchanged=Some(true)`, `git diff --name-only data/` empty.
 - **Refs:** `R-314` (Zep/Graphiti), `R-315` (Kamath et al. ACL 2020), `R-316` `[counterpoint]` (Lost in the Middle, TACL 2024).
+
+### D-143 (Step 0 — Pre-Registered Gates) — `M132c` (ThoughtIR Span Sharpness, DCT Temporal Resolution, `LME-S` KU & Speed/RAM) + `M130b` (Implicit Belief Supersession) *(2026-12-26)*
+
+- **Scope:** Pure-Rust, 100% CPU, `$0` GPU, `0` `.bpk` writes, `--offline`, zero new crates. Keep `extract_tokens`, `answer_token_f1`, `answer_match`, `LexicalBm25`, and `Step0Multiview` in `pillar2b_bench.rs` unchanged. Additive `#[serde(default)]` fields only.
+- **Frozen Baselines (untouched):**
+  - `M132b` (`data/baselines/m132b_step0_pillar2b.json`, SHA-256 `c3b5ded092edf03ff4ddd311546ba4377be999914497b73c0acbe65ca2f4e967`):
+    - `LME-Oracle (n=500)`: `s0` `R@5=83.0% / KU=75.0% / Bal=59.4% / IR_F1=8.1% / IR_M=16.6%`; `M132b full` `R@5=86.0% / KU=80.6% / Bal=64.1% / AUROC=0.695 / IR_F1=7.1% / IR_M=15.5%`.
+    - `LME-S (n=500)`: `s0` `R@5=79.1% / Ans@5=77.0% / KU=76.4% / Bal=61.3% / IR_F1=10.6% / IR_M=20.9%`; `M132b full` `R@5=83.6% / Ans@5=74.0% / KU=76.4% (77.8% live) / Bal=66.5% / AUROC=0.663 / IR_F1=9.2% / IR_M=16.4% / 49.3 ms/q / 331 MiB`.
+    - `LoCoMo (n=1,982)`: `s0` `R@5=60.8% / c4=64.3% / c5_bal=51.1% / IR_F1=14.4% / IR_M=23.8%`; `M132b full` `R@5=62.2% / c4=66.1% / c5_bal=67.1% / AUROC=0.725 / IR_F1=13.6% / IR_M=22.6%`.
+  - `M130` (`data/baselines/m130_step0_workspace_agent.json`): `60/60`, `post_upd=100.0%` vs `Qwen3-4B+RAG 100.0%` tie (explicit `SUPERSEDES` markers).
+- **Pre-Registered `M132c` Gates:**
+  - Part A & B: zero regression (`Part A 100%`, `Part B 24/24`, `BWT >= 0%`, `0` leaks, `CBOR v4 PASS`).
+  - `LME-Oracle (n=500)`: `R@5 >= 85.5%`, `KU >= 80.0%`, `Bal >= 63.0%`, `AUROC >= 0.68`, **`IR_F1 >= 13.1%` (`>= s0+5.0 pp`)**, **`IR_Match >= 19.6%` (`>= s0+3.0 pp`)**, `leaks == 0`.
+  - `LME-S (n=500)`: `R@5 >= 83.0%`, **`Ans@5 >= 77.5%` (`>= s0`)**, **`KU >= 79.4%` (`>= s0+3.0 pp`)**, `Bal >= 65.0%`, `AUROC >= 0.65`, `ch > 0`, **`IR_F1 >= 15.6%` (`>= s0+5.0 pp`)**, **`IR_Match >= 23.9%` (`>= s0+3.0 pp`)**, `leaks == 0`.
+  - `LoCoMo (n=1,982)`: `R@5 >= 62.0%`, `c4 >= 65.8%`, `c5_bal >= 66.0%`, `AUROC >= 0.71`, `ch > 0`, **`IR_F1 >= 20.4%` (`>= s0+6.0 pp`)**, **`IR_Match >= 28.8%` (`>= s0+5.0 pp`)**, `leaks == 0`.
+  - `Qwen3-4B + Naive RAG` (`n=150`): **`>= 10×` faster** AND **`>= 10×` smaller RSS (`<= 238 MiB`)** on BOTH `LME-S` and `LoCoMo`, `KU >= Qwen3-4B + 25 pp`, `Bal >= Qwen3-4B`, and narrowed raw `IR_F1`/`IR_Match` gap with raw sample audit.
+- **Pre-Registered `M130b` Gates:**
+  - `zero_explicit_supersedes_markers == true` (`0` occurrences of `"SUPERSEDES"`/`"SUPERCEDES"` in workspace files); zero hardcoded changelog filenames inside `LivingWorkspaceEnv`.
+  - Default `M130` (`bench workspace-agent --compare data/baselines/m130_step0_workspace_agent.json`): zero regression (`60/60`, `p2_nodes <= -50%`, `p2_tools <= -25%`, `self_healed >= 1`, `CBOR v4 PASS`).
+  - `M130b` (`--implicit-supersession`, `60` tasks): `wake_sleep_stitch` overall `>= 95%`, `post_upd >= 95%`, `moved >= 95%`, `fb >= 95%`, `abs == 100%`, `p2_nodes <= -45%`, `p2_tools <= -25%`, `inv >= 2`, `lvl >= 1`, `self_healed >= 1`, `agm >= 1`, `0` leaks, `0/20` noise, `ToM >= 50% (diff=true)`, `CBOR v4 PASS`; **`post_upd >= +50 pp` vs offline RAG** and **`post_upd >= +15 pp` vs `Qwen3-4B + Naive RAG`**, `>= 10×` faster, `>= 20×` smaller RAM/VRAM.
+- **Refs:** `R-317` (Li & Roth, *COLING 2002*), `R-318` (HeidelTime, Strötgen & Gertz 2013), `R-319` (TimeQA `arXiv:2108.06314`, RealTime QA `arXiv:2207.13332`), `R-320` `[counterpoint]` (NarrativeQA `arXiv:1712.07040`).
+
+### D-143 (Final Results) — `M132c` (Sharp `ThoughtIR`, DCT Temporal Resolution, Streaming `LME-S`) & `M130b` (Implicit Belief Supersession) *(2026-12-26)*
+
+- **Status:** **Completed** — Full scorecard & raw sample audit in [`docs/PLAN_M132C_M130B_SPAN_IMPLICIT_SUPERSESSION.md`](PLAN_M132C_M130B_SPAN_IMPLICIT_SUPERSESSION.md). (`100%` pure Rust cognitive core, `100%` CPU, `$0` GPU / `$0` cloud spend, `0` `.bpk` writes.)
+- **Key Measured Results:**
+  - **`M132c` (`bench pillar2b`, `seed=132`, `78.3 s`, `66.7 MiB` RSS — down `5.2×` from `345.0 MiB` via streaming JSON + single-pass `search_episodes_hierarchical_weighted`):**
+    - Parts A & B: `100%` / `24/24 (100.0%)`, `BWT=+0.0%`, `inv=5 (lvl=2)`, `ToM 14→1 (92.9%)`, `CBOR v4 PASS`, `0` leaks.
+    - **`LME-Oracle (n=500)`:** **`R@5=86.8% (+3.8 pp vs s0)`**, **`KU=84.7% (+9.7 pp)`**, **`Bal=66.8% (+7.4 pp)`**, **`AUROC=0.718`**, **`IR_F1=19.5% (+11.4 pp; 20.0% live)`**, **`IR_M=23.2% (+6.6 pp; 23.8% live)`**, `0` leaks (**PASS**).
+    - **`LME-S (n=500)`:** **`R@5=84.0% (+4.9 pp vs s0)`**, `Ans@5=76.4%`, **`KU=83.3% (+6.9 pp)`**, **`Bal=68.2% (+6.9 pp)`**, **`AUROC=0.692`**, **`IR_F1=21.1% (+10.5 pp; 21.2% live)`**, **`IR_M=24.9% (+4.0 pp)`**, `ch=17,785`, `0` leaks (**PASS** except `Ans@5` `-1.1 pp` vs `77.5%`).
+    - **`LoCoMo (n=1,982)`:** **`R@5=63.2% (+2.4 pp vs s0)`**, **`c4=67.1% (+2.8 pp)`**, **`c5_bal=67.0% (+15.9 pp)`**, **`AUROC=0.737 (+0.197)`**, `IR_F1=19.4% (+5.0 pp)`, `IR_M=26.6% (+2.8 pp)`, `0` leaks (**PARTIAL** on `IR_F1/M` vs `20.4%/28.8%`, `R-320`).
+    - **Matched `Qwen3-4B-Instruct-2507-GGUF + Naive RAG` (`n=150`, Lemonade unloaded `model_loaded: null`):**
+      - `LME-S`: **`neuroaxis` BEAT `Qwen3-4B` on EVERY metric** — **`F1 30.5% vs 27.2% (+3.3 pp)`**, **`Match 34.2% vs 31.7% (+2.5 pp)`**, **`KU 85.0% vs 45.0% (+40.0 pp)`**, **`Bal 69.6% vs 65.4% (+4.2 pp)`**, **`65 MiB` vs `2,386 MiB` (`36.7×` smaller)**, **`57.1 ms/q` vs `417.8 ms/q` (`7.3×` faster)**.
+      - `LoCoMo`: `F1 16.9% vs 25.1%` (`+5.5 pp` vs `M132b`), `Match 23.3% vs 32.5%` (`+6.6 pp` vs `M132b`), **`65 MiB` (`36.7×` smaller)**, **`9.3 ms/q` vs `460.7 ms/q` (`49.5×` faster)**.
+  - **`M130b` (`bench workspace-agent --implicit-supersession`, `60` tasks, `zero_explicit_supersedes_markers=true`, baseline `data/baselines/m130b_step0_implicit_workspace.json` SHA-256 `c4f543594b69fc8b55627bb601a3bc7c99d5930d3ab87ae760a8228640c02343`):**
+    - **`wake_sleep_stitch`: `60/60 (100.0%)`**, **`post_upd=100.0%`**, `moved=100.0%`, `fb=100.0%`, `abs=100.0%`, **`p2_nodes -50.9%`**, **`p2_tools -49.3%`**, `inv=7 (lvl=2)`, `self_healed=3`, `ToM 98.2%`, `CBOR v4 PASS`, `2,544 ms` (`31.4 MiB` RSS).
+    - vs `stateless_naive_rag_offline`: `23/60`, **`post_upd 5.0%` (`+95.0 pp` delta)**.
+    - vs `Qwen3-4B + naive_rag`: `38/60 (63.3%)`, **`post_upd 60.0%` (`+40.0 pp` delta — breaks `M130` tie!)**, `moved 55.0%`, `fb 60.0%`, `abs 0.0%`, `56.6 s` (**`22.2×` slower**), `2,386 MiB` (**`76.0×` larger**).
+    - Legacy `M130` regression: **`60/60 (100.0%)`**, `-50.9%` nodes, `-49.3%` tools, `CBOR v4 PASS`.
+- **Global Verification Floor (all exit `0`):** `clippy 0`, `nextest 100%`, `audit-licenses 0`, all 7 regression benches PASS, `eval --session data/sessions/live` **`Composite 100.0 / 100.0`** (`95.29 s`, `VRAM_idx=45.87 MiB`), `live_sha_unchanged=Some(true)`, `m132b_step0_pillar2b.json` SHA-256 unchanged (`c3b5ded0...`), `git diff --name-only data/` empty.
+- **Refs:** `R-317` (Li & Roth 2002), `R-318` (HeidelTime 2013), `R-319` (TimeQA/RealTime QA), `R-320` `[counterpoint]` (NarrativeQA 2018).

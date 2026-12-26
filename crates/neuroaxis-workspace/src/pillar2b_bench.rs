@@ -54,6 +54,10 @@ use neuroaxis_memory::{AssociativeMemory, ColdEpisodeArchive, RelationSource, Sl
 use crate::WorkspaceError;
 use crate::engine::CognitiveEngine;
 use crate::model::{WorkspaceConfig, WorkspaceModel};
+use crate::temporal_span_qa::{
+    CalendarDate, GroundedEvidenceTurn, extract_sharp_thought_ir_answer, extract_stemmed_tokens,
+    parse_calendar_date, stem_en_lite,
+};
 use crate::text_multiview::{ByteTrigramIndex, rrf_rank_weighted};
 use crate::thought_realizer::{LocalBrocaEndpoint, call_local_openai_broca, strip_think_tags};
 
@@ -157,7 +161,7 @@ fn det_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
     l2_normalize(&v)
 }
 
-fn hash_tokens_vec(tokens: &[String], dim: usize) -> Vec<f32> {
+fn hash_tokens_iter<'a>(tokens: impl IntoIterator<Item = &'a str>, dim: usize) -> Vec<f32> {
     let mut v = vec![0.0f32; dim];
     for tok in tokens {
         let mut h = 0xCBF2_9CE4_8422_2325u64;
@@ -173,6 +177,10 @@ fn hash_tokens_vec(tokens: &[String], dim: usize) -> Vec<f32> {
         v[idx2] += s2;
     }
     l2_normalize(&v)
+}
+
+fn hash_tokens_vec(tokens: &[String], dim: usize) -> Vec<f32> {
+    hash_tokens_iter(tokens.iter().map(String::as_str), dim)
 }
 
 fn hash_weighted_tokens_vec(tokens: &[(String, f32)], dim: usize) -> Vec<f32> {
@@ -2424,8 +2432,10 @@ fn split_clauses(text: &str) -> Vec<&str> {
 #[derive(Clone)]
 struct ExtractedClaim {
     subject_key: String,
+    facet: String,
     value_key: String,
     rel_kind: SemanticRelationKind,
+    context_stems: Vec<String>,
 }
 
 fn extract_declarative_claims(clause: &str) -> Vec<ExtractedClaim> {
@@ -2442,33 +2452,39 @@ fn extract_declarative_claims(clause: &str) -> Vec<ExtractedClaim> {
         return claims;
     }
 
-    const SLOT_PATTERNS: &[(&[&str], SemanticRelationKind)] = &[
-        (&["moved", "to"], SemanticRelationKind::LocatedIn),
-        (&["live", "in"], SemanticRelationKind::LocatedIn),
-        (&["living", "in"], SemanticRelationKind::LocatedIn),
-        (&["located", "in"], SemanticRelationKind::LocatedIn),
-        (&["relocated", "to"], SemanticRelationKind::LocatedIn),
-        (&["switched", "to"], SemanticRelationKind::UsedFor),
-        (&["switched", "from"], SemanticRelationKind::UsedFor),
-        (&["now", "use"], SemanticRelationKind::UsedFor),
-        (&["started", "using"], SemanticRelationKind::UsedFor),
-        (&["changed", "to"], SemanticRelationKind::HasProperty),
-        (&["changed", "my"], SemanticRelationKind::HasProperty),
-        (&["updated", "my"], SemanticRelationKind::HasProperty),
-        (&["upgraded", "to"], SemanticRelationKind::HasProperty),
-        (&["work", "at"], SemanticRelationKind::PartOf),
-        (&["working", "at"], SemanticRelationKind::PartOf),
-        (&["work", "for"], SemanticRelationKind::PartOf),
-        (&["joined"], SemanticRelationKind::PartOf),
-        (&["bought"], SemanticRelationKind::HasProperty),
-        (&["got", "a"], SemanticRelationKind::HasProperty),
-        (&["now", "is"], SemanticRelationKind::HasProperty),
-        (&["is", "now"], SemanticRelationKind::HasProperty),
-        (&["are", "now"], SemanticRelationKind::HasProperty),
-        (&["favorite", "is"], SemanticRelationKind::HasProperty),
+    const SLOT_PATTERNS: &[(&[&str], SemanticRelationKind, &str)] = &[
+        (&["moved", "to"], SemanticRelationKind::LocatedIn, "residence"),
+        (&["live", "in"], SemanticRelationKind::LocatedIn, "residence"),
+        (&["living", "in"], SemanticRelationKind::LocatedIn, "residence"),
+        (&["located", "in"], SemanticRelationKind::LocatedIn, "residence"),
+        (&["relocated", "to"], SemanticRelationKind::LocatedIn, "residence"),
+        (&["work", "at"], SemanticRelationKind::PartOf, "workplace"),
+        (&["working", "at"], SemanticRelationKind::PartOf, "workplace"),
+        (&["work", "for"], SemanticRelationKind::PartOf, "workplace"),
+        (&["employed", "at"], SemanticRelationKind::PartOf, "workplace"),
+        (&["joined"], SemanticRelationKind::PartOf, "workplace"),
+        (&["switched", "to"], SemanticRelationKind::UsedFor, ""),
+        (&["switched", "from"], SemanticRelationKind::UsedFor, ""),
+        (&["now", "use"], SemanticRelationKind::UsedFor, ""),
+        (&["started", "using"], SemanticRelationKind::UsedFor, ""),
+        (&["changed", "to"], SemanticRelationKind::HasProperty, ""),
+        (&["changed", "my"], SemanticRelationKind::HasProperty, ""),
+        (&["updated", "my"], SemanticRelationKind::HasProperty, ""),
+        (&["upgraded", "to"], SemanticRelationKind::HasProperty, ""),
+        (&["bought"], SemanticRelationKind::HasProperty, ""),
+        (&["got", "a"], SemanticRelationKind::HasProperty, ""),
+        (&["now", "is"], SemanticRelationKind::HasProperty, ""),
+        (&["is", "now"], SemanticRelationKind::HasProperty, ""),
+        (&["are", "now"], SemanticRelationKind::HasProperty, ""),
+        (&["favorite", "is"], SemanticRelationKind::HasProperty, ""),
     ];
 
-    for &(pat, rel_kind) in SLOT_PATTERNS {
+    let all_ctx_stems: Vec<String> = extract_stemmed_tokens(clause)
+        .into_iter()
+        .take(10)
+        .collect();
+
+    for &(pat, rel_kind, fixed_facet) in SLOT_PATTERNS {
         if pat.len() >= words.len() {
             continue;
         }
@@ -2492,22 +2508,45 @@ fn extract_declarative_claims(clause: &str) -> Vec<ExtractedClaim> {
                                         | "recently" | "well" | "hey" | "update" | "now"
                                 )
                         })
-                        .map(|s| singularize_en(s))
+                        .map(|s| stem_en_lite(s))
                         .unwrap_or_else(|| "speaker".to_string())
                 };
-                let val_toks: Vec<String> = words[pos + pat.len()..]
+                let raw_tail: Vec<String> = words[pos + pat.len()..]
                     .iter()
-                    .take(4)
+                    .take(5)
                     .filter(|w| !is_stopword(w) && w.len() >= 2)
-                    .map(|w| singularize_en(w))
+                    .map(|w| stem_en_lite(w))
                     .collect();
-                if let Some(val_head) = val_toks.first() {
-                    claims.push(ExtractedClaim {
-                        subject_key: subj_key,
-                        value_key: val_head.clone(),
-                        rel_kind,
-                    });
+                if raw_tail.is_empty() {
+                    break;
                 }
+                let facet = if !fixed_facet.is_empty() {
+                    fixed_facet.to_string()
+                } else if matches!(pat, ["changed", "my"] | ["updated", "my"]) {
+                    raw_tail[0].clone()
+                } else if let Some(my_pos) = words[..pos].iter().rposition(|w| matches!(w.as_str(), "my" | "our")) {
+                    words[my_pos + 1..pos]
+                        .iter()
+                        .rev()
+                        .find(|w| !is_stopword(w) && w.len() >= 3)
+                        .map(|w| stem_en_lite(w))
+                        .unwrap_or_else(|| raw_tail[0].clone())
+                } else {
+                    // Derive attribute facet from the head noun rather than collapsing onto one bucket.
+                    raw_tail[0].clone()
+                };
+                let value_key = if matches!(pat, ["changed", "my"] | ["updated", "my"]) && raw_tail.len() >= 2 {
+                    raw_tail[1].clone()
+                } else {
+                    raw_tail[0].clone()
+                };
+                claims.push(ExtractedClaim {
+                    subject_key: subj_key,
+                    facet,
+                    value_key,
+                    rel_kind,
+                    context_stems: all_ctx_stems.clone(),
+                });
                 break;
             }
         }
@@ -2533,6 +2572,14 @@ fn has_update_cue(text: &str) -> bool {
         || l.contains("we now ")
         || l.contains("now we ")
         || l.contains("new ")
+        || l.contains("started ")
+        || l.contains("stopped ")
+        || l.contains("quit ")
+        || l.contains("upgraded")
+        || l.contains("replaced")
+        || l.contains("renamed")
+        || l.contains("promoted")
+        || l.contains("sold ")
 }
 
 fn is_numeric_question(question: &str) -> bool {
@@ -2904,10 +2951,13 @@ fn thought_ir_answer_text(ir: &ThoughtIR) -> String {
     }
 }
 
+type SlotLatestKey = (String, SemanticRelationKind, String);
+type SlotLatestEntry = (usize, f64, String, Vec<String>);
+
 struct NativeConversationMemory {
     mem: AssociativeMemory,
     tok_to_cid: HashMap<String, ConceptId>,
-    slot_latest_turn: HashMap<(String, SemanticRelationKind), (usize, f64, String)>,
+    slot_latest_turn: HashMap<SlotLatestKey, SlotLatestEntry>,
     superseded_turn_by: HashMap<usize, (usize, f64)>,
 }
 
@@ -3010,14 +3060,29 @@ impl NativeConversationMemory {
         }
 
         if is_user {
+            let clause_lower = text.to_ascii_lowercase();
             for clause in split_clauses(text) {
                 for claim in extract_declarative_claims(clause) {
                     let subj_cid = self.intern(&claim.subject_key, lang);
                     let val_cid = self.intern(&claim.value_key, lang);
-                    let key = (claim.subject_key, claim.rel_kind);
-                    if let Some((old_ti, old_ts, old_val)) = self.slot_latest_turn.get(&key).cloned()
+                    let key = (claim.subject_key, claim.rel_kind, claim.facet.clone());
+                    let is_functional_slot = matches!(
+                        claim.rel_kind,
+                        SemanticRelationKind::LocatedIn | SemanticRelationKind::PartOf
+                    );
+                    if let Some((old_ti, old_ts, old_val, old_ctx)) =
+                        self.slot_latest_turn.get(&key).cloned()
                     {
-                        if old_val != claim.value_key && ts_hours > old_ts + 0.25 {
+                        let refs_old = clause_lower.contains(&format!("from {old_val}"))
+                            || clause_lower.contains(&format!("instead of {old_val}"));
+                        let shared_ctx = claim
+                            .context_stems
+                            .iter()
+                            .any(|s| s != &claim.value_key && s != &old_val && old_ctx.contains(s));
+                        if old_val != claim.value_key
+                            && ts_hours > old_ts + 0.25
+                            && (is_functional_slot || refs_old || shared_ctx)
+                        {
                             let _ = self.mem.supersede_relation_with_source(
                                 subj_cid,
                                 claim.rel_kind,
@@ -3028,7 +3093,7 @@ impl NativeConversationMemory {
                             );
                             self.superseded_turn_by.insert(old_ti, (turn_idx, ts_hours));
                             self.slot_latest_turn
-                                .insert(key, (turn_idx, ts_hours, claim.value_key));
+                                .insert(key, (turn_idx, ts_hours, claim.value_key, claim.context_stems));
                         }
                     } else {
                         self.mem.learn_relation_with_source(
@@ -3040,13 +3105,13 @@ impl NativeConversationMemory {
                             RelationSource::HumanDirect,
                         );
                         self.slot_latest_turn
-                            .insert(key, (turn_idx, ts_hours, claim.value_key));
+                            .insert(key, (turn_idx, ts_hours, claim.value_key, claim.context_stems));
                     }
                 }
             }
         }
 
-        let ctx_vec = hash_tokens_vec(&tokens.iter().cloned().collect::<Vec<_>>(), PART_C_DIM);
+        let ctx_vec = hash_tokens_iter(tokens.iter().map(String::as_str), PART_C_DIM);
         let ts_secs = (ts_hours.max(0.0) * 3600.0) as u64;
         self.mem
             .store_episodic_trace_with_modalities_and_timestamp(
@@ -3219,6 +3284,788 @@ fn load_lme_items(path: &Path) -> Result<Vec<LmeItem>, WorkspaceError> {
         .map_err(|e| WorkspaceError::Store(format!("parse {}: {e}", path.display())))
 }
 
+#[derive(Deserialize)]
+struct LmeItemMeta {
+    question_id: String,
+    question_type: String,
+}
+
+fn stream_json_seq<T, F>(path: &Path, mut cb: F) -> Result<(), WorkspaceError>
+where
+    T: for<'de> Deserialize<'de>,
+    F: FnMut(usize, T),
+{
+    struct SeqVisitor<'a, U, G> {
+        cb: &'a mut G,
+        _marker: std::marker::PhantomData<U>,
+    }
+    impl<'de, U, G> serde::de::Visitor<'de> for SeqVisitor<'_, U, G>
+    where
+        U: Deserialize<'de>,
+        G: FnMut(usize, U),
+    {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut idx = 0usize;
+            while let Some(item) = seq.next_element::<U>()? {
+                (self.cb)(idx, item);
+                idx += 1;
+            }
+            Ok(())
+        }
+    }
+    struct Seed<'a, U, G> {
+        cb: &'a mut G,
+        _marker: std::marker::PhantomData<U>,
+    }
+    impl<'de, U, G> serde::de::DeserializeSeed<'de> for Seed<'_, U, G>
+    where
+        U: Deserialize<'de>,
+        G: FnMut(usize, U),
+    {
+        type Value = ();
+        fn deserialize<D: serde::de::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+            de.deserialize_seq(SeqVisitor {
+                cb: self.cb,
+                _marker: std::marker::PhantomData,
+            })
+        }
+    }
+
+    let f = fs::File::open(path)
+        .map_err(|e| WorkspaceError::Store(format!("open {}: {e}", path.display())))?;
+    let reader = BufReader::new(f);
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    serde::de::DeserializeSeed::deserialize(
+        Seed::<T, F> {
+            cb: &mut cb,
+            _marker: std::marker::PhantomData,
+        },
+        &mut de,
+    )
+    .map_err(|e| WorkspaceError::Store(format!("stream {}: {e}", path.display())))
+}
+
+struct Lme2bAcc {
+    split_name: String,
+    arm: PartCArm,
+    answerable_count: usize,
+    abstention_count: usize,
+    r5_hits: usize,
+    ans5_hits: usize,
+    ku_total: usize,
+    ku_hits: usize,
+    tr_total: usize,
+    tr_hits: usize,
+    abs_correct: usize,
+    ans_non_abs: usize,
+    f1_sum: f32,
+    match_hits: usize,
+    raw_id_leaks: usize,
+    chapters_total: usize,
+    evicted_total: usize,
+    auroc_pairs: Vec<(f32, bool)>,
+    elapsed_ms: f64,
+}
+
+impl Lme2bAcc {
+    fn new(split_name: &str, arm: PartCArm) -> Self {
+        Self {
+            split_name: split_name.to_string(),
+            arm,
+            answerable_count: 0,
+            abstention_count: 0,
+            r5_hits: 0,
+            ans5_hits: 0,
+            ku_total: 0,
+            ku_hits: 0,
+            tr_total: 0,
+            tr_hits: 0,
+            abs_correct: 0,
+            ans_non_abs: 0,
+            f1_sum: 0.0,
+            match_hits: 0,
+            raw_id_leaks: 0,
+            chapters_total: 0,
+            evicted_total: 0,
+            auroc_pairs: Vec::new(),
+            elapsed_ms: 0.0,
+        }
+    }
+
+    fn finish(self) -> Lme2bArmReport {
+        let pct = |h: usize, d: usize| if d > 0 { 100.0 * h as f32 / d as f32 } else { 0.0 };
+        let abs_r = pct(self.abs_correct, self.abstention_count);
+        let ans_r = pct(self.ans_non_abs, self.answerable_count);
+        Lme2bArmReport {
+            split: self.split_name,
+            arm: self.arm.label().to_string(),
+            total_items: self.answerable_count + self.abstention_count,
+            answerable_items: self.answerable_count,
+            abstention_items: self.abstention_count,
+            recall_at_5_pct: pct(self.r5_hits, self.answerable_count),
+            ans_in_top5_pct: pct(self.ans5_hits, self.answerable_count),
+            knowledge_update_pct: pct(self.ku_hits, self.ku_total),
+            temporal_reasoning_pct: pct(self.tr_hits, self.tr_total),
+            abstention_pct: abs_r,
+            balanced_abstention_pct: 0.5 * (abs_r + ans_r),
+            abstention_auroc: compute_auroc(&self.auroc_pairs),
+            thought_ir_ans_f1_pct: if self.answerable_count > 0 {
+                100.0 * self.f1_sum / self.answerable_count as f32
+            } else {
+                0.0
+            },
+            thought_ir_ans_match_pct: pct(self.match_hits, self.answerable_count),
+            chapters_total: self.chapters_total,
+            evicted_total: self.evicted_total,
+            thought_ir_raw_id_leaks: self.raw_id_leaks,
+            elapsed_ms: self.elapsed_ms,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_lme2b_item(
+    acc: &mut Lme2bAcc,
+    pos_in_run: usize,
+    eval_pos: usize,
+    item: &LmeItem,
+    distractor_pool: &[(usize, f64, &Vec<LmeTurn>)],
+    live_mem: Option<&AssociativeMemory>,
+    archive_path: &Path,
+    samples: &mut Vec<String>,
+) {
+    let t_item = Instant::now();
+    let en = LanguageTag::en();
+    let arm = acc.arm;
+    let is_oracle = acc.split_name == "oracle";
+    let is_abs = item.question_id.ends_with("_abs");
+    let answer_str = json_val_to_str(&item.answer);
+    let ans_tokens = extract_tokens(&answer_str);
+
+    struct Cand<'a> {
+        is_user: bool,
+        text: &'a str,
+        doc_date: Option<CalendarDate>,
+        ts_hours: f64,
+        is_gt: bool,
+        tokens: HashSet<String>,
+        stemmed: HashSet<String>,
+    }
+    let mut turns: Vec<Cand<'_>> = Vec::new();
+    for (si, sess) in item.haystack_sessions.iter().enumerate() {
+        let d_opt = item.haystack_dates.get(si).map(String::as_str);
+        let ts = d_opt.map(parse_date_hours).unwrap_or(si as f64);
+        let doc_date = d_opt.and_then(parse_calendar_date);
+        for turn in sess {
+            let tokens: HashSet<String> = extract_tokens(&turn.content).into_iter().collect();
+            let stemmed: HashSet<String> = if arm == PartCArm::Pillar2bFull {
+                extract_stemmed_tokens(&turn.content).into_iter().collect()
+            } else {
+                HashSet::new()
+            };
+            turns.push(Cand {
+                is_user: turn.role.eq_ignore_ascii_case("user"),
+                text: &turn.content,
+                doc_date,
+                ts_hours: ts,
+                is_gt: turn.has_answer.unwrap_or(false),
+                tokens,
+                stemmed,
+            });
+        }
+    }
+    if is_oracle && !distractor_pool.is_empty() {
+        let mut picked = 0usize;
+        let mut probe = (eval_pos.wrapping_mul(131) + 17) % distractor_pool.len();
+        let mut attempts = 0usize;
+        while picked < 12 && attempts < distractor_pool.len() {
+            let (owner, ts, sess) = distractor_pool[probe];
+            if owner != eval_pos {
+                for turn in sess.iter().take(6) {
+                    let tokens: HashSet<String> =
+                        extract_tokens(&turn.content).into_iter().collect();
+                    let stemmed: HashSet<String> = if arm == PartCArm::Pillar2bFull {
+                        extract_stemmed_tokens(&turn.content).into_iter().collect()
+                    } else {
+                        HashSet::new()
+                    };
+                    turns.push(Cand {
+                        is_user: turn.role.eq_ignore_ascii_case("user"),
+                        text: &turn.content,
+                        doc_date: None,
+                        ts_hours: ts,
+                        is_gt: false,
+                        tokens,
+                        stemmed,
+                    });
+                }
+                picked += 1;
+            }
+            probe = (probe + 37) % distractor_pool.len();
+            attempts += 1;
+        }
+    }
+    if turns.is_empty() {
+        acc.elapsed_ms += t_item.elapsed().as_secs_f64() * 1000.0;
+        return;
+    }
+
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    let mut df_stemmed: HashMap<String, usize> = HashMap::new();
+    for t in &turns {
+        for tok in &t.tokens {
+            *df.entry(tok.as_str()).or_insert(0) += 1;
+        }
+        if arm == PartCArm::Pillar2bFull {
+            for st in &t.stemmed {
+                *df_stemmed.entry(st.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let n_docs = turns.len() as f32;
+    let q_tokens = extract_tokens(&item.question);
+    let q_stemmed = if arm == PartCArm::Pillar2bFull {
+        extract_stemmed_tokens(&item.question)
+    } else {
+        Vec::new()
+    };
+    let df_stemmed_ref: HashMap<&str, usize> = if arm == PartCArm::Pillar2bFull {
+        df_stemmed.iter().map(|(k, &v)| (k.as_str(), v)).collect()
+    } else {
+        HashMap::new()
+    };
+    let temp_pref = detect_temp_pref(&item.question);
+
+    let mut q_idf_total = 0.0f32;
+    for qt in &q_tokens {
+        let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
+        q_idf_total += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
+    }
+    let q_idf_denom = q_idf_total.max(1.0);
+
+    let mut q_stem_idf_total = 0.0f32;
+    if arm == PartCArm::Pillar2bFull {
+        for qt in &q_stemmed {
+            let d = df_stemmed_ref.get(qt.as_str()).copied().unwrap_or(0) as f32;
+            q_stem_idf_total += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
+        }
+    }
+    let q_stem_idf_denom = q_stem_idf_total.max(1.0);
+
+    let lex_ratios: Vec<f32> = turns
+        .iter()
+        .map(|t| {
+            if arm == PartCArm::Pillar2bFull {
+                let raw_l = lexical_idf_ratio(&q_tokens, &t.tokens, &df, n_docs, q_idf_denom);
+                let stem_l =
+                    lexical_idf_ratio(&q_stemmed, &t.stemmed, &df_stemmed_ref, n_docs, q_stem_idf_denom);
+                raw_l.max(stem_l * 0.96)
+            } else {
+                lexical_idf_ratio(&q_tokens, &t.tokens, &df, n_docs, q_idf_denom)
+            }
+        })
+        .collect();
+
+    // Memory-native ingestion for Pillar2bFull ONLY (real EpisodicChapter + ColdEpisodeArchive).
+    let native_mem_opt = if arm == PartCArm::Pillar2bFull {
+        let mut nm = NativeConversationMemory::new(archive_path);
+        let mut prev_top: Vec<ConceptId> = Vec::new();
+        let mut prev_ts = turns[0].ts_hours;
+        for (ti, t) in turns.iter().enumerate() {
+            if (t.ts_hours - prev_ts).abs() > 0.1 && ti > 0 && ti.is_multiple_of(16) {
+                nm.maybe_compress_sleep();
+            }
+            prev_top = nm.ingest_turn(
+                ti,
+                t.is_user,
+                t.text,
+                t.ts_hours,
+                &t.stemmed,
+                &df_stemmed_ref,
+                &prev_top,
+                None,
+                &en,
+            );
+            prev_ts = t.ts_hours;
+        }
+        nm.maybe_compress_sleep();
+        acc.chapters_total += nm.mem.episodic_chapter_count();
+        acc.evicted_total += nm.mem.total_evicted_episodes() as usize;
+        Some(nm)
+    } else {
+        None
+    };
+
+    let mut lex_idx: Vec<(usize, f32)> = lex_ratios.iter().copied().enumerate().collect();
+    lex_idx.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let lex_len = lex_idx
+        .len()
+        .min(if arm == PartCArm::Pillar2bFull { 40 } else { 28 });
+    let bg_len = lex_len.min(28);
+    let mut shortlist_map: HashSet<usize> = lex_idx[..lex_len].iter().map(|&(i, _)| i).collect();
+    let mut shortlist: Vec<(usize, f32)> = lex_idx[..lex_len].to_vec();
+
+    let mut mem_score_map: HashMap<usize, f32> = HashMap::new();
+    if let Some(ref nm) = native_mem_opt {
+        for (ti, msc) in nm.retrieve_weighted(&q_stemmed, &df_stemmed_ref, n_docs, 48) {
+            if ti < turns.len() {
+                mem_score_map.insert(ti, msc);
+                if shortlist_map.insert(ti) {
+                    shortlist.push((ti, lex_ratios[ti]));
+                }
+            }
+        }
+    }
+
+    // Pull bi-temporal forward pointers (`R-314`) into shortlist.
+    let mut pulled_forward: Vec<(usize, usize)> = Vec::new();
+    if let Some(ref nm) = native_mem_opt {
+        if temp_pref != TempPref::Earliest {
+            let cur_len = shortlist.len();
+            for pos in 0..cur_len {
+                let (ti, l_sc) = shortlist[pos];
+                if l_sc < 0.18 {
+                    continue;
+                }
+                if let Some((new_ti, _)) = nm.latest_successor(ti) {
+                    if new_ti < turns.len() && shortlist_map.insert(new_ti) {
+                        shortlist.push((new_ti, lex_ratios[new_ti]));
+                    }
+                    pulled_forward.push((ti, new_ti));
+                }
+            }
+        }
+    }
+
+    let trigram_shortlist_scores = if arm != PartCArm::LexicalBm25 && temp_pref == TempPref::None {
+        let idx = ByteTrigramIndex::build(shortlist.iter().map(|&(ti, _)| turns[ti].text));
+        Some(idx.scores(&item.question))
+    } else {
+        None
+    };
+
+    let min_ts = shortlist[..bg_len]
+        .iter()
+        .map(|&(ti, _)| turns[ti].ts_hours)
+        .fold(f64::INFINITY, f64::min);
+    let max_ts = shortlist[..bg_len]
+        .iter()
+        .map(|&(ti, _)| turns[ti].ts_hours)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let ts_span = (max_ts - min_ts).max(1.0);
+
+    let q_cids: HashSet<ConceptId> = live_mem
+        .map(|m| {
+            q_tokens
+                .iter()
+                .flat_map(|t| m.resolve_lexeme(&en, t).into_iter().take(1).map(|(c, _)| c))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut validity_delta = vec![0.0f32; shortlist.len()];
+    if let Some(ref nm) = native_mem_opt {
+        let q_stem_set: HashSet<&str> = q_stemmed.iter().map(String::as_str).collect();
+        if temp_pref == TempPref::Earliest {
+            for (pos, &(ti, l_sc)) in shortlist.iter().enumerate() {
+                if l_sc >= 0.18 && nm.latest_successor(ti).is_some() {
+                    validity_delta[pos] += 0.12;
+                }
+            }
+        } else {
+            for &(old_ti, new_ti) in &pulled_forward {
+                if let Some(old_pos) = shortlist.iter().position(|&(idx, _)| idx == old_ti) {
+                    validity_delta[old_pos] -= 0.22;
+                }
+                if let Some(new_pos) = shortlist.iter().position(|&(idx, _)| idx == new_ti) {
+                    validity_delta[new_pos] += 0.28;
+                }
+                let old_ms = mem_score_map.get(&old_ti).copied().unwrap_or(0.5);
+                mem_score_map.insert(old_ti, old_ms * 0.42);
+                let cur_new_ms = mem_score_map.get(&new_ti).copied().unwrap_or(0.0);
+                mem_score_map.insert(new_ti, cur_new_ms.max((old_ms * 1.30).max(0.75)));
+            }
+            // Lazily compute stemmed clause tokens ONLY for shortlisted user turns.
+            let lazy_clauses: Vec<Vec<HashSet<String>>> = shortlist
+                .iter()
+                .map(|&(ti, l_sc)| {
+                    if turns[ti].is_user && l_sc >= 0.15 {
+                        split_clauses(turns[ti].text)
+                            .into_iter()
+                            .map(|cl| extract_stemmed_tokens(cl).into_iter().collect())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            for p1 in 0..shortlist.len() {
+                let (t1, l1) = shortlist[p1];
+                if !turns[t1].is_user || l1 < 0.18 {
+                    continue;
+                }
+                let ts1 = turns[t1].ts_hours;
+                for p2 in 0..shortlist.len() {
+                    if p1 == p2 {
+                        continue;
+                    }
+                    let (t2, l2) = shortlist[p2];
+                    if !turns[t2].is_user || l2 < 0.15 {
+                        continue;
+                    }
+                    let ts2 = turns[t2].ts_hours;
+                    if ts2 <= ts1 + 0.5 {
+                        continue;
+                    }
+                    let mut matched_update = false;
+                    for c1 in &lazy_clauses[p1] {
+                        let c1_q = c1.iter().filter(|tok| q_stem_set.contains(tok.as_str())).count();
+                        if c1_q < 2 {
+                            continue;
+                        }
+                        for c2 in &lazy_clauses[p2] {
+                            let inter = c1.intersection(c2).count();
+                            let q_shared = c1
+                                .intersection(c2)
+                                .filter(|tok| q_stem_set.contains(tok.as_str()))
+                                .count();
+                            let diff2 = c2.difference(c1).count();
+                            let union = c1.len() + c2.len() - inter;
+                            let jacc = if union > 0 {
+                                inter as f32 / union as f32
+                            } else {
+                                0.0
+                            };
+                            if q_shared >= 2
+                                && diff2 >= 1
+                                && (jacc >= 0.18 || has_update_cue(turns[t2].text))
+                            {
+                                matched_update = true;
+                                break;
+                            }
+                        }
+                        if matched_update {
+                            break;
+                        }
+                    }
+                    if !matched_update {
+                        let t2_has_cue = has_update_cue(turns[t2].text);
+                        let mut turn_q_shared = 0usize;
+                        let mut has_rare_shared = false;
+                        for &qt in &q_stem_set {
+                            if turns[t1].stemmed.contains(qt) && turns[t2].stemmed.contains(qt) {
+                                turn_q_shared += 1;
+                                if df_stemmed_ref.get(qt).copied().unwrap_or(0) <= 8 {
+                                    has_rare_shared = true;
+                                }
+                            }
+                        }
+                        let num_changed = turns[t2].stemmed.iter().any(|tok| {
+                            tok.bytes().any(|b| b.is_ascii_digit())
+                                && !turns[t1].stemmed.contains(tok)
+                        });
+                        let turn_diff2 = turns[t2].stemmed.difference(&turns[t1].stemmed).count();
+                        if (turn_q_shared >= 2
+                            || (turn_q_shared >= 1 && has_rare_shared && t2_has_cue))
+                            && (num_changed || (t2_has_cue && turn_diff2 >= 2))
+                        {
+                            matched_update = true;
+                        }
+                    }
+                    if matched_update {
+                        validity_delta[p1] = validity_delta[p1].min(-0.20);
+                        validity_delta[p2] = validity_delta[p2].max(0.28);
+                        let old_ms = mem_score_map.get(&t1).copied().unwrap_or(0.5);
+                        mem_score_map.insert(t1, old_ms * 0.45);
+                        let cur_new_ms = mem_score_map.get(&t2).copied().unwrap_or(0.0);
+                        mem_score_map.insert(t2, cur_new_ms.max((old_ms * 1.30).max(0.72)));
+                    }
+                }
+            }
+        }
+    }
+
+    let rel_time_anchor: Option<(f64, f64)> = if arm == PartCArm::Pillar2bFull {
+        item.question_date.as_deref().and_then(|qd| {
+            let qh = parse_date_hours(qd);
+            if qh <= 0.0 {
+                return None;
+            }
+            let ql = item.question.to_ascii_lowercase();
+            if ql.contains("yesterday") {
+                Some((qh - 24.0, 24.0))
+            } else if ql.contains("two weeks ago") || ql.contains("2 weeks ago") {
+                Some((qh - 336.0, 120.0))
+            } else if ql.contains("last week") || ql.contains("a week ago") {
+                Some((qh - 168.0, 96.0))
+            } else if ql.contains("last month") || ql.contains("a month ago") {
+                Some((qh - 720.0, 240.0))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let q_vec = if arm == PartCArm::Pillar2bFull {
+        hash_tokens_vec(&q_stemmed, PART_C_DIM)
+    } else {
+        hash_tokens_vec(&q_tokens, PART_C_DIM)
+    };
+    let mut ranked: Vec<(usize, f32, f32)> = Vec::with_capacity(shortlist.len());
+    for (pos, &(ti, lex_ratio)) in shortlist.iter().enumerate() {
+        let t_vec = if arm == PartCArm::Pillar2bFull {
+            hash_tokens_iter(turns[ti].stemmed.iter().map(String::as_str), PART_C_DIM)
+        } else {
+            hash_tokens_iter(turns[ti].tokens.iter().map(String::as_str), PART_C_DIM)
+        };
+        let dense_pos = cosine_sim(&q_vec, &t_vec).max(0.0);
+        let concept_bonus = if !q_cids.is_empty() {
+            if let Some(m) = live_mem {
+                let hits = turns[ti]
+                    .tokens
+                    .iter()
+                    .filter(|tok| {
+                        m.resolve_lexeme(&en, tok)
+                            .first()
+                            .is_some_and(|(c, _)| q_cids.contains(c))
+                    })
+                    .count();
+                ((hits as f32) / (q_cids.len() as f32)).min(1.0) * 0.12
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let ts_norm = (((turns[ti].ts_hours - min_ts) / ts_span) as f32).clamp(0.0, 1.0);
+        let temp_bias = match temp_pref {
+            TempPref::Earliest => (1.0 - ts_norm) * 0.08,
+            TempPref::Latest => ts_norm * 0.12,
+            TempPref::None => ts_norm * 0.03,
+        };
+        let role_bias = if turns[ti].is_user { 0.03 } else { 0.0 };
+        let date_bonus = rel_time_anchor
+            .map(|(target_h, win_h)| {
+                let dist = (turns[ti].ts_hours - target_h).abs();
+                if dist <= win_h {
+                    (0.05 * (1.0 - dist / win_h)) as f32
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0);
+        let mem_sc = mem_score_map.get(&ti).copied().unwrap_or(0.0);
+
+        let base_ev = match arm {
+            PartCArm::LexicalBm25 => lex_ratio,
+            PartCArm::Step0Multiview | PartCArm::Pillar2bFull => {
+                0.58 * lex_ratio + 0.30 * dense_pos + concept_bonus
+            }
+        };
+        let view0 = match arm {
+            PartCArm::LexicalBm25 => lex_ratio,
+            PartCArm::Step0Multiview => base_ev + temp_bias + role_bias,
+            PartCArm::Pillar2bFull => {
+                base_ev + temp_bias + role_bias + date_bonus + validity_delta[pos] + 0.12 * mem_sc
+            }
+        };
+        ranked.push((ti, view0, base_ev));
+    }
+
+    let top5: Vec<usize> = if arm == PartCArm::Pillar2bFull {
+        let v0: Vec<f32> = ranked.iter().map(|r| r.1).collect();
+        let v_mem: Vec<f32> = shortlist
+            .iter()
+            .map(|&(ti, _)| mem_score_map.get(&ti).copied().unwrap_or(0.0))
+            .collect();
+        if let Some(ref tri) = trigram_shortlist_scores {
+            rrf_rank_weighted(&[v0, tri.clone(), v_mem], &[1.0, 0.30, 0.22])
+                .into_iter()
+                .take(5)
+                .map(|p| shortlist[p].0)
+                .collect()
+        } else {
+            rrf_rank_weighted(&[v0, v_mem], &[1.0, 0.20])
+                .into_iter()
+                .take(5)
+                .map(|p| shortlist[p].0)
+                .collect()
+        }
+    } else if let Some(ref tri) = trigram_shortlist_scores {
+        let v0: Vec<f32> = ranked.iter().map(|r| r.1).collect();
+        rrf_rank_weighted(&[v0, tri.clone()], &[1.0, 0.35])
+            .into_iter()
+            .take(5)
+            .map(|p| shortlist[p].0)
+            .collect()
+    } else {
+        let mut order: Vec<(usize, f32)> = ranked.iter().map(|&(ti, sc, _)| (ti, sc)).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        order.into_iter().take(5).map(|(ti, _)| ti).collect()
+    };
+
+    let mut base_sorted = ranked[..bg_len].to_vec();
+    base_sorted.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let top1_ev = base_sorted.first().map(|x| x.2).unwrap_or(0.0);
+    let median_bg = if base_sorted.len() >= 8 {
+        let mut tail: Vec<f32> = base_sorted[5..].iter().map(|x| x.2).collect();
+        tail.sort_by(|a, b| a.total_cmp(b));
+        tail[tail.len() / 2]
+    } else {
+        0.0
+    };
+    let (pred_abs, unc) = if arm == PartCArm::Pillar2bFull {
+        let t1_toks = top5
+            .first()
+            .map(|&ti| &turns[ti].stemmed)
+            .unwrap_or(&turns[0].stemmed);
+        let t2_toks = top5.get(1).map(|&ti| &turns[ti].stemmed);
+        let u = compute_selective_uncertainty(
+            &q_stemmed,
+            &df_stemmed_ref,
+            n_docs,
+            t1_toks,
+            t2_toks,
+            top1_ev,
+            median_bg,
+            0.0,
+        );
+        (u >= 0.48, u)
+    } else {
+        let bg_fail = base_sorted.len() >= 8 && (top1_ev - median_bg) < 0.11;
+        let pa = top1_ev < 0.35 || bg_fail;
+        (pa, (1.0 - top1_ev).clamp(0.0, 1.0))
+    };
+    acc.auroc_pairs.push((unc, is_abs));
+
+    let fallback_mem = AssociativeMemory::new(PART_C_DIM);
+    let mem_ref = native_mem_opt
+        .as_ref()
+        .map(|n| &n.mem)
+        .unwrap_or(&fallback_mem);
+    let ir = if arm == PartCArm::Pillar2bFull {
+        let ev_turns: Vec<GroundedEvidenceTurn<'_>> = top5
+            .iter()
+            .take(4)
+            .map(|&ti| GroundedEvidenceTurn {
+                text: turns[ti].text,
+                doc_date: turns[ti].doc_date,
+                speaker: if turns[ti].is_user { Some("user") } else { Some("assistant") },
+                is_user: turns[ti].is_user,
+                rank_score: top1_ev,
+            })
+            .collect();
+        let q_date = item.question_date.as_deref().and_then(parse_calendar_date);
+        extract_sharp_thought_ir_answer(
+            mem_ref,
+            &en,
+            &item.question,
+            q_date,
+            &ev_turns,
+            &df_stemmed,
+            n_docs,
+            pred_abs,
+            unc,
+            top1_ev.clamp(0.0, 1.0),
+            eval_pos as u64,
+        )
+        .0
+    } else {
+        let win_texts: Vec<&str> = top5.iter().take(2).map(|&ti| turns[ti].text).collect();
+        extract_grounded_thought_ir_answer(
+            mem_ref,
+            &en,
+            &item.question,
+            &win_texts,
+            pred_abs,
+            unc,
+            top1_ev.clamp(0.0, 1.0),
+            eval_pos as u64,
+        )
+        .0
+    };
+    if has_raw_id_leak(&ir) {
+        acc.raw_id_leaks += 1;
+    }
+    let ir_ans = thought_ir_answer_text(&ir);
+    if arm == PartCArm::Pillar2bFull && pos_in_run < 3 {
+        samples.push(format!(
+            "PartC LME-{}[{eval_pos}] ({}) q='{}' gold='{}' pred_abs={pred_abs} unc={unc:.2} ThoughtIR={}",
+            acc.split_name,
+            item.question_type,
+            item.question.chars().take(70).collect::<String>(),
+            answer_str.chars().take(40).collect::<String>(),
+            ir.to_sexpr().chars().take(220).collect::<String>()
+        ));
+    }
+
+    if is_abs {
+        acc.abstention_count += 1;
+        if pred_abs {
+            acc.abs_correct += 1;
+        }
+        acc.elapsed_ms += t_item.elapsed().as_secs_f64() * 1000.0;
+        return;
+    }
+    acc.answerable_count += 1;
+    if !pred_abs {
+        acc.ans_non_abs += 1;
+    }
+
+    let hit_r5 = top5.iter().any(|&ti| turns[ti].is_gt);
+    let top5_lower = top5
+        .iter()
+        .map(|&ti| turns[ti].text.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hit_ans5 = if ans_tokens.is_empty() {
+        let needle = answer_str.trim().to_ascii_lowercase();
+        !needle.is_empty() && top5_lower.contains(&needle)
+    } else {
+        let m = ans_tokens
+            .iter()
+            .filter(|t| top5_lower.contains(t.as_str()))
+            .count();
+        (m as f32) / (ans_tokens.len() as f32) >= 0.50
+    };
+    if hit_r5 {
+        acc.r5_hits += 1;
+    }
+    if hit_ans5 {
+        acc.ans5_hits += 1;
+    }
+    acc.f1_sum += answer_token_f1(&ir_ans, &answer_str);
+    if answer_match(&ir_ans, &answer_str) {
+        acc.match_hits += 1;
+    }
+    if item.question_type == "knowledge-update" {
+        acc.ku_total += 1;
+        let latest_gt_ts = turns
+            .iter()
+            .filter(|t| t.is_gt)
+            .map(|t| t.ts_hours)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let latest_gt = top5
+            .iter()
+            .any(|&ti| turns[ti].is_gt && turns[ti].ts_hours >= latest_gt_ts - 1e-3);
+        if latest_gt && hit_ans5 {
+            acc.ku_hits += 1;
+        }
+    } else if item.question_type == "temporal-reasoning" {
+        acc.tr_total += 1;
+        if hit_r5 {
+            acc.tr_hits += 1;
+        }
+    }
+    acc.elapsed_ms += t_item.elapsed().as_secs_f64() * 1000.0;
+}
+
 fn evaluate_lme2b(
     split_name: &str,
     items: &[LmeItem],
@@ -3228,11 +4075,8 @@ fn evaluate_lme2b(
     tmp_dir: &Path,
     samples: &mut Vec<String>,
 ) -> Lme2bArmReport {
-    let t0 = Instant::now();
-    let en = LanguageTag::en();
     let archive_path = tmp_dir.join(format!("lme_{split_name}_{}.cborlog", arm.label()));
     let is_oracle = split_name == "oracle";
-
     let distractor_pool: Vec<(usize, f64, &Vec<LmeTurn>)> = if is_oracle {
         let mut pool = Vec::new();
         for (idx, it) in items.iter().enumerate() {
@@ -3252,603 +4096,49 @@ fn evaluate_lme2b(
         Vec::new()
     };
 
-    let mut answerable_count = 0usize;
-    let mut abstention_count = 0usize;
-    let mut r5_hits = 0usize;
-    let mut ans5_hits = 0usize;
-    let mut ku_total = 0usize;
-    let mut ku_hits = 0usize;
-    let mut tr_total = 0usize;
-    let mut tr_hits = 0usize;
-    let mut abs_correct = 0usize;
-    let mut ans_non_abs = 0usize;
-    let mut f1_sum = 0.0f32;
-    let mut match_hits = 0usize;
-    let mut raw_id_leaks = 0usize;
-    let mut chapters_total = 0usize;
-    let mut evicted_total = 0usize;
-    let mut auroc_pairs: Vec<(f32, bool)> = Vec::with_capacity(items.len());
-
     let indices: Vec<usize> = match subset_indices {
         Some(s) => s.to_vec(),
         None => (0..items.len()).collect(),
     };
-
+    let mut acc = Lme2bAcc::new(split_name, arm);
     for (pos_in_run, &eval_pos) in indices.iter().enumerate() {
-        let item = &items[eval_pos];
-        let is_abs = item.question_id.ends_with("_abs");
-        let answer_str = json_val_to_str(&item.answer);
-        let ans_tokens = extract_tokens(&answer_str);
-
-        struct Cand<'a> {
-            is_user: bool,
-            text: &'a str,
-            ts_hours: f64,
-            is_gt: bool,
-            tokens: HashSet<String>,
-            clauses_tokens: Vec<HashSet<String>>,
-        }
-        let mut turns: Vec<Cand<'_>> = Vec::new();
-
-        for (si, sess) in item.haystack_sessions.iter().enumerate() {
-            let ts = item
-                .haystack_dates
-                .get(si)
-                .map(|d| parse_date_hours(d))
-                .unwrap_or(si as f64);
-            for turn in sess {
-                let tokens: HashSet<String> = extract_tokens(&turn.content).into_iter().collect();
-                let clauses_tokens =
-                    if arm == PartCArm::Pillar2bFull && turn.role.eq_ignore_ascii_case("user") {
-                        split_clauses(&turn.content)
-                            .into_iter()
-                            .map(|cl| extract_tokens(cl).into_iter().collect())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                turns.push(Cand {
-                    is_user: turn.role.eq_ignore_ascii_case("user"),
-                    text: &turn.content,
-                    ts_hours: ts,
-                    is_gt: turn.has_answer.unwrap_or(false),
-                    tokens,
-                    clauses_tokens,
-                });
-            }
-        }
-        if is_oracle && !distractor_pool.is_empty() {
-            let mut picked = 0usize;
-            let mut probe = (eval_pos.wrapping_mul(131) + 17) % distractor_pool.len();
-            let mut attempts = 0usize;
-            while picked < 12 && attempts < distractor_pool.len() {
-                let (owner, ts, sess) = distractor_pool[probe];
-                if owner != eval_pos {
-                    for turn in sess.iter().take(6) {
-                        let tokens: HashSet<String> =
-                            extract_tokens(&turn.content).into_iter().collect();
-                        turns.push(Cand {
-                            is_user: turn.role.eq_ignore_ascii_case("user"),
-                            text: &turn.content,
-                            ts_hours: ts,
-                            is_gt: false,
-                            tokens,
-                            clauses_tokens: Vec::new(),
-                        });
-                    }
-                    picked += 1;
-                }
-                probe = (probe + 37) % distractor_pool.len();
-                attempts += 1;
-            }
-        }
-        if turns.is_empty() {
-            continue;
-        }
-
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for t in &turns {
-            for tok in &t.tokens {
-                *df.entry(tok.as_str()).or_insert(0) += 1;
-            }
-        }
-        let n_docs = turns.len() as f32;
-        let q_tokens = extract_tokens(&item.question);
-        let temp_pref = detect_temp_pref(&item.question);
-        let mut q_idf_total = 0.0f32;
-        for qt in &q_tokens {
-            let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
-            q_idf_total += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
-        }
-        let q_idf_denom = q_idf_total.max(1.0);
-
-        let lex_ratios: Vec<f32> = turns
-            .iter()
-            .map(|t| lexical_idf_ratio(&q_tokens, &t.tokens, &df, n_docs, q_idf_denom))
-            .collect();
-
-        // Memory-native ingestion for Pillar2bFull ONLY (real EpisodicChapter + ColdEpisodeArchive).
-        let native_mem_opt = if arm == PartCArm::Pillar2bFull {
-            let mut nm = NativeConversationMemory::new(&archive_path);
-            let mut prev_top: Vec<ConceptId> = Vec::new();
-            let mut prev_ts = turns[0].ts_hours;
-            for (ti, t) in turns.iter().enumerate() {
-                if (t.ts_hours - prev_ts).abs() > 0.1 && ti > 0 && ti.is_multiple_of(16) {
-                    nm.maybe_compress_sleep();
-                }
-                prev_top = nm.ingest_turn(
-                    ti,
-                    t.is_user,
-                    t.text,
-                    t.ts_hours,
-                    &t.tokens,
-                    &df,
-                    &prev_top,
-                    None,
-                    &en,
-                );
-                prev_ts = t.ts_hours;
-            }
-            nm.maybe_compress_sleep();
-            chapters_total += nm.mem.episodic_chapter_count();
-            evicted_total += nm.mem.total_evicted_episodes() as usize;
-            Some(nm)
-        } else {
-            None
-        };
-
-        let mut lex_idx: Vec<(usize, f32)> = lex_ratios.iter().copied().enumerate().collect();
-        lex_idx.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let lex_len = lex_idx
-            .len()
-            .min(if arm == PartCArm::Pillar2bFull { 40 } else { 28 });
-        let bg_len = lex_len.min(28);
-        let mut shortlist_map: HashSet<usize> =
-            lex_idx[..lex_len].iter().map(|&(i, _)| i).collect();
-        let mut shortlist: Vec<(usize, f32)> = lex_idx[..lex_len].to_vec();
-
-        let mut mem_score_map: HashMap<usize, f32> = HashMap::new();
-        if let Some(ref nm) = native_mem_opt {
-            for (ti, msc) in nm.retrieve_weighted(&q_tokens, &df, n_docs, 48) {
-                if ti < turns.len() {
-                    mem_score_map.insert(ti, msc);
-                    if shortlist_map.insert(ti) {
-                        shortlist.push((ti, lex_ratios[ti]));
-                    }
-                }
-            }
-        }
-
-        // Pull bi-temporal forward pointers (`R-314`) into shortlist so queries matching a stale
-        // turn automatically surface its superseding turn before trigram/RRF scoring.
-        let mut pulled_forward: Vec<(usize, usize)> = Vec::new();
-        if let Some(ref nm) = native_mem_opt {
-            if temp_pref != TempPref::Earliest {
-                let cur_len = shortlist.len();
-                for pos in 0..cur_len {
-                    let (ti, l_sc) = shortlist[pos];
-                    if l_sc < 0.18 {
-                        continue;
-                    }
-                    if let Some((new_ti, _)) = nm.latest_successor(ti) {
-                        if new_ti < turns.len() && shortlist_map.insert(new_ti) {
-                            shortlist.push((new_ti, lex_ratios[new_ti]));
-                        }
-                        pulled_forward.push((ti, new_ti));
-                    }
-                }
-            }
-        }
-
-        // Build ByteTrigramIndex over shortlist turns only (AssociativeMemory + lexical shortlist
-        // is the true first-stage retriever; keeps LongMemEval-S fast!).
-        let trigram_shortlist_scores = if arm != PartCArm::LexicalBm25 && temp_pref == TempPref::None
-        {
-            let idx = ByteTrigramIndex::build(shortlist.iter().map(|&(ti, _)| turns[ti].text));
-            Some(idx.scores(&item.question))
-        } else {
-            None
-        };
-
-        let min_ts = shortlist[..bg_len]
-            .iter()
-            .map(|&(ti, _)| turns[ti].ts_hours)
-            .fold(f64::INFINITY, f64::min);
-        let max_ts = shortlist[..bg_len]
-            .iter()
-            .map(|&(ti, _)| turns[ti].ts_hours)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let ts_span = (max_ts - min_ts).max(1.0);
-
-        let q_cids: HashSet<ConceptId> = live_mem
-            .map(|m| {
-                q_tokens
-                    .iter()
-                    .flat_map(|t| m.resolve_lexeme(&en, t).into_iter().take(1).map(|(c, _)| c))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut validity_delta = vec![0.0f32; shortlist.len()];
-        if let Some(ref nm) = native_mem_opt {
-            let q_tok_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
-            if temp_pref == TempPref::Earliest {
-                for (pos, &(ti, l_sc)) in shortlist.iter().enumerate() {
-                    if l_sc >= 0.18 && nm.latest_successor(ti).is_some() {
-                        validity_delta[pos] += 0.12;
-                    }
-                }
-            } else {
-                for &(old_ti, new_ti) in &pulled_forward {
-                    if let Some(old_pos) = shortlist.iter().position(|&(idx, _)| idx == old_ti) {
-                        validity_delta[old_pos] -= 0.22;
-                    }
-                    if let Some(new_pos) = shortlist.iter().position(|&(idx, _)| idx == new_ti) {
-                        validity_delta[new_pos] += 0.25;
-                    }
-                    let old_ms = mem_score_map.get(&old_ti).copied().unwrap_or(0.5);
-                    mem_score_map.insert(old_ti, old_ms * 0.40);
-                    let cur_new_ms = mem_score_map.get(&new_ti).copied().unwrap_or(0.0);
-                    mem_score_map.insert(new_ti, cur_new_ms.max((old_ms * 1.25).max(0.75)));
-                }
-            }
-            if temp_pref != TempPref::Earliest {
-                for p1 in 0..shortlist.len() {
-                    let (t1, l1) = shortlist[p1];
-                    if !turns[t1].is_user || l1 < 0.18 {
-                        continue;
-                    }
-                    let ts1 = turns[t1].ts_hours;
-                    for p2 in 0..shortlist.len() {
-                        if p1 == p2 {
-                            continue;
-                        }
-                        let (t2, l2) = shortlist[p2];
-                        if !turns[t2].is_user || l2 < 0.15 {
-                            continue;
-                        }
-                        let ts2 = turns[t2].ts_hours;
-                        if ts2 <= ts1 + 0.5 {
-                            continue;
-                        }
-                        let mut matched_update = false;
-                        for c1 in &turns[t1].clauses_tokens {
-                            let c1_q: usize =
-                                c1.iter().filter(|tok| q_tok_set.contains(tok.as_str())).count();
-                            if c1_q < 2 {
-                                continue;
-                            }
-                            for c2 in &turns[t2].clauses_tokens {
-                                let inter = c1.intersection(c2).count();
-                                let q_shared = c1
-                                    .intersection(c2)
-                                    .filter(|tok| q_tok_set.contains(tok.as_str()))
-                                    .count();
-                                let diff2 = c2.difference(c1).count();
-                                let union = c1.len() + c2.len() - inter;
-                                let jacc = if union > 0 {
-                                    inter as f32 / union as f32
-                                } else {
-                                    0.0
-                                };
-                                if q_shared >= 2
-                                    && diff2 >= 1
-                                    && (jacc >= 0.20 || has_update_cue(turns[t2].text))
-                                {
-                                    matched_update = true;
-                                    break;
-                                }
-                            }
-                            if matched_update {
-                                break;
-                            }
-                        }
-                        if !matched_update {
-                            let t2_has_cue = has_update_cue(turns[t2].text);
-                            let mut turn_q_shared = 0usize;
-                            let mut has_rare_shared = false;
-                            for &qt in &q_tok_set {
-                                if turns[t1].tokens.contains(qt) && turns[t2].tokens.contains(qt) {
-                                    turn_q_shared += 1;
-                                    if df.get(qt).copied().unwrap_or(0) <= 8 {
-                                        has_rare_shared = true;
-                                    }
-                                }
-                            }
-                            let num_changed = turns[t2].tokens.iter().any(|tok| {
-                                tok.bytes().any(|b| b.is_ascii_digit())
-                                    && !turns[t1].tokens.contains(tok)
-                            });
-                            let turn_diff2 =
-                                turns[t2].tokens.difference(&turns[t1].tokens).count();
-                            if (turn_q_shared >= 2
-                                || (turn_q_shared >= 1 && has_rare_shared && t2_has_cue))
-                                && (num_changed || (t2_has_cue && turn_diff2 >= 2))
-                            {
-                                matched_update = true;
-                            }
-                        }
-                        if matched_update {
-                            validity_delta[p1] = validity_delta[p1].min(-0.14);
-                            validity_delta[p2] = validity_delta[p2].max(0.22);
-                            let old_ms = mem_score_map.get(&t1).copied().unwrap_or(0.5);
-                            mem_score_map.insert(t1, old_ms * 0.50);
-                            let cur_new_ms = mem_score_map.get(&t2).copied().unwrap_or(0.0);
-                            mem_score_map.insert(t2, cur_new_ms.max((old_ms * 1.25).max(0.65)));
-                        }
-                    }
-                }
-            }
-        }
-
-        let rel_time_anchor: Option<(f64, f64)> = if arm == PartCArm::Pillar2bFull {
-            item.question_date.as_deref().and_then(|qd| {
-                let qh = parse_date_hours(qd);
-                if qh <= 0.0 {
-                    return None;
-                }
-                let ql = item.question.to_ascii_lowercase();
-                if ql.contains("yesterday") {
-                    Some((qh - 24.0, 24.0))
-                } else if ql.contains("two weeks ago") || ql.contains("2 weeks ago") {
-                    Some((qh - 336.0, 120.0))
-                } else if ql.contains("last week") || ql.contains("a week ago") {
-                    Some((qh - 168.0, 96.0))
-                } else if ql.contains("last month") || ql.contains("a month ago") {
-                    Some((qh - 720.0, 240.0))
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        };
-
-        let q_vec = hash_tokens_vec(&q_tokens, PART_C_DIM);
-        let mut ranked: Vec<(usize, f32, f32)> = Vec::with_capacity(shortlist.len());
-        for (pos, &(ti, lex_ratio)) in shortlist.iter().enumerate() {
-            let t_vec = hash_tokens_vec(
-                &turns[ti].tokens.iter().cloned().collect::<Vec<_>>(),
-                PART_C_DIM,
-            );
-            let dense_pos = cosine_sim(&q_vec, &t_vec).max(0.0);
-            let concept_bonus = if !q_cids.is_empty() {
-                if let Some(m) = live_mem {
-                    let hits = turns[ti]
-                        .tokens
-                        .iter()
-                        .filter(|tok| {
-                            m.resolve_lexeme(&en, tok)
-                                .first()
-                                .is_some_and(|(c, _)| q_cids.contains(c))
-                        })
-                        .count();
-                    ((hits as f32) / (q_cids.len() as f32)).min(1.0) * 0.12
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            let ts_norm = (((turns[ti].ts_hours - min_ts) / ts_span) as f32).clamp(0.0, 1.0);
-            let temp_bias = match temp_pref {
-                TempPref::Earliest => (1.0 - ts_norm) * 0.08,
-                TempPref::Latest => ts_norm * 0.12,
-                TempPref::None => ts_norm * 0.03,
-            };
-            let role_bias = if turns[ti].is_user { 0.03 } else { 0.0 };
-            let date_bonus = rel_time_anchor
-                .map(|(target_h, win_h)| {
-                    let dist = (turns[ti].ts_hours - target_h).abs();
-                    if dist <= win_h {
-                        (0.05 * (1.0 - dist / win_h)) as f32
-                    } else {
-                        0.0
-                    }
-                })
-                .unwrap_or(0.0);
-            let mem_sc = mem_score_map.get(&ti).copied().unwrap_or(0.0);
-
-            let base_ev = match arm {
-                PartCArm::LexicalBm25 => lex_ratio,
-                PartCArm::Step0Multiview | PartCArm::Pillar2bFull => {
-                    0.58 * lex_ratio + 0.30 * dense_pos + concept_bonus
-                }
-            };
-            let view0 = match arm {
-                PartCArm::LexicalBm25 => lex_ratio,
-                PartCArm::Step0Multiview => base_ev + temp_bias + role_bias,
-                PartCArm::Pillar2bFull => {
-                    base_ev + temp_bias + role_bias + date_bonus + validity_delta[pos] + 0.12 * mem_sc
-                }
-            };
-            ranked.push((ti, view0, base_ev));
-        }
-
-        let top5: Vec<usize> = if arm == PartCArm::Pillar2bFull {
-            let v0: Vec<f32> = ranked.iter().map(|r| r.1).collect();
-            let v_mem: Vec<f32> = shortlist
-                .iter()
-                .map(|&(ti, _)| mem_score_map.get(&ti).copied().unwrap_or(0.0))
-                .collect();
-            if let Some(ref tri) = trigram_shortlist_scores {
-                rrf_rank_weighted(&[v0, tri.clone(), v_mem], &[1.0, 0.30, 0.22])
-                    .into_iter()
-                    .take(5)
-                    .map(|p| shortlist[p].0)
-                    .collect()
-            } else {
-                rrf_rank_weighted(&[v0, v_mem], &[1.0, 0.20])
-                    .into_iter()
-                    .take(5)
-                    .map(|p| shortlist[p].0)
-                    .collect()
-            }
-        } else if let Some(ref tri) = trigram_shortlist_scores {
-            let v0: Vec<f32> = ranked.iter().map(|r| r.1).collect();
-            rrf_rank_weighted(&[v0, tri.clone()], &[1.0, 0.35])
-                .into_iter()
-                .take(5)
-                .map(|p| shortlist[p].0)
-                .collect()
-        } else {
-            let mut order: Vec<(usize, f32)> =
-                ranked.iter().map(|&(ti, sc, _)| (ti, sc)).collect();
-            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            order.into_iter().take(5).map(|(ti, _)| ti).collect()
-        };
-
-        let mut base_sorted = ranked[..bg_len].to_vec();
-        base_sorted.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-        let top1_ev = base_sorted.first().map(|x| x.2).unwrap_or(0.0);
-        let median_bg = if base_sorted.len() >= 8 {
-            let mut tail: Vec<f32> = base_sorted[5..].iter().map(|x| x.2).collect();
-            tail.sort_by(|a, b| a.total_cmp(b));
-            tail[tail.len() / 2]
-        } else {
-            0.0
-        };
-        let (pred_abs, unc) = if arm == PartCArm::Pillar2bFull {
-            let t1_toks = top5
-                .first()
-                .map(|&ti| &turns[ti].tokens)
-                .unwrap_or(&turns[0].tokens);
-            let t2_toks = top5.get(1).map(|&ti| &turns[ti].tokens);
-            let u = compute_selective_uncertainty(
-                &q_tokens,
-                &df,
-                n_docs,
-                t1_toks,
-                t2_toks,
-                top1_ev,
-                median_bg,
-                0.0,
-            );
-            (u >= 0.48, u)
-        } else {
-            let bg_fail = base_sorted.len() >= 8 && (top1_ev - median_bg) < 0.11;
-            let pa = top1_ev < 0.35 || bg_fail;
-            (pa, (1.0 - top1_ev).clamp(0.0, 1.0))
-        };
-        auroc_pairs.push((unc, is_abs));
-
-        let win_texts: Vec<&str> = top5.iter().take(2).map(|&ti| turns[ti].text).collect();
-        let fallback_mem = AssociativeMemory::new(PART_C_DIM);
-        let mem_ref = native_mem_opt
-            .as_ref()
-            .map(|n| &n.mem)
-            .unwrap_or(&fallback_mem);
-        let (ir, _) = extract_grounded_thought_ir_answer(
-            mem_ref,
-            &en,
-            &item.question,
-            &win_texts,
-            pred_abs,
-            unc,
-            top1_ev.clamp(0.0, 1.0),
-            eval_pos as u64,
+        eval_lme2b_item(
+            &mut acc,
+            pos_in_run,
+            eval_pos,
+            &items[eval_pos],
+            &distractor_pool,
+            live_mem,
+            &archive_path,
+            samples,
         );
-        if has_raw_id_leak(&ir) {
-            raw_id_leaks += 1;
-        }
-        let ir_ans = thought_ir_answer_text(&ir);
-        if arm == PartCArm::Pillar2bFull && pos_in_run < 3 {
-            samples.push(format!(
-                "PartC LME-{split_name}[{eval_pos}] ({}) q='{}' gold='{}' pred_abs={pred_abs} unc={unc:.2} ThoughtIR={}",
-                item.question_type,
-                item.question.chars().take(70).collect::<String>(),
-                answer_str.chars().take(40).collect::<String>(),
-                ir.to_sexpr().chars().take(220).collect::<String>()
-            ));
-        }
-
-        if is_abs {
-            abstention_count += 1;
-            if pred_abs {
-                abs_correct += 1;
-            }
-            continue;
-        }
-        answerable_count += 1;
-        if !pred_abs {
-            ans_non_abs += 1;
-        }
-
-        let hit_r5 = top5.iter().any(|&ti| turns[ti].is_gt);
-        let top5_lower = top5
-            .iter()
-            .map(|&ti| turns[ti].text.to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let hit_ans5 = if ans_tokens.is_empty() {
-            let needle = answer_str.trim().to_ascii_lowercase();
-            !needle.is_empty() && top5_lower.contains(&needle)
-        } else {
-            let m = ans_tokens
-                .iter()
-                .filter(|t| top5_lower.contains(t.as_str()))
-                .count();
-            (m as f32) / (ans_tokens.len() as f32) >= 0.50
-        };
-        if hit_r5 {
-            r5_hits += 1;
-        }
-        if hit_ans5 {
-            ans5_hits += 1;
-        }
-        f1_sum += answer_token_f1(&ir_ans, &answer_str);
-        if answer_match(&ir_ans, &answer_str) {
-            match_hits += 1;
-        }
-        if item.question_type == "knowledge-update" {
-            ku_total += 1;
-            let latest_gt_ts = turns
-                .iter()
-                .filter(|t| t.is_gt)
-                .map(|t| t.ts_hours)
-                .fold(f64::NEG_INFINITY, f64::max);
-            let latest_gt = top5
-                .iter()
-                .any(|&ti| turns[ti].is_gt && turns[ti].ts_hours >= latest_gt_ts - 1e-3);
-            if latest_gt && hit_ans5 {
-                ku_hits += 1;
-            }
-        } else if item.question_type == "temporal-reasoning" {
-            tr_total += 1;
-            if hit_r5 {
-                tr_hits += 1;
-            }
-        }
     }
+    acc.finish()
+}
 
-    let pct = |h: usize, d: usize| if d > 0 { 100.0 * h as f32 / d as f32 } else { 0.0 };
-    let abs_r = pct(abs_correct, abstention_count);
-    let ans_r = pct(ans_non_abs, answerable_count);
+fn evaluate_lme_s_streaming(
+    path: &Path,
+    run_full: bool,
+    live_mem: Option<&AssociativeMemory>,
+    tmp_dir: &Path,
+    samples: &mut Vec<String>,
+) -> Result<(Lme2bArmReport, Lme2bArmReport, Option<Lme2bArmReport>), WorkspaceError> {
+    let arch_lex = tmp_dir.join("lme_s_stream_lex.cborlog");
+    let arch_s0 = tmp_dir.join("lme_s_stream_step0.cborlog");
+    let arch_fl = tmp_dir.join("lme_s_stream_full.cborlog");
+    let mut acc_lex = Lme2bAcc::new("s", PartCArm::LexicalBm25);
+    let mut acc_s0 = Lme2bAcc::new("s", PartCArm::Step0Multiview);
+    let mut acc_fl = run_full.then(|| Lme2bAcc::new("s", PartCArm::Pillar2bFull));
 
-    Lme2bArmReport {
-        split: split_name.to_string(),
-        arm: arm.label().to_string(),
-        total_items: answerable_count + abstention_count,
-        answerable_items: answerable_count,
-        abstention_items: abstention_count,
-        recall_at_5_pct: pct(r5_hits, answerable_count),
-        ans_in_top5_pct: pct(ans5_hits, answerable_count),
-        knowledge_update_pct: pct(ku_hits, ku_total),
-        temporal_reasoning_pct: pct(tr_hits, tr_total),
-        abstention_pct: abs_r,
-        balanced_abstention_pct: 0.5 * (abs_r + ans_r),
-        abstention_auroc: compute_auroc(&auroc_pairs),
-        thought_ir_ans_f1_pct: if answerable_count > 0 {
-            100.0 * f1_sum / answerable_count as f32
-        } else {
-            0.0
-        },
-        thought_ir_ans_match_pct: pct(match_hits, answerable_count),
-        chapters_total,
-        evicted_total,
-        thought_ir_raw_id_leaks: raw_id_leaks,
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    }
+    stream_json_seq::<LmeItem, _>(path, |idx, item| {
+        eval_lme2b_item(&mut acc_lex, idx, idx, &item, &[], live_mem, &arch_lex, samples);
+        eval_lme2b_item(&mut acc_s0, idx, idx, &item, &[], live_mem, &arch_s0, samples);
+        if let Some(ref mut fl) = acc_fl {
+            eval_lme2b_item(fl, idx, idx, &item, &[], live_mem, &arch_fl, samples);
+        }
+    })?;
+
+    Ok((acc_lex.finish(), acc_s0.finish(), acc_fl.map(Lme2bAcc::finish)))
 }
 
 #[derive(Deserialize)]
@@ -3944,8 +4234,10 @@ fn evaluate_locomo2b(
             dia_id: String,
             speaker_lower: String,
             text: String,
+            doc_date: Option<CalendarDate>,
             ts_hours: f64,
             tokens: HashSet<String>,
+            stemmed: HashSet<String>,
             vec: Vec<f32>,
         }
         let mut turns: Vec<PTurn> = Vec::new();
@@ -3956,6 +4248,7 @@ fn evaluate_locomo2b(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let ts_h = parse_date_hours(date_str);
+            let doc_date = parse_calendar_date(date_str);
             for item in arr {
                 let Ok(t) = serde_json::from_value::<LoCoMoTurnRaw>(item.clone()) else {
                     continue;
@@ -3973,13 +4266,24 @@ fn evaluate_locomo2b(
                     format!("[{date_str}] {}: {}", t.speaker, t.text)
                 };
                 let toks = extract_tokens(&full_text);
-                let vec = hash_tokens_vec(&toks, PART_C_DIM);
+                let stemmed: HashSet<String> = if arm == PartCArm::Pillar2bFull {
+                    extract_stemmed_tokens(&full_text).into_iter().collect()
+                } else {
+                    HashSet::new()
+                };
+                let vec = if arm == PartCArm::Pillar2bFull {
+                    hash_tokens_iter(stemmed.iter().map(String::as_str), PART_C_DIM)
+                } else {
+                    hash_tokens_vec(&toks, PART_C_DIM)
+                };
                 turns.push(PTurn {
                     dia_id: t.dia_id.trim().to_string(),
                     speaker_lower: spk_lc,
                     text: full_text,
+                    doc_date,
                     ts_hours: ts_h,
                     tokens: toks.into_iter().collect(),
+                    stemmed,
                     vec,
                 });
             }
@@ -3989,11 +4293,22 @@ fn evaluate_locomo2b(
         }
 
         let mut df: HashMap<&str, usize> = HashMap::new();
+        let mut df_stemmed: HashMap<String, usize> = HashMap::new();
         for t in &turns {
             for tok in &t.tokens {
                 *df.entry(tok.as_str()).or_insert(0) += 1;
             }
+            if arm == PartCArm::Pillar2bFull {
+                for st in &t.stemmed {
+                    *df_stemmed.entry(st.clone()).or_insert(0) += 1;
+                }
+            }
         }
+        let df_stemmed_ref: HashMap<&str, usize> = if arm == PartCArm::Pillar2bFull {
+            df_stemmed.iter().map(|(k, &v)| (k.as_str(), v)).collect()
+        } else {
+            HashMap::new()
+        };
         let n_docs = turns.len() as f32;
         let trigrams = (arm != PartCArm::LexicalBm25)
             .then(|| ByteTrigramIndex::build(turns.iter().map(|t| t.text.as_str())));
@@ -4010,8 +4325,8 @@ fn evaluate_locomo2b(
                     true,
                     &t.text,
                     t.ts_hours,
-                    &t.tokens,
-                    &df,
+                    &t.stemmed,
+                    &df_stemmed_ref,
                     &prev_top,
                     Some(&t.speaker_lower),
                     &en,
@@ -4053,8 +4368,17 @@ fn evaluate_locomo2b(
             }
 
             let q_tokens = extract_tokens(&q.question);
+            let q_stemmed = if arm == PartCArm::Pillar2bFull {
+                extract_stemmed_tokens(&q.question)
+            } else {
+                Vec::new()
+            };
             let q_lower = q.question.to_ascii_lowercase();
-            let q_vec = hash_tokens_vec(&q_tokens, PART_C_DIM);
+            let q_vec = if arm == PartCArm::Pillar2bFull {
+                hash_tokens_vec(&q_stemmed, PART_C_DIM)
+            } else {
+                hash_tokens_vec(&q_tokens, PART_C_DIM)
+            };
             let answer_str = json_val_to_str(&q.answer);
 
             let mut q_idf_total = 0.0f32;
@@ -4075,7 +4399,7 @@ fn evaluate_locomo2b(
 
             let mem_scores: HashMap<usize, f32> = native_mem_opt
                 .as_ref()
-                .map(|nm| nm.retrieve_weighted(&q_tokens, &df, n_docs, 40).into_iter().collect())
+                .map(|nm| nm.retrieve_weighted(&q_stemmed, &df_stemmed_ref, n_docs, 40).into_iter().collect())
                 .unwrap_or_default();
 
             let named_speakers: Vec<&str> = speaker_names
@@ -4145,14 +4469,18 @@ fn evaluate_locomo2b(
             let (pred_abstain, unc) = if arm == PartCArm::Pillar2bFull {
                 let t1_toks = ranked
                     .first()
-                    .map(|&ti| &turns[ti].tokens)
-                    .unwrap_or(&turns[0].tokens);
-                let t2_toks = ranked.get(1).map(|&ti| &turns[ti].tokens);
+                    .map(|&ti| &turns[ti].stemmed)
+                    .unwrap_or(&turns[0].stemmed);
+                let t2_toks = ranked.get(1).map(|&ti| &turns[ti].stemmed);
                 let spk_attr_penalty = if named_speakers.len() == 1 {
                     let target_spk = named_speakers[0];
-                    let q_event_tokens: Vec<String> = q_tokens
+                    let spk_stems: HashSet<String> = speaker_names
                         .iter()
-                        .filter(|t| !speaker_names.contains(t.as_str()))
+                        .flat_map(|s| extract_stemmed_tokens(s))
+                        .collect();
+                    let q_event_tokens: Vec<String> = q_stemmed
+                        .iter()
+                        .filter(|t| !spk_stems.contains(t.as_str()) && !speaker_names.contains(t.as_str()))
                         .cloned()
                         .collect();
                     if q_event_tokens.is_empty() {
@@ -4161,7 +4489,7 @@ fn evaluate_locomo2b(
                         let ev_idf_denom: f32 = q_event_tokens
                             .iter()
                             .map(|qt| {
-                                let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
+                                let d = df_stemmed_ref.get(qt.as_str()).copied().unwrap_or(0) as f32;
                                 ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2)
                             })
                             .sum::<f32>()
@@ -4172,11 +4500,11 @@ fn evaluate_locomo2b(
                         for t in &turns {
                             let (_, body) = strip_turn_header(&t.text);
                             let body_toks: HashSet<String> =
-                                extract_tokens(body).into_iter().collect();
+                                extract_stemmed_tokens(body).into_iter().collect();
                             let ov = lexical_idf_ratio(
                                 &q_event_tokens,
                                 &body_toks,
-                                &df,
+                                &df_stemmed_ref,
                                 n_docs,
                                 ev_idf_denom,
                             );
@@ -4210,8 +4538,8 @@ fn evaluate_locomo2b(
                     0.0
                 };
                 let u = compute_selective_uncertainty(
-                    &q_tokens,
-                    &df,
+                    &q_stemmed,
+                    &df_stemmed_ref,
                     n_docs,
                     t1_toks,
                     t2_toks,
@@ -4225,26 +4553,55 @@ fn evaluate_locomo2b(
             };
             auroc_pairs.push((unc, q.category == 5));
 
-            let win_texts: Vec<&str> = ranked
-                .iter()
-                .take(2)
-                .map(|&ti| turns[ti].text.as_str())
-                .collect();
             let fallback_mem = AssociativeMemory::new(PART_C_DIM);
             let mem_ref = native_mem_opt
                 .as_ref()
                 .map(|n| &n.mem)
                 .unwrap_or(&fallback_mem);
-            let (ir, _) = extract_grounded_thought_ir_answer(
-                mem_ref,
-                &en,
-                &q.question,
-                &win_texts,
-                pred_abstain,
-                unc,
-                top1_ev.clamp(0.0, 1.0),
-                total_items as u64,
-            );
+            let ir = if arm == PartCArm::Pillar2bFull {
+                let ev_turns: Vec<GroundedEvidenceTurn<'_>> = ranked
+                    .iter()
+                    .take(3)
+                    .map(|&ti| GroundedEvidenceTurn {
+                        text: turns[ti].text.as_str(),
+                        doc_date: turns[ti].doc_date,
+                        speaker: Some(turns[ti].speaker_lower.as_str()),
+                        is_user: true,
+                        rank_score: top1_ev,
+                    })
+                    .collect();
+                extract_sharp_thought_ir_answer(
+                    mem_ref,
+                    &en,
+                    &q.question,
+                    None,
+                    &ev_turns,
+                    &df_stemmed,
+                    n_docs,
+                    pred_abstain,
+                    unc,
+                    top1_ev.clamp(0.0, 1.0),
+                    total_items as u64,
+                )
+                .0
+            } else {
+                let win_texts: Vec<&str> = ranked
+                    .iter()
+                    .take(2)
+                    .map(|&ti| turns[ti].text.as_str())
+                    .collect();
+                extract_grounded_thought_ir_answer(
+                    mem_ref,
+                    &en,
+                    &q.question,
+                    &win_texts,
+                    pred_abstain,
+                    unc,
+                    top1_ev.clamp(0.0, 1.0),
+                    total_items as u64,
+                )
+                .0
+            };
             if has_raw_id_leak(&ir) {
                 raw_id_leaks += 1;
             }
@@ -4331,7 +4688,7 @@ fn evaluate_locomo2b(
 // Local Stateless `Qwen3-4B + Naive RAG` Control (`R-316`)
 // ---------------------------------------------------------------------------
 
-fn select_stratified_lme_indices(items: &[LmeItem], max_items: usize) -> Vec<usize> {
+fn select_stratified_lme_indices_meta(items: &[LmeItemMeta], max_items: usize) -> Vec<usize> {
     if max_items == 0 || max_items >= items.len() {
         return (0..items.len()).collect();
     }
@@ -4369,6 +4726,18 @@ fn select_stratified_lme_indices(items: &[LmeItem], max_items: usize) -> Vec<usi
     picked.sort_unstable();
     picked.dedup();
     picked
+}
+
+#[allow(dead_code)]
+fn select_stratified_lme_indices(items: &[LmeItem], max_items: usize) -> Vec<usize> {
+    let metas: Vec<LmeItemMeta> = items
+        .iter()
+        .map(|it| LmeItemMeta {
+            question_id: it.question_id.clone(),
+            question_type: it.question_type.clone(),
+        })
+        .collect();
+    select_stratified_lme_indices_meta(&metas, max_items)
 }
 
 fn select_stratified_locomo_ids(convs: &[LoCoMoConvRaw], max_items: usize) -> HashSet<usize> {
@@ -4446,7 +4815,7 @@ fn run_pillar2b_local_llm_control(
     url: &str,
     model: &str,
     model_size_mib: f64,
-    lme_s_items: Option<&[LmeItem]>,
+    lme_s_path: Option<&Path>,
     locomo_convs: Option<&[LoCoMoConvRaw]>,
     max_lme: usize,
     max_locomo: usize,
@@ -4467,10 +4836,26 @@ fn run_pillar2b_local_llm_control(
     let mut locomo_neuro = None;
     let mut locomo_llm = None;
 
-    if let Some(items) = lme_s_items {
-        let idxs = select_stratified_lme_indices(items, max_lme);
+    if let Some(s_path) = lme_s_path {
+        let mut metas = Vec::new();
+        stream_json_seq::<LmeItemMeta, _>(s_path, |_, m| metas.push(m))
+            .map_err(|e| e.to_string())?;
+        let idxs = select_stratified_lme_indices_meta(&metas, max_lme);
+        let idx_set: HashSet<usize> = idxs.iter().copied().collect();
+
+        // Pass 1: streaming neuroaxis evaluation on the exact 150 indices (keeps RSS minimal).
+        let arch_n = tmp_dir.join("lme_s_llm_neuro.cborlog");
+        let mut acc = Lme2bAcc::new("s", PartCArm::Pillar2bFull);
         let mut dummy_s = Vec::new();
-        let nr = evaluate_lme2b("s", items, PartCArm::Pillar2bFull, Some(&idxs), live_mem, tmp_dir, &mut dummy_s);
+        let mut pos_n = 0usize;
+        stream_json_seq::<LmeItem, _>(s_path, |eval_pos, item| {
+            if idx_set.contains(&eval_pos) {
+                eval_lme2b_item(&mut acc, pos_n, eval_pos, &item, &[], live_mem, &arch_n, &mut dummy_s);
+                pos_n += 1;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        let nr = acc.finish();
         lme_s_neuro = Some(LlmRagSubsetMetrics {
             system: "neuroaxis_pillar2b_full".to_string(),
             dataset: "longmemeval_s".to_string(),
@@ -4489,6 +4874,7 @@ fn run_pillar2b_local_llm_control(
             http_errors: 0,
         });
 
+        // Pass 2: streaming Qwen3-4B + naive RAG control on the exact same 150 indices.
         let t0 = Instant::now();
         let mut ans_cnt = 0usize;
         let mut abs_cnt = 0usize;
@@ -4500,9 +4886,14 @@ fn run_pillar2b_local_llm_control(
         let mut ans_ok = 0usize;
         let mut parse_err = 0usize;
         let mut http_err = 0usize;
+        let mut si = 0usize;
 
-        for (si, &eval_pos) in idxs.iter().enumerate() {
-            let item = &items[eval_pos];
+        stream_json_seq::<LmeItem, _>(s_path, |eval_pos, item| {
+            if !idx_set.contains(&eval_pos) {
+                return;
+            }
+            let cur_si = si;
+            si += 1;
             let is_abs = item.question_id.ends_with("_abs");
             let gold = json_val_to_str(&item.answer);
             let mut flat_turns: Vec<(String, String, HashSet<String>)> = Vec::new();
@@ -4551,7 +4942,7 @@ fn run_pillar2b_local_llm_control(
             let (pred_abs, pred_val) =
                 match call_llm_rag_qa(&addr, &path, &resolved_model, &item.question, &ctx) {
                     Ok((pa, pv, raw)) => {
-                        if si < 3 {
+                        if cur_si < 3 {
                             samples.push(format!(
                                 "Qwen3-4B LME-S[{eval_pos}] ({}) q='{}' gold='{}' raw={}",
                                 item.question_type,
@@ -4597,7 +4988,8 @@ fn run_pillar2b_local_llm_control(
                     }
                 }
             }
-        }
+        })
+        .map_err(|e| e.to_string())?;
         let el = t0.elapsed().as_secs_f64() * 1000.0;
         let pct = |h: usize, d: usize| if d > 0 { 100.0 * h as f32 / d as f32 } else { 0.0 };
         lme_s_llm = Some(LlmRagSubsetMetrics {
@@ -4868,16 +5260,32 @@ pub fn run_pillar2b_bench(cfg: &Pillar2bBenchConfig) -> Result<Pillar2bBenchRepo
     let run_oracle = matches!(cfg.lme_split, LmeSplitMode::Oracle | LmeSplitMode::Both);
     let run_s = matches!(cfg.lme_split, LmeSplitMode::S | LmeSplitMode::Both);
 
-    let lme_oracle_items = if run_oracle && lme_oracle_path.is_file() {
-        Some(load_lme_items(&lme_oracle_path)?)
-    } else {
-        None
-    };
-    let lme_s_items = if run_s && lme_s_path.is_file() {
-        Some(load_lme_items(&lme_s_path)?)
-    } else {
-        None
-    };
+    let (mut lme_oracle_lex, mut lme_oracle_step0, mut lme_oracle_full) = (None, None, None);
+    if run_oracle && lme_oracle_path.is_file() {
+        let items = load_lme_items(&lme_oracle_path)?;
+        lme_oracle_lex = Some(evaluate_lme2b("oracle", &items, PartCArm::LexicalBm25, None, live_ref, tmp.path(), &mut samples));
+        lme_oracle_step0 = Some(evaluate_lme2b("oracle", &items, PartCArm::Step0Multiview, None, live_ref, tmp.path(), &mut samples));
+        if !cfg.step0_only {
+            lme_oracle_full = Some(evaluate_lme2b("oracle", &items, PartCArm::Pillar2bFull, None, live_ref, tmp.path(), &mut samples));
+        }
+        // `items` dropped here before streaming `longmemeval_s_cleaned.json`.
+    }
+
+    let lme_s_path_opt = (run_s && lme_s_path.is_file()).then_some(lme_s_path.as_path());
+    let (mut lme_s_lex, mut lme_s_step0, mut lme_s_full) = (None, None, None);
+    if let Some(s_path) = lme_s_path_opt {
+        let (lx, s0, fl) = evaluate_lme_s_streaming(
+            s_path,
+            !cfg.step0_only,
+            live_ref,
+            tmp.path(),
+            &mut samples,
+        )?;
+        lme_s_lex = Some(lx);
+        lme_s_step0 = Some(s0);
+        lme_s_full = fl;
+    }
+
     let locomo_convs: Option<Vec<LoCoMoConvRaw>> = if locomo_path.is_file() {
         let raw = fs::read_to_string(&locomo_path)
             .map_err(|e| WorkspaceError::Store(format!("read {}: {e}", locomo_path.display())))?;
@@ -4888,24 +5296,6 @@ pub fn run_pillar2b_bench(cfg: &Pillar2bBenchConfig) -> Result<Pillar2bBenchRepo
     } else {
         None
     };
-
-    let (mut lme_oracle_lex, mut lme_oracle_step0, mut lme_oracle_full) = (None, None, None);
-    if let Some(ref items) = lme_oracle_items {
-        lme_oracle_lex = Some(evaluate_lme2b("oracle", items, PartCArm::LexicalBm25, None, live_ref, tmp.path(), &mut samples));
-        lme_oracle_step0 = Some(evaluate_lme2b("oracle", items, PartCArm::Step0Multiview, None, live_ref, tmp.path(), &mut samples));
-        if !cfg.step0_only {
-            lme_oracle_full = Some(evaluate_lme2b("oracle", items, PartCArm::Pillar2bFull, None, live_ref, tmp.path(), &mut samples));
-        }
-    }
-
-    let (mut lme_s_lex, mut lme_s_step0, mut lme_s_full) = (None, None, None);
-    if let Some(ref items) = lme_s_items {
-        lme_s_lex = Some(evaluate_lme2b("s", items, PartCArm::LexicalBm25, None, live_ref, tmp.path(), &mut samples));
-        lme_s_step0 = Some(evaluate_lme2b("s", items, PartCArm::Step0Multiview, None, live_ref, tmp.path(), &mut samples));
-        if !cfg.step0_only {
-            lme_s_full = Some(evaluate_lme2b("s", items, PartCArm::Pillar2bFull, None, live_ref, tmp.path(), &mut samples));
-        }
-    }
 
     let (mut locomo_lex, mut locomo_step0, mut locomo_full) = (None, None, None);
     if let Some(ref convs) = locomo_convs {
@@ -4923,7 +5313,7 @@ pub fn run_pillar2b_bench(cfg: &Pillar2bBenchConfig) -> Result<Pillar2bBenchRepo
                     url,
                     model,
                     cfg.llm_model_mib,
-                    lme_s_items.as_deref(),
+                    lme_s_path_opt,
                     locomo_convs.as_deref(),
                     cfg.llm_max_lme,
                     cfg.llm_max_locomo,
@@ -5103,5 +5493,45 @@ mod tests {
         );
         assert!(!samples.is_empty());
         assert!(!samples[0].contains("recalled_memory_evidence"));
+    }
+
+    #[test]
+    fn m132c_3_pillar2b_facet_scoped_supersession_and_streaming_lme_parity() {
+        let tmp = TempDirGuard::new("m132c_facet_stream").expect("tmp");
+        let arch = tmp.path().join("facet.cborlog");
+        let en = LanguageTag::en();
+        let mut nm = NativeConversationMemory::new(&arch);
+        let df: HashMap<&str, usize> = HashMap::new();
+
+        // Unrelated HasProperty turns must NOT cross-supersede each other.
+        let t0: HashSet<String> = extract_stemmed_tokens("I bought a guitar yesterday.").into_iter().collect();
+        let t1: HashSet<String> = extract_stemmed_tokens("I bought a laptop today.").into_iter().collect();
+        nm.ingest_turn(0, true, "I bought a guitar yesterday.", 10.0, &t0, &df, &[], None, &en);
+        nm.ingest_turn(1, true, "I bought a laptop today.", 34.0, &t1, &df, &[], None, &en);
+        assert!(
+            nm.latest_successor(0).is_none(),
+            "unrelated guitar and laptop purchases must not supersede each other"
+        );
+
+        // Same-facet functional update (residence) MUST supersede.
+        let t2: HashSet<String> = extract_stemmed_tokens("I live in Boston.").into_iter().collect();
+        let t3: HashSet<String> = extract_stemmed_tokens("I moved to Seattle.").into_iter().collect();
+        nm.ingest_turn(2, true, "I live in Boston.", 50.0, &t2, &df, &[], None, &en);
+        nm.ingest_turn(3, true, "I moved to Seattle.", 90.0, &t3, &df, &[], None, &en);
+        assert_eq!(nm.latest_successor(2).map(|(idx, _)| idx), Some(3));
+
+        // Streaming JSON sequence reader matches load_lme_items identically.
+        let json_path = tmp.path().join("mini_lme.json");
+        let raw = r#"[
+          {"question_id":"q1","question_type":"knowledge-update","question":"Where do I live?","answer":"Seattle","question_date":"2023/05/10 (Wed) 10:00","haystack_dates":["2023/05/01 (Mon) 10:00"],"haystack_sessions":[[{"role":"user","content":"I moved to Seattle.","has_answer":true}]]},
+          {"question_id":"q2_abs","question_type":"single-session-user","question":"What is my pet name?","answer":"unknown","haystack_dates":["2023/05/02 (Tue) 10:00"],"haystack_sessions":[[{"role":"user","content":"I like coffee.","has_answer":false}]]}
+        ]"#;
+        fs::write(&json_path, raw).expect("write mini json");
+        let loaded = load_lme_items(&json_path).expect("load");
+        let mut streamed = Vec::new();
+        stream_json_seq::<LmeItem, _>(&json_path, |_, it| streamed.push(it)).expect("stream");
+        assert_eq!(loaded.len(), streamed.len());
+        assert_eq!(loaded[0].question_id, streamed[0].question_id);
+        assert_eq!(loaded[1].question_id, streamed[1].question_id);
     }
 }
