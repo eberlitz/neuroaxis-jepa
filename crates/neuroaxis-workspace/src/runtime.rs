@@ -2075,6 +2075,13 @@ mod tests {
             "expected autonomous Idle ticks to trigger organic sleep consolidation"
         );
 
+        // Synchronize with the worker thread before draining subscriber channels so
+        // language/motor pipelines have processed every epoch emitted so far (including
+        // the sleep tick observed on eeg_rx).
+        handle.set_paused(true).expect("pause after sleep");
+        let stats = handle.stats().expect("stats query");
+        let returned_engine = runtime.shutdown().expect("clean shutdown returns engine");
+
         let speeches: Vec<_> = speech_rx.try_iter().collect();
         // Verify pure InternalRuminate ticks without milestone actions did not leak speech.
         let rumination_leaks = eeg_packets
@@ -2115,11 +2122,9 @@ mod tests {
             "expected organic sleep to emit Rest motor command"
         );
 
-        let stats = handle.stats().expect("stats query");
         assert!(stats.total_ticks >= 6 && stats.idle_ticks >= 4);
         assert!(stats.mean_step_ms.is_finite());
 
-        let returned_engine = runtime.shutdown().expect("clean shutdown returns engine");
         assert!(returned_engine.sleep_cycles() >= 1);
     }
 
