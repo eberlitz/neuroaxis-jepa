@@ -727,7 +727,7 @@ impl JepaProgramProposer {
         let idx = self.concept_ids.len();
         self.concept_ids.push(cid);
         self.concept_index.insert(cid, idx);
-        let mut st = self.seed ^ (cid.0 as u64).wrapping_mul(0x517cc1b727220a95) ^ (idx as u64);
+        let mut st = self.seed ^ (cid.0 as u64).wrapping_mul(0x517cc1b727220a95);
         let scale = (1.0 / self.hidden_dim.max(1) as f32).sqrt() * 0.3;
         for _ in 0..self.hidden_dim {
             self.w_prop.push(proposer_rand_sym(&mut st, scale));
@@ -800,13 +800,34 @@ impl JepaProgramProposer {
     }
 
     /// Trains both the multi-label concept proposal head and the decoupled execution-guided
-    /// value MLP strictly on Wake-only real examples (`weight_decay = 1e-4`).
+    /// value MLP strictly on Wake-only real examples (`weight_decay = 1e-4`, `label_smooth = 0.0`).
     pub fn train_on_wake_examples(
         &mut self,
         concept_examples: &[(Vec<f32>, Vec<ConceptId>)],
         value_examples: &[(Vec<f32>, bool)],
         epochs: usize,
         lr: f32,
+    ) {
+        self.train_on_wake_examples_regularized(
+            concept_examples,
+            value_examples,
+            epochs,
+            lr,
+            1e-4,
+            0.0,
+        );
+    }
+
+    /// Regularized Wake-only training with deterministic per-epoch shuffling, symmetric label
+    /// smoothing, and configurable L2 weight decay (`M129c-2`, `R-324`).
+    pub fn train_on_wake_examples_regularized(
+        &mut self,
+        concept_examples: &[(Vec<f32>, Vec<ConceptId>)],
+        value_examples: &[(Vec<f32>, bool)],
+        epochs: usize,
+        lr: f32,
+        weight_decay: f32,
+        label_smooth: f32,
     ) {
         if concept_examples.is_empty() && value_examples.is_empty() {
             return;
@@ -821,15 +842,32 @@ impl JepaProgramProposer {
         let id = self.input_dim;
         let vhd = self.val_hidden_dim;
         let vid = self.val_input_dim;
-        let wd = 1e-4f32;
+        let wd = weight_decay.max(0.0);
+        let smooth = label_smooth.clamp(0.0, 0.20);
+        let pos_weight = if smooth > 0.0 { 2.0f32 } else { 2.5f32 };
         let mut h_buf = vec![0.0f32; hd];
         let mut dh = vec![0.0f32; hd];
         let mut vh_buf = vec![0.0f32; vhd];
         let mut dvh = vec![0.0f32; vhd];
+        let mut c_order: Vec<usize> = (0..concept_examples.len()).collect();
+        let mut v_order: Vec<usize> = (0..value_examples.len()).collect();
 
-        for _ in 0..epochs {
+        for ep in 0..epochs {
+            let mut c_rng = self.seed ^ (ep as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for i in (1..c_order.len()).rev() {
+                let j = (proposer_splitmix64(&mut c_rng) as usize) % (i + 1);
+                c_order.swap(i, j);
+            }
+            let mut v_rng =
+                self.seed ^ ((ep as u64).wrapping_add(1)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            for i in (1..v_order.len()).rev() {
+                let j = (proposer_splitmix64(&mut v_rng) as usize) % (i + 1);
+                v_order.swap(i, j);
+            }
+
             // 1. Multi-label BCE on concept presence (512 -> hidden -> concepts)
-            for (x, pos_cids) in concept_examples {
+            for &ex_idx in &c_order {
+                let (x, pos_cids) = &concept_examples[ex_idx];
                 let d = id.min(x.len());
                 for j in 0..hd {
                     let row = &self.w1[j * id..(j + 1) * id];
@@ -843,7 +881,8 @@ impl JepaProgramProposer {
                 if num_c > 0 {
                     for ci in 0..num_c {
                         let cid = self.concept_ids[ci];
-                        let target = if pos_cids.contains(&cid) { 1.0f32 } else { 0.0f32 };
+                        let is_pos = pos_cids.contains(&cid);
+                        let target = if is_pos { 1.0 - smooth } else { smooth };
                         let row_off = ci * hd;
                         let mut logit = self.b_prop[ci];
                         for j in 0..hd {
@@ -851,7 +890,7 @@ impl JepaProgramProposer {
                         }
                         let prob = proposer_sigmoid(logit);
                         // Boost positive gradient slightly to counter sparse multi-label imbalance.
-                        let weight = if target > 0.5 { 2.5f32 } else { 1.0f32 };
+                        let weight = if is_pos { pos_weight } else { 1.0f32 };
                         let grad = (prob - target) * weight;
                         for j in 0..hd {
                             let w_old = self.w_prop[row_off + j];
@@ -877,7 +916,8 @@ impl JepaProgramProposer {
 
             // 2. Binary cross-entropy on decoupled intermediate state value MLP (96 -> 32 -> 1)
             if vhd > 0 && vid > 0 {
-                for (x, is_good) in value_examples {
+                for &ex_idx in &v_order {
+                    let (x, is_good) = &value_examples[ex_idx];
                     let d = vid.min(x.len());
                     for j in 0..vhd {
                         let row = &self.w_val1[j * vid..(j + 1) * vid];
@@ -892,7 +932,7 @@ impl JepaProgramProposer {
                         logit += self.w_val2[j] * vh_buf[j];
                     }
                     let prob = proposer_sigmoid(logit);
-                    let target = if *is_good { 1.0f32 } else { 0.0f32 };
+                    let target = if *is_good { 1.0 - smooth } else { smooth };
                     let grad = (prob - target) * 0.5;
                     for j in 0..vhd {
                         let w_old = self.w_val2[j];
@@ -947,5 +987,41 @@ mod tests {
         assert!(s1.get(&c1).copied().unwrap_or(0.0) > s1.get(&c2).copied().unwrap_or(1.0));
         assert!(s2.get(&c2).copied().unwrap_or(0.0) > s2.get(&c1).copied().unwrap_or(1.0));
         assert!(prop.predict_value(&x1) > prop.predict_value(&x2));
+    }
+
+    #[test]
+    fn m129c_2_jepa_proposer_regularized_init_invariant_to_registration_order() {
+        let mut p_a = JepaProgramProposer::new(16, 16, 127);
+        let mut p_b = JepaProgramProposer::new(16, 16, 127);
+        let idx_a = p_a.ensure_concept(ConceptId(42));
+        for extra in 1..=11 {
+            p_b.ensure_concept(ConceptId(extra));
+        }
+        let idx_b = p_b.ensure_concept(ConceptId(42));
+        let row_a = &p_a.w_prop[idx_a * p_a.hidden_dim..(idx_a + 1) * p_a.hidden_dim];
+        let row_b = &p_b.w_prop[idx_b * p_b.hidden_dim..(idx_b + 1) * p_b.hidden_dim];
+        assert_eq!(row_a, row_b);
+        assert_eq!(p_a.b_prop[idx_a], p_b.b_prop[idx_b]);
+
+        let mut x1 = vec![0.0f32; 16];
+        x1[0] = 1.0;
+        let mut x2 = vec![0.0f32; 16];
+        x2[1] = 1.0;
+        let c1 = ConceptId(100);
+        let c2 = ConceptId(200);
+        p_a.train_on_wake_examples_regularized(
+            &[(x1.clone(), vec![c1]), (x2.clone(), vec![c2])],
+            &[(x1.clone(), true), (x2.clone(), false)],
+            16,
+            0.05,
+            8e-3,
+            0.08,
+        );
+        let s1 = p_a.propose_scores(&x1);
+        let p_pos = s1.get(&c1).copied().unwrap_or(0.0);
+        let p_neg = s1.get(&c2).copied().unwrap_or(1.0);
+        assert!(p_pos > p_neg);
+        assert!(p_pos > 0.05 && p_pos < 0.95);
+        assert!(p_neg > 0.05 && p_neg < 0.95);
     }
 }

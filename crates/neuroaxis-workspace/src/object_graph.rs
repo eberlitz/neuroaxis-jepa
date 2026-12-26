@@ -12,8 +12,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use neuroaxis_core::{
-    ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, EvalFailure, LanguageTag, ProgramHost,
-    l2_normalize,
+    ConceptExpr, ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, EvalFailure, LanguageTag,
+    ProgramHost, l2_normalize,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -953,12 +953,15 @@ pub struct TaskConstraintProfile {
     pub all_smaller: bool,
     pub all_larger: bool,
     pub all_1x1: bool,
+    pub all_height_1: bool,
+    pub all_width_1: bool,
     pub all_1x_const_w: Option<usize>,
     pub all_const_h_x1: Option<usize>,
     pub inferred_new_colors: Vec<i64>,
     pub inferred_color_swap: Option<(i64, i64)>,
     pub has_divider_all_train: bool,
     pub has_hollow_all_train: bool,
+    pub has_multicolor_anchor: bool,
     pub inferred_tile_h2: bool,
     pub inferred_tile_v2: bool,
     pub inferred_tile_2x2: bool,
@@ -974,6 +977,8 @@ impl TaskConstraintProfile {
         let mut all_smaller = true;
         let mut all_larger = true;
         let mut all_1x1 = true;
+        let mut all_height_1 = true;
+        let mut all_width_1 = true;
         let mut first_1x_w: Option<usize> = None;
         let mut all_1x_const = true;
         let mut first_h_x1: Option<usize> = None;
@@ -983,6 +988,7 @@ impl TaskConstraintProfile {
         let mut inferred_tile_2x2 = true;
         let mut has_divider_all_train = true;
         let mut has_hollow_all_train = true;
+        let mut has_multicolor_anchor = true;
         let mut new_color_votes: [usize; 10] = [0; 10];
         let mut swap_candidates: Option<HashSet<(u8, u8)>> = None;
         let mut palette_drop_all = true;
@@ -1003,6 +1009,12 @@ impl TaskConstraintProfile {
             }
             if oh != 1 || ow != 1 {
                 all_1x1 = false;
+            }
+            if oh != 1 || ow < 1 {
+                all_height_1 = false;
+            }
+            if ow != 1 || oh <= 1 {
+                all_width_1 = false;
             }
             if oh == 1 {
                 match first_1x_w {
@@ -1062,11 +1074,15 @@ impl TaskConstraintProfile {
 
             let o4 = segment_grid(&p.input, bg, SegmentationMode::Conn4);
             let o8 = segment_grid(&p.input, bg, SegmentationMode::Conn8);
+            let om = segment_grid(&p.input, bg, SegmentationMode::Multicolor4);
             if !o4.iter().any(|o| o.is_divider()) {
                 has_divider_all_train = false;
             }
             if !o4.iter().any(|o| o.has_hole) && !o8.iter().any(|o| o.has_hole) {
                 has_hollow_all_train = false;
+            }
+            if select_anchor(&om, OgOp::AnchorMulticolor).is_none() {
+                has_multicolor_anchor = false;
             }
         }
 
@@ -1092,12 +1108,15 @@ impl TaskConstraintProfile {
             all_smaller,
             all_larger,
             all_1x1,
+            all_height_1,
+            all_width_1,
             all_1x_const_w: if all_1x_const { first_1x_w } else { None },
             all_const_h_x1: if all_hx1_const { first_h_x1 } else { None },
             inferred_new_colors,
             inferred_color_swap,
             has_divider_all_train,
             has_hollow_all_train,
+            has_multicolor_anchor,
             inferred_tile_h2,
             inferred_tile_v2,
             inferred_tile_2x2,
@@ -1881,37 +1900,58 @@ pub fn render_objects_op(
             if objs.is_empty() {
                 return None;
             }
+            let preserve_order = (4..=7).contains(&param1);
+            let gap = if matches!(param1, 5 | 7) { 0usize } else { 1usize };
+            let far_align = matches!(param1, 6 | 7);
             let mut sorted: Vec<&VisualObject> = objs.iter().collect();
-            match param1 {
-                0 => sorted.sort_by_key(|o| o.area),
-                1 => sorted.sort_by_key(|o| std::cmp::Reverse(o.area)),
-                2 => sorted.sort_by_key(|o| o.primary_color),
-                _ => sorted.sort_by_key(|o| (o.bbox.0, o.bbox.2)),
+            if !preserve_order {
+                match param1 {
+                    0 => sorted.sort_by_key(|o| o.area),
+                    1 => sorted.sort_by_key(|o| std::cmp::Reverse(o.area)),
+                    2 => sorted.sort_by_key(|o| o.primary_color),
+                    _ => sorted.sort_by_key(|o| (o.bbox.0, o.bbox.2)),
+                }
             }
             if op == OgOp::SortAndPackH {
                 let nh = sorted.iter().map(|o| o.bbox_h()).max().unwrap_or(1);
                 let nw: usize = sorted.iter().map(|o| o.bbox_w()).sum::<usize>()
-                    + sorted.len().saturating_sub(1);
+                    + sorted.len().saturating_sub(1) * gap;
+                if nh == 0 || nw == 0 || nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                    return None;
+                }
                 let mut g = Grid::filled(nh, nw, bg)?;
                 let mut cursor = 0usize;
                 for o in sorted {
+                    let r_off = if far_align {
+                        nh.saturating_sub(o.bbox_h())
+                    } else {
+                        0
+                    };
                     for &(r, c, cl) in &o.cells {
-                        g.set(r - o.bbox.0, cursor + (c - o.bbox.2), cl);
+                        g.set(r_off + (r - o.bbox.0), cursor + (c - o.bbox.2), cl);
                     }
-                    cursor += o.bbox_w() + 1;
+                    cursor += o.bbox_w() + gap;
                 }
                 out.current = g;
             } else {
                 let nw = sorted.iter().map(|o| o.bbox_w()).max().unwrap_or(1);
                 let nh: usize = sorted.iter().map(|o| o.bbox_h()).sum::<usize>()
-                    + sorted.len().saturating_sub(1);
+                    + sorted.len().saturating_sub(1) * gap;
+                if nh == 0 || nw == 0 || nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                    return None;
+                }
                 let mut g = Grid::filled(nh, nw, bg)?;
                 let mut cursor = 0usize;
                 for o in sorted {
+                    let c_off = if far_align {
+                        nw.saturating_sub(o.bbox_w())
+                    } else {
+                        0
+                    };
                     for &(r, c, cl) in &o.cells {
-                        g.set(cursor + (r - o.bbox.0), c - o.bbox.2, cl);
+                        g.set(cursor + (r - o.bbox.0), c_off + (c - o.bbox.2), cl);
                     }
-                    cursor += o.bbox_h() + 1;
+                    cursor += o.bbox_h() + gap;
                 }
                 out.current = g;
             }
@@ -2095,6 +2135,47 @@ pub fn sort_objects_by_key(objs: &[VisualObject], key: i64) -> Option<Vec<Visual
                 o.center_c2,
             )
         }),
+        8 => out.sort_by_key(|o| (o.bbox_h(), o.area, o.center_r2, o.center_c2)),
+        9 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.bbox_h()),
+                std::cmp::Reverse(o.area),
+                o.center_r2,
+                o.center_c2,
+            )
+        }),
+        10 => out.sort_by_key(|o| (o.bbox_w(), o.area, o.center_r2, o.center_c2)),
+        11 => out.sort_by_key(|o| {
+            (
+                std::cmp::Reverse(o.bbox_w()),
+                std::cmp::Reverse(o.area),
+                o.center_r2,
+                o.center_c2,
+            )
+        }),
+        12 | 13 => {
+            let mut freq = [0usize; 10];
+            for o in objs {
+                if (o.primary_color as usize) < 10 {
+                    freq[o.primary_color as usize] += o.area;
+                }
+            }
+            let c_freq = |o: &VisualObject| {
+                freq.get(o.primary_color as usize).copied().unwrap_or(0)
+            };
+            if key == 12 {
+                out.sort_by_key(|o| (c_freq(o), o.area, o.center_r2, o.center_c2));
+            } else {
+                out.sort_by_key(|o| {
+                    (
+                        std::cmp::Reverse(c_freq(o)),
+                        std::cmp::Reverse(o.area),
+                        o.center_r2,
+                        o.center_c2,
+                    )
+                });
+            }
+        }
         _ => return None,
     }
     Some(out)
@@ -3483,6 +3564,153 @@ impl ProgramHost for ObjectGraphHost {
             v.canonical_key(out);
         }
     }
+
+    fn reject_stitch_abstraction(
+        &self,
+        body: &ConceptExpr,
+        arity: u8,
+        support: usize,
+        _mdl_gain: f32,
+    ) -> bool {
+        if arity == 0 {
+            return true;
+        }
+        if matches!(
+            body,
+            ConceptExpr::Lambda { .. }
+                | ConceptExpr::RelMatch { .. }
+                | ConceptExpr::Not(_)
+                | ConceptExpr::If { .. }
+                | ConceptExpr::Cmp { .. }
+        ) {
+            return true;
+        }
+        if body.ast_cost() > 10 && support < 3 {
+            return true;
+        }
+        if count_nested_filters(body) >= 3 {
+            return true;
+        }
+        if let ConceptExpr::Call { concept, .. } = body {
+            if let Some(&op) = self.cid_to_op.get(concept) {
+                if !is_grid_or_obj_list_op(op) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Returns whether `op` produces a `Grid` or `List<VisualObject>` (eligible root for `Stitch` macros).
+pub fn is_grid_or_obj_list_op(op: OgOp) -> bool {
+    matches!(
+        op,
+        OgOp::Objects4Conn
+            | OgOp::Objects8Conn
+            | OgOp::ObjectsMulticolor
+            | OgOp::ObjectsByColor
+            | OgOp::SortObjects
+            | OgOp::SortByAnchorColorOrder
+            | OgOp::ListSlice
+            | OgOp::FoldPackAfterPrev
+            | OgOp::FoldConnectToPrev
+            | OgOp::FoldRecolorByRankFromAnchor
+            | OgOp::FoldPropagateShiftStep
+            | OgOp::RenderOnBg
+            | OgOp::RenderOntoGrid
+            | OgOp::ClearObjectsFromGrid
+            | OgOp::RenderKeepWithAnchor
+            | OgOp::CropObjectsTight
+            | OgOp::CropObjectInteriorFromGrid
+            | OgOp::ExtractColorSwatch
+            | OgOp::CountToBar
+            | OgOp::SortAndPackH
+            | OgOp::SortAndPackV
+            | OgOp::ReorderObjectsInSlots
+            | OgOp::StampTemplateAtTargets
+            | OgOp::PlaceInSlots
+            | OgOp::GridEmptyBg
+            | OgOp::FoldPaintObj
+            | OgOp::FoldStackDir
+            | OgOp::GridFlipH
+            | OgOp::GridFlipV
+            | OgOp::GridRot90
+            | OgOp::GridRot180
+            | OgOp::GridRot270
+            | OgOp::GridTranspose
+            | OgOp::GridCropFg
+            | OgOp::GridPadToOriginal
+            | OgOp::GridTileH2
+            | OgOp::GridTileV2
+            | OgOp::GridTile2x2
+            | OgOp::GridConcatH
+            | OgOp::GridConcatV
+            | OgOp::GridCompleteSymH
+            | OgOp::GridCompleteSymV
+            | OgOp::GridCompleteSymRot180
+            | OgOp::GridGravityDir
+            | OgOp::GridRecolorColor
+            | OgOp::GridOverlay
+            | OgOp::GridSubtract
+            | OgOp::GridMask
+            | OgOp::GridExtractCenterCell
+            | OgOp::GridMarkCenter
+            | OgOp::GridCropAboveDivider
+            | OgOp::GridCropBelowDivider
+            | OgOp::GridFillEnclosed
+            | OgOp::GridFillBbox
+            | OgOp::GridOutlineFg
+            | OgOp::GridInteriorFg
+            | OgOp::GridOverlayOriginal
+            | OgOp::GridOverlayOntoOriginal
+            | OgOp::GridSubtractOriginal
+            | OgOp::GridMaskOriginal
+            | OgOp::GridConnectCollinearH
+            | OgOp::GridConnectCollinearV
+            | OgOp::GridDenoiseNeighbors
+            | OgOp::GridRecolorDominant
+            | OgOp::GridRecolorRarest
+    )
+}
+
+/// Counts maximum nested `Filter` depth inside an expression (`M129c-3a`).
+pub fn count_nested_filters(expr: &ConceptExpr) -> usize {
+    match expr {
+        ConceptExpr::Filter { list, pred } => {
+            1 + count_nested_filters(list).max(count_nested_filters(pred))
+        }
+        ConceptExpr::Map { list, func } => {
+            count_nested_filters(list).max(count_nested_filters(func))
+        }
+        ConceptExpr::Fold { list, init, func } => count_nested_filters(list)
+            .max(count_nested_filters(init))
+            .max(count_nested_filters(func)),
+        ConceptExpr::Compose { first, second } => {
+            count_nested_filters(first).max(count_nested_filters(second))
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => count_nested_filters(body),
+        ConceptExpr::Call { args, .. } | ConceptExpr::RelMatch { args, .. } => {
+            args.iter().map(count_nested_filters).max().unwrap_or(0)
+        }
+        ConceptExpr::Seq(items) | ConceptExpr::Fallback(items) | ConceptExpr::And(items) => {
+            items.iter().map(count_nested_filters).max().unwrap_or(0)
+        }
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => count_nested_filters(cond)
+            .max(count_nested_filters(then_br))
+            .max(count_nested_filters(else_br)),
+        ConceptExpr::RepeatUntil { cond, body, .. } => {
+            count_nested_filters(cond).max(count_nested_filters(body))
+        }
+        ConceptExpr::Cmp { left, right, .. } => {
+            count_nested_filters(left).max(count_nested_filters(right))
+        }
+        ConceptExpr::Var(_) | ConceptExpr::Const(_) => 0,
+    }
 }
 
 /// Zero-BFS `96d` visual feature vector for fast inner-loop `JepaProgramProposer` value scoring (`M129-3`).
@@ -4318,5 +4546,107 @@ mod tests {
         assert_eq!(kept.len(), 1); // area(3) == 2 <= area(2) == 4
         let kept = fold_list_step(OgOp::FoldPropagateShiftStep, &kept, &sorted[2], None, 0).unwrap();
         assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn m129c_1_ordinal_sort_keys_order_preserving_pack_and_stitch_filter() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let reg = ObjectGraphRegistry::seed_into(&mut mem, &LanguageTag::new("en"));
+        let host = ObjectGraphHost::from_registry(&reg);
+
+        // Tall narrow bar (color 2, h=4, w=1, area=4), short wide bar (color 3, h=1, w=3, area=3),
+        // medium bar (color 4, h=2, w=2, area=4).
+        let g = grid_from_str(&[
+            "2 . . . . . .",
+            "2 . . . . . .",
+            "2 . 3 3 3 . .",
+            "2 . . . . 4 4",
+            ". . . . . 4 4",
+        ]);
+        let st = GridState::from_input(&g);
+        let objs = segment_grid(&g, 0, SegmentationMode::Conn4);
+        assert_eq!(objs.len(), 3);
+
+        // Sort keys 8..=13 (bbox_h asc/desc, bbox_w asc/desc, color freq asc/desc)
+        let by_h_asc = sort_objects_by_key(&objs, 8).unwrap();
+        assert_eq!(by_h_asc[0].primary_color, 3);
+        assert_eq!(by_h_asc[2].primary_color, 2);
+        let by_h_desc = sort_objects_by_key(&objs, 9).unwrap();
+        assert_eq!(by_h_desc[0].primary_color, 2);
+        assert_eq!(by_h_desc[2].primary_color, 3);
+        let by_w_asc = sort_objects_by_key(&objs, 10).unwrap();
+        assert_eq!(by_w_asc[0].primary_color, 2);
+        assert_eq!(by_w_asc[2].primary_color, 3);
+        let by_w_desc = sort_objects_by_key(&objs, 11).unwrap();
+        assert_eq!(by_w_desc[0].primary_color, 3);
+        let by_cf_asc = sort_objects_by_key(&objs, 12).unwrap();
+        assert_eq!(by_cf_asc[0].primary_color, 3);
+        let by_cf_desc = sort_objects_by_key(&objs, 13).unwrap();
+        assert_eq!(by_cf_desc[2].primary_color, 3);
+
+        // Order-preserving SortAndPackH param1=6 (1-cell gap, bottom-aligned) & param1=5 (tight, top)
+        let packed_bot = render_objects_op(OgOp::SortAndPackH, &st, &by_h_asc, None, 6, -1)
+            .unwrap()
+            .current;
+        assert_eq!(packed_bot.height, 4);
+        assert_eq!(packed_bot.width, 3 + 1 + 2 + 1 + 1); // 8
+        assert_eq!(packed_bot.get(3, 0), Some(3)); // bottom-aligned short wide bar
+        assert_eq!(packed_bot.get(0, 7), Some(2)); // tall narrow bar at far right
+
+        let packed_tight = render_objects_op(OgOp::SortAndPackH, &st, &by_h_asc, None, 5, -1)
+            .unwrap()
+            .current;
+        assert_eq!(packed_tight.width, 3 + 2 + 1); // 6
+        assert_eq!(packed_tight.get(0, 0), Some(3));
+
+        // TaskConstraintProfile detects height=1 / width=1 / multicolor anchor
+        let prof_v = TaskConstraintProfile::from_train_pairs(&[GridPair {
+            input: g.clone(),
+            output: grid_from_str(&["2", "2", "2"]),
+        }]);
+        assert!(prof_v.all_width_1);
+        assert!(!prof_v.all_height_1);
+
+        // ObjectGraphHost::reject_stitch_abstraction rejects bare Lambda, arity=0, Anchor* root,
+        // and accepts Grid/ObjList macros and nested invented ConceptIds.
+        let bare_lam = ConceptExpr::Lambda {
+            params: 1,
+            body: Box::new(ConceptExpr::Call {
+                concept: reg.cid(OgOp::ObjCompleteSymH),
+                args: vec![ConceptExpr::Var(0)],
+            }),
+        };
+        assert!(host.reject_stitch_abstraction(&bare_lam, 1, 5, 5.0));
+        let anchor_root = ConceptExpr::Call {
+            concept: reg.cid(OgOp::AnchorLargest),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        assert!(host.reject_stitch_abstraction(&anchor_root, 1, 5, 5.0));
+        let valid_l1 = ConceptExpr::Call {
+            concept: reg.cid(OgOp::RenderOnBg),
+            args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+        };
+        assert!(!host.reject_stitch_abstraction(&valid_l1, 2, 4, 5.0));
+        assert!(host.reject_stitch_abstraction(&valid_l1, 0, 4, 5.0));
+        let nested_l2 = ConceptExpr::Call {
+            concept: ConceptId(9999),
+            args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+        };
+        assert!(!host.reject_stitch_abstraction(&nested_l2, 2, 2, 4.0));
+        // 3 nested filters rejected
+        let f1 = ConceptExpr::Filter {
+            list: Box::new(ConceptExpr::Var(0)),
+            pred: Box::new(ConceptExpr::Var(1)),
+        };
+        let f2 = ConceptExpr::Filter {
+            list: Box::new(f1),
+            pred: Box::new(ConceptExpr::Var(1)),
+        };
+        let f3 = ConceptExpr::Filter {
+            list: Box::new(f2),
+            pred: Box::new(ConceptExpr::Var(1)),
+        };
+        assert_eq!(count_nested_filters(&f3), 3);
+        assert!(host.reject_stitch_abstraction(&f3, 2, 5, 10.0));
     }
 }

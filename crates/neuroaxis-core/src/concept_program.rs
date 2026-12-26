@@ -896,6 +896,19 @@ pub trait ProgramHost {
     fn value_semantic_key(&self, v: &ConceptValue, out: &mut String) {
         v.canonical_key(out);
     }
+
+    /// Optional domain-specific abstraction filter consulted inside `Stitch` branch-and-bound
+    /// before selecting a completed abstraction candidate, preventing dead wrappers (e.g., bare
+    /// closures) or bloated low-support subtrees from consuming invention slots.
+    fn reject_stitch_abstraction(
+        &self,
+        _body: &ConceptExpr,
+        _arity: u8,
+        _support: usize,
+        _mdl_gain: f32,
+    ) -> bool {
+        false
+    }
 }
 
 /// Null host used for pure relational/structural evaluation and testing.
@@ -3248,6 +3261,7 @@ fn find_best_stitch_candidate(
     cfg: &StitchConfig,
     rejected_sigs: &HashSet<String>,
     tombstones: &VecDeque<String>,
+    host: Option<&dyn ProgramHost>,
 ) -> (Option<FoundCandidate>, usize, usize) {
     let occs = collect_occurrences(traces, cfg.min_body_cost);
     if occs.is_empty() {
@@ -3325,6 +3339,11 @@ fn find_best_stitch_candidate(
             // Definition cost: AST cost of body (compactly amortized by reuse).
             let def_cost = (body.ast_cost() as f32) * 0.5 + (state.next_param as f32) * 0.25;
             let mdl_gain = total_saving - def_cost;
+            if host.is_some_and(|h| {
+                h.reject_stitch_abstraction(&body, state.next_param, support, mdl_gain)
+            }) {
+                continue;
+            }
             if mdl_gain > best_gain && mdl_gain >= cfg.min_mdl_gain {
                 best_gain = mdl_gain;
                 let _ = chosen;
@@ -4045,8 +4064,13 @@ pub fn stitch_compress_traces(
     }
 
     for _ in 0..cfg.max_inventions_per_cycle {
-        let (cand_opt, expanded, tomb_hits) =
-            find_best_stitch_candidate(traces, cfg, &rejected_sigs, &library.refuted_tombstones);
+        let (cand_opt, expanded, tomb_hits) = find_best_stitch_candidate(
+            traces,
+            cfg,
+            &rejected_sigs,
+            &library.refuted_tombstones,
+            host.as_deref(),
+        );
         report.nodes_explored += expanded;
         report.rejected_tombstone += tomb_hits;
         let Some(cand) = cand_opt else {

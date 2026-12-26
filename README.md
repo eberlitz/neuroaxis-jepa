@@ -86,7 +86,7 @@ Evaluated strictly under the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHA
 | **Active Causal Science** (`M63`, `scientist-bench`) | **`98.6%`** (disambig `95.0%`, `safety 100%`, `AGM 98.3%`, `Minton 100%`) | `eig_steps 11.70 vs rand 14.37` · **`20.25×`** transfer node speedup | CPU/core (`0.075 s`) |
 | **Belief Revision & Continual** (`Ripple-Revision`, Seq-Domain) | **`100% / 100% / 100% / 100%`** (`BWT +0.0%`, `0` rollbacks) | Zero catastrophic forgetting across `3` sequential domains | `45.87 MiB` VRAM index |
 | **Episodic & Long-Horizon Reasoning** (`bAbI All-20`, `LongMemEval`, `LoCoMo`) | **`99.71%`** (`Core-4 100%`) · **`R@5 79.8%`** · **`R@5 57.0%`** (`LLM-free R@k`) | Strict `EngineEvalSnapshot` rollback, `0` quar/prov leaks | `982 KiB` trigram (`20 µs/q`) |
-| **`ConceptARC` External Blind** (`M129`, `D-137`, `bench concept-arc`, `116` object-graph ops) | `stratified-50-50`: **`29.2% / 31.7%`** (`70/240`, `Nodes=174.1`, `TrainFit=28/80`) · `cross-group-12v4`: **`35.8% / 36.7%`** (`43/120`, **`Nodes=158.5`**) | **`+1.67 pp`** vs flat `27.5%` (`+13.0 pp` vs `M128-5`, `+0.9 pp` vs `ws_no_jepa`) · **`+0.83 pp / -2.0%n`** vs cross-group flat `35.0%` *(Honest Charter Partial vs `>=30.0%/<=160/+3.0pp`; `max_lvl=2`, `multi_arg=9/8`)* | **`0` degen macros**, **`0` leaks**, `0` overlap, `0/20` noise, **`93.8%` ToM comp**, **`CBOR v4 PASS`**, `55–56 s` CPU |
+| **`ConceptARC` External Blind** (`M129c`, `D-144`, `bench concept-arc`, `127` object-graph ops) | `stratified-50-50`: **`30.4% / 32.9%`** (`73/240`, `Nodes=166.6`, `TrainFit=29/80`, `Order 1/15`) · `cross-group-12v4`: **`36.7% / 37.5%`** (`44/120`, **`Nodes=140.6`**, `Order 1/30`) | **`+0.83 pp`** vs flat `29.6%` (`+12.9 pp` vs `M127`, `+0.4 pp` vs `ws_no_jepa`) · `cross-group` **`+0.9 pp`** vs `ws_no_jepa` (`-0.2%n` vs flat, **`max_lvl=3, multi_arg=14`**) *(Honest Charter Partial)* | **`0` degen / bare-`Lambda`**, **`0` leaks**, `0` overlap, `0/20` noise, **`94.4%/94.7%` ToM comp**, **`CBOR v4 PASS`**, `62–64 s` CPU |
 
 Reproduce the full CPU reasoning suite locally with zero GPU cost:
 
@@ -211,7 +211,7 @@ Full system health & perceptual scores from the **`M123`/`M124` permissive build
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
 | **Recursive Abstr. (`M125`)** | `bench abstraction` (3-tier, `56` skills) | **`T1/T2/T3 100%` (`max_lvl=2`) · `rec -77.3%` · `pred PASS` (`0` noise)** | CPU/core (`65.1 ms`) |
 | **Concept Programs (`M128`)** | `list-string` / `workspace-agent` / `self-healing` | **`+50.0 pp` (`70.0%`, `L3`) · `p2_cost -86.9%` (`healed=1`) · `10/10` repaired (`0` orphaned)** | CPU/core (`1.6–80.1 ms`) |
-| **ConceptARC (`M127`/`M128`)** | `stratified-50-50` / `cross-group-12v4` (`58` ops) | `16.2% / 17.1%` · `24.2% / 25.8%` (`0` degen macros, `CBOR v4 PASS`) | CPU/core (`57–61 s`) |
+| **ConceptARC (`M129c`)** | `stratified-50-50` / `cross-group-12v4` (`127` ops) | **`30.4% / 32.9%` (`Order 1/15`)** · **`36.7% / 37.5%` (`Order 1/30`, `L3`)** (`CBOR v4 PASS`) | CPU/core (`62–64 s`) |
 
 *\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual and MCQ gaps reflect compact from-scratch permissive training budgets and flat (non-recursive) concept libraries — directly addressed by the `M125`–`M126` pivot ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md), `D-131`).*
 
