@@ -852,7 +852,7 @@ impl JepaProgramProposer {
                 loo_sims.push(mean_top_k);
             }
             loo_sims.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            self.id_sim_floor = loo_sims[(9 * n) / 20].clamp(0.38, 0.65);
+            self.id_sim_floor = loo_sims[(11 * n) / 20].clamp(0.42, 0.70);
             self.id_sim_ceil = loo_sims[(85 * n) / 100]
                 .max(self.id_sim_floor + 0.14)
                 .min(0.96);
@@ -1053,7 +1053,19 @@ impl JepaProgramProposer {
                 q_c
             };
             let p_blend = (0.35 * p_mlp + 0.65 * p_knn).clamp(1e-3, 1.0 - 1e-3);
-            let lift = proposer_logit(p_blend) - proposer_logit(q_c);
+            let pos_count = self
+                .wake_delta_concepts
+                .iter()
+                .filter(|cids| cids.contains(&cid))
+                .count();
+            let support_shrink = if pos_count >= 3 {
+                1.0f32
+            } else if pos_count == 2 {
+                0.5f32
+            } else {
+                0.0f32
+            };
+            let lift = (proposer_logit(p_blend) - proposer_logit(q_c)) * support_shrink;
             let p_cal = (0.5 + trust * (proposer_sigmoid(0.55 * lift) - 0.5)).clamp(0.48, 0.92);
             out.insert(cid, p_cal);
         }

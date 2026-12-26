@@ -538,6 +538,11 @@ pub enum OgOp {
     StampTemplateInTargetColor,
     ObjMirrorAcrossAnchor,
     ReorderColorsInSlots,
+    // M129g: general core-geometry primitives (appended to preserve IDs 1..=130).
+    IsRect,
+    RelInsideInterior,
+    ObjRecolorToAnchorColor,
+    ObjMoveToGridCenter,
 }
 
 impl OgOp {
@@ -674,6 +679,11 @@ impl OgOp {
         Self::StampTemplateInTargetColor,
         Self::ObjMirrorAcrossAnchor,
         Self::ReorderColorsInSlots,
+        // M129g: general core-geometry primitives (appended to preserve IDs 1..=130).
+        Self::IsRect,
+        Self::RelInsideInterior,
+        Self::ObjRecolorToAnchorColor,
+        Self::ObjMoveToGridCenter,
     ];
 
     pub const EXTRACTORS: &'static [OgOp] = &[
@@ -701,6 +711,7 @@ impl OgOp {
         Self::IsHorizontal,
         Self::IsVertical,
         Self::IsSquare,
+        Self::IsRect,
         Self::IsSinglePixel,
         Self::IsDivider,
         Self::TouchesBoundary,
@@ -726,6 +737,7 @@ impl OgOp {
         Self::RelLeftOf,
         Self::RelRightOf,
         Self::RelInsideBbox,
+        Self::RelInsideInterior,
         Self::RelOutsideBbox,
         Self::RelTouching,
         Self::RelSameColor,
@@ -868,6 +880,10 @@ impl OgOp {
             Self::StampTemplateInTargetColor => "stamp template in target color",
             Self::ObjMirrorAcrossAnchor => "mirror object across anchor",
             Self::ReorderColorsInSlots => "reorder colors in slots",
+            Self::IsRect => "is rectangle",
+            Self::RelInsideInterior => "inside interior of",
+            Self::ObjRecolorToAnchorColor => "recolor object to anchor color",
+            Self::ObjMoveToGridCenter => "move object to grid center",
         }
     }
 }
@@ -970,6 +986,7 @@ pub struct TaskConstraintProfile {
     pub all_const_h_x1: Option<usize>,
     pub inferred_new_colors: Vec<i64>,
     pub universal_new_colors: Vec<i64>,
+    pub universal_in_colors: Vec<i64>,
     pub inferred_color_swap: Option<(i64, i64)>,
     pub has_divider_all_train: bool,
     pub has_hollow_all_train: bool,
@@ -1002,6 +1019,7 @@ impl TaskConstraintProfile {
         let mut has_hollow_all_train = true;
         let mut has_multicolor_anchor = true;
         let mut new_color_votes: [usize; 10] = [0; 10];
+        let mut in_color_votes: [usize; 10] = [0; 10];
         let mut swap_candidates: Option<HashSet<(u8, u8)>> = None;
         let mut palette_drop_all = true;
 
@@ -1065,6 +1083,9 @@ impl TaskConstraintProfile {
                 palette_drop_all = false;
             }
             for c in 0..10 {
+                if c as u8 != bg && ic[c] > 0 {
+                    in_color_votes[c] += 1;
+                }
                 if c as u8 != bg && oc[c] > ic[c] {
                     new_color_votes[c] += 1;
                 }
@@ -1111,6 +1132,10 @@ impl TaskConstraintProfile {
             .take(4)
             .map(|(_, c)| *c as i64)
             .collect();
+        let universal_in_colors: Vec<i64> = (0..10)
+            .filter(|&c| in_color_votes[c] == train.len())
+            .map(|c| c as i64)
+            .collect();
         let inferred_new_colors: Vec<i64> = new_colors
             .into_iter()
             .take(4)
@@ -1132,6 +1157,7 @@ impl TaskConstraintProfile {
             all_const_h_x1: if all_hx1_const { first_h_x1 } else { None },
             inferred_new_colors,
             universal_new_colors,
+            universal_in_colors,
             inferred_color_swap,
             has_divider_all_train,
             has_hollow_all_train,
@@ -1313,6 +1339,7 @@ pub fn eval_unary_pred(op: OgOp, obj: &VisualObject) -> bool {
         OgOp::IsHorizontal => obj.bbox_w() > obj.bbox_h(),
         OgOp::IsVertical => obj.bbox_h() > obj.bbox_w(),
         OgOp::IsSquare => obj.bbox_h() == obj.bbox_w() && obj.area >= 4,
+        OgOp::IsRect => obj.is_rect,
         OgOp::IsSinglePixel => obj.area == 1,
         OgOp::IsDivider => obj.is_divider(),
         OgOp::TouchesBoundary => obj.touches_boundary(),
@@ -1402,6 +1429,19 @@ pub fn eval_binary_rel(op: OgOp, a: &VisualObject, b: &VisualObject) -> bool {
         OgOp::RelLeftOf => a.bbox.3 < b.bbox.2 || a.center_c2 < b.center_c2 && a != b && a.bbox.2 < b.bbox.2,
         OgOp::RelRightOf => a.bbox.2 > b.bbox.3 || a.center_c2 > b.center_c2 && a != b && a.bbox.3 > b.bbox.3,
         OgOp::RelInsideBbox => b.bbox_contains(a),
+        OgOp::RelInsideInterior => {
+            if a == b {
+                false
+            } else {
+                let interior = b.interior_cells();
+                if interior.is_empty() {
+                    false
+                } else {
+                    let iset: HashSet<(usize, usize)> = interior.into_iter().collect();
+                    a.cells.iter().all(|&(r, c, _)| iset.contains(&(r, c)))
+                }
+            }
+        }
         OgOp::RelOutsideBbox => !b.bbox_contains(a) && a != b,
         OgOp::RelTouching => a != b && a.cells_touching(b),
         OgOp::RelSameColor => a.primary_color == b.primary_color,
@@ -1434,6 +1474,35 @@ pub fn transform_object(
             let cells = obj.cells.iter().map(|&(r, c, _)| (r, c, col)).collect();
             VisualObject::from_cells(cells, h, w, bg)
         }
+        OgOp::ObjRecolorToAnchorColor => {
+            let a = anchor?;
+            let cells = obj
+                .cells
+                .iter()
+                .map(|&(r, c, _)| (r, c, a.primary_color))
+                .collect();
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
+        OgOp::ObjMoveToGridCenter => {
+            let target_r = (h.saturating_sub(obj.bbox_h())) / 2;
+            let target_c = (w.saturating_sub(obj.bbox_w())) / 2;
+            let dr = target_r as isize - obj.bbox.0 as isize;
+            let dc = target_c as isize - obj.bbox.2 as isize;
+            let cells: Vec<(usize, usize, u8)> = obj
+                .cells
+                .iter()
+                .map(|&(r, c, cl)| {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        Some((nr as usize, nc as usize, cl))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+        }
         OgOp::ObjFillInterior => {
             let mut cells = obj.cells.clone();
             for (r, c) in obj.interior_cells() {
@@ -1452,13 +1521,33 @@ pub fn transform_object(
         }
         OgOp::ObjMarkCenter => {
             let mut cells = obj.cells.clone();
-            let (cr, cc) = obj.center_cell();
-            if let Some(pos) = cells.iter().position(|&(r, c, _)| r == cr && c == cc) {
-                cells[pos].2 = col;
+            let (cr, cc, mark_col) = if param == -2 || (10..=19).contains(&param) {
+                let mc = if (10..=19).contains(&param) {
+                    (param - 10) as u8
+                } else {
+                    obj.primary_color
+                };
+                let int = obj.interior_cells();
+                if !int.is_empty() {
+                    let min_r = int.iter().map(|p| p.0).min().unwrap_or(obj.bbox.0);
+                    let max_r = int.iter().map(|p| p.0).max().unwrap_or(obj.bbox.1);
+                    let min_c = int.iter().map(|p| p.1).min().unwrap_or(obj.bbox.2);
+                    let max_c = int.iter().map(|p| p.1).max().unwrap_or(obj.bbox.3);
+                    ((min_r + max_r) / 2, (min_c + max_c) / 2, mc)
+                } else {
+                    let (r0, c0) = obj.center_cell();
+                    (r0, c0, mc)
+                }
             } else {
-                cells.push((cr, cc, col));
+                let (r0, c0) = obj.center_cell();
+                (r0, c0, col)
+            };
+            if let Some(pos) = cells.iter().position(|&(r, c, _)| r == cr && c == cc) {
+                cells[pos].2 = mark_col;
+            } else {
+                cells.push((cr, cc, mark_col));
             }
-            VisualObject::from_cells(cells, h, w, bg)
+            VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
         }
         OgOp::ObjExtractOutline => {
             let set: HashSet<(usize, usize)> = obj.cells.iter().map(|&(r, c, _)| (r, c)).collect();
@@ -1550,14 +1639,34 @@ pub fn transform_object(
             VisualObject::from_cells(cells, h, w, bg)
         }
         OgOp::ObjSlideDir => {
-            let (dr, dc): (isize, isize) = match param {
+            let unobstructed = (4..=7).contains(&param);
+            let dir_idx = param.rem_euclid(4);
+            let (dr, dc): (isize, isize) = match dir_idx {
                 0 => (-1, 0), // up
                 1 => (1, 0),  // down
                 2 => (0, -1), // left
                 _ => (0, 1),  // right
             };
-            let g = &base_grid?.current;
-            slide_object_rigid(obj, g, bg, dr, dc)
+            if unobstructed {
+                let shift = match dir_idx {
+                    0 => -(obj.bbox.0 as isize),
+                    1 => h.saturating_sub(1 + obj.bbox.1) as isize,
+                    2 => -(obj.bbox.2 as isize),
+                    _ => w.saturating_sub(1 + obj.bbox.3) as isize,
+                };
+                let (sr, sc) = (dr * shift.abs(), dc * shift.abs());
+                let cells = obj
+                    .cells
+                    .iter()
+                    .map(|&(r, c, cl)| {
+                        ((r as isize + sr) as usize, (c as isize + sc) as usize, cl)
+                    })
+                    .collect();
+                VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
+            } else {
+                let g = &base_grid?.current;
+                slide_object_rigid(obj, g, bg, dr, dc)
+            }
         }
         OgOp::ObjSlideToAnchor => {
             let g = &base_grid?.current;
@@ -3334,7 +3443,8 @@ impl ProgramHost for ObjectGraphHost {
             OgOp::ObjExtendCenterRayFarthest
             | OgOp::ObjExtendRays4Dir
             | OgOp::ObjExtendAxisH
-            | OgOp::ObjExtendAxisV => {
+            | OgOp::ObjExtendAxisV
+            | OgOp::ObjMoveToGridCenter => {
                 let (o_val, g_opt) = match args {
                     [o] => (o, None),
                     [o, g] => (o, self.get_grid(g)),
@@ -3342,7 +3452,17 @@ impl ProgramHost for ObjectGraphHost {
                 };
                 let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
                 let next = transform_object(op, obj, g_opt, None, -1)
-                    .ok_or_else(|| err("ray failed"))?;
+                    .ok_or_else(|| err("ray/center failed"))?;
+                Ok(self.insert_object(next))
+            }
+            OgOp::ObjRecolorToAnchorColor => {
+                let [o_val, a_val] = args else {
+                    return Err(err("expected (obj, anchor)"));
+                };
+                let obj = self.get_obj(o_val).ok_or_else(|| err("expected obj"))?;
+                let anc = self.get_obj(a_val).ok_or_else(|| err("expected anchor"))?;
+                let next = transform_object(op, obj, None, Some(anc), -1)
+                    .ok_or_else(|| err("recolor to anchor failed"))?;
                 Ok(self.insert_object(next))
             }
             OgOp::ObjSlideDir | OgOp::ObjExtendRayDir | OgOp::ObjExtendFullDir => {
@@ -3614,6 +3734,7 @@ impl ProgramHost for ObjectGraphHost {
             | OgOp::IsHorizontal
             | OgOp::IsVertical
             | OgOp::IsSquare
+            | OgOp::IsRect
             | OgOp::IsSinglePixel
             | OgOp::IsDivider
             | OgOp::TouchesBoundary => match args {
@@ -3645,6 +3766,7 @@ impl ProgramHost for ObjectGraphHost {
             | OgOp::RelLeftOf
             | OgOp::RelRightOf
             | OgOp::RelInsideBbox
+            | OgOp::RelInsideInterior
             | OgOp::RelOutsideBbox
             | OgOp::RelTouching
             | OgOp::RelSameColor
@@ -5031,5 +5153,74 @@ mod tests {
         let rev = slice_object_list(&inner, 9).unwrap();
         assert_eq!(rev[0].primary_color, 2);
         assert_eq!(rev[1].primary_color, 3);
+    }
+
+    #[test]
+    fn m129g_1_core_geometry_ops_and_unobstructed_slide() {
+        assert_eq!(OgOp::ALL.len(), 134);
+        assert!(!is_grid_or_obj_list_op(OgOp::IsRect));
+        assert!(!is_grid_or_obj_list_op(OgOp::RelInsideInterior));
+        assert!(!is_grid_or_obj_list_op(OgOp::ObjRecolorToAnchorColor));
+        assert!(!is_grid_or_obj_list_op(OgOp::ObjMoveToGridCenter));
+
+        // Hollow frame containing a single inner pixel.
+        let g = grid_from_str(&[
+            "22222",
+            "20302",
+            "20002",
+            "22222",
+            "00000",
+        ]);
+        let st = GridState::from_input(&g);
+        let o4 = segment_grid(&st.current, st.bg, SegmentationMode::Conn4);
+        let frame = o4.iter().find(|o| o.primary_color == 2).unwrap();
+        let dot = o4.iter().find(|o| o.primary_color == 3).unwrap();
+        assert!(eval_unary_pred(OgOp::IsRect, dot)); // 1x1 filled rect
+        assert!(eval_unary_pred(OgOp::IsHollow, frame));
+        assert!(!eval_unary_pred(OgOp::IsRect, frame)); // hollow frame != filled rect
+        assert!(eval_binary_rel(OgOp::RelInsideInterior, dot, frame));
+        assert!(!eval_binary_rel(OgOp::RelInsideInterior, frame, dot));
+
+        let recolored =
+            transform_object(OgOp::ObjRecolorToAnchorColor, dot, None, Some(frame), -1).unwrap();
+        assert_eq!(recolored.primary_color, 2);
+
+        let moved =
+            transform_object(OgOp::ObjMoveToGridCenter, dot, Some(&st), None, -1).unwrap();
+        assert_eq!(moved.bbox, (2, 2, 2, 2));
+
+        let marked = transform_object(OgOp::ObjMarkCenter, frame, None, None, 15).unwrap();
+        assert!(marked
+            .cells
+            .iter()
+            .any(|&(r, c, cl)| cl == 5 && (1..=2).contains(&r) && (1..=3).contains(&c)));
+
+        // Unobstructed slide crosses an obstacle to reach the grid boundary.
+        let sg = grid_from_str(&[
+            "02000",
+            "00000",
+            "04000",
+            "00000",
+            "00000",
+        ]);
+        let sst = GridState::from_input(&sg);
+        let sobjs = segment_grid(&sst.current, sst.bg, SegmentationMode::Conn4);
+        let top_dot = sobjs.iter().find(|o| o.primary_color == 2).unwrap();
+        let slid_blocked = transform_object(OgOp::ObjSlideDir, top_dot, Some(&sst), None, 1).unwrap();
+        assert_eq!(slid_blocked.bbox, (1, 1, 1, 1));
+        let slid_free = transform_object(OgOp::ObjSlideDir, top_dot, Some(&sst), None, 5).unwrap();
+        assert_eq!(slid_free.bbox, (4, 4, 1, 1));
+
+        // Universal input colors are sorted and deterministic.
+        let p1 = GridPair {
+            input: grid_from_str(&["203", "000"]),
+            output: grid_from_str(&["203", "000"]),
+        };
+        let p2 = GridPair {
+            input: grid_from_str(&["304", "000"]),
+            output: grid_from_str(&["304", "000"]),
+        };
+        let prof = TaskConstraintProfile::from_train_pairs(&[p1, p2]);
+        assert_eq!(prof.universal_in_colors, vec![3]);
     }
 }
