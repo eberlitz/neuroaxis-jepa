@@ -1048,12 +1048,13 @@ pub struct TypedRelationContradiction {
 }
 
 /// Parses natural-language negations using declarative [`GrammarRuleStore`] rules and demotes/removes
-/// any matching stored relation without inducing new anchor concepts.
-pub fn try_contradict_typed_relation_with_grammar(
+/// any matching stored relation with explicit source-trust gating (`M132b`).
+pub fn try_contradict_typed_relation_with_grammar_and_source(
     memory: &mut AssociativeMemory,
     lang: &LanguageTag,
     clause_text: &str,
     epoch: u64,
+    source: RelationSource,
     grammar: &GrammarRuleStore,
 ) -> Option<TypedRelationContradiction> {
     let tokens = tokenize_words(clause_text);
@@ -1074,7 +1075,25 @@ pub fn try_contradict_typed_relation_with_grammar(
         return None;
     }
 
-    if !memory.contradict_relation(subj_id, Some(rel_kind), tgt_id, epoch) {
+    if source == RelationSource::Corpus {
+        let protected = memory
+            .relations()
+            .iter()
+            .any(|r| {
+                memory.canonical_id(r.subject) == subj_id
+                    && r.relation == rel_kind
+                    && memory.canonical_id(r.target) == tgt_id
+                    && matches!(
+                        r.source,
+                        RelationSource::Dictionary | RelationSource::HumanDirect
+                    )
+            });
+        if protected {
+            return None;
+        }
+    }
+
+    if !memory.contradict_relation_with_source(subj_id, Some(rel_kind), tgt_id, epoch, source) {
         return None;
     }
 
@@ -1093,6 +1112,25 @@ pub fn try_contradict_typed_relation_with_grammar(
         active_concepts: vec![(subj_id, 1.0), (tgt_id, 0.85)],
         summary,
     })
+}
+
+/// Parses natural-language negations using declarative [`GrammarRuleStore`] rules and demotes/removes
+/// any matching stored relation without inducing new anchor concepts.
+pub fn try_contradict_typed_relation_with_grammar(
+    memory: &mut AssociativeMemory,
+    lang: &LanguageTag,
+    clause_text: &str,
+    epoch: u64,
+    grammar: &GrammarRuleStore,
+) -> Option<TypedRelationContradiction> {
+    try_contradict_typed_relation_with_grammar_and_source(
+        memory,
+        lang,
+        clause_text,
+        epoch,
+        RelationSource::HumanDirect,
+        grammar,
+    )
 }
 
 /// Parses natural-language negations using the default declarative [`GrammarRuleStore`].
@@ -1323,15 +1361,35 @@ pub fn try_handle_contrast_repair(
                 resolve_existing_term_no_induce(memory, lang, rej_slice, grammar),
             ) {
                 if subj_id != pref_id && pref_id != rej_id {
-                    let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
-                    let _ = memory.learn_relation_with_source_status(
-                        subj_id,
-                        rel_kind,
-                        pref_id,
-                        0.55,
-                        epoch,
-                        RelationSource::HumanDirect,
-                    );
+                    let retracted = if rel_kind == SemanticRelationKind::LocatedIn {
+                        let rep = memory.supersede_relation_with_source(
+                            subj_id,
+                            rel_kind,
+                            pref_id,
+                            0.55,
+                            epoch,
+                            RelationSource::HumanDirect,
+                        );
+                        !rep.retracted_targets.is_empty()
+                    } else {
+                        let r = memory.retract_relation_target_with_source(
+                            subj_id,
+                            rel_kind,
+                            rej_id,
+                            epoch,
+                            RelationSource::HumanDirect,
+                        );
+                        let _ = memory.learn_relation_with_source_status(
+                            subj_id,
+                            rel_kind,
+                            pref_id,
+                            0.55,
+                            epoch,
+                            RelationSource::HumanDirect,
+                        );
+                        r
+                    };
+                    let _ = memory.derive_transitive_hypotheses_for(subj_id, rel_kind, epoch);
                     memory.prime_lexeme(subj_id, lang.clone(), &subj_surf, 1.5);
                     memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
                     let pat = grammar
@@ -1398,15 +1456,35 @@ pub fn try_handle_contrast_repair(
             if let (Some((subj_id, rel_kind, _)), Some((pref_id, pref_surf))) =
                 (discourse.last_system_claim(), pref_hit)
             {
-                let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
-                let _ = memory.learn_relation_with_source_status(
-                    subj_id,
-                    rel_kind,
-                    pref_id,
-                    0.55,
-                    epoch,
-                    RelationSource::HumanDirect,
-                );
+                let retracted = if rel_kind == SemanticRelationKind::LocatedIn {
+                    let rep = memory.supersede_relation_with_source(
+                        subj_id,
+                        rel_kind,
+                        pref_id,
+                        0.55,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    !rep.retracted_targets.is_empty()
+                } else {
+                    let r = memory.retract_relation_target_with_source(
+                        subj_id,
+                        rel_kind,
+                        rej_id,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    let _ = memory.learn_relation_with_source_status(
+                        subj_id,
+                        rel_kind,
+                        pref_id,
+                        0.55,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    r
+                };
+                let _ = memory.derive_transitive_hypotheses_for(subj_id, rel_kind, epoch);
                 memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
                 let summary = format!("{pref_surf} (not {rej_surf}).");
                 return Some(ContrastRepairResult {
@@ -1497,15 +1575,35 @@ pub fn try_handle_contrast_repair_from_spans(
                 .map(|(id, _)| *id)
                 .unwrap_or_else(|| memory.canonical_id(claim_tgt));
             if subj_id != pref_id && pref_id != rej_id {
-                let retracted = memory.contradict_relation(subj_id, Some(rel_kind), rej_id, epoch);
-                let _ = memory.learn_relation_with_source_status(
-                    subj_id,
-                    rel_kind,
-                    pref_id,
-                    0.55,
-                    epoch,
-                    RelationSource::HumanDirect,
-                );
+                let retracted = if rel_kind == SemanticRelationKind::LocatedIn {
+                    let rep = memory.supersede_relation_with_source(
+                        subj_id,
+                        rel_kind,
+                        pref_id,
+                        0.55,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    !rep.retracted_targets.is_empty()
+                } else {
+                    let r = memory.retract_relation_target_with_source(
+                        subj_id,
+                        rel_kind,
+                        rej_id,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    let _ = memory.learn_relation_with_source_status(
+                        subj_id,
+                        rel_kind,
+                        pref_id,
+                        0.55,
+                        epoch,
+                        RelationSource::HumanDirect,
+                    );
+                    r
+                };
+                let _ = memory.derive_transitive_hypotheses_for(subj_id, rel_kind, epoch);
                 memory.prime_lexeme(pref_id, lang.clone(), &pref_surf, 2.0);
                 let rej_surf = rej_hit.map(|(_, s)| s).unwrap_or(rej_norm);
                 let subj_surf = memory

@@ -3775,6 +3775,212 @@ pub(crate) fn run_pillar2_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_pillar2b_bench_cli(args: &[String]) -> Result<(), String> {
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let seed = parse_usize_flag(args, "--seed", 132)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let session_dir = parse_optional_path_flag(args, "--session")?;
+    let bench_dir = parse_optional_path_flag(args, "--bench-dir")?
+        .unwrap_or_else(|| neuroaxis_ingest::resolve_eval_dir(&default_data_root()));
+    let lme_split = match parse_optional_str_flag(args, "--lme-split")?.as_deref() {
+        Some("oracle") => neuroaxis_workspace::pillar2b_bench::LmeSplitMode::Oracle,
+        Some("s") => neuroaxis_workspace::pillar2b_bench::LmeSplitMode::S,
+        Some("both") | None => neuroaxis_workspace::pillar2b_bench::LmeSplitMode::Both,
+        Some(other) => return Err(format!("invalid --lme-split '{other}' (expected s|oracle|both)")),
+    };
+    let llm_url = parse_optional_str_flag(args, "--llm-url")?;
+    let llm_model = parse_optional_str_flag(args, "--llm-model")?;
+    let llm_model_mib = parse_optional_f64_flag(args, "--llm-model-mib")?.unwrap_or(2386.0);
+    let llm_max_lme = parse_usize_flag(args, "--llm-max-lme", 150)?;
+    let llm_max_locomo = parse_usize_flag(args, "--llm-max-locomo", 150)?;
+
+    let cfg = neuroaxis_workspace::pillar2b_bench::Pillar2bBenchConfig {
+        step0_only,
+        seed,
+        part_a_epochs: 10_240,
+        lme_split,
+        show_samples,
+        bench_dir,
+        session_dir,
+        llm_url,
+        llm_model,
+        llm_model_mib,
+        llm_max_lme,
+        llm_max_locomo,
+    };
+    let report = neuroaxis_workspace::pillar2b_bench::run_pillar2b_bench(&cfg)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "=== M132b Hardened Pillar 2 (suite={}, seed={}, {:.1}ms, RSS {:.1} MiB) ===",
+        report.suite, report.seed, report.total_elapsed_ms, report.hygiene.peak_rss_mib
+    );
+
+    println!("  [Part A — >=10,240-Epoch Real NL CognitiveEngine Stream & Adversarial Hygiene]");
+    let print_a = |a: &neuroaxis_workspace::pillar2b_bench::Part2bAArmReport| {
+        println!(
+            "    {:<25}: ep={} steps={} slp={} atk={} | edit={:.1}% (stale={}) nl_qa={:.1}% | rip_ret={:.1}% rip_new={:.1}% | loc={:.1}% BWT={:+.1}% | dict={:.1}% hum={:.1}% | ev_rec={:.1}% (ev={} ch={} {:.0}B/ep) | quar={} m67={} noise={} leaks={} | {:.1}ms",
+            a.arm, a.epochs, a.engine_steps_executed, a.sleep_cycles, a.corpus_attacks_issued,
+            a.direct_edit_pct, a.stale_retained_count, a.nl_qa_thought_ir_acc_pct,
+            a.ripple_retraction_pct, a.ripple_new_derivation_pct,
+            a.locality_retention_pct, a.bwt_pct, a.dict_protection_pct, a.human_protection_pct,
+            a.evicted_episode_recall_pct, a.evicted_episodes_total, a.chapter_count,
+            a.ram_bytes_per_evicted_ep, a.quarantine_leaks, a.provenance_m67_leaks,
+            a.spurious_noise_promoted, a.thought_ir_raw_id_leaks, a.elapsed_ms
+        );
+    };
+    print_a(&report.part_a_naive);
+    if let Some(ns) = &report.part_a_no_sleep { print_a(ns); }
+    if let Some(fl) = &report.part_a_full { print_a(fl); }
+
+    println!("  [Part B — Day-30 vs Day-1 (Novel Day-31 Pipelines & Shared-Weight Interference)]");
+    let print_b = |b: &neuroaxis_workspace::pillar2b_bench::Part2bBArmReport| {
+        println!(
+            "    {:<25}: ovlp={} d31={}/{} ({:.1}%: proc={:.1}% rel={:.1}% ep={:.1}%) | nodes={:.1} ({:.2}ms) | BWT={:+.1}% (d1={:+.1} d2={:+.1} d3={:+.1}) rec={:.1}%->{:.1}% ({:+.1}%) | inv={} lvl={} noise={} quar={} m67={} cbor={} | {:.1}ms",
+            b.arm, b.day31_pipeline_overlap_count, b.day31_solved, b.day31_total,
+            b.day31_overall_pct, b.day31_procedural_pct, b.day31_relational_pct,
+            b.day31_episodic_pct, b.mean_proc_nodes, b.mean_proc_ms,
+            b.bwt_mean_pct, b.bwt_domain1_pct, b.bwt_domain2_pct, b.bwt_domain3_pct,
+            b.recognition_early_acc_pct, b.recognition_final_acc_pct, b.bwt_recognition_pct,
+            b.invented_programs, b.max_abstraction_level, b.noise_skills_minted,
+            b.quarantine_leaks, b.m67_leaks, b.cbor_v4_reload_parity, b.elapsed_ms
+        );
+    };
+    print_b(&report.part_b_day1);
+    if let Some(ns) = &report.part_b_day30_no_sleep { print_b(ns); }
+    if let Some(fl) = &report.part_b_day30_full { print_b(fl); }
+
+    let print_lme = |label: &str, r: &neuroaxis_workspace::pillar2b_bench::Lme2bArmReport| {
+        println!(
+            "    {label:<25}: n={} ({}/{}) | R@5={:.1}% Ans@5={:.1}% KU={:.1}% TR={:.1}% | ABS={:.1}% Bal={:.1}% AUROC={:.3} | IR_F1={:.1}% IR_M={:.1}% | ch={} ev={} leaks={} | {:.1}ms",
+            r.total_items, r.answerable_items, r.abstention_items,
+            r.recall_at_5_pct, r.ans_in_top5_pct, r.knowledge_update_pct, r.temporal_reasoning_pct,
+            r.abstention_pct, r.balanced_abstention_pct, r.abstention_auroc,
+            r.thought_ir_ans_f1_pct, r.thought_ir_ans_match_pct,
+            r.chapters_total, r.evicted_total, r.thought_ir_raw_id_leaks, r.elapsed_ms
+        );
+    };
+    if report.lme_oracle_lex.is_some() || report.lme_oracle_full.is_some() {
+        println!("  [Part C — LongMemEval-Oracle (n=500, Memory-Native)]");
+        if let Some(r) = &report.lme_oracle_lex { print_lme(&r.arm, r); }
+        if let Some(r) = &report.lme_oracle_step0 { print_lme(&r.arm, r); }
+        if let Some(r) = &report.lme_oracle_full { print_lme(&r.arm, r); }
+    }
+    if report.lme_s_lex.is_some() || report.lme_s_full.is_some() {
+        println!("  [Part C — LongMemEval-S (n=500, Full ~48-Session Native History)]");
+        if let Some(r) = &report.lme_s_lex { print_lme(&r.arm, r); }
+        if let Some(r) = &report.lme_s_step0 { print_lme(&r.arm, r); }
+        if let Some(r) = &report.lme_s_full { print_lme(&r.arm, r); }
+    }
+    if report.locomo_lex.is_some() || report.locomo_full.is_some() {
+        println!("  [Part C — LoCoMo (n=1,982, Memory-Native)]");
+        let print_loc = |r: &neuroaxis_workspace::pillar2b_bench::LoCoMo2bArmReport| {
+            println!(
+                "    {:<25}: n={} ({}/{}) | R@1={:.1}% R@5={:.1}% R@10={:.1}% Full@5={:.1}% | c1={:.1}% c2={:.1}% c3={:.1}% c4={:.1}% | c5_abs={:.1}% bal={:.1}% AUROC={:.3} | IR_F1={:.1}% IR_M={:.1}% | ch={} ev={} leaks={} | {:.1}ms",
+                r.arm, r.total_items, r.non_adv_items, r.adv_items,
+                r.recall_at_1_pct, r.recall_at_5_pct, r.recall_at_10_pct, r.full_recall_at_5_pct,
+                r.cat1_single_hop_r5_pct, r.cat2_temporal_r5_pct, r.cat3_open_domain_r5_pct,
+                r.cat4_multi_hop_r5_pct, r.cat5_adv_abstain_pct, r.cat5_bal_abstain_pct,
+                r.cat5_abstain_auroc, r.thought_ir_ans_f1_pct, r.thought_ir_ans_match_pct,
+                r.chapters_total, r.evicted_total, r.thought_ir_raw_id_leaks, r.elapsed_ms
+            );
+        };
+        if let Some(r) = &report.locomo_lex { print_loc(r); }
+        if let Some(r) = &report.locomo_step0 { print_loc(r); }
+        if let Some(r) = &report.locomo_full { print_loc(r); }
+    }
+
+    if let Some(lc) = &report.llm_control {
+        println!("  [Part C — Matched Same-Hardware Control ({}, {:.0} MiB)]", lc.model_id, lc.model_size_mib);
+        let print_sub = |m: &neuroaxis_workspace::pillar2b_bench::LlmRagSubsetMetrics| {
+            println!(
+                "    {:<36} ({}): n={} | F1={:.1}% Match={:.1}% KU={:.1}% | ABS={:.1}% Bal={:.1}% | {:.1}ms/q ({:.0} MiB) err={}/{}",
+                m.system, m.dataset, m.n_items, m.ans_f1_pct, m.ans_match_pct, m.ku_pct,
+                m.abs_recall_pct, m.bal_abstain_pct, m.mean_ms_per_item, m.model_or_rss_mib,
+                m.parse_errors, m.http_errors
+            );
+        };
+        if let Some(m) = &lc.lme_s_neuroaxis_matched { print_sub(m); }
+        if let Some(m) = &lc.lme_s_llm_rag { print_sub(m); }
+        if let Some(m) = &lc.locomo_neuroaxis_matched { print_sub(m); }
+        if let Some(m) = &lc.locomo_llm_rag { print_sub(m); }
+        if show_samples && !lc.samples.is_empty() {
+            println!("  LLM control raw samples:");
+            for s in &lc.samples { println!("    - {s}"); }
+        }
+    }
+
+    let h = &report.hygiene;
+    println!(
+        "  [Hygiene] raw_id_leaks={} | ToM {}->{} ({:.1}%, diff={}) | noise={}/{} | CBOR v4 (d30={} ep={} rev={}) | live_sha_unchanged={:?}",
+        h.raw_id_leaks_total, h.tom_uninformed_nodes, h.tom_informed_nodes,
+        h.tom_compression_pct, h.tom_diff, h.noise_skills_minted, h.noise_traces_tested,
+        h.cbor_v4_day30_ok, h.cbor_v4_episodes_ok, h.cbor_v4_revision_ok,
+        h.live_session_sha256_before.as_ref().zip(h.live_session_sha256_after.as_ref()).map(|(a, b)| a == b)
+    );
+
+    if show_samples && !report.samples.is_empty() {
+        println!("  sample ThoughtIRs & skills:");
+        for s in &report.samples { println!("    - {s}"); }
+    }
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::pillar2b_bench::Pillar2bBenchReport =
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        if let (Some(fl), Some(bl)) = (&report.lme_oracle_full, &base.lme_oracle_step0) {
+            println!(
+                "  vs base LME-Oracle: R@5 {:+.1} pp, KU {:+.1} pp ({:.1}%->{:.1}%), Bal {:+.1} pp, IR_F1 {:+.1} pp",
+                fl.recall_at_5_pct - bl.recall_at_5_pct,
+                fl.knowledge_update_pct - bl.knowledge_update_pct,
+                bl.knowledge_update_pct, fl.knowledge_update_pct,
+                fl.balanced_abstention_pct - bl.balanced_abstention_pct,
+                fl.thought_ir_ans_f1_pct - bl.thought_ir_ans_f1_pct
+            );
+        }
+        if let (Some(fl), Some(bl)) = (&report.lme_s_full, &base.lme_s_step0) {
+            println!(
+                "  vs base LME-S     : R@5 {:+.1} pp, KU {:+.1} pp ({:.1}%->{:.1}%), Bal {:+.1} pp, AUROC {:+.3}, IR_F1 {:+.1} pp",
+                fl.recall_at_5_pct - bl.recall_at_5_pct,
+                fl.knowledge_update_pct - bl.knowledge_update_pct,
+                bl.knowledge_update_pct, fl.knowledge_update_pct,
+                fl.balanced_abstention_pct - bl.balanced_abstention_pct,
+                fl.abstention_auroc - bl.abstention_auroc,
+                fl.thought_ir_ans_f1_pct - bl.thought_ir_ans_f1_pct
+            );
+        }
+        if let (Some(fl), Some(bl)) = (&report.locomo_full, &base.locomo_step0) {
+            println!(
+                "  vs base LoCoMo    : R@5 {:+.1} pp, c4 {:+.1} pp, c5_bal {:+.1} pp, AUROC {:+.3}, IR_F1 {:+.1} pp",
+                fl.recall_at_5_pct - bl.recall_at_5_pct,
+                fl.cat4_multi_hop_r5_pct - bl.cat4_multi_hop_r5_pct,
+                fl.cat5_bal_abstain_pct - bl.cat5_bal_abstain_pct,
+                fl.cat5_abstain_auroc - bl.cat5_abstain_auroc,
+                fl.thought_ir_ans_f1_pct - bl.thought_ir_ans_f1_pct
+            );
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M132b Hardened Pillar 2 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_pillar3_bench_cli(args: &[String]) -> Result<(), String> {
     let step0_only = args.iter().any(|a| a == "--step0-only");
     let seed = parse_usize_flag(args, "--seed", 131)? as u64;

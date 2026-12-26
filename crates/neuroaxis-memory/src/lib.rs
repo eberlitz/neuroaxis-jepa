@@ -4517,6 +4517,208 @@ impl AssociativeMemory {
     /// Two-tier hierarchical episodic search (`M61`) combining fast-ring episodes with on-demand
     /// disk-hydrated candidates from top-matching [`EpisodicChapter`]s using IDF-weighted concept
     /// overlap + semantic vector cosine.
+    pub fn search_episodes_hierarchical_weighted(
+        &self,
+        query: &[f32],
+        weighted_concepts: &[(ConceptId, f32)],
+        top_k: usize,
+        top_chapters: usize,
+    ) -> Vec<(EpisodicTrace, f32)> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let q_norm = if query.len() == self.dim {
+            l2_normalize(query)
+        } else {
+            Vec::new()
+        };
+
+        // Deduplicate caller-provided weighted concepts keeping the maximum weight per canonical id.
+        let mut w_map: HashMap<ConceptId, f32> = HashMap::new();
+        for &(raw_c, raw_w) in weighted_concepts {
+            if !raw_w.is_finite() || raw_w <= 0.0 {
+                continue;
+            }
+            let c = self.canonical_id(raw_c);
+            w_map
+                .entry(c)
+                .and_modify(|cur| *cur = cur.max(raw_w))
+                .or_insert(raw_w);
+        }
+
+        // Compute exact unsupervised IDF across hot ring + evicted staging + archived chapters
+        // so short hot-only conversations do not collapse to `df == 0`.
+        let total_docs = (self.episodes.len()
+            + self.evicted_staging.len()
+            + self
+                .episodic_chapters
+                .iter()
+                .map(|c| c.episode_count.max(1))
+                .sum::<usize>())
+        .max(1) as f32;
+
+        let mut avg_len_sum = 0.0f32;
+        let mut avg_len_cnt = 0usize;
+        for ep in self.episodes.iter().chain(self.evicted_staging.iter()) {
+            avg_len_sum += ep.active_concepts.len().max(1) as f32;
+            avg_len_cnt += 1;
+        }
+        let avg_ep_len = if avg_len_cnt > 0 {
+            (avg_len_sum / avg_len_cnt as f32).max(1.0)
+        } else {
+            8.0
+        };
+
+        let mut q_canons: Vec<(ConceptId, f32)> = Vec::with_capacity(w_map.len());
+        let mut q_w_denom = 0.0f32;
+        for (qc, caller_w) in w_map {
+            let mut df = 0usize;
+            for ep in self.episodes.iter().chain(self.evicted_staging.iter()) {
+                if ep
+                    .active_concepts
+                    .iter()
+                    .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == qc)
+                {
+                    df += 1;
+                }
+            }
+            if self.episodic_compression_cfg.enabled {
+                for ch in &self.episodic_chapters {
+                    let present = if self.merged_into.is_empty() {
+                        ch.all_concept_ids.binary_search(&qc).is_ok()
+                    } else {
+                        ch.all_concept_ids
+                            .iter()
+                            .any(|&raw| self.canonical_id(raw) == qc)
+                    };
+                    if present {
+                        df += ch.episode_count.clamp(1, 4);
+                    }
+                }
+            }
+            let idf = ((total_docs + 1.0) / (df as f32 + 1.0)).ln().max(0.25);
+            let combined_w = idf * caller_w;
+            q_w_denom += combined_w;
+            q_canons.push((qc, combined_w));
+        }
+
+        let score_ep_bm25 = |ep: &EpisodicTrace| -> f32 {
+            let vec_sim = if q_norm.len() == self.dim && ep.context_vec.len() == self.dim {
+                cosine_similarity(&q_norm, &ep.context_vec).max(0.0)
+            } else {
+                0.0
+            };
+            if q_canons.is_empty() || q_w_denom <= 0.0 {
+                return vec_sim;
+            }
+            let mut hit_w = 0.0f32;
+            for &(qc, cw) in &q_canons {
+                if ep
+                    .active_concepts
+                    .iter()
+                    .any(|&(c, w)| w > 0.0 && self.canonical_id(c) == qc)
+                {
+                    hit_w += cw;
+                }
+            }
+            let ep_len = ep.active_concepts.len().max(1) as f32;
+            let len_norm = (1.0 - 0.35 + 0.35 * (ep_len / avg_ep_len)).max(0.5);
+            let overlap = (hit_w / q_w_denom).clamp(0.0, 1.0);
+            let bm25_ov = (overlap / len_norm).clamp(0.0, 1.2);
+            0.28 * vec_sim + 0.72 * bm25_ov
+        };
+
+        let mut scored: Vec<(EpisodicTrace, f32)> = Vec::new();
+        for ep in &self.episodes {
+            let s = score_ep_bm25(ep);
+            if s > 0.0 {
+                scored.push((ep.clone(), s));
+            }
+        }
+        if self.episodic_compression_cfg.enabled {
+            for ep in &self.evicted_staging {
+                let s = score_ep_bm25(ep);
+                if s > 0.0 {
+                    scored.push((ep.clone(), s));
+                }
+            }
+            if top_chapters > 0 && !self.episodic_chapters.is_empty() {
+                let mut ch_scores: Vec<(usize, f32)> = self
+                    .episodic_chapters
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, ch)| {
+                        let c_sim = if q_norm.len() == self.dim && ch.centroid_vec.len() == self.dim
+                        {
+                            cosine_similarity(&q_norm, &ch.centroid_vec).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let c_ov = if q_canons.is_empty() || q_w_denom <= 0.0 {
+                            0.0
+                        } else {
+                            let mut hit_w = 0.0f32;
+                            for &(qc, cw) in &q_canons {
+                                let present = if self.merged_into.is_empty() {
+                                    ch.all_concept_ids.binary_search(&qc).is_ok()
+                                } else {
+                                    ch.all_concept_ids
+                                        .iter()
+                                        .any(|&raw| self.canonical_id(raw) == qc)
+                                };
+                                if present {
+                                    hit_w += cw;
+                                }
+                            }
+                            (hit_w / q_w_denom).clamp(0.0, 1.0)
+                        };
+                        let sc = if q_canons.is_empty() {
+                            c_sim
+                        } else {
+                            0.20 * c_sim + 0.80 * c_ov
+                        };
+                        (idx, sc)
+                    })
+                    .filter(|&(_, s)| s > 0.0)
+                    .collect();
+                ch_scores.sort_by(|a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| {
+                        self.episodic_chapters[b.0]
+                            .end_epoch
+                            .cmp(&self.episodic_chapters[a.0].end_epoch)
+                    })
+                });
+                ch_scores.truncate(top_chapters);
+                for (ch_idx, _) in ch_scores {
+                    let hydrated = self.hydrate_chapter_episodes(&self.episodic_chapters[ch_idx]);
+                    for ep in hydrated {
+                        let s = score_ep_bm25(&ep);
+                        if s > 0.0 {
+                            scored.push((ep, s));
+                        }
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.0.timestamp_unix_secs.cmp(&a.0.timestamp_unix_secs))
+                .then_with(|| b.0.origin_epoch.cmp(&a.0.origin_epoch))
+        });
+        let mut deduped: Vec<(EpisodicTrace, f32)> = Vec::with_capacity(top_k.min(scored.len()));
+        let mut seen_keys: HashSet<(u64, u64)> = HashSet::new();
+        for (ep, sc) in scored {
+            if seen_keys.insert((ep.origin_epoch, ep.timestamp_unix_secs)) {
+                deduped.push((ep, sc));
+                if deduped.len() >= top_k {
+                    break;
+                }
+            }
+        }
+        deduped
+    }
+
     pub fn search_episodes_hierarchical(
         &self,
         query: &[f32],
@@ -7679,6 +7881,97 @@ impl AssociativeMemory {
     /// Atomically supersedes competing confirmed relations `(subject, relation, old_target)`
     /// regardless of prior `evidence_count`, enforces source-trust protection, cascades Doyle TMS
     /// retraction of dependent `ThoughtHypothesis` deductions, and learns the replacement (`M132`).
+    /// Atomically retracts ALL entries matching `(subject, relation, rejected_target)` regardless
+    /// of sighting/evidence count (fixing multi-sighting survival on explicit human correction),
+    /// unless protected by higher trust or `RelationSource::Dictionary`, then cascades Doyle TMS
+    /// retraction across unsupported `ThoughtHypothesis` edges.
+    pub fn retract_relation_target_with_source(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        rejected_target: ConceptId,
+        _epoch: u64,
+        source: RelationSource,
+    ) -> bool {
+        if matches!(
+            source,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+        ) {
+            return false;
+        }
+        let subj = self.canonical_id(subject);
+        let rej_tgt = self.canonical_id(rejected_target);
+        if subj == rej_tgt {
+            return false;
+        }
+        let merged_into = &self.merged_into;
+        let resolve_canon = |mut id: ConceptId| -> ConceptId {
+            for _ in 0..8 {
+                match merged_into.get(&id) {
+                    Some(&next) if next != id => id = next,
+                    _ => break,
+                }
+            }
+            id
+        };
+
+        let mut drop_indices: Vec<usize> = Vec::new();
+        for (idx, r) in self.relations.iter().enumerate() {
+            if resolve_canon(r.subject) != subj
+                || r.relation != relation
+                || resolve_canon(r.target) != rej_tgt
+                || r.source == RelationSource::ThoughtHypothesis
+            {
+                continue;
+            }
+            let is_protected = (r.source == RelationSource::Dictionary
+                && source != RelationSource::Dictionary)
+                || source.trust_rank() < r.source.trust_rank();
+            if !is_protected {
+                drop_indices.push(idx);
+            }
+        }
+        if drop_indices.is_empty() {
+            return false;
+        }
+        drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in drop_indices {
+            self.relations.remove(idx);
+        }
+        self.rebuild_relations_index();
+        self.change_tracker.relations_override_needed = true;
+        self.change_tracker.dirty_concepts.insert(subj);
+
+        let cur_syn = self.synapse_weight(subj, rej_tgt);
+        if cur_syn > 0.0 {
+            let reduced = cur_syn * 0.20;
+            if reduced < 0.12 {
+                self.remove_synapse_pair(subj, rej_tgt);
+            } else {
+                self.add_synapse(subj, rej_tgt, reduced);
+            }
+        }
+        let old_label = self.label_for(rej_tgt, &LanguageTag::en());
+        if let Some(node) = self.concepts.get_mut(&subj) {
+            if let Some(ref def) = node.definition {
+                let pat = format!("{} {}", relation.label_en(), old_label);
+                let kept: Vec<String> = def
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|seg| !seg.is_empty() && !seg.eq_ignore_ascii_case(&pat))
+                    .map(ToOwned::to_owned)
+                    .collect();
+                node.definition = if kept.is_empty() && !def.is_empty() {
+                    None
+                } else {
+                    Some(kept.join("; "))
+                };
+            }
+        }
+        let _ = self.retract_unsupported_thoughts();
+        true
+    }
+
     pub fn supersede_relation_with_source(
         &mut self,
         subject: ConceptId,
@@ -15622,5 +15915,87 @@ mod m97_priming_tests {
         let spread = mem.spread_associative_concepts(&[(human_s, 1.0)], 2, 0.7, 16);
         assert!(spread.iter().any(|&(c, _)| c == germany));
         assert!(!spread.iter().any(|&(c, _)| c == q_node));
+    }
+
+    #[test]
+    fn m132b_1_retract_target_fixes_multisighting_and_weighted_hierarchical_search_normalizes_length() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let make_c = |m: &mut AssociativeMemory, name: &str, seed: u64| {
+            m.induce_anchor_noun(name, en.clone(), &deterministic_unit_vec(seed, 16), 1)
+                .expect("concept")
+        };
+
+        let subj = make_c(&mut mem, "serverbox", 1);
+        let old_prop = make_c(&mut mem, "brassplate", 2);
+        let keep_prop = make_c(&mut mem, "copperwire", 3);
+        let new_prop = make_c(&mut mem, "steelplate", 4);
+        let dict_tgt = make_c(&mut mem, "machine", 5);
+
+        // Multi-sighting property + sibling property + protected Dictionary relation.
+        mem.learn_relation_with_source(subj, SemanticRelationKind::HasProperty, old_prop, 0.85, 1, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(subj, SemanticRelationKind::HasProperty, old_prop, 0.85, 2, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(subj, SemanticRelationKind::HasProperty, old_prop, 0.85, 3, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(subj, SemanticRelationKind::HasProperty, keep_prop, 0.85, 4, RelationSource::HumanDirect);
+        mem.learn_relation_with_source(subj, SemanticRelationKind::Hypernym, dict_tgt, 0.90, 1, RelationSource::Dictionary);
+
+        // Corpus cannot retract HumanDirect or Dictionary.
+        assert!(!mem.retract_relation_target_with_source(
+            subj,
+            SemanticRelationKind::HasProperty,
+            old_prop,
+            5,
+            RelationSource::Corpus,
+        ));
+        assert!(!mem.retract_relation_target_with_source(
+            subj,
+            SemanticRelationKind::Hypernym,
+            dict_tgt,
+            5,
+            RelationSource::HumanDirect,
+        ));
+
+        // HumanDirect atomically retracts multi-sighting old_prop while preserving keep_prop sibling.
+        assert!(mem.retract_relation_target_with_source(
+            subj,
+            SemanticRelationKind::HasProperty,
+            old_prop,
+            6,
+            RelationSource::HumanDirect,
+        ));
+        assert!(!mem.relations_for(subj).iter().any(|r| r.1 == old_prop));
+        assert!(mem.relations_for(subj).iter().any(|r| r.1 == keep_prop));
+        assert!(mem.relations_for(subj).iter().any(|r| r.1 == dict_tgt));
+        mem.learn_relation_with_source(subj, SemanticRelationKind::HasProperty, new_prop, 0.85, 7, RelationSource::HumanDirect);
+        assert!(mem.relations_for(subj).iter().any(|r| r.1 == new_prop));
+
+        // Weighted hierarchical search: hot-ring IDF + BM25 length norm prefers concise match.
+        mem.set_max_episodes(32);
+        let rare = make_c(&mut mem, "zirconium", 10);
+        let qv = deterministic_unit_vec(10, 16);
+        let mut long_active = vec![(rare, 0.9)];
+        for k in 0..20u64 {
+            let filler = make_c(&mut mem, &format!("fillerword{}", (b'a' + (k % 26) as u8) as char), 100 + k);
+            long_active.push((filler, 0.5));
+        }
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            qv.clone(),
+            long_active,
+            0.2,
+            10,
+            vec![ModalityId::text()],
+            1000,
+        );
+        mem.store_episodic_trace_with_modalities_and_timestamp(
+            qv.clone(),
+            vec![(rare, 0.95), (subj, 0.85)],
+            0.3,
+            11,
+            vec![ModalityId::text()],
+            1060,
+        );
+        let hits = mem.search_episodes_hierarchical_weighted(&qv, &[(rare, 1.0), (subj, 0.6)], 2, 4);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0.origin_epoch, 11, "concise episode should outrank padded monologue");
     }
 }

@@ -813,6 +813,91 @@ pub(crate) fn fetch_concept_arc(data_root: &Path, force: bool) -> Result<(), Xta
     Ok(())
 }
 
+const LONGMEMEVAL_S_URL: &str =
+    "https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json";
+const LONGMEMEVAL_S_EXPECTED_ITEMS: usize = 500;
+
+#[derive(serde::Deserialize)]
+struct LmeIdOnly {
+    question_id: String,
+}
+
+fn validate_longmemeval_s_json(path: &Path) -> Result<usize, XtaskError> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let items: Vec<LmeIdOnly> = serde_json::from_reader(reader).map_err(|e| {
+        XtaskError::Cli(format!(
+            "invalid LongMemEval-S JSON {}: {e}",
+            path.display()
+        ))
+    })?;
+    if items.len() != LONGMEMEVAL_S_EXPECTED_ITEMS {
+        return Err(XtaskError::Cli(format!(
+            "LongMemEval-S expected {LONGMEMEVAL_S_EXPECTED_ITEMS} items, found {}",
+            items.len()
+        )));
+    }
+    if items.iter().any(|it| it.question_id.trim().is_empty()) {
+        return Err(XtaskError::Cli(
+            "LongMemEval-S contains an item with empty question_id".to_string(),
+        ));
+    }
+    Ok(items.len())
+}
+
+pub(crate) fn fetch_longmemeval_s(data_root: &Path, force: bool) -> Result<(), XtaskError> {
+    let dest_dir = data_root.join("eval").join("longmemeval");
+    let dest_file = dest_dir.join("longmemeval_s_cleaned.json");
+    let attr_path = dest_dir.join("ATTRIBUTION.json");
+    fs::create_dir_all(&dest_dir)?;
+
+    if !force && dest_file.is_file() && fs::metadata(&dest_file).map(|m| m.len() > 0).unwrap_or(false) {
+        let count = validate_longmemeval_s_json(&dest_file)?;
+        if !attr_path.is_file() {
+            write_attribution(
+                &attr_path,
+                &AttributionMeta {
+                    dataset: "LongMemEval-S (cleaned)",
+                    source_url: LONGMEMEVAL_S_URL,
+                    license: "MIT",
+                    tier: "Permissive (eval-only)",
+                    synthetic_model: None,
+                    disclosure: "Wu et al. (ICLR 2025, arXiv:2410.10813), LongMemEval-S cleaned split (500 questions, full multi-session histories). Strictly eval-only; never ingested into training corpora.",
+                    item_count: count,
+                },
+            )?;
+        }
+        println!(
+            "[xtask] skip existing {} ({count} items)",
+            dest_file.display()
+        );
+        return Ok(());
+    }
+
+    if force && dest_file.exists() {
+        fs::remove_file(&dest_file)?;
+    }
+    download_url_atomic(LONGMEMEVAL_S_URL, &dest_file)?;
+    let count = validate_longmemeval_s_json(&dest_file)?;
+    write_attribution(
+        &attr_path,
+        &AttributionMeta {
+            dataset: "LongMemEval-S (cleaned)",
+            source_url: LONGMEMEVAL_S_URL,
+            license: "MIT",
+            tier: "Permissive (eval-only)",
+            synthetic_model: None,
+            disclosure: "Wu et al. (ICLR 2025, arXiv:2410.10813), LongMemEval-S cleaned split (500 questions, full multi-session histories). Strictly eval-only; never ingested into training corpora.",
+            item_count: count,
+        },
+    )?;
+    println!(
+        "[xtask] fetched LongMemEval-S ({count} items) -> {}",
+        dest_file.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +908,7 @@ mod tests {
     const ALL_FETCH_SUBCOMMANDS: &[&str] = &[
         "fetch-coco-eval",
         "fetch-concept-arc",
+        "fetch-longmemeval-s",
         "fetch-speech-commands",
         "fetch-vg-graphs",
         "fetch-atomic2020",
@@ -848,7 +934,36 @@ mod tests {
             assert!(cmd.starts_with("fetch-"), "expected fetch- prefix: {cmd}");
             assert!(set.insert(cmd), "duplicate subcommand: {cmd}");
         }
-        assert_eq!(ALL_FETCH_SUBCOMMANDS.len(), 18);
+        assert_eq!(ALL_FETCH_SUBCOMMANDS.len(), 19);
+    }
+
+    #[test]
+    fn validate_longmemeval_s_json_rejects_invalid_payloads() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "neuroaxis_xtask_lme_s_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        fs::create_dir_all(&tmp_root).expect("mkdir");
+        let bad_syntax = tmp_root.join("bad.json");
+        fs::write(&bad_syntax, b"{not json").expect("write");
+        assert!(validate_longmemeval_s_json(&bad_syntax).is_err());
+
+        let short_arr = tmp_root.join("short.json");
+        fs::write(&short_arr, br#"[{"question_id":"q1"}]"#).expect("write");
+        assert!(validate_longmemeval_s_json(&short_arr).is_err());
+
+        let valid_arr = tmp_root.join("valid.json");
+        let mut items = Vec::with_capacity(LONGMEMEVAL_S_EXPECTED_ITEMS);
+        for i in 0..LONGMEMEVAL_S_EXPECTED_ITEMS {
+            items.push(serde_json::json!({ "question_id": format!("q_{i}") }));
+        }
+        fs::write(&valid_arr, serde_json::to_vec(&items).expect("ser")).expect("write");
+        assert_eq!(
+            validate_longmemeval_s_json(&valid_arr).expect("valid"),
+            LONGMEMEVAL_S_EXPECTED_ITEMS
+        );
+        let _ = fs::remove_dir_all(&tmp_root);
     }
 
     #[test]

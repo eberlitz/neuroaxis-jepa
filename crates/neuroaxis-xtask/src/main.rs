@@ -1933,6 +1933,10 @@ fn main() -> Result<(), XtaskError> {
             let force = rest.iter().any(|a| a == "--force");
             downloaders::fetch_concept_arc(&data_root, force)
         }
+        "fetch-longmemeval-s" => {
+            let force = rest.iter().any(|a| a == "--force");
+            downloaders::fetch_longmemeval_s(&data_root, force)
+        }
         "fetch-speech-commands" => fetch_speech_commands(&data_root),
         "fetch-vg-graphs" => fetch_vg_graphs(&data_root),
         "fetch-atomic2020" => {

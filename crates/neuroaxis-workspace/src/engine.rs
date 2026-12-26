@@ -26,9 +26,8 @@ use crate::deep_sleep::{
 };
 use crate::discourse::{
     DialogueAct, DialogueTurn, DiscourseMemory, normalize_discourse_text_with_grammar,
-    segment_clauses_with_grammar, try_contradict_typed_relation_with_grammar,
-    try_handle_contrast_repair, try_handle_contrast_repair_from_spans,
-    try_induce_typed_relations_with_grammar,
+    segment_clauses_with_grammar, try_handle_contrast_repair,
+    try_handle_contrast_repair_from_spans, try_induce_typed_relations_with_grammar,
 };
 use crate::construction_bank::{
     AffectBucket, ConfidenceBucket, ConversationalConsolidationConfig, EpisodicConstructionBank,
@@ -3992,13 +3991,16 @@ impl CognitiveEngine {
                             syntactic_vec = l2_normalize(emb);
                         }
                     }
-                } else if let Some(neg) = try_contradict_typed_relation_with_grammar(
-                    &mut self.memory,
-                    lang,
-                    &resolved_text,
-                    self.epoch,
-                    &self.grammar_rules,
-                ) {
+                } else if let Some(neg) =
+                    crate::discourse::try_contradict_typed_relation_with_grammar_and_source(
+                        &mut self.memory,
+                        lang,
+                        &resolved_text,
+                        self.epoch,
+                        source,
+                        &self.grammar_rules,
+                    )
+                {
                     direct_active.extend(neg.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &neg.active_concepts {

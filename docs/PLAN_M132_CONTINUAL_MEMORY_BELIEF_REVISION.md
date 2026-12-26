@@ -1,6 +1,6 @@
 # `M132`: Pillar 2 — Continual Online Learning, Belief Revision & Day-30 Accumulation
 
-> **Status (`2026-12-26`):** **Completed as Baseline Regression + Full-Split Retrieval Suite — Honest Charter Partial on strict `LongMemEval KU +3.0 pp` margin (`D-141` — `100%` pure Rust, `100%` CPU, `13.0 s` total, `49.2 MiB` RSS, `$0` GPU / `$0` cloud spend, `0` `.bpk` writes).** Hardening items identified in post-run audit are tracked in **`M132b`** below.
+> **Status (`2026-12-26`):** **Completed as Baseline Regression + Full-Split Retrieval Suite — Honest Charter Partial on strict `LongMemEval KU +3.0 pp` margin (`D-141` — `100%` pure Rust, `100%` CPU, `13.0 s` total, `49.2 MiB` RSS, `$0` GPU / `$0` cloud spend, `0` `.bpk` writes).** All 6 post-run hardening items below are now implemented and verified in **[`M132b` (`docs/PLAN_M132B_HARDENED_PILLAR2.md`, `D-142`)](PLAN_M132B_HARDENED_PILLAR2.md)**.
 >
 > **Charter Alignment ([`docs/EVAL_CHARTER.md`](EVAL_CHARTER.md), Pillar 2):**
 > Closed every Pillar 2 core requirement and bug discovered during audit:
