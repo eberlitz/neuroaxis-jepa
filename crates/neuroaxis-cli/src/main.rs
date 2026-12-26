@@ -316,7 +316,7 @@ fn print_bench_usage() {
     println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
     println!("  concept-arc   M127 ConceptARC external sleep-transfer bench [--corpus-dir PATH] [--split stratified|cross-group] [--wake-max-nodes N] [--eval-max-nodes N] [--max-depth N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  list-string   M128 DreamCoder-style List/String ConceptExpr bench [--step0-only] [--max-nodes N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
-    println!("  workspace-agent M128 Living Workspace personal-agent sandbox bench [--step0-only] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
+    println!("  workspace-agent M130 Pillar 4 60-task evolving workspace bench [--step0-only] [--seed N] [--show-samples] [--llm-url URL --llm-model M --llm-model-mib F --llm-max-tasks N] [--broca-url URL --broca-model M] [--compare PATH] [--json PATH]");
     println!("  realizer      M126 ThoughtIR -> Text realizer bench [--broca-url URL] [--broca-model MODEL] [--no-broca] [--timeout-ms N] [--max-tokens N] [--warmup N] [--model-size-mib F] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");

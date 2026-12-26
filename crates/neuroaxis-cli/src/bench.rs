@@ -3319,43 +3319,188 @@ pub(crate) fn run_self_healing_bench_cli(args: &[String]) -> Result<(), String> 
     Ok(())
 }
 
+fn parse_optional_str_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            return Ok(Some(val.clone()));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn parse_optional_f64_flag(args: &[String], flag: &str) -> Result<Option<f64>, String> {
+    match parse_optional_str_flag(args, flag)? {
+        Some(s) => s
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|e| format!("invalid float for {flag} ('{s}'): {e}")),
+        None => Ok(None),
+    }
+}
+
 pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), String> {
     let step0_only = args.iter().any(|a| a == "--step0-only");
-    let seed = parse_usize_flag(args, "--seed", 128)? as u64;
+    let seed = parse_usize_flag(args, "--seed", 130)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
     let compare_path = parse_optional_path_flag(args, "--compare")?;
     let json_out = parse_optional_path_flag(args, "--json")?;
+    let llm_url = parse_optional_str_flag(args, "--llm-url")?;
+    let llm_model = parse_optional_str_flag(args, "--llm-model")?;
+    let llm_model_mib = parse_optional_f64_flag(args, "--llm-model-mib")?.unwrap_or(0.0);
+    let llm_max_tasks = match parse_optional_str_flag(args, "--llm-max-tasks")? {
+        Some(s) => Some(
+            s.parse::<usize>()
+                .map_err(|e| format!("invalid integer for --llm-max-tasks ('{s}'): {e}"))?,
+        ),
+        None => None,
+    };
+    let broca_url = parse_optional_str_flag(args, "--broca-url")?;
+    let broca_model = parse_optional_str_flag(args, "--broca-model")?;
 
+    let cfg = neuroaxis_workspace::workspace_agent_bench::WorkspaceAgentConfig {
+        step0_only,
+        seed,
+        show_samples,
+        llm_url,
+        llm_model,
+        llm_model_mib,
+        llm_max_tasks,
+        broca_url,
+        broca_model,
+    };
     let report =
-        neuroaxis_workspace::workspace_agent_bench::run_workspace_agent_bench(step0_only, seed, show_samples);
+        neuroaxis_workspace::workspace_agent_bench::run_workspace_agent_bench_with_config(&cfg)?;
 
-    println!("=== M128 Living Workspace Agent Sandbox (suite={}, seed={}) ===", report.suite, report.seed);
-    let f = &report.flat_zero_sleep;
     println!(
-        "  flat_zero_sleep  : p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | {:.1}ms",
-        f.phase1_solved, f.phase1_total, f.phase2_solved, f.phase2_total, f.stale_retraction_pct, f.fallback_recovery_pct, f.mean_phase1_cost, f.mean_phase2_cost, f.elapsed_ms
+        "=== M130 Pillar 4 Living Workspace Agent (suite={}, seed={}, tasks={}, moves={}, py_tests={}) ===",
+        report.suite, report.seed, report.total_tasks, report.real_file_moves, report.real_python_tests_run
     );
-    if let Some(st) = &report.stateless_control {
+    let print_arm = |label: &str, a: &neuroaxis_workspace::workspace_agent_bench::WorkspaceAgentArmReport| {
         println!(
-            "  stateless_control: p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | {:.1}ms",
-            st.phase1_solved, st.phase1_total, st.phase2_solved, st.phase2_total, st.stale_retraction_pct, st.fallback_recovery_pct, st.mean_phase1_cost, st.mean_phase2_cost, st.elapsed_ms
+            "  {label:<28}: all={}/{} (p1={}/{} p2={}/{}) | post_upd={:.1}% | moved={:.1}% | fb={:.1}% | abs={:.1}% | nodes p1={:.2} p2={:.2} | tools p1={:.1} p2={:.1} | inv={} lvl={} agm={} | {:.1}ms (RSS {:.1} MiB)",
+            a.overall_solved,
+            a.overall_total,
+            a.phase1_solved,
+            a.phase1_total,
+            a.phase2_solved,
+            a.phase2_total,
+            a.post_update_accuracy_pct,
+            a.file_move_recovery_pct,
+            a.fallback_recovery_pct,
+            a.abstention_accuracy_pct,
+            a.mean_phase1_search_nodes,
+            a.mean_phase2_search_nodes,
+            a.mean_phase1_tool_calls,
+            a.mean_phase2_tool_calls,
+            a.invented_programs,
+            a.max_abstraction_level,
+            a.agm_retractions,
+            a.elapsed_ms,
+            a.peak_rss_mib
         );
+    };
+    print_arm("flat_zero_sleep", &report.flat_zero_sleep);
+    if let Some(st) = &report.stateless_control {
+        print_arm("stateless_naive_rag_offline", st);
     }
     if let Some(ws) = &report.wake_sleep_stitch {
+        print_arm("wake_sleep_stitch", ws);
+        let node_red = if report.flat_zero_sleep.mean_phase2_search_nodes > 0.0 {
+            (1.0 - ws.mean_phase2_search_nodes / report.flat_zero_sleep.mean_phase2_search_nodes)
+                * 100.0
+        } else {
+            0.0
+        };
+        let tool_red = if report.flat_zero_sleep.mean_phase2_tool_calls > 0.0 {
+            (1.0 - ws.mean_phase2_tool_calls / report.flat_zero_sleep.mean_phase2_tool_calls)
+                * 100.0
+        } else {
+            0.0
+        };
         println!(
-            "  wake_sleep_stitch: p1={}/{} p2={}/{} | stale_retract={:.1}% | fb_recover={:.1}% | cost p1={:.1} p2={:.1} | invented={} max_lvl={} healed={} | {:.1}ms",
-            ws.phase1_solved, ws.phase1_total, ws.phase2_solved, ws.phase2_total, ws.stale_retraction_pct, ws.fallback_recovery_pct, ws.mean_phase1_cost, ws.mean_phase2_cost, ws.invented_programs, ws.max_abstraction_level, report.self_healed_programs, ws.elapsed_ms
+            "  transfer vs flat            : p2_nodes {:+.1}% | p2_tools {:+.1}% | self_healed={}",
+            -node_red, -tool_red, report.self_healed_programs
+        );
+    }
+    if let Some(llm) = &report.local_llm_rag_control {
+        println!(
+            "  local_llm_rag ({:<10}): all={}/{} (p1={}/{} p2={}/{}) | post_upd={:.1}% | moved={:.1}% | fb={:.1}% | abs={:.1}% | tools={:.2} | parse_err={} http_err={} | mean={:.1}ms total={:.1}s ({:.0} MiB)",
+            llm.model_id,
+            llm.overall_solved,
+            llm.tasks_evaluated,
+            llm.phase1_solved,
+            llm.phase1_total,
+            llm.phase2_solved,
+            llm.phase2_total,
+            llm.post_update_accuracy_pct,
+            llm.file_move_recovery_pct,
+            llm.fallback_recovery_pct,
+            llm.abstention_accuracy_pct,
+            llm.mean_tool_calls,
+            llm.parse_errors,
+            llm.http_errors,
+            llm.mean_latency_ms,
+            llm.total_elapsed_ms / 1000.0,
+            llm.model_size_mib
+        );
+    }
+    if let Some(rlz) = &report.realizer_spot_check {
+        println!(
+            "  col3_realizer ({:<10}): faithful={}/{} | pol_inv={} | extra_ent={} | mean={:.1}ms",
+            rlz.model_id,
+            rlz.faithful_count,
+            rlz.total_cases,
+            rlz.polarity_inversions,
+            rlz.extra_entity_total,
+            rlz.mean_latency_ms
         );
     }
     println!(
-        "  hygiene          : raw_id_leaks={} | cbor_v4={}",
+        "  hygiene                     : raw_id_leaks={} | noise_junk={}/20 | tom_diff={} ({:.1}% comp) | cbor_v4={} (active={} task_ok={} agm_ok={})",
         report.thought_ir_raw_id_leaks,
-        if report.cbor_roundtrip_pass { "PASS" } else { "FAIL" }
+        report.noise_junk_concepts,
+        report.tom_diff,
+        report.tom_compression_pct,
+        if report.cbor_roundtrip_pass { "PASS" } else { "FAIL" },
+        report.cbor_reloaded_active_programs,
+        report.cbor_reloaded_task_pass,
+        report.cbor_agm_retraction_persisted
     );
     if show_samples && !report.sample_programs.is_empty() {
         println!("  sample invented programs:");
         for s in &report.sample_programs {
             println!("    - {s}");
+        }
+    }
+    if show_samples && !report.sample_thought_irs.is_empty() {
+        println!("  sample ThoughtIRs:");
+        for s in &report.sample_thought_irs {
+            println!("    - {s}");
+        }
+    }
+    if show_samples {
+        if let Some(llm) = &report.local_llm_rag_control {
+            println!("  sample local LLM + Naive RAG outputs:");
+            for s in &llm.samples {
+                println!(
+                    "    - t{} (wk{}, {}, {}, stale={}, moved={}) pass={} turns={} note=[{}] raw=[{}]",
+                    s.task_id, s.week, s.kind, s.service, s.stale_update, s.moved_file, s.passed, s.turns, s.note, s.raw_last_output
+                );
+            }
+        }
+        if let Some(rlz) = &report.realizer_spot_check {
+            println!("  sample Column-3 Option-2 realized prose:");
+            for s in &rlz.samples {
+                println!(
+                    "    - t{} ({}) faithful={} pol_ok={} extra={} ({:.0}ms): \"{}\" <- {}",
+                    s.task_id, s.label, s.faithful, s.polarity_ok, s.extra_entities, s.latency_ms, s.realized_text, s.ir_sexpr
+                );
+            }
         }
     }
 
@@ -3370,11 +3515,12 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
             .as_ref()
             .unwrap_or(&report.flat_zero_sleep);
         println!(
-            "  vs baseline ({}): p2_cost {:+.1} ({:.1} -> {:.1}), invented={}",
+            "  vs baseline ({}): p2_cost {:+.1} ({:.1} -> {:.1}), post_upd {:+.1} pp, invented={}",
             base_path.display(),
             cur.mean_phase2_cost - base.flat_zero_sleep.mean_phase2_cost,
             base.flat_zero_sleep.mean_phase2_cost,
             cur.mean_phase2_cost,
+            cur.post_update_accuracy_pct - base.flat_zero_sleep.post_update_accuracy_pct,
             cur.invented_programs
         );
     }
@@ -3390,7 +3536,7 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
             .map_err(|e| format!("failed to serialize report: {e}"))?;
         fs::write(&out_path, body)
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-        println!("Wrote M128 Workspace Agent benchmark JSON to {}", out_path.display());
+        println!("Wrote M130 Workspace Agent benchmark JSON to {}", out_path.display());
     }
     Ok(())
 }

@@ -67,14 +67,14 @@ flowchart TD
 
 ---
 
-## Reasoning & Fluid Abstraction Benchmarks (Featured — `M125`–`M128`)
+## Reasoning & Fluid Abstraction Benchmarks (Featured — `M125`–`M130`)
 
-Evaluated strictly under the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (`4`-column format, `100%` pure Rust, `$0` GPU / `$0` cloud cost, zero LLM reasoning inside the cognitive core, raw **`ThoughtIR`** grading separated from prose realization). Latest verified results from `docs/JOURNAL.md` (`D-132`–`D-137`):
+Evaluated strictly under the **[5-Pillar Brain Evaluation Charter](docs/EVAL_CHARTER.md)** (`4`-column format, `100%` pure Rust, `$0` GPU / `$0` cloud cost, zero LLM reasoning inside the cognitive core, raw **`ThoughtIR`** grading separated from prose realization). Latest verified results from `docs/JOURNAL.md` (`D-132`–`D-139`):
 
 | External / Reasoning Suite | Score | Ablation / Control Delta | `ThoughtIR` & Efficiency Cost |
 |---|---|---|---|
 | **DreamCoder List/String Synthesis** (`M128-5`, `bench list-string`, `20/20`, `max_nodes=400`) | **`14/20 (70.0%)`** (`4` invented, **`max_lvl=3`**, `mdl=11.50`) | **`+50.0 pp`** vs `flat_zero_sleep` `4/20 (20.0%)` · **`nodes 374.1 → 212.2 (-161.9)`** | **`0` raw ID leaks**, **`91.7%` ToM comp**, `0/20` noise junk, `CBOR v4 PASS`, **`80.1 ms`** CPU (`$0` GPU) |
-| **Open-Book Personal Agent Sandbox** (`M128-5`, `bench workspace-agent`, `30` tasks, Pillar 4) | **`p1=15/15`, `p2=15/15`**, **`100.0%` AGM stale retraction**, `100.0%` `Fallback` recovery, **`healed=1`** | **`p2_cost 15.3 → 2.0 (-86.9%)`** vs flat · **`stale_retract 100.0% vs 0.0%`** vs `stateless_control` | **`0` raw ID leaks**, `CBOR v4 PASS`, **`1.6 ms`** CPU (`$0` cloud) |
+| **Open-Book Personal Agent (Evolving Workspace)** (`M130`, `D-139`, `bench workspace-agent`, `60` on-disk tasks / `4` wks, Pillar 4) | **`60/60 (100.0%)`** (`p1=20/20`, `p2=40/40`), `post_upd=100%`, `moved=100%`, `fb=100%`, `abs=100%`, **`inv=7` (`lvl=2`), `self_healed=3`** | **`p2_nodes -50.9%` (`2.75→1.35`)**, **`p2_tools -49.3%` (`13.8→7.0`)** vs flat · **`+70.0 pp`** vs offline RAG (`18/60`, `post_upd 0%`) · **`+33.3 pp`** vs local `Qwen3-4B + RAG` (`40/60`, `moved 45%`, `abs 0%`, `post_upd 100%` tie) | **`0` leaks**, `0/20` noise, **`98.2%` ToM comp**, **`CBOR v4 PASS`**, **`2.45 s` (`40.8 ms/task`, `22.5×` faster than 4B)**, **`30.0 MiB` RSS (`79.5×` smaller)**, `$0` cloud |
 | **5-Layer Self-Healing Probe** (`M128-3`, `bench self-healing`, adversarial) | **`10/10 (100.0%)`** over-generalized repaired (`pre=5, if=5`), `100.0%` prior-success retention, **`5/5`** unrepairable retired + tombstoned | **`0`** re-inventions / `10` sleep cycles · L2 cascade `inherited=2, fallback_survived=1, cascade_retired=2, orphaned=0` · atomic `SleepRetentionGate` rollback & `HumanDirect` PASS | **`0` raw ID leaks**, **`28.4 ms`** CPU |
 | **Closed-Loop `JEPA-1 / JEPA-2` Runtime** (`M128-4`, `CognitiveEngine` soak) | **PASS** (`0` wake `JEPA-1` weight writes, `R-075 ≥ 50%` real floor, `1-hop H-JEPA val_mse < copy_last`) | Hazard simulation rejected unsafe action before execution · NMI de-automatization → Sleep repair → re-distilled **`< 1 ms`** CPU reflex | **`0` `M67` leaks** across `1,000` imagined ticks, `< 1 ms` reflex latency |
 | **3-Tier Recursive Abstraction** (`M125`, `bench abstraction`, `56` skills) | **`T1/T2/T3 = 100.0%`** (`max_lvl=2`, MDL relational predicate invention PASS) | **`T3: 0.0% → 100.0%` (`251 → 9` nodes)** · `512d` recognition **`-77.3%`** match checks | **`0` raw ID leaks**, `88.9%` ToM comp, `0/20` noise junk, **`65.1 ms`** CPU |
@@ -89,7 +89,7 @@ Reproduce the full CPU reasoning suite locally with zero GPU cost:
 ```bash
 cargo run --release --offline -p neuroaxis-cli -- bench self-healing --show-samples
 cargo run --release --offline -p neuroaxis-cli -- bench list-string --compare data/baselines/m128_step0_list_string.json --show-samples
-cargo run --release --offline -p neuroaxis-cli -- bench workspace-agent --compare data/baselines/m128_step0_workspace_agent.json --show-samples
+cargo run --release --offline -p neuroaxis-cli -- bench workspace-agent --compare data/baselines/m130_step0_workspace_agent.json --show-samples
 cargo run --release --offline -p neuroaxis-cli -- bench abstraction --compare data/baselines/m125_step0_abstraction.json
 cargo run --release --offline -p neuroaxis-cli -- bench scientist
 cargo run --release --offline -p neuroaxis-cli -- bench concept-arc --split stratified-50-50 --compare data/baselines/m127_step0_concept_arc.json --show-samples

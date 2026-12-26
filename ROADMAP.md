@@ -667,10 +667,10 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 *(Pillar 5 Part 2 / `M126` Option-1 serial realizer **deferred** — continue delegating `ThoughtIR -> Text` to the external Option-2 dumb-mouth model while focusing on core cognitive Charter Pillars 1–4.)*
 
-1. **Pillar 4 (Open-Book Personal Agent):** Scale `workspace-agent` from `30` sandbox tasks to `>= 50` real evolving workspace tasks with a same-hardware local `4B–8B` + RAG control.
-2. **Pillar 3 (World Model & Active Science):** Compositional embodied `A + B` sleep-transfer benchmark (`SimWorld2D` / `DMControl`) + `5–10`-variable hidden-confounder causal science lab beyond 2-var `M63`.
-3. **Pillar 2 (Continual Memory & Belief Revision):** Day-30 vs. Day-1 accumulation benchmark + `>= 10,000`-epoch contradictory document stream + full-split `LongMemEval`/`LoCoMo` (or optional `M129b` / `M76c` permissive pack).
-   - *(Completed prior steps: `M124-1..7`, `M125-1..6` + `db25876` bug fixes, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129-0..4` `D-137` [Honest Charter Partial].)*
+1. **Pillar 3 (World Model & Active Science):** Compositional embodied `A + B` sleep-transfer benchmark (`SimWorld2D` / `DMControl`) + `5–10`-variable hidden-confounder causal science lab beyond 2-var `M63`.
+2. **Pillar 2 (Continual Memory & Belief Revision):** Day-30 vs. Day-1 accumulation benchmark + `>= 10,000`-epoch contradictory document stream + full-split `LongMemEval`/`LoCoMo`.
+3. **Optional Follow-Up (`M76c` permissive pack / `M130b` implicit supersession):** Test implicit-date/conflict supersession without explicit `SUPERSEDES` markers against `Qwen3-4B`+RAG, or build the reproducible permissive starter pack.
+   - *(Completed prior steps: `M124-1..7`, `M125-1..6`, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129` `D-137` [Honest Partial], `M129b` `D-138` [Honest Negative/Mixed], **`M130` `D-139` [Pillar 4 60-task evolving workspace + live `Qwen3-4B + RAG` control, `60/60`, `-50.9%` nodes / `-49.3%` tools, `22.5×` faster / `79.5×` smaller]**.)*
 
 ## Open Questions for the User
 

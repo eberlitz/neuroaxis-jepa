@@ -1019,7 +1019,7 @@ impl ThoughtIrRealizer for LocalBrocaRealizer {
     }
 }
 
-fn call_local_openai_broca(
+pub(crate) fn call_local_openai_broca(
     addr: &str,
     path: &str,
     model: &str,

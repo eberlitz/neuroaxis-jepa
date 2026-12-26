@@ -2566,3 +2566,36 @@
   - `bench scientist`: **`98.6%`** (`0.081s`).
   - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`99.37s`, `RSS=1967.7 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
   - `git diff --name-only data/`: **empty** (all frozen baselines, `data/checkpoints/`, and `data/backup_pre_m122/` untouched).
+
+### D-139 — `M130`: Pillar 4 Open-Book Personal Agent in a 60-Task Real Evolving Workspace + Local `Qwen3-4B` + Naive RAG Control *(2026-12-26)*
+
+- **Status:** **Completed (`100%` pure-Rust brain, `$0` GPU / `$0` cloud spend, `0` `.bpk` writes; `data/baselines/m130_step0_workspace_agent.json` added, all 5 preserved baselines / `data/checkpoints/` / `data/backup_pre_m122/` / `data/sessions/live/` untouched; refs `R-297..R-301`).**
+- **Scope & Files Touched:**
+  - `crates/neuroaxis-workspace/src/thought_realizer.rs`: Exposed `pub(crate) fn call_local_openai_broca` (zero behavior change) to reuse hardened loopback HTTP/1.1 transport.
+  - `crates/neuroaxis-workspace/src/workspace_agent_bench.rs`: Replaced the `M128` 30-task in-memory stub with a **60-task, 4-week real on-disk evolving workspace** (`20` Phase 1 + `40` Phase 2, RAII temp-dir cleanup, `28` physical `std::fs::rename` moves, lingering Week-1 archive docs + Week 2–4 superseding changelogs, `215` real sandboxed `python3` tests with `tests/` excluded from search/RAG, zero pre-baked workflows, on-disk `scale_multiplier` specs with zero fixture peeking, real `AssociativeMemory` AGM retraction, Sleep `Stitch`, `M128-3` surgical self-healing via dry-run replay shim, ToM compression probe, unique-op noise probe, CBOR v4 persistence probe, deterministic `stateless_naive_rag_offline` control, live loopback `run_local_llm_rag_control`, and decoupled Column-3 Option-2 `run_realizer_spot_check`). Added unit tests `m130_1..3`.
+  - `crates/neuroaxis-cli/src/bench.rs` & `main.rs`: Added `--llm-url`, `--llm-model`, `--llm-model-mib`, `--llm-max-tasks`, `--broca-url`, `--broca-model` flags and 4-column Charter printing, keeping full deserialization compatibility with `data/baselines/m128_step0_workspace_agent.json`.
+- **4-Column Charter Scorecard (`m130-living-workspace-v1`, `seed=130`, `tasks=60`, `moves=28`, `py_tests=215`):**
+
+| Arm / Control | External / Domain Score | Ablation / Control Delta | Raw `ThoughtIR` vs. Realized Prose | Efficiency Cost |
+|---|---|---|---|---|
+| **`flat_zero_sleep`** (Step-0 `m130_step0_workspace_agent.json`) | **`60/60 (100.0%)`** (`p1=20/20`, `p2=40/40`), `post_upd=100.0%`, `moved=100.0%`, `fb=100.0%`, `abs=100.0%` | Baseline (`p2_nodes=2.75`, `p2_tools=13.8`, `p2_cost=12.9`, `inv=0`, `agm=20`) | `0` raw ID leaks | `4,717.0 ms` (`78.6 ms/task`), `28.1 MiB` RSS |
+| **`stateless_naive_rag_offline`** (Top-4 `ByteTrigramIndex` BM25) | **`18/60 (30.0%)`** (`p1=8/20`, `p2=10/40`), `post_upd=0.0%`, `moved=25.0%`, `fb=0.0%`, `abs=100.0%` | **`ws +70.0 pp` overall**, **`+100.0 pp` post-update**, **`+75.0 pp` moved** | No AGM / no skill transfer | `2,152.4 ms`, `28.1 MiB` RSS |
+| **`Qwen3-4B-Instruct-2507-GGUF` + Naive RAG** (`Apache-2.0`, Lemonade, 3-turn ReAct) | **`40/60 (66.7%)`** (`p1=14/20`, `p2=26/40`), **`post_upd=100.0%`**, `moved=45.0%`, `fb=50.0%`, **`abs=0.0%`** (`parse_err=0`, `http_err=0`) | **`ws +33.3 pp` overall**, **`+55.0 pp` moved**, **`+50.0 pp` fb**, **`+100.0 pp` abs**, **`0.0 pp` tie on `post_upd`** *(explicit `SUPERSEDES` marker visible in Top-4)* | Direct JSON tool actions | **`55.1 s` (`917.6 ms/task`, `22.5×` slower)**, **`2,386 MiB` GPU VRAM (`79.5×` larger)** |
+| **`wake_sleep_stitch` (`neuroaxis`)** | **`60/60 (100.0%)`** (`p1=20/20`, `p2=40/40`), **`post_upd=100.0%`**, **`moved=100.0%`**, **`fb=100.0%`**, **`abs=100.0%`** | **`p2_nodes 2.75 → 1.35 (-50.9%)`**, **`p2_tools 13.8 → 7.0 (-49.3%)`**, `p2_cost 12.9 → 3.7 (-9.2; -11.7 vs M128)`, **`inv=7`, `lvl=2`, `self_healed=3`, `agm=3`** | **`0` leaks**, `noise=0/20`, **`ToM 98.2% (tom_diff=true)`**, **`CBOR v4 PASS`** (`7`, `task_ok=true`, `agm_ok=true`) · *Col-3 Option-2 (`Qwen3-4B`): `faithful=5/6`, `pol_inv=0`, `extra_ent=0`, `1,627.5 ms`* | **`2,445.5 ms` (`40.8 ms/task`, `1.93×` faster than flat)**, **`30.0 MiB` CPU RSS**, **`$0` GPU/cloud** |
+
+- **Representative Raw Samples Inspected:**
+  - `wake_sleep_stitch` organically self-healed **`cid=20` (`lvl=1`, `Patched`, `mdl=48.25`)** with `(if (not (has superseding update)) <old ConfigFix> <changelog+AGM ConfigFix>)` and **`cid=22` (`lvl=2`, `Patched`, `mdl=12.25`)** with `(if (not (file moved)) <L1 DepAudit> <resolve+DepAudit>)`.
+  - `Qwen3-4B` successes: `t21 wk2 fact_qa svc_21 pass=True turns=1 raw=[{"action":"answer","value":"1165"}]`; `t26 wk2 config_fix svc_26 pass=True turns=1 raw=[{"action":"patch_config","file":"config/svc_26.json","key":"timeout_ms","value":"1240"}]`.
+  - `Qwen3-4B` failures: `t11 code_patch` hallucinated `return multiplier * 9` (instead of `units`) across 3 turns; `t12 code_patch` over-abstained on an answerable Week-1 bug; `t16/t18/t20 dep_audit` returned the wrong service's field from crowded Top-4 RAG instead of following the 2-hop `upstream` link; `t59/t60 abstain_check` failed to abstain (`abs=0.0%`).
+  - Column-3 Option-2 spot-check: `5/6` faithful (`pol_inv=0`, `extra_ent=0`); the single fail (`t37`) was `160`-token truncation of a deep unfolded `ConceptExpr` S-expression.
+  - Lemonade cleanly unloaded (`model_loaded: null`).
+- **Full Global Verification Floor (All PASS):**
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **`0` issues**.
+  - `cargo nextest run --offline --workspace`: **100% PASS** (exit `0`).
+  - `cargo xtask audit-licenses`: **PASS (`0` violations)**.
+  - `bench abstraction --compare data/baselines/m125_step0_abstraction.json`: **PASS** (`T1/T2/T3 100.0%`, `recognition -77.3%`, `predicate PASS`).
+  - `bench list-string --compare data/baselines/m128_step0_list_string.json`: **PASS** (`+50.0 pp`, `max_lvl=3`, `nodes -161.9`).
+  - `bench self-healing`: **PASS** (`10/10` repaired, `5/5` retired+tombstoned, `0` reinventions/10 cycles).
+  - `bench scientist`: **`98.6%`** (`0.076s`).
+  - `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`** (`94.90s`, `RSS=2029.7 MiB`, `VRAM_idx=45.87 MiB`, `quar_leaks=0`, `prov_leaks=0`).
+  - `--compare data/baselines/m128_step0_workspace_agent.json`: **PASS** (`p2_cost -11.7`, `15.3 -> 3.7`).
