@@ -7525,13 +7525,24 @@ fn intphys2_group_accuracy(videos: &[IntPhys2Video], scores: &[(usize, f32)]) ->
         .collect()
 }
 
-/// Decodes an MP4 into `VISION_INPUT_SIZE²` RGB frames at `fps` via the host `ffmpeg`.
-fn decode_video_frames(path: &Path, fps: usize) -> Result<Vec<neuroaxis_workspace::RgbImageFrame>, String> {
-    let sz = neuroaxis_workspace::VISION_INPUT_SIZE;
+/// Decodes an MP4 into `size²` RGB frames at `fps` via the host `ffmpeg`.
+fn decode_video_frames_hw(
+    path: &Path,
+    fps: usize,
+    size: usize,
+) -> Result<Vec<neuroaxis_workspace::RgbImageFrame>, String> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-vf", &format!("fps={fps},scale={sz}:{sz}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        .args([
+            "-vf",
+            &format!("fps={fps},scale={size}:{size}"),
+            "-pix_fmt",
+            "rgb24",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
         .output()
         .map_err(|e| format!("failed spawning ffmpeg (is it installed?): {e}"))?;
     if !out.status.success() {
@@ -7543,13 +7554,18 @@ fn decode_video_frames(path: &Path, fps: usize) -> Result<Vec<neuroaxis_workspac
     }
     Ok(out
         .stdout
-        .chunks_exact(sz * sz * 3)
+        .chunks_exact(size * size * 3)
         .map(|c| neuroaxis_workspace::RgbImageFrame {
-            width: sz as u32,
-            height: sz as u32,
+            width: size as u32,
+            height: size as u32,
             rgb: c.to_vec(),
         })
         .collect())
+}
+
+/// Decodes an MP4 into `VISION_INPUT_SIZE²` RGB frames at `fps` via the host `ffmpeg`.
+fn decode_video_frames(path: &Path, fps: usize) -> Result<Vec<neuroaxis_workspace::RgbImageFrame>, String> {
+    decode_video_frames_hw(path, fps, neuroaxis_workspace::VISION_INPUT_SIZE)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -7826,6 +7842,409 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     }
     if !report.frozen_checkpoints_unchanged {
         return Err("frozen checkpoint bytes changed during M91 probe".to_string());
+    }
+    Ok(())
+}
+
+/// Applies a deterministic smooth synthetic camera pan or opaque vertical occluder barrier
+/// directly to decoded `256×256` RGB frames for `M133` intuitive-physics pre-training.
+fn augment_m133_clip_frames(
+    frames: &mut [neuroaxis_workspace::RgbImageFrame],
+    mode: usize,
+    clip_idx: usize,
+) {
+    let sz = 256usize;
+    if mode == 1 {
+        // Smooth synthetic camera pan via shifted crop + edge clamp.
+        let dir = if clip_idx.is_multiple_of(2) { 1i32 } else { -1i32 };
+        let max_dx = 24i32;
+        let max_dy = if (clip_idx / 2).is_multiple_of(2) { 12i32 } else { -12i32 };
+        let n = frames.len().max(2) as f32 - 1.0;
+        for (ti, f) in frames.iter_mut().enumerate() {
+            let frac = ti as f32 / n;
+            let dx = (dir as f32 * max_dx as f32 * (frac - 0.5)).round() as i32;
+            let dy = (max_dy as f32 * (frac - 0.5)).round() as i32;
+            let mut next = vec![0u8; sz * sz * 3];
+            for r in 0..sz {
+                let sr = (r as i32 + dy).clamp(0, sz as i32 - 1) as usize;
+                for c in 0..sz {
+                    let sc = (c as i32 + dx).clamp(0, sz as i32 - 1) as usize;
+                    let dst = (r * sz + c) * 3;
+                    let src = (sr * sz + sc) * 3;
+                    next[dst..dst + 3].copy_from_slice(&f.rgb[src..src + 3]);
+                }
+            }
+            f.rgb = next;
+        }
+    } else if mode == 2 {
+        // Textured opaque vertical occluder barrier (56 px wide) spanning frames.
+        let col0 = 64 + ((clip_idx * 37) % 88);
+        let col1 = (col0 + 56).min(sz);
+        for f in frames.iter_mut() {
+            for r in 0..sz {
+                for c in col0..col1 {
+                    let dst = (r * sz + c) * 3;
+                    let tex = (((r / 8) + (c / 8)) % 2) as u8 * 18;
+                    f.rgb[dst] = 70 + tex;
+                    f.rgb[dst + 1] = 74 + tex;
+                    f.rgb[dst + 2] = 82 + tex;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::physics_slots::{
+        PHYSICS_CKPT_NAME, PHYSICS_CLIP_FRAMES, PHYSICS_STAGING_DIR, PhysicsClipShard,
+        PhysicsTrainConfig, train_slot_physics_world_model,
+    };
+    use neuroaxis_workspace::vision_dual_tower::{
+        VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+    };
+    use neuroaxis_workspace::neural_encoders::rgb_frame_to_chw_sized;
+
+    let smoke = args.iter().any(|a| a == "--smoke");
+    let total_clips = parse_usize_flag(args, "--clips", if smoke { 24 } else { 1200 })?;
+    let epochs = parse_usize_flag(args, "--epochs", if smoke { 2 } else { 14 })?;
+    let batch_size = parse_usize_flag(args, "--batch-size", if smoke { 4 } else { 8 })?;
+    let seed = parse_usize_flag(args, "--seed", 133)? as u64;
+    let cache_dir = parse_optional_path_flag(args, "--cache-dir")?
+        .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m133"));
+    let out_dir = parse_optional_path_flag(args, "--out-dir")?
+        .unwrap_or_else(|| PathBuf::from(PHYSICS_STAGING_DIR));
+
+    let data_root = default_data_root();
+    let ckpt_dir = data_root.join("checkpoints");
+    let dim = DEFAULT_CONCEPT_DIM;
+    let dual_vis_ckpt = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let vis_bytes_before = fs::read(&dual_vis_ckpt)
+        .map_err(|e| format!("missing frozen '{}': {e}", dual_vis_ckpt.display()))?;
+
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = gpu_device.clone().without_autodiff();
+    let vis_enc = VisionDualTowerEncoder::new(dim, &infer_dev)
+        .load_checkpoint(&dual_vis_ckpt)
+        .map_err(|e| format!("failed loading dual vision encoder: {e}"))?
+        .valid()
+        .to_device(&infer_dev);
+
+    fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("mkdir {}: {e}", cache_dir.display()))?;
+    let zip_path = data_root.join("train/clevrer_m122/video_train.zip");
+    if !zip_path.is_file() {
+        return Err(format!("missing CLEVRER archive: {}", zip_path.display()));
+    }
+
+    // List clip paths deterministically from video_train.zip.
+    let list_out = std::process::Command::new("unzip")
+        .args(["-Z1"])
+        .arg(&zip_path)
+        .output()
+        .map_err(|e| format!("unzip -Z1 failed: {e}"))?;
+    let mut mp4_entries: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .filter(|l| l.ends_with(".mp4"))
+        .map(str::to_string)
+        .collect();
+    mp4_entries.sort();
+    if mp4_entries.is_empty() {
+        return Err("no .mp4 entries in CLEVRER video_train.zip".to_string());
+    }
+    let step = (mp4_entries.len() / total_clips.max(1)).max(1);
+    let selected: Vec<String> = mp4_entries
+        .iter()
+        .step_by(step)
+        .take(total_clips)
+        .cloned()
+        .collect();
+
+    println!(
+        "[m133] Preparing {} CLEVRER 256x256 (16x16x320) shards in {} ...",
+        selected.len(),
+        cache_dir.display()
+    );
+    let t_ext = Instant::now();
+    let mut shards: Vec<PhysicsClipShard> = Vec::with_capacity(selected.len());
+    let tmp_mp4 = std::env::temp_dir().join(format!("m133_clip_{}.mp4", std::process::id()));
+    let mut extracted_new = 0usize;
+
+    for (ci, entry) in selected.iter().enumerate() {
+        let shard_path = cache_dir.join(format!("clip_{ci:05}.m133"));
+        if shard_path.is_file() {
+            if let Ok(sh) = PhysicsClipShard::load_file(&shard_path) {
+                if sh.frames == PHYSICS_CLIP_FRAMES {
+                    shards.push(sh);
+                    continue;
+                }
+            }
+        }
+        let zip_out = std::process::Command::new("unzip")
+            .args(["-p"])
+            .arg(&zip_path)
+            .arg(entry)
+            .output()
+            .map_err(|e| format!("unzip -p failed on {entry}: {e}"))?;
+        if !zip_out.status.success() || zip_out.stdout.is_empty() {
+            continue;
+        }
+        fs::write(&tmp_mp4, &zip_out.stdout)
+            .map_err(|e| format!("write temp mp4: {e}"))?;
+        let mut frames = match decode_video_frames_hw(&tmp_mp4, 3, 256) {
+            Ok(f) if f.len() >= PHYSICS_CLIP_FRAMES => f,
+            _ => continue,
+        };
+        frames.truncate(PHYSICS_CLIP_FRAMES);
+        // 50% static, 30% smooth camera pan, 20% opaque vertical occluder barrier.
+        let rmod = ci % 10;
+        let aug_mode = if rmod < 5 { 0 } else if rmod < 8 { 1 } else { 2 };
+        augment_m133_clip_frames(&mut frames, aug_mode, ci);
+
+        let mut flat_chw = Vec::with_capacity(PHYSICS_CLIP_FRAMES * 3 * 256 * 256);
+        for f in &frames {
+            flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+        }
+        let (_z, tok_vec, hh, ww) = vis_enc
+            .encode_chw_hw_batch_with_spatial(&flat_chw, PHYSICS_CLIP_FRAMES, 256, 256, &infer_dev)
+            .map_err(|e| e.to_string())?;
+        if hh != 16 || ww != 16 {
+            return Err(format!("expected 16x16 spatial map at 256x256, got {hh}x{ww}"));
+        }
+        let shard = PhysicsClipShard::from_f32(&tok_vec, PHYSICS_CLIP_FRAMES)
+            .map_err(|e| e.to_string())?;
+        shard.save_file(&shard_path).map_err(|e| e.to_string())?;
+        shards.push(shard);
+        extracted_new += 1;
+        if (ci + 1) % 50 == 0 || ci + 1 == selected.len() {
+            println!(
+                "[m133] shards {}/{} (new={}, {:.1}s)",
+                ci + 1,
+                selected.len(),
+                extracted_new,
+                t_ext.elapsed().as_secs_f32()
+            );
+        }
+    }
+    let _ = fs::remove_file(&tmp_mp4);
+
+    if shards.len() < 4 {
+        return Err(format!("too few shards prepared: {}", shards.len()));
+    }
+    let val_n = (shards.len() / 8).clamp(2, 150);
+    let split_idx = shards.len() - val_n;
+    let train_shards = &shards[..split_idx];
+    let val_shards = &shards[split_idx..];
+
+    println!(
+        "[m133] Training SlotPhysicsWorldModel: train={} val={} epochs={} bs={} out={}",
+        train_shards.len(),
+        val_shards.len(),
+        epochs,
+        batch_size,
+        out_dir.display()
+    );
+    let cfg = PhysicsTrainConfig {
+        epochs,
+        batch_size,
+        lr: 3e-4,
+        seed,
+        out_dir: out_dir.clone(),
+    };
+    let (_model, _reps) = train_slot_physics_world_model(
+        train_shards,
+        val_shards,
+        &cfg,
+        &gpu_device,
+        |r| {
+            println!(
+                "[m133] ep={:02} loss={:.4} val_cos={:.4} val_pred_l1={:.4} copy_l1={:.4} active_slots={:.2} cf_acc={:.1}% ({:.1}s)",
+                r.epoch,
+                r.train_loss,
+                r.val_slot_recon_cos,
+                r.val_patch_pred_l1,
+                r.val_copy_last_l1,
+                r.val_active_slots,
+                r.val_cf_acc * 100.0,
+                r.elapsed_secs
+            );
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let vis_bytes_after = fs::read(&dual_vis_ckpt)
+        .map_err(|e| format!("re-read frozen '{}': {e}", dual_vis_ckpt.display()))?;
+    if vis_bytes_before != vis_bytes_after {
+        return Err("frozen vision_dual_tower_512d.bpk changed during M133 training!".to_string());
+    }
+    println!(
+        "[m133] Saved best checkpoint to {} (frozen vision_dual_tower unchanged)",
+        out_dir.join(PHYSICS_CKPT_NAME).display()
+    );
+    Ok(())
+}
+
+pub(crate) fn run_m133_bench_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_workspace::physics_slots::{
+        M133_ARM_NAMES, PHYSICS_CKPT_NAME, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM,
+        PHYSICS_STAGING_DIR, PHYSICS_WINDOW_FRAMES, SlotPhysicsWorldModel,
+        compute_m133_video_voe,
+    };
+    use neuroaxis_workspace::vision_dual_tower::{
+        VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+    };
+    use neuroaxis_workspace::neural_encoders::rgb_frame_to_chw_sized;
+
+    let split = parse_string_flag(args, "--split")?.unwrap_or_else(|| "Main".to_string());
+    let fps = parse_usize_flag(args, "--fps", 3)?.max(1);
+    let top_k = parse_usize_flag(args, "--top-k", 16)?.clamp(1, PHYSICS_NUM_PATCHES);
+    let max_scenes = parse_usize_flag(args, "--max-scenes", usize::MAX)?;
+    let ckpt_path = parse_optional_path_flag(args, "--ckpt")?
+        .unwrap_or_else(|| PathBuf::from(PHYSICS_STAGING_DIR).join(PHYSICS_CKPT_NAME));
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    let data_root = default_data_root();
+    let split_dir = data_root.join("eval").join("intphys2").join(&split);
+    let meta_path = split_dir.join("metadata.csv");
+    let meta = fs::read_to_string(&meta_path)
+        .map_err(|e| format!("read {}: {e}", meta_path.display()))?;
+    let mut videos = parse_intphys2_metadata(&meta)?;
+    let mut kept_scenes: Vec<String> = Vec::new();
+    videos.retain(|v| {
+        if kept_scenes.contains(&v.scene) {
+            return true;
+        }
+        if kept_scenes.len() < max_scenes {
+            kept_scenes.push(v.scene.clone());
+            return true;
+        }
+        false
+    });
+
+    let dim = DEFAULT_CONCEPT_DIM;
+    let dual_vis_ckpt = data_root
+        .join("checkpoints")
+        .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let vis_before = fs::read(&dual_vis_ckpt)
+        .map_err(|e| format!("missing frozen '{}': {e}", dual_vis_ckpt.display()))?;
+
+    let (gpu_device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let infer_dev = gpu_device.clone().without_autodiff();
+    let vis_enc = VisionDualTowerEncoder::new(dim, &infer_dev)
+        .load_checkpoint(&dual_vis_ckpt)
+        .map_err(|e| format!("load vision dual tower: {e}"))?
+        .valid()
+        .to_device(&infer_dev);
+    let model = SlotPhysicsWorldModel::new(&infer_dev)
+        .load_checkpoint(&ckpt_path)
+        .map_err(|e| format!("load SlotPhysicsWorldModel '{}': {e}", ckpt_path.display()))?
+        .valid()
+        .to_device(&infer_dev);
+
+    let stride = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
+    let mut surprise: Vec<[Option<f32>; 9]> = vec![[None; 9]; videos.len()];
+    let mut failed = 0usize;
+    let t0 = Instant::now();
+
+    for (vi, v) in videos.iter().enumerate() {
+        let frames = match decode_video_frames_hw(&split_dir.join(&v.file_name), fps, 256) {
+            Ok(f) if f.len() >= PHYSICS_WINDOW_FRAMES + 2 => f,
+            _ => {
+                failed += 1;
+                continue;
+            }
+        };
+        let mut patches_all = Vec::with_capacity(frames.len() * stride);
+        for chunk in frames.chunks(16) {
+            let mut flat_chw = Vec::with_capacity(chunk.len() * 3 * 256 * 256);
+            for f in chunk {
+                flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+            }
+            let (_z, tok_vec, hh, ww) = vis_enc
+                .encode_chw_hw_batch_with_spatial(&flat_chw, chunk.len(), 256, 256, &infer_dev)
+                .map_err(|e| e.to_string())?;
+            if hh != 16 || ww != 16 {
+                return Err(format!("expected 16x16 patches, got {hh}x{ww}"));
+            }
+            patches_all.extend_from_slice(&tok_vec);
+        }
+        match compute_m133_video_voe(&model, &patches_all, frames.len(), top_k, &infer_dev) {
+            Ok(vals) => {
+                surprise[vi] = vals.map(|x| if x.is_finite() { Some(x) } else { None });
+            }
+            Err(_) => {
+                failed += 1;
+            }
+        }
+        if (vi + 1) % 50 == 0 {
+            println!(
+                "[m133] {}/{} videos ({:.1}s)",
+                vi + 1,
+                videos.len(),
+                t0.elapsed().as_secs_f32()
+            );
+        }
+    }
+
+    let frozen_checkpoints_unchanged = fs::read(&dual_vis_ckpt)
+        .map(|b| b == vis_before)
+        .unwrap_or(false);
+
+    let arms: Vec<M91ArmReport> = M133_ARM_NAMES
+        .iter()
+        .enumerate()
+        .map(|(a, name)| {
+            let s: Vec<Option<f32>> = surprise.iter().map(|row| row[a]).collect();
+            M91ArmReport {
+                arm: (*name).to_string(),
+                groups: intphys2_group_accuracy(&videos, &intphys2_pair_scores(&videos, &s)),
+            }
+        })
+        .collect();
+    let report = M91Report {
+        split,
+        fps,
+        vision_bind: false,
+        videos_scored: videos.len() - failed,
+        videos_failed: failed,
+        frozen_checkpoints_unchanged,
+        arms,
+    };
+
+    println!(
+        "=== M133 SlotPhysicsWorldModel IntPhys 2 Probe (split={}, fps={}, 256x256 16x16) ===",
+        report.split, report.fps
+    );
+    println!(
+        "Videos scored {} / failed {} | frozen checkpoints unchanged: {} | {:.1}s",
+        report.videos_scored,
+        report.videos_failed,
+        report.frozen_checkpoints_unchanged,
+        t0.elapsed().as_secs_f32()
+    );
+    for arm in &report.arms {
+        println!("\n[{}]", arm.arm);
+        for g in &arm.groups {
+            println!(
+                "  {:<26} pairs={:<4} acc={:>5.1}% ± {:.1}",
+                g.group, g.pairs, g.accuracy_pct, g.ci95_pct
+            );
+        }
+    }
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serialize M133 report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        println!("Wrote M133 benchmark JSON to {}", out_path.display());
+    }
+    if !report.frozen_checkpoints_unchanged {
+        return Err("frozen vision_dual_tower_512d.bpk changed during M133 probe".to_string());
     }
     Ok(())
 }

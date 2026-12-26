@@ -11,6 +11,7 @@ pub mod list_string_bench;
 pub mod object_graph;
 pub mod object_graph_synth;
 pub mod open_visual_bench;
+pub mod physics_slots;
 pub mod visual_micro_kernel;
 pub mod pillar2_bench;
 pub mod pillar2b_bench;

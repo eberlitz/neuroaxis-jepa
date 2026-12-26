@@ -2881,3 +2881,30 @@
   - **Full Hybrid `cross-group-12v4` (`105.6 s`, `-6.0 s` vs `M129g`):** `flat=44.2%/47.5% (23/40, 122.6n)` · `ws_no_jepa=43.3% (121.8n)` · **`ws_jepa_full=43.3%/46.7% (52/120, 56/120, 23/40, 121.8n < 122.6n, SkillUse 0.32 [+0.02], skills=10, max_lvl=3, multi_arg=8, proposer_params=12808, ToM 94.4%, CBOR v4 PASS)`**.
 - **Global Verification Floor (all exit `0`):** `clippy 0`, `nextest` full workspace **PASS (0 failures, 0 flakes)**, `audit-licenses 0`, all 8 regression benches **PASS**, `eval --session data/sessions/live` (**`Composite 100.0 / 100.0`**, `94.16 s`), `git diff --name-only data/` empty.
 - **Refs:** `R-341`..`R-343`.
+
+### D-150 (Step 0 — Pre-Registered Gates) — `M133`: Auto-Learned Persistent Object Slots (`DINOSAUR`/`SlotFormer`/`PLATO`) & Camera-Motion-Invariant Intuitive Physics (`IntPhys 2`) *(2026-12-26)*
+
+- **Scope:** Pure-Rust `burn 0.23` (`wgpu`/Vulkan with `rocm-dev` fallback), `--offline`, zero new crates, zero edits to frozen `data/checkpoints/` (`vision_dual_tower_512d.bpk` stays strictly read-only, byte-verified before & after), zero writes to `data/baselines/` or `data/sessions/live/`, zero inspection of `data/eval/intphys2/` frames. Stages new `SlotPhysicsWorldModel` weights strictly in `data/checkpoints_m133_physics/slot_physics_256_512d.bpk` (+ `.meta.json`).
+- **Verified Step-0 `IntPhys 2 Main` Baselines (`394` pairs, `128×128` `8×8` patches, memoryless `4`-frame window, `/tmp/m133_step0_m91_*.json`):**
+  - `fps=5, horizon=1`: `spatial_pred_max 52.0%` (`Fixed 52.2%`, `Moving 51.9%`, `continuity 57.3%`, `immutability 53.5%`, `permanence 54.1%`, `solidity 46.8%`, `copy_last_max 49.0%`).
+  - `fps=5, horizon=2`: `spatial_pred_mean 52.5%` (`Fixed 53.0%`, `Moving 52.3%`, `continuity 54.9%`, `immutability 55.8%`, `permanence 54.1%`, `solidity 48.2%`, `smooth3_max Fixed 57.5% / Moving 46.5%`).
+  - `fps=2, horizon=1`: `spatial_pred_smooth3_max 51.5%` (`Fixed 54.5%`, `Moving 50.0%`, `immutability 55.8%`, `permanence 45.9%`, `solidity 52.5%`, `inertia_max 51.5%`).
+- **Pre-Registered `M133` Gates (locked before editing any Rust code):**
+  - **Internal `CLEVRER` val (`150` clips):** `val_patch_pred_l1 < copy_last_l1`, `val_slot_recon_cos >= 0.80`, `>= 4` active slots, `>= 80%` on synthetic `CLEVRER`-val counterfactual possible-vs-impossible sanity check.
+  - **Blind `IntPhys 2 Main` (`394` pairs, `256×256`, `fps=3`, `W=8`):** primary VoE arm **`ALL >= 56.5%`** (stretch `>= 60.0%`), beats all trivial `256×256` controls (`ctrl_copy_last_256`, `ctrl_cam_reg_copy_last_256`, `ctrl_inertia_256`) by `>= +3.0 pp`, **`camera:Moving >= 55.0%`**, `>= 3/4` principles `> 52.0%`, `frozen_checkpoints_unchanged = true`.
+  - **Staging & Global Floor:** staged strictly in `data/checkpoints_m133_physics/` (`0` writes to `data/checkpoints/`), `audit-licenses 0`, `clippy 0`, `nextest 100%`, `eval --session data/sessions/live Composite 100.0/100.0`, `git diff --name-only data/` empty.
+- **Refs:** `R-182`, `R-338` (`PLATO`), `R-339` (`SlotFormer`), `R-340` (`[counterpoint]` `DINOSAUR`).
+
+### D-150 (Final Results) — `M133`: Auto-Learned Persistent Object Slots (`DINOSAUR`/`SlotFormer`/`PLATO`) & Camera-Motion-Invariant Intuitive Physics (`IntPhys 2`) *(2026-12-26)*
+
+- **Status:** **Completed — Honest Charter Partial** (pure Rust `burn 0.23`, `--offline`, zero edits to frozen `data/checkpoints/`, staged in `data/checkpoints_m133_physics/slot_physics_256_512d.bpk`, zero `IntPhys 2` frame inspection). Full 9-arm breakdown in [`docs/PLAN_M133_INTUITIVE_PHYSICS.md`](PLAN_M133_INTUITIVE_PHYSICS.md).
+- **Training (`1,200` `CLEVRER` clips, `1050` train / `150` val, `14` epochs, `bs=8`, host Vulkan):**
+  - Shard extraction (`256×256`, `16×16×320` `i8`): `356.5 s` (`1,176` new shards cached in `/var/home/eberlitz/.cache/neuroaxis_m133`).
+  - Step 4a slot-delta residual (`next_patches = last_patches + (dec_next - dec_cur)`) + `pos_proj` coordinate bias dropped `--smoke` `val_pred_l1` from `1.0312 → 0.2994` (`copy_l1=0.2920`).
+  - Full run (`~20 s/ep`): `ep=01 loss=2.3528 val_cos=0.6434 val_pred_l1=0.3332 copy_l1=0.3197 active_slots=8.00 cf_acc=99.3%` → `ep=14 loss=1.8603 val_cos=0.6995 val_pred_l1=0.3200 copy_l1=0.3197 active_slots=8.00 cf_acc=99.3%`.
+- **Blind `IntPhys 2 Main` (`394` pairs, `frozen_checkpoints_unchanged=true`):**
+  - **`--fps 3`:** `patch_cam_inv_voe_smooth3` **`53.0%`** (`+0.5 pp` vs best Step-0 `M91` `52.5%`, **`+4.0 pp`** vs `ctrl_cam_reg_copy_last_256` `49.0%`, `Moving 53.5%`, `Hard 58.7%`, `perm 57.6%`, `sol 53.2%`); `slot_pred_voe_max` **`52.8%`** (`Moving 54.2%`, `Hard 56.9%`, `perm 58.8%`, `sol 58.2%`); controls `ctrl_copy_last_256 49.7%`, `ctrl_cam_reg_copy_last_256 49.0%`, `ctrl_inertia_256 45.4%`.
+  - **`--fps 2`:** `patch_cam_inv_voe_max 52.8%`, `m133_hybrid_voe 52.3%`, `slot_pred_voe_smooth3 51.5%` — **did not beat** `ctrl_cam_reg_copy_last_256 53.0%` (`Hard 59.6%`, `perm 60.0%`).
+- **Pre-Registered Gate Summary:** **PASS** on staging isolation, `frozen_checkpoints_unchanged`, `active_slots=8.00 >= 4`, `cf_acc=99.3% >= 80%`, `fps=3` beating trivial `256×256` controls by `+3.1..+4.0 pp`, and global verification floor. **PARTIAL** on `val_pred_l1=0.3200` vs `copy_l1=0.3197`, `val_cos=0.6995 < 0.80`, `IntPhys 2 Main ALL 53.0% < 56.5%` (`±4.9 pp` CI95), `camera:Moving 54.2% < 55.0%`, and `fps=2` control tie. Root cause: limited motion/domain transfer from `1,200` synthetic static-camera `CLEVRER` clips to textured moving-camera `IntPhys 2`.
+- **Global Verification Floor (all exit `0`):** `clippy 0`, `nextest` full workspace **PASS (0 failures, 0 flakes)**, `audit-licenses 0`, `release` build PASS, `eval --session data/sessions/live` (**`Composite 100.0 / 100.0`**, `94.97 s`, `45.9 MiB` VRAM), `git diff --name-only data/` empty.
+- **Refs:** `R-182`, `R-338`..`R-340`.
