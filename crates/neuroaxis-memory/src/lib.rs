@@ -236,6 +236,15 @@ pub enum RelationLearnStatus {
     Confirmed { revised_provisional: bool },
 }
 
+/// Outcome of atomically superseding competing functional relations (`M132`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersedeRelationReport {
+    pub learned_status: RelationLearnStatus,
+    pub retracted_targets: Vec<ConceptId>,
+    pub cascaded_thought_retractions: usize,
+    pub protected_targets: Vec<ConceptId>,
+}
+
 /// Typed semantic relationship stored between two grounded concepts.
 fn default_relation_stability() -> f32 {
     1.0
@@ -7401,24 +7410,44 @@ impl AssociativeMemory {
             id
         };
         let mut matched_kinds: Vec<SemanticRelationKind> = Vec::new();
+        let mut any_substantive_retraction = false;
         for r in &mut self.relations {
             if resolve_canon(r.subject) == subj
                 && resolve_canon(r.target) == tgt
                 && relation.is_none_or(|k| r.relation == k)
             {
+                let lower_trust_corpus_attack = source == RelationSource::Corpus
+                    && matches!(
+                        r.source,
+                        RelationSource::Dictionary | RelationSource::HumanDirect
+                    );
                 let entrenched =
                     r.source == RelationSource::Dictionary || r.epistemic_entrenchment() >= 4.0;
-                r.contradictions = r.contradictions.saturating_add(1);
-                if r.source == RelationSource::ThoughtHypothesis {
-                    // Tombstone: keeps later thinking from deriving the refuted claim again.
-                    r.weight = 0.0;
-                } else if source == RelationSource::Corpus && entrenched {
-                    // Protect foundational / well-exercised knowledge from single-shot noisy corpus contradiction.
-                    r.weight *= 0.85;
+                if lower_trust_corpus_attack {
+                    // Protect trusted Dictionary/HumanDirect facts from repeated noisy Corpus
+                    // contradictions: do NOT increment `contradictions` (which would otherwise
+                    // flip `Dictionary::is_confirmed()` or drop `HumanDirect`) and floor weight.
+                    let floor = if r.source == RelationSource::Dictionary {
+                        0.78
+                    } else {
+                        0.68
+                    };
+                    r.weight = (r.weight * 0.96).max(floor);
                 } else {
-                    r.weight *= 0.25;
+                    r.contradictions = r.contradictions.saturating_add(1);
+                    if r.source == RelationSource::ThoughtHypothesis {
+                        // Tombstone: keeps later thinking from deriving the refuted claim again.
+                        r.weight = 0.0;
+                        any_substantive_retraction = true;
+                    } else if source == RelationSource::Corpus && entrenched {
+                        // Protect well-exercised Corpus knowledge from single-shot noisy contradiction.
+                        r.weight = (r.weight * 0.85).max(0.58);
+                    } else {
+                        r.weight *= 0.25;
+                        any_substantive_retraction = true;
+                    }
+                    r.last_seen_epoch = epoch;
                 }
-                r.last_seen_epoch = epoch;
                 if !matched_kinds.contains(&r.relation) {
                     matched_kinds.push(r.relation);
                 }
@@ -7433,6 +7462,11 @@ impl AssociativeMemory {
         while i > 0 {
             i -= 1;
             let drop_it = self.relations.get(i).is_some_and(|r| {
+                let lower_trust_corpus_attack = source == RelationSource::Corpus
+                    && matches!(
+                        r.source,
+                        RelationSource::Dictionary | RelationSource::HumanDirect
+                    );
                 let entrenched =
                     r.source == RelationSource::Dictionary || r.epistemic_entrenchment() >= 4.0;
                 self.canonical_id(r.subject) == subj
@@ -7442,6 +7476,7 @@ impl AssociativeMemory {
                         r.source,
                         RelationSource::Dictionary | RelationSource::ThoughtHypothesis
                     )
+                    && !lower_trust_corpus_attack
                     && !(source == RelationSource::Corpus && entrenched)
                     && (r.weight < 0.20 || r.contradictions >= r.evidence_count)
             });
@@ -7481,39 +7516,41 @@ impl AssociativeMemory {
             let _ = to_evict;
             self.rebuild_relations_index();
         }
-        self.retract_unsupported_thoughts();
-        self.change_tracker.relations_override_needed = true;
-        self.change_tracker.dirty_concepts.insert(subj);
+        let _ = self.retract_unsupported_thoughts();
+        if any_substantive_retraction || removed {
+            self.change_tracker.relations_override_needed = true;
+            self.change_tracker.dirty_concepts.insert(subj);
 
-        let cur_syn = self.synapse_weight(subj, tgt);
-        if cur_syn > 0.0 {
-            let reduced = cur_syn * 0.35;
-            if reduced < 0.08 {
-                self.remove_synapse_pair(subj, tgt);
-            } else {
-                self.add_synapse(subj, tgt, reduced);
-            }
-        }
-
-        let target_label = self.label_for(tgt, &LanguageTag::en());
-        if let Some(node) = self.concepts.get_mut(&subj) {
-            if let Some(ref def) = node.definition {
-                let kept: Vec<String> = def
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|seg| {
-                        !seg.is_empty()
-                            && !matched_kinds.iter().any(|kind| {
-                                let pat = format!("{} {}", kind.label_en(), target_label);
-                                seg.eq_ignore_ascii_case(&pat)
-                            })
-                    })
-                    .map(ToOwned::to_owned)
-                    .collect();
-                if kept.is_empty() && !def.is_empty() {
-                    node.definition = None;
+            let cur_syn = self.synapse_weight(subj, tgt);
+            if cur_syn > 0.0 {
+                let reduced = cur_syn * 0.35;
+                if reduced < 0.08 {
+                    self.remove_synapse_pair(subj, tgt);
                 } else {
-                    node.definition = Some(kept.join("; "));
+                    self.add_synapse(subj, tgt, reduced);
+                }
+            }
+
+            let target_label = self.label_for(tgt, &LanguageTag::en());
+            if let Some(node) = self.concepts.get_mut(&subj) {
+                if let Some(ref def) = node.definition {
+                    let kept: Vec<String> = def
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|seg| {
+                            !seg.is_empty()
+                                && !matched_kinds.iter().any(|kind| {
+                                    let pat = format!("{} {}", kind.label_en(), target_label);
+                                    seg.eq_ignore_ascii_case(&pat)
+                                })
+                        })
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if kept.is_empty() && !def.is_empty() {
+                        node.definition = None;
+                    } else {
+                        node.definition = Some(kept.join("; "));
+                    }
                 }
             }
         }
@@ -7616,20 +7653,322 @@ impl AssociativeMemory {
     }
 
     /// Drops every thought (including refuted tombstones) with a premise that real evidence no
-    /// longer supports.
-    fn retract_unsupported_thoughts(&mut self) {
-        let supported = |r: &ConceptRelation| {
-            r.source != RelationSource::ThoughtHypothesis
-                || r.premises.is_empty()
-                || r.premises.iter().all(|&p| self.is_witnessed(p))
-        };
-        let keep: Vec<bool> = self.relations.iter().map(supported).collect();
-        if keep.contains(&false) {
+    /// longer supports, iterating to a fixed point (`<= 8` passes) for multi-hop TMS cascades.
+    fn retract_unsupported_thoughts(&mut self) -> usize {
+        let mut total_retracted = 0usize;
+        for _ in 0..8 {
+            let supported = |r: &ConceptRelation| {
+                r.source != RelationSource::ThoughtHypothesis
+                    || r.premises.is_empty()
+                    || r.premises.iter().all(|&p| self.is_witnessed(p))
+            };
+            let keep: Vec<bool> = self.relations.iter().map(supported).collect();
+            let dropped = keep.iter().filter(|&&k| !k).count();
+            if dropped == 0 {
+                break;
+            }
             let mut keep = keep.into_iter();
             self.relations.retain(|_| keep.next().unwrap_or(true));
             self.rebuild_relations_index();
             self.change_tracker.relations_override_needed = true;
+            total_retracted = total_retracted.saturating_add(dropped);
         }
+        total_retracted
+    }
+
+    /// Atomically supersedes competing confirmed relations `(subject, relation, old_target)`
+    /// regardless of prior `evidence_count`, enforces source-trust protection, cascades Doyle TMS
+    /// retraction of dependent `ThoughtHypothesis` deductions, and learns the replacement (`M132`).
+    pub fn supersede_relation_with_source(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        new_target: ConceptId,
+        pull_alpha: f32,
+        epoch: u64,
+        source: RelationSource,
+    ) -> SupersedeRelationReport {
+        if matches!(
+            source,
+            RelationSource::InnerVoice | RelationSource::ThoughtHypothesis
+        ) {
+            return SupersedeRelationReport {
+                learned_status: RelationLearnStatus::Rejected,
+                retracted_targets: Vec::new(),
+                cascaded_thought_retractions: 0,
+                protected_targets: Vec::new(),
+            };
+        }
+        let subj = self.canonical_id(subject);
+        let new_tgt = self.canonical_id(new_target);
+        if subj == new_tgt
+            || !self.concepts.contains_key(&subj)
+            || !self.concepts.contains_key(&new_tgt)
+        {
+            return SupersedeRelationReport {
+                learned_status: RelationLearnStatus::Rejected,
+                retracted_targets: Vec::new(),
+                cascaded_thought_retractions: 0,
+                protected_targets: Vec::new(),
+            };
+        }
+
+        let merged_into = &self.merged_into;
+        let resolve_canon = |mut id: ConceptId| -> ConceptId {
+            for _ in 0..8 {
+                match merged_into.get(&id) {
+                    Some(&next) if next != id => id = next,
+                    _ => break,
+                }
+            }
+            id
+        };
+
+        let mut retracted_targets: Vec<ConceptId> = Vec::new();
+        let mut protected_targets: Vec<ConceptId> = Vec::new();
+        let mut drop_indices: Vec<usize> = Vec::new();
+
+        for (idx, r) in self.relations.iter().enumerate() {
+            if resolve_canon(r.subject) != subj || r.relation != relation {
+                continue;
+            }
+            let old_tgt = resolve_canon(r.target);
+            if old_tgt == new_tgt || !r.is_confirmed() || r.source == RelationSource::ThoughtHypothesis {
+                continue;
+            }
+            let is_protected = (r.source == RelationSource::Dictionary
+                && source != RelationSource::Dictionary)
+                || source.trust_rank() < r.source.trust_rank();
+            if is_protected {
+                if !protected_targets.contains(&old_tgt) {
+                    protected_targets.push(old_tgt);
+                }
+            } else {
+                drop_indices.push(idx);
+                if !retracted_targets.contains(&old_tgt) {
+                    retracted_targets.push(old_tgt);
+                }
+            }
+        }
+
+        if source == RelationSource::Corpus && !protected_targets.is_empty() {
+            return SupersedeRelationReport {
+                learned_status: RelationLearnStatus::Rejected,
+                retracted_targets: Vec::new(),
+                cascaded_thought_retractions: 0,
+                protected_targets,
+            };
+        }
+
+        if !drop_indices.is_empty() {
+            drop_indices.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in drop_indices {
+                self.relations.remove(idx);
+            }
+            self.rebuild_relations_index();
+            self.change_tracker.relations_override_needed = true;
+            self.change_tracker.dirty_concepts.insert(subj);
+
+            for &old_tgt in &retracted_targets {
+                let cur_syn = self.synapse_weight(subj, old_tgt);
+                if cur_syn > 0.0 {
+                    let reduced = cur_syn * 0.20;
+                    if reduced < 0.12 {
+                        self.remove_synapse_pair(subj, old_tgt);
+                    } else {
+                        self.add_synapse(subj, old_tgt, reduced);
+                    }
+                }
+                let old_label = self.label_for(old_tgt, &LanguageTag::en());
+                if let Some(node) = self.concepts.get_mut(&subj) {
+                    if let Some(ref def) = node.definition {
+                        let pat = format!("{} {}", relation.label_en(), old_label);
+                        let kept: Vec<String> = def
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|seg| !seg.is_empty() && !seg.eq_ignore_ascii_case(&pat))
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        node.definition = if kept.is_empty() && !def.is_empty() {
+                            None
+                        } else {
+                            Some(kept.join("; "))
+                        };
+                    }
+                }
+            }
+        }
+
+        let cascaded_thought_retractions = self.retract_unsupported_thoughts();
+        let learned_status = self.learn_relation_with_source_status(
+            subj,
+            relation,
+            new_tgt,
+            pull_alpha,
+            epoch,
+            source,
+        );
+
+        SupersedeRelationReport {
+            learned_status,
+            retracted_targets,
+            cascaded_thought_retractions,
+            protected_targets,
+        }
+    }
+
+    /// Derives 2-hop and 3-hop transitive `ThoughtHypothesis` deductions (`Deduction` oracle)
+    /// anchored to witnessed base triples so Doyle TMS automatically retracts them if any
+    /// underlying premise is superseded or contradicted (`M132`, `R-281`, `R-309`).
+    pub fn derive_transitive_hypotheses_for(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        epoch: u64,
+    ) -> usize {
+        if !matches!(
+            relation,
+            SemanticRelationKind::Hypernym
+                | SemanticRelationKind::LocatedIn
+                | SemanticRelationKind::PartOf
+                | SemanticRelationKind::Causes
+        ) {
+            return 0;
+        }
+        let subj = self.canonical_id(subject);
+        let witnessed_targets = |mem: &Self, s: ConceptId| -> Vec<ConceptId> {
+            let mut out = Vec::new();
+            let Some(indices) = mem.relations_by_subject.get(&s) else {
+                return out;
+            };
+            for &idx in indices {
+                if let Some(r) = mem.relations.get(idx) {
+                    if r.relation == relation
+                        && r.is_confirmed()
+                        && r.source != RelationSource::ThoughtHypothesis
+                    {
+                        let t = mem.canonical_id(r.target);
+                        if t != s && !out.contains(&t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        let mut pending: Vec<(ConceptId, Vec<RelationTriple>)> = Vec::new();
+        let hop1 = witnessed_targets(self, subj);
+        for mid in hop1 {
+            let p1 = (subj, relation, mid);
+            let hop2 = witnessed_targets(self, mid);
+            for end2 in hop2 {
+                if end2 == subj {
+                    continue;
+                }
+                let p2 = (mid, relation, end2);
+                pending.push((end2, vec![p1, p2]));
+                let hop3 = witnessed_targets(self, end2);
+                for end3 in hop3 {
+                    if end3 == subj || end3 == mid {
+                        continue;
+                    }
+                    let p3 = (end2, relation, end3);
+                    pending.push((end3, vec![p1, p2, p3]));
+                }
+            }
+        }
+
+        let mut derived = 0usize;
+        for (target, premises) in pending {
+            if self.stage_thought_hypothesis(subj, relation, target, &premises, epoch)
+                && self.confirm_thought_hypothesis(
+                    subj,
+                    relation,
+                    target,
+                    ThoughtOracle::Deduction,
+                    epoch,
+                )
+            {
+                derived += 1;
+            }
+        }
+        derived
+    }
+
+    /// Unsupervised `HippoRAG`-style Personalized-PageRank associative spreading across Hebbian
+    /// synapses and confirmed typed relations (`M132`, `R-311`). Strictly skips quarantined or
+    /// provisional concepts.
+    pub fn spread_associative_concepts(
+        &self,
+        seed_concepts: &[(ConceptId, f32)],
+        hops: usize,
+        damping: f32,
+        max_results: usize,
+    ) -> Vec<(ConceptId, f32)> {
+        if seed_concepts.is_empty() || hops == 0 || max_results == 0 {
+            return Vec::new();
+        }
+        let d = damping.clamp(0.05, 0.95);
+        let mut frontier: HashMap<ConceptId, f32> = HashMap::new();
+        let mut scores: HashMap<ConceptId, f32> = HashMap::new();
+
+        for &(raw_cid, raw_w) in seed_concepts {
+            if !raw_w.is_finite() || raw_w <= 0.0 {
+                continue;
+            }
+            let cid = self.canonical_id(raw_cid);
+            if self.is_quarantined_or_provisional(cid) {
+                continue;
+            }
+            *frontier.entry(cid).or_insert(0.0) += raw_w;
+            *scores.entry(cid).or_insert(0.0) += raw_w;
+        }
+
+        for hop in 0..hops {
+            let decay = d.powi((hop + 1) as i32);
+            let mut next_frontier: HashMap<ConceptId, f32> = HashMap::new();
+            for (&cid, &mass) in &frontier {
+                if mass <= 1e-4 {
+                    continue;
+                }
+                let mut nbrs: Vec<(ConceptId, f32)> = Vec::new();
+                if let Some(&row) = self.concept_to_row.get(&cid) {
+                    if let Some(adj) = self.synapses.get(row) {
+                        for &(raw_n, w) in adj {
+                            let n = self.canonical_id(raw_n);
+                            if n != cid && w > 0.0 && !self.is_quarantined_or_provisional(n) {
+                                nbrs.push((n, w));
+                            }
+                        }
+                    }
+                }
+                for (_, raw_t, w) in self.relations_for(cid) {
+                    let t = self.canonical_id(raw_t);
+                    if t != cid && w > 0.0 && !self.is_quarantined_or_provisional(t) {
+                        nbrs.push((t, w));
+                    }
+                }
+                let w_sum: f32 = nbrs.iter().map(|&(_, w)| w).sum();
+                if w_sum <= 1e-6 {
+                    continue;
+                }
+                for (n, w) in nbrs {
+                    let contrib = mass * (w / w_sum) * decay;
+                    *next_frontier.entry(n).or_insert(0.0) += contrib;
+                    *scores.entry(n).or_insert(0.0) += contrib;
+                }
+            }
+            if next_frontier.is_empty() {
+                break;
+            }
+            frontier = next_frontier;
+        }
+
+        let mut ranked: Vec<(ConceptId, f32)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(max_results);
+        ranked
     }
 
     fn remove_synapse_pair(&mut self, a: ConceptId, b: ConceptId) {
@@ -15106,5 +15445,182 @@ mod m97_priming_tests {
         assert!(cbor_reloaded.concept_programs().is_tombstoned("fn/1:bad_sig"));
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn m132_1_corpus_spam_cannot_erode_dictionary_or_human_direct_and_supersede_cascades_tms() {
+        use SemanticRelationKind::LocatedIn;
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let mut add = |i: u64, name: &str| {
+            let emb = deterministic_unit_vec(i, 16);
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Location,
+                    PartOfSpeech::Noun,
+                    Some(name.to_string()),
+                    emb,
+                    None,
+                    1,
+                )
+                .expect("insert concept");
+            mem.bind_lexeme_hebbian(name, en.clone(), cid, 1.0);
+            cid
+        };
+        let [dict_s, dict_t, human_s, human_t] = [
+            add(101, "water_m132"),
+            add(102, "liquid_m132"),
+            add(103, "alice_m132"),
+            add(104, "paris_m132"),
+        ];
+        let [france, europe, berlin, germany, eu] = [
+            add(105, "france_m132"),
+            add(106, "europe_m132"),
+            add(107, "berlin_m132"),
+            add(108, "germany_m132"),
+            add(109, "eu_m132"),
+        ];
+        let q_node = add(110, "quar_m132");
+        mem.quarantine_corpus_induced(q_node, 1);
+
+        mem.learn_relation_with_source(
+            dict_s,
+            SemanticRelationKind::Hypernym,
+            dict_t,
+            0.95,
+            1,
+            RelationSource::Dictionary,
+        );
+        // Build multi-sighting (evidence_count = 5) HumanDirect relation.
+        for ep in 1..=5 {
+            mem.learn_relation_with_source(
+                human_s,
+                LocatedIn,
+                human_t,
+                0.90,
+                ep,
+                RelationSource::HumanDirect,
+            );
+        }
+        mem.learn_relation_with_source(
+            human_t,
+            LocatedIn,
+            france,
+            0.90,
+            2,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            france,
+            LocatedIn,
+            europe,
+            0.90,
+            2,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            berlin,
+            LocatedIn,
+            germany,
+            0.90,
+            2,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            germany,
+            LocatedIn,
+            eu,
+            0.90,
+            2,
+            RelationSource::HumanDirect,
+        );
+
+        let dict_syn_before = mem.synapse_weight(dict_s, dict_t);
+        let human_syn_before = mem.synapse_weight(human_s, human_t);
+        for ep in 10..30 {
+            let _ = mem.contradict_relation_with_source(
+                dict_s,
+                Some(SemanticRelationKind::Hypernym),
+                dict_t,
+                ep,
+                RelationSource::Corpus,
+            );
+            let _ = mem.contradict_relation_with_source(
+                human_s,
+                Some(LocatedIn),
+                human_t,
+                ep,
+                RelationSource::Corpus,
+            );
+        }
+        let dict_rel = mem
+            .all_relations_for(dict_s)
+            .into_iter()
+            .find(|r| r.target == dict_t)
+            .expect("dictionary rel survives 20 corpus attacks");
+        assert!(dict_rel.is_confirmed());
+        assert!(dict_rel.weight >= 0.78);
+        assert_eq!(dict_rel.contradictions, 0);
+        assert_eq!(mem.synapse_weight(dict_s, dict_t), dict_syn_before);
+
+        let human_rel = mem
+            .all_relations_for(human_s)
+            .into_iter()
+            .find(|r| r.target == human_t)
+            .expect("human_direct rel survives 20 corpus attacks");
+        assert!(human_rel.is_confirmed());
+        assert!(human_rel.weight >= 0.68);
+        assert_eq!(human_rel.contradictions, 0);
+        assert_eq!(mem.synapse_weight(human_s, human_t), human_syn_before);
+
+        // Noisy corpus supersede against HumanDirect must be rejected.
+        let blocked = mem.supersede_relation_with_source(
+            human_s,
+            LocatedIn,
+            berlin,
+            0.8,
+            31,
+            RelationSource::Corpus,
+        );
+        assert_eq!(blocked.learned_status, RelationLearnStatus::Rejected);
+        assert!(blocked.protected_targets.contains(&human_t));
+
+        // Derive 2-hop (alice -> france) and 3-hop (alice -> europe) TMS hypotheses.
+        let derived = mem.derive_transitive_hypotheses_for(human_s, LocatedIn, 32);
+        assert_eq!(derived, 2);
+        assert!(mem.relations_for(human_s).iter().any(|r| r.1 == france));
+        assert!(mem.relations_for(human_s).iter().any(|r| r.1 == europe));
+
+        // Supersede multi-sighting paris with berlin -> cascades both TMS deductions.
+        let rep = mem.supersede_relation_with_source(
+            human_s,
+            LocatedIn,
+            berlin,
+            0.9,
+            33,
+            RelationSource::HumanDirect,
+        );
+        assert!(matches!(
+            rep.learned_status,
+            RelationLearnStatus::Confirmed { .. }
+        ));
+        assert_eq!(rep.retracted_targets, vec![human_t]);
+        assert!(rep.cascaded_thought_retractions >= 2);
+        assert!(!mem.relations_for(human_s).iter().any(|r| r.1 == human_t));
+        assert!(!mem.relations_for(human_s).iter().any(|r| r.1 == france));
+        assert!(!mem.relations_for(human_s).iter().any(|r| r.1 == europe));
+        assert!(mem.relations_for(human_s).iter().any(|r| r.1 == berlin));
+
+        // Re-derive new 2-hop (germany) & 3-hop (eu) consequences cleanly.
+        let derived2 = mem.derive_transitive_hypotheses_for(human_s, LocatedIn, 34);
+        assert_eq!(derived2, 2);
+        assert!(mem.relations_for(human_s).iter().any(|r| r.1 == germany));
+        assert!(mem.relations_for(human_s).iter().any(|r| r.1 == eu));
+
+        // Spreading reaches 2-hop neighbor and strictly excludes quarantined nodes.
+        mem.add_synapse(human_s, q_node, 0.99);
+        let spread = mem.spread_associative_concepts(&[(human_s, 1.0)], 2, 0.7, 16);
+        assert!(spread.iter().any(|&(c, _)| c == germany));
+        assert!(!spread.iter().any(|&(c, _)| c == q_node));
     }
 }

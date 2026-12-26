@@ -157,6 +157,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "list-string" => bench::run_list_string_bench_cli(rest),
         "self-healing" => bench::run_self_healing_bench_cli(rest),
         "workspace-agent" => bench::run_workspace_agent_bench_cli(rest),
+        "pillar2" => bench::run_pillar2_bench_cli(rest),
         "pillar3" => bench::run_pillar3_bench_cli(rest),
         "realizer" => bench::run_realizer_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
@@ -318,6 +319,7 @@ fn print_bench_usage() {
     println!("  concept-arc   M127 ConceptARC external sleep-transfer bench [--corpus-dir PATH] [--split stratified|cross-group] [--wake-max-nodes N] [--eval-max-nodes N] [--max-depth N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  list-string   M128 DreamCoder-style List/String ConceptExpr bench [--step0-only] [--max-nodes N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  workspace-agent M130 Pillar 4 60-task evolving workspace bench [--step0-only] [--seed N] [--show-samples] [--llm-url URL --llm-model M --llm-model-mib F --llm-max-tasks N] [--broca-url URL --broca-model M] [--compare PATH] [--json PATH]");
+    println!("  pillar2       M132 Pillar 2 continual memory, >=10k-epoch belief revision, Day-30 vs Day-1 & full LongMemEval/LoCoMo [--step0-only] [--seed N] [--session PATH] [--bench-dir PATH] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  pillar3       M131 Pillar 3 compositional embodied A+B transfer & 5-10-var causal science lab [--step0-only] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  realizer      M126 ThoughtIR -> Text realizer bench [--broca-url URL] [--broca-model MODEL] [--no-broca] [--timeout-ms N] [--max-tokens N] [--warmup N] [--model-size-mib F] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");

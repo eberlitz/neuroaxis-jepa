@@ -3541,6 +3541,240 @@ pub(crate) fn run_workspace_agent_bench_cli(args: &[String]) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) fn run_pillar2_bench_cli(args: &[String]) -> Result<(), String> {
+    let step0_only = args.iter().any(|a| a == "--step0-only");
+    let seed = parse_usize_flag(args, "--seed", 132)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let session_dir = parse_optional_path_flag(args, "--session")?;
+    let bench_dir = parse_optional_path_flag(args, "--bench-dir")?
+        .unwrap_or_else(|| neuroaxis_ingest::resolve_eval_dir(&default_data_root()));
+
+    let cfg = neuroaxis_workspace::pillar2_bench::Pillar2BenchConfig {
+        step0_only,
+        seed,
+        show_samples,
+        bench_dir,
+        session_dir,
+    };
+    let report = neuroaxis_workspace::pillar2_bench::run_pillar2_bench(&cfg)
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "=== M132 Pillar 2 Continual Memory & Belief Revision (suite={}, seed={}, {:.1}ms, RSS {:.1} MiB) ===",
+        report.suite, report.seed, report.total_elapsed_ms, report.hygiene.peak_rss_mib
+    );
+
+    println!("  [Part A — >=10,000-Epoch Contradictory Stream & Scaled Ripple-Revision]");
+    let print_a = |a: &neuroaxis_workspace::pillar2_bench::PartAArmReport| {
+        println!(
+            "    {:<26}: ep={} slp={} | edit={:.1}% (stale={}) | rip_ret={:.1}% rip_new={:.1}% | loc={:.1}% BWT={:+.1}% | dict={:.1}% human={:.1}% | ev_rec={:.1}% (ev={} ch={} {:.0}B/ep) | quar={} m67={} noise={} leaks={} | {:.1}ms",
+            a.arm,
+            a.epochs,
+            a.sleep_cycles,
+            a.direct_edit_pct,
+            a.stale_retained_count,
+            a.ripple_retraction_pct,
+            a.ripple_new_derivation_pct,
+            a.locality_retention_pct,
+            a.bwt_pct,
+            a.dict_protection_pct,
+            a.human_protection_pct,
+            a.evicted_episode_recall_pct,
+            a.evicted_episodes_total,
+            a.chapter_count,
+            a.ram_bytes_per_evicted_ep,
+            a.quarantine_leaks,
+            a.provenance_m67_leaks,
+            a.spurious_noise_promoted,
+            a.thought_ir_raw_id_leaks,
+            a.elapsed_ms
+        );
+    };
+    print_a(&report.part_a_naive);
+    if let Some(ns) = &report.part_a_no_sleep {
+        print_a(ns);
+    }
+    if let Some(fl) = &report.part_a_full {
+        print_a(fl);
+    }
+
+    println!("  [Part B — Day-30 vs. Day-1 Continual Accumulation (24 unseen Day-31 tasks)]");
+    let print_b = |b: &neuroaxis_workspace::pillar2_bench::PartBArmReport| {
+        println!(
+            "    {:<26}: d31={}/{} ({:.1}%: proc={:.1}% rel={:.1}% ep={:.1}%) | nodes={:.1} ({:.2}ms) | BWT={:+.1}% (d1={:+.1} d2={:+.1} d3={:+.1}) | inv={} lvl={} noise={} quar={} m67={} cbor={} | {:.1}ms",
+            b.arm,
+            b.day31_solved,
+            b.day31_total,
+            b.day31_overall_pct,
+            b.day31_procedural_pct,
+            b.day31_relational_pct,
+            b.day31_episodic_pct,
+            b.mean_proc_nodes,
+            b.mean_proc_ms,
+            b.bwt_mean_pct,
+            b.bwt_domain1_pct,
+            b.bwt_domain2_pct,
+            b.bwt_domain3_pct,
+            b.invented_programs,
+            b.max_abstraction_level,
+            b.noise_skills_minted,
+            b.quarantine_leaks,
+            b.m67_leaks,
+            b.cbor_v4_reload_parity,
+            b.elapsed_ms
+        );
+    };
+    print_b(&report.part_b_day1);
+    if let Some(ns) = &report.part_b_day30_no_sleep {
+        print_b(ns);
+    }
+    if let Some(fl) = &report.part_b_day30_full {
+        print_b(fl);
+    }
+
+    println!("  [Part C — External Blind Full Splits (LLM-Free, Raw Memory + ThoughtIR)]");
+    let print_lme = |l: &neuroaxis_workspace::pillar2_bench::LongMemEvalArmReport| {
+        println!(
+            "    LME {:<24}: n={} (ans={} abs={}) | R@5={:.1}% | Ans@5={:.1}% | KU={:.1}% | TR={:.1}% | ABS={:.1}% (Bal={:.1}%) | leaks={} | {:.1}ms",
+            l.arm,
+            l.total_items,
+            l.answerable_items,
+            l.abstention_items,
+            l.recall_at_5_pct,
+            l.ans_in_top5_pct,
+            l.knowledge_update_pct,
+            l.temporal_reasoning_pct,
+            l.abstention_pct,
+            l.balanced_abstention_pct,
+            l.thought_ir_raw_id_leaks,
+            l.elapsed_ms
+        );
+    };
+    if let Some(l) = &report.lme_lexical { print_lme(l); }
+    if let Some(l) = &report.lme_step0_multiview { print_lme(l); }
+    if let Some(l) = &report.lme_full { print_lme(l); }
+
+    let print_loc = |l: &neuroaxis_workspace::pillar2_bench::LoCoMoArmReport| {
+        println!(
+            "    LOC {:<24}: n={} (na={} adv={}) | R@1={:.1}% R@5={:.1}% R@10={:.1}% Full@5={:.1}% | c1={:.1}% c2={:.1}% c3={:.1}% c4={:.1}% c5_abs={:.1}% (bal={:.1}%) | leaks={} | {:.1}ms",
+            l.arm,
+            l.total_items,
+            l.non_adv_items,
+            l.adv_items,
+            l.recall_at_1_pct,
+            l.recall_at_5_pct,
+            l.recall_at_10_pct,
+            l.full_recall_at_5_pct,
+            l.cat1_single_hop_r5_pct,
+            l.cat2_temporal_r5_pct,
+            l.cat3_open_domain_r5_pct,
+            l.cat4_multi_hop_r5_pct,
+            l.cat5_adv_abstain_pct,
+            l.cat5_bal_abstain_pct,
+            l.thought_ir_raw_id_leaks,
+            l.elapsed_ms
+        );
+    };
+    if let Some(l) = &report.locomo_lexical { print_loc(l); }
+    if let Some(l) = &report.locomo_step0_multiview { print_loc(l); }
+    if let Some(l) = &report.locomo_full { print_loc(l); }
+
+    let h = &report.hygiene;
+    println!(
+        "  [Hygiene] raw_id_leaks={} | ToM={}->{} ({:.1}%, diff={}) | noise={}/{} | CBOR v4 (d30={}, ep={}, rev={}) | live_session={} (concepts={}, ro_ok={})",
+        h.raw_id_leaks_total,
+        h.tom_uninformed_nodes,
+        h.tom_informed_nodes,
+        h.tom_compression_pct,
+        h.tom_diff,
+        h.noise_skills_minted,
+        h.noise_traces_tested,
+        h.cbor_v4_day30_ok,
+        h.cbor_v4_episodes_ok,
+        h.cbor_v4_revision_ok,
+        h.live_session_used,
+        h.live_session_concepts,
+        h.live_session_read_only_ok
+    );
+
+    if show_samples && !report.sample_outputs.is_empty() {
+        println!("  sample ThoughtIRs & skills:");
+        for s in &report.sample_outputs {
+            println!("    - {s}");
+        }
+    }
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::pillar2_bench::Pillar2BenchReport =
+            serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        if let Some(fl) = &report.part_a_full {
+            println!(
+                "  vs baseline Part A ({}): edit {:+.1} pp ({:.1}% -> {:.1}%), rip_ret {:+.1} pp, ev_rec {:+.1} pp",
+                base_path.display(),
+                fl.direct_edit_pct - base.part_a_naive.direct_edit_pct,
+                base.part_a_naive.direct_edit_pct,
+                fl.direct_edit_pct,
+                fl.ripple_retraction_pct - base.part_a_naive.ripple_retraction_pct,
+                fl.evicted_episode_recall_pct - base.part_a_naive.evicted_episode_recall_pct
+            );
+        }
+        if let Some(d30) = &report.part_b_day30_full {
+            println!(
+                "  vs baseline Part B ({}): d31 {:+.1} pp ({:.1}% -> {:.1}%), nodes {:+.1} ({:.1} -> {:.1})",
+                base_path.display(),
+                d30.day31_overall_pct - base.part_b_day1.day31_overall_pct,
+                base.part_b_day1.day31_overall_pct,
+                d30.day31_overall_pct,
+                d30.mean_proc_nodes - base.part_b_day1.mean_proc_nodes,
+                base.part_b_day1.mean_proc_nodes,
+                d30.mean_proc_nodes
+            );
+        }
+        if let (Some(fl), Some(bl)) = (&report.lme_full, &base.lme_step0_multiview) {
+            println!(
+                "  vs baseline LME    ({}): R@5 {:+.1} pp ({:.1}% -> {:.1}%), KU {:+.1} pp, Bal-ABS {:+.1} pp",
+                base_path.display(),
+                fl.recall_at_5_pct - bl.recall_at_5_pct,
+                bl.recall_at_5_pct,
+                fl.recall_at_5_pct,
+                fl.knowledge_update_pct - bl.knowledge_update_pct,
+                fl.balanced_abstention_pct - bl.balanced_abstention_pct
+            );
+        }
+        if let (Some(fl), Some(bl)) = (&report.locomo_full, &base.locomo_step0_multiview) {
+            println!(
+                "  vs baseline LoCoMo ({}): R@5 {:+.1} pp ({:.1}% -> {:.1}%), c4 {:+.1} pp, Full@5 {:+.1} pp",
+                base_path.display(),
+                fl.recall_at_5_pct - bl.recall_at_5_pct,
+                bl.recall_at_5_pct,
+                fl.recall_at_5_pct,
+                fl.cat4_multi_hop_r5_pct - bl.cat4_multi_hop_r5_pct,
+                fl.full_recall_at_5_pct - bl.full_recall_at_5_pct
+            );
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!("Wrote M132 Pillar 2 benchmark JSON to {}", out_path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_pillar3_bench_cli(args: &[String]) -> Result<(), String> {
     let step0_only = args.iter().any(|a| a == "--step0-only");
     let seed = parse_usize_flag(args, "--seed", 131)? as u64;
@@ -3591,6 +3825,20 @@ pub(crate) fn run_pillar3_bench_cli(args: &[String]) -> Result<(), String> {
     }
     if let Some(ws) = &report.embodied_wake_sleep_full {
         print_emb(ws);
+    }
+    if !report.budget_curve.is_empty() {
+        print!("    budget_curve [max_nodes]  :");
+        for pt in &report.budget_curve {
+            print!(
+                " {}n(flat={:.0}%/{:.1} ws={:.0}%/{:.1})",
+                pt.max_nodes,
+                pt.flat_solve_pct,
+                pt.flat_mean_nodes,
+                pt.ws_solve_pct,
+                pt.ws_mean_nodes
+            );
+        }
+        println!();
     }
 
     println!("  [Part B — 5-10-Var Multi-Variable Active Science Lab (36 blind SCMs, 6 families)]");
