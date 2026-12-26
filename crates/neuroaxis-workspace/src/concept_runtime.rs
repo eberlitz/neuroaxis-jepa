@@ -635,6 +635,35 @@ fn proposer_rand_sym(state: &mut u64, scale: f32) -> f32 {
 /// decoupled `96 -> 32 -> 1` value MLP for fast zero-BFS intermediate state scoring.
 /// Strictly trained on Wake-only real traces (`M67` safe), supports dynamic
 /// `ensure_concept(cid)` growth for Sleep-invented `L1`/`L2`/`L3+` abstractions, and
+fn default_proposer_one() -> f32 {
+    1.0
+}
+
+fn default_ood_floor() -> f32 {
+    0.38
+}
+
+fn default_ood_ceil() -> f32 {
+    0.78
+}
+
+fn cosine_sim_slice(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for i in 0..n {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-8 { 0.0 } else { dot / denom }
+}
+
 /// serializes cleanly via CBOR v4.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JepaProgramProposer {
@@ -658,6 +687,18 @@ pub struct JepaProgramProposer {
     pub w_val2: Vec<f32>,
     #[serde(default)]
     pub b_val2: f32,
+    #[serde(default)]
+    pub wake_deltas: Vec<Vec<f32>>,
+    #[serde(default)]
+    pub wake_delta_concepts: Vec<Vec<ConceptId>>,
+    #[serde(default = "default_proposer_one")]
+    pub concept_calibration: f32,
+    #[serde(default)]
+    pub val_head_trust: f32,
+    #[serde(default = "default_ood_floor")]
+    pub id_sim_floor: f32,
+    #[serde(default = "default_ood_ceil")]
+    pub id_sim_ceil: f32,
     pub trained: bool,
     pub seed: u64,
 }
@@ -702,6 +743,12 @@ impl JepaProgramProposer {
             b_val1,
             w_val2,
             b_val2: 0.0,
+            wake_deltas: Vec::new(),
+            wake_delta_concepts: Vec::new(),
+            concept_calibration: 1.0,
+            val_head_trust: 0.0,
+            id_sim_floor: default_ood_floor(),
+            id_sim_ceil: default_ood_ceil(),
             trained: false,
             seed,
         }
@@ -768,6 +815,214 @@ impl JepaProgramProposer {
     }
 
     /// Returns sigmoid probabilities in `[0, 1]` for every registered concept.
+    /// Calibrates non-parametric k-NN OOD thresholds (`R-329`), LOO Brier concept calibration (`R-330`),
+    /// and 4-fold contiguous Wake CV trust for the value head (`R-331`).
+    pub fn fit_knn_ood_and_calibrate(
+        &mut self,
+        delta_examples: &[(Vec<f32>, Vec<ConceptId>)],
+        value_examples: &[(Vec<f32>, bool)],
+    ) {
+        self.wake_deltas.clear();
+        self.wake_delta_concepts.clear();
+        for (d, cids) in delta_examples.iter().take(256) {
+            let norm: f32 = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if d.is_empty() || norm <= 1e-6 {
+                continue;
+            }
+            self.wake_deltas.push(l2_normalize(d));
+            self.wake_delta_concepts.push(cids.clone());
+        }
+
+        let n = self.wake_deltas.len();
+        if n >= 4 {
+            let k = 3usize.min(n - 1);
+            let mut loo_sims = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut sims: Vec<f32> = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| cosine_sim_slice(&self.wake_deltas[i], &self.wake_deltas[j]))
+                    .collect();
+                sims.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+                let mean_top_k = sims.iter().take(k).sum::<f32>() / (k as f32);
+                loo_sims.push(mean_top_k);
+            }
+            loo_sims.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            self.id_sim_floor = loo_sims[(9 * n) / 20].clamp(0.38, 0.65);
+            self.id_sim_ceil = loo_sims[(85 * n) / 100]
+                .max(self.id_sim_floor + 0.14)
+                .min(0.96);
+        } else {
+            self.id_sim_floor = 0.40;
+            self.id_sim_ceil = 0.78;
+        }
+
+        // LOO k-NN Brier calibration across all known concepts (`R-330`).
+        if n >= 6 && !self.concept_ids.is_empty() {
+            let mut brier_sum = 0.0f32;
+            let mut brier_cnt = 0usize;
+            for i in 0..n {
+                let mut nbrs: Vec<(f32, usize)> = (0..n)
+                    .filter(|&j| j != i)
+                    .map(|j| (cosine_sim_slice(&self.wake_deltas[i], &self.wake_deltas[j]), j))
+                    .filter(|(s, _)| *s > 0.10)
+                    .collect();
+                nbrs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                nbrs.truncate(5);
+                let w_sum: f32 = nbrs.iter().map(|(s, _)| s * s).sum();
+                let target_cids = &self.wake_delta_concepts[i];
+                for &cid in &self.concept_ids {
+                    let y = if target_cids.contains(&cid) { 1.0f32 } else { 0.0f32 };
+                    let p_knn = if w_sum > 1e-6 {
+                        let pos_w: f32 = nbrs
+                            .iter()
+                            .filter(|(_, j)| self.wake_delta_concepts[*j].contains(&cid))
+                            .map(|(s, _)| s * s)
+                            .sum();
+                        (pos_w + 0.5) / (w_sum + 1.0)
+                    } else {
+                        0.5
+                    };
+                    let err = p_knn - y;
+                    brier_sum += err * err;
+                    brier_cnt += 1;
+                }
+            }
+            if brier_cnt > 0 {
+                let brier_knn = brier_sum / (brier_cnt as f32);
+                self.concept_calibration = if brier_knn >= 0.25 {
+                    0.0
+                } else {
+                    ((0.25 - brier_knn) / 0.08).clamp(0.25, 1.0)
+                };
+            } else {
+                self.concept_calibration = 0.0;
+            }
+        } else if n == 0 {
+            self.concept_calibration = 0.0;
+        } else {
+            self.concept_calibration = 0.5;
+        }
+
+        // 4-fold contiguous Wake CV for the value head (`R-330`/`R-331`).
+        let vn = value_examples.len();
+        let has_pos = value_examples.iter().any(|(_, y)| *y);
+        let has_neg = value_examples.iter().any(|(_, y)| !*y);
+        if vn >= 24 && has_pos && has_neg {
+            let folds = 4usize;
+            let mut val_preds: Vec<(f32, bool)> = Vec::with_capacity(vn);
+            for f in 0..folds {
+                let start = (f * vn) / folds;
+                let end = ((f + 1) * vn) / folds;
+                if start >= end {
+                    continue;
+                }
+                let mut tr_val: Vec<(Vec<f32>, bool)> = Vec::with_capacity(vn - (end - start));
+                for (i, ex) in value_examples.iter().enumerate() {
+                    if i < start || i >= end {
+                        tr_val.push(ex.clone());
+                    }
+                }
+                let vid = tr_val
+                    .first()
+                    .map(|(x, _)| x.len())
+                    .unwrap_or(self.val_input_dim)
+                    .clamp(1, 96);
+                let mut tmp = JepaProgramProposer::new(vid, 8, self.seed ^ (f as u64 + 17));
+                tmp.train_on_wake_examples_regularized(&[], &tr_val, 12, 0.05, 8e-3, 0.08);
+                for (x, y) in &value_examples[start..end] {
+                    val_preds.push((tmp.predict_value(x), *y));
+                }
+            }
+            let pos_scores: Vec<f32> = val_preds.iter().filter(|(_, y)| *y).map(|(s, _)| *s).collect();
+            let neg_scores: Vec<f32> = val_preds.iter().filter(|(_, y)| !*y).map(|(s, _)| *s).collect();
+            if !pos_scores.is_empty() && !neg_scores.is_empty() {
+                let mut wins = 0.0f64;
+                for &ps in &pos_scores {
+                    for &ns in &neg_scores {
+                        if ps > ns {
+                            wins += 1.0;
+                        } else if (ps - ns).abs() <= 1e-7 {
+                            wins += 0.5;
+                        }
+                    }
+                }
+                let auroc = (wins / (pos_scores.len() as f64 * neg_scores.len() as f64)) as f32;
+                self.val_head_trust = ((auroc - 0.58) / 0.25).clamp(0.0, 1.0);
+            } else {
+                self.val_head_trust = 0.0;
+            }
+        } else {
+            self.val_head_trust = 0.0;
+        }
+    }
+
+    /// Non-parametric k-NN cosine trust score in `[0.0, 1.0]` (`R-329`).
+    /// Returns exactly `0.0` for OOD queries below `id_sim_floor`.
+    pub fn ood_trust(&self, query_delta: &[f32]) -> f32 {
+        if !self.trained
+            || self.wake_deltas.is_empty()
+            || query_delta.is_empty()
+            || self.concept_calibration <= 0.0
+        {
+            return 0.0;
+        }
+        let n = self.wake_deltas.len();
+        let k = 3usize.min(n);
+        let mut sims: Vec<f32> = self
+            .wake_deltas
+            .iter()
+            .map(|d| cosine_sim_slice(query_delta, d))
+            .collect();
+        sims.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+        let knn_sim = sims.iter().take(k).sum::<f32>() / (k as f32);
+        let raw_trust = ((knn_sim - self.id_sim_floor)
+            / (self.id_sim_ceil - self.id_sim_floor).max(0.10))
+            .clamp(0.0, 1.0);
+        raw_trust * self.concept_calibration
+    }
+
+    /// Calibrated concept proposal probabilities with k-NN ensemble shrinkage (`R-329`/`R-331`).
+    /// Returns `(empty, 0.0)` when the query delta is OOD so zero harmful neural bias leaks.
+    pub fn propose_scores_calibrated(
+        &self,
+        query_512d: &[f32],
+        query_delta_128d: &[f32],
+    ) -> (HashMap<ConceptId, f32>, f32) {
+        let trust = self.ood_trust(query_delta_128d);
+        if trust <= 1e-4 {
+            return (HashMap::new(), 0.0);
+        }
+        let mlp_scores = self.propose_scores(query_512d);
+        let mut nbrs: Vec<(f32, usize)> = self
+            .wake_deltas
+            .iter()
+            .enumerate()
+            .map(|(j, d)| (cosine_sim_slice(query_delta_128d, d), j))
+            .filter(|(s, _)| *s > 0.10)
+            .collect();
+        nbrs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        nbrs.truncate(5);
+        let w_sum: f32 = nbrs.iter().map(|(s, _)| s * s).sum();
+        let mut out = HashMap::with_capacity(self.concept_ids.len());
+        for &cid in &self.concept_ids {
+            let p_mlp = mlp_scores.get(&cid).copied().unwrap_or(0.5);
+            let p_knn = if w_sum > 1e-6 {
+                let pos_w: f32 = nbrs
+                    .iter()
+                    .filter(|(_, j)| self.wake_delta_concepts[*j].contains(&cid))
+                    .map(|(s, _)| s * s)
+                    .sum();
+                (pos_w + 0.5) / (w_sum + 1.0)
+            } else {
+                0.5
+            };
+            let p_blend = 0.45 * p_mlp + 0.55 * p_knn;
+            let p_cal = (0.5 + trust * (p_blend - 0.5)).clamp(0.48, 0.92);
+            out.insert(cid, p_cal);
+        }
+        (out, trust)
+    }
+
     pub fn propose_scores(&self, query: &[f32]) -> HashMap<ConceptId, f32> {
         let mut out = HashMap::with_capacity(self.concept_ids.len());
         if !self.trained || self.concept_ids.is_empty() {
@@ -1023,5 +1278,81 @@ mod tests {
         assert!(p_pos > p_neg);
         assert!(p_pos > 0.05 && p_pos < 0.95);
         assert!(p_neg > 0.05 && p_neg < 0.95);
+    }
+
+    #[test]
+    fn m129e_1_knn_ood_trust_separates_id_from_ood_and_gates_noisy_value_head() {
+        let mut prop = JepaProgramProposer::new(16, 16, 127);
+        let c1 = ConceptId(101);
+        let c2 = ConceptId(102);
+        let mut delta_ex: Vec<(Vec<f32>, Vec<ConceptId>)> = Vec::new();
+        let mut prop_ex: Vec<(Vec<f32>, Vec<ConceptId>)> = Vec::new();
+        for i in 0..8 {
+            let mut d1 = vec![0.0f32; 16];
+            d1[0] = 1.0;
+            d1[2] = (i as f32) * 0.02;
+            delta_ex.push((d1.clone(), vec![c1]));
+            prop_ex.push((d1, vec![c1]));
+
+            let mut d2 = vec![0.0f32; 16];
+            d2[1] = 1.0;
+            d2[3] = (i as f32) * 0.02;
+            delta_ex.push((d2.clone(), vec![c2]));
+            prop_ex.push((d2, vec![c2]));
+        }
+
+        // Genuinely uninformative labels (same feature vectors receive opposite labels) -> trust ~ 0.
+        let mut noisy_val = Vec::new();
+        for i in 0..32 {
+            let mut v = vec![0.0f32; 16];
+            v[i % 4] = 1.0;
+            noisy_val.push((v, (i / 4) % 2 == 0));
+        }
+        prop.train_on_wake_examples_regularized(&prop_ex, &noisy_val, 14, 0.05, 8e-3, 0.08);
+        prop.fit_knn_ood_and_calibrate(&delta_ex, &noisy_val);
+        let mut q_id = vec![0.0f32; 16];
+        q_id[0] = 1.0;
+        let mut q_ood = vec![0.0f32; 16];
+        q_ood[15] = 1.0;
+        assert!(prop.ood_trust(&q_id) > 0.5, "ID trust={}", prop.ood_trust(&q_id));
+        assert_eq!(prop.ood_trust(&q_ood), 0.0);
+        let (id_scores, id_t) = prop.propose_scores_calibrated(&q_id, &q_id);
+        assert!(id_t > 0.5, "ID trust={id_t}");
+        assert!(
+            id_scores.values().all(|&p| (0.48..=0.92).contains(&p)),
+            "PU-safe clamp violated: {id_scores:?}"
+        );
+        let (ood_scores, ood_t) = prop.propose_scores_calibrated(&q_ood, &q_ood);
+        assert!(ood_scores.is_empty());
+        assert_eq!(ood_t, 0.0);
+        assert!(
+            prop.val_head_trust <= 0.1,
+            "noisy val_head_trust={}",
+            prop.val_head_trust
+        );
+
+        // Separable value examples -> val_head_trust > 0.5 and serde roundtrip preserves fields.
+        let mut sep_val = Vec::new();
+        for i in 0..32 {
+            let is_pos = (i % 2) == 0;
+            let mut v = vec![0.0f32; 16];
+            v[if is_pos { 0 } else { 1 }] = 1.0;
+            v[4 + (i % 4)] = 0.05;
+            sep_val.push((v, is_pos));
+        }
+        prop.train_on_wake_examples_regularized(&prop_ex, &sep_val, 14, 0.05, 8e-3, 0.08);
+        prop.fit_knn_ood_and_calibrate(&delta_ex, &sep_val);
+        assert!(
+            prop.val_head_trust > 0.5,
+            "separable val_head_trust={}",
+            prop.val_head_trust
+        );
+        let json = serde_json::to_vec(&prop).unwrap();
+        let reloaded: JepaProgramProposer = serde_json::from_slice(&json).unwrap();
+        assert_eq!(prop.id_sim_floor, reloaded.id_sim_floor);
+        assert_eq!(prop.id_sim_ceil, reloaded.id_sim_ceil);
+        assert_eq!(prop.concept_calibration, reloaded.concept_calibration);
+        assert_eq!(prop.val_head_trust, reloaded.val_head_trust);
+        assert_eq!(prop.wake_deltas, reloaded.wake_deltas);
     }
 }

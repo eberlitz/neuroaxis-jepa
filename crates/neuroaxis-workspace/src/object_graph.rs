@@ -969,6 +969,7 @@ pub struct TaskConstraintProfile {
     pub all_1x_const_w: Option<usize>,
     pub all_const_h_x1: Option<usize>,
     pub inferred_new_colors: Vec<i64>,
+    pub universal_new_colors: Vec<i64>,
     pub inferred_color_swap: Option<(i64, i64)>,
     pub has_divider_all_train: bool,
     pub has_hollow_all_train: bool,
@@ -1104,6 +1105,12 @@ impl TaskConstraintProfile {
             .map(|(c, &v)| (v, c))
             .collect();
         new_colors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let universal_new_colors: Vec<i64> = new_colors
+            .iter()
+            .filter(|(v, _)| *v == train.len())
+            .take(4)
+            .map(|(_, c)| *c as i64)
+            .collect();
         let inferred_new_colors: Vec<i64> = new_colors
             .into_iter()
             .take(4)
@@ -1124,6 +1131,7 @@ impl TaskConstraintProfile {
             all_1x_const_w: if all_1x_const { first_1x_w } else { None },
             all_const_h_x1: if all_hx1_const { first_h_x1 } else { None },
             inferred_new_colors,
+            universal_new_colors,
             inferred_color_swap,
             has_divider_all_train,
             has_hollow_all_train,
@@ -4078,6 +4086,54 @@ pub fn task_graph_delta_512d(train: &[GridPair]) -> Vec<f32> {
     ctx[394] = if prof.inferred_tile_2x2 { 1.0 } else { 0.0 };
     ctx[395] = if prof.same_palette_count_drop { 1.0 } else { 0.0 };
     l2_normalize(&ctx)
+}
+
+/// Pure signed transformation delta (`128d`) without uncentered input/output vectors (`M129e`, `R-329`).
+/// Used for non-parametric k-NN OOD trust gating so distinct unseen task groups get `trust -> 0.0`.
+pub fn task_pure_delta_128d(train: &[GridPair]) -> Vec<f32> {
+    if train.is_empty() {
+        return vec![0.0f32; 128];
+    }
+    let mut z_diff_acc = vec![0.0f32; 120];
+    for p in train {
+        let bg = p.input.most_frequent_color();
+        let zi = encode_grid_graph_512d(&p.input, bg);
+        let zo = encode_grid_graph_512d(&p.output, bg);
+        for d in 0..120 {
+            z_diff_acc[d] += zo[d] - zi[d];
+        }
+    }
+    let inv = 1.0 / (train.len() as f32);
+    let mut v = vec![0.0f32; 128];
+    for d in 0..120 {
+        v[d] = z_diff_acc[d] * inv;
+    }
+    let prof = TaskConstraintProfile::from_train_pairs(train);
+    v[120] = (prof.all_smaller as i32 - prof.all_larger as i32) as f32 * 0.25;
+    v[121] = if prof.all_1x1 { 0.25 } else { 0.0 };
+    v[122] = if prof.all_height_1 { 0.25 } else { 0.0 };
+    v[123] = if prof.all_width_1 { 0.25 } else { 0.0 };
+    v[124] = if !prof.universal_new_colors.is_empty() {
+        0.25
+    } else {
+        0.0
+    };
+    v[125] = if prof.same_palette_count_drop {
+        0.25
+    } else {
+        0.0
+    };
+    v[126] = if prof.inferred_tile_h2 || prof.inferred_tile_v2 || prof.inferred_tile_2x2 {
+        0.25
+    } else {
+        0.0
+    };
+    v[127] = if prof.has_divider_all_train || prof.has_hollow_all_train {
+        0.15
+    } else {
+        0.0
+    };
+    l2_normalize(&v)
 }
 
 #[cfg(test)]
