@@ -1375,6 +1375,20 @@ impl NeuroaxisDaemon {
         queue.save_json(&queue_path(&cfg.session_dir))?;
         cursors.save_json(&cursors_path(&cfg.session_dir))?;
 
+        let phys_ckpt_opt = cfg
+            .checkpoint_dir
+            .as_deref()
+            .map(|dir| dir.join(crate::physics_slots::PHYSICS_CKPT_NAME))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let staged = Path::new(crate::physics_slots::PHYSICS_STAGING_DIR)
+                    .join(crate::physics_slots::PHYSICS_CKPT_NAME);
+                staged.is_file().then_some(staged)
+            });
+        if let Some(phys_ckpt) = phys_ckpt_opt {
+            let _ = engine.load_slot_physics_checkpoint(&phys_ckpt);
+        }
+
         let engine_device = engine.device().clone();
         engine.memory_mut().set_cold_archive_path(Some(
             neuroaxis_memory::ColdEpisodeArchive::archive_path(&cfg.session_dir),

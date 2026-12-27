@@ -787,6 +787,7 @@ fn cam_vec8(
 
 /// Constant coordinate, identity, causal mask, 4-neighbor adjacency, and separable `5×5`
 /// advection shift matrices cached once per device.
+#[derive(Debug)]
 pub struct PhysicsStaticGrids {
     pub c12: Tensor<3>,             // [1, 256, 12]
     pub xy_grid: Tensor<3>,         // [1, 256, 2]

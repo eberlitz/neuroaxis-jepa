@@ -6819,7 +6819,7 @@ struct OgTaskOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_hybrid_expr_on_grid(
+pub(crate) fn eval_hybrid_expr_on_grid(
     expr: &ConceptExpr,
     grid: &Grid,
     reg: &ObjectGraphRegistry,
@@ -6839,7 +6839,7 @@ fn eval_hybrid_expr_on_grid(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn synthesize_hybrid_visual_expr(
+pub(crate) fn synthesize_hybrid_visual_expr(
     train: &[GridPair],
     reg: &ObjectGraphRegistry,
     micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
@@ -7445,7 +7445,7 @@ type HJepaFitResult = (
 );
 type LatentPairList = Vec<(Vec<f32>, Vec<f32>)>;
 
-fn fit_program_effects_and_hjepa_from_traces(
+pub(crate) fn fit_program_effects_and_hjepa_from_traces(
     mem: &mut AssociativeMemory,
     wake_tasks: &[ConceptArcTask],
 ) -> HJepaFitResult {

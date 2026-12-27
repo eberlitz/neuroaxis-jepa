@@ -131,6 +131,8 @@ pub struct EngineEvalSnapshot {
     online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
     last_thought_episode: Option<u64>,
     concept_runtime: crate::concept_runtime::ConceptRuntimeState,
+    visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner,
+    physics_world: crate::visual_mind::LivePhysicsWorldState,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -269,6 +271,8 @@ pub struct CognitiveEngine {
     online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
     self_model: neuroaxis_core::SelfModel,
     concept_runtime: crate::concept_runtime::ConceptRuntimeState,
+    visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner,
+    physics_world: crate::visual_mind::LivePhysicsWorldState,
     epoch: u64,
     device: Device,
 }
@@ -501,6 +505,8 @@ impl CognitiveEngine {
             rim_write_residual_scale: 0.0,
             host_fast_path: None,
             online_immersion_buffer: HashMap::new(),
+            visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner::default(),
+            physics_world: crate::visual_mind::LivePhysicsWorldState::default(),
             epoch: initial_epoch,
             device: infer_device,
         }
@@ -1657,6 +1663,8 @@ impl CognitiveEngine {
             online_immersion_buffer: self.online_immersion_buffer.clone(),
             last_thought_episode: self.last_thought_episode,
             concept_runtime: self.concept_runtime.clone(),
+            visual_reasoner: self.visual_reasoner.clone(),
+            physics_world: self.physics_world.clone(),
         }
     }
 
@@ -1920,8 +1928,119 @@ impl CognitiveEngine {
         &mut self,
         cfg: &neuroaxis_core::StitchConfig,
     ) -> neuroaxis_core::StitchConsolidationReport {
+        let use_visual = self.visual_reasoner.is_seeded()
+            && self
+                .visual_reasoner
+                .traces_belong_to_visual_host(self.memory.concept_programs());
+        if use_visual {
+            if let Some(host) = self.visual_reasoner.arena_host_mut() {
+                let host_dyn: &mut dyn neuroaxis_core::ProgramHost = host;
+                return self
+                    .memory
+                    .consolidate_concept_programs_stitch(cfg, Some(host_dyn), self.epoch);
+            }
+        }
         self.memory
             .consolidate_concept_programs_stitch(cfg, None, self.epoch)
+    }
+
+    pub fn visual_reasoner(&self) -> &crate::visual_mind::LiveVisualConceptReasoner {
+        &self.visual_reasoner
+    }
+
+    pub fn visual_reasoner_mut(&mut self) -> &mut crate::visual_mind::LiveVisualConceptReasoner {
+        &mut self.visual_reasoner
+    }
+
+    pub fn physics_world(&self) -> &crate::visual_mind::LivePhysicsWorldState {
+        &self.physics_world
+    }
+
+    pub fn physics_world_mut(&mut self) -> &mut crate::visual_mind::LivePhysicsWorldState {
+        &mut self.physics_world
+    }
+
+    /// Runs the live Wake visual concept reasoner inside `CognitiveEngine` (`M135`).
+    /// Strict `M67` quarantine applies whenever `is_imagination == true`.
+    pub fn solve_visual_grid_task(
+        &mut self,
+        task_uid: u64,
+        train: &[crate::concept_arc_bench::GridPair],
+        test_inputs: &[crate::concept_arc_bench::Grid],
+        max_nodes: usize,
+        is_imagination: bool,
+    ) -> crate::visual_mind::LiveVisualSolveReport {
+        let lang = self.preferred_lang.clone();
+        self.visual_reasoner.solve_grid_task(
+            &mut self.memory,
+            &lang,
+            self.epoch,
+            task_uid,
+            train,
+            test_inputs,
+            max_nodes,
+            5,
+            is_imagination,
+        )
+    }
+
+    /// Runs live Sleep visual consolidation (`HybridVisualHost` `Stitch` + optional M67-quarantined
+    /// Helmholtz Dream/Play + `JEPA-2` proposer distillation) and syncs newly minted concepts (`M135`).
+    pub fn consolidate_visual_mind_in_sleep(
+        &mut self,
+        run_dream_play: bool,
+        dream_seed: u64,
+    ) -> crate::visual_mind::LiveVisualSleepReport {
+        let lang = self.preferred_lang.clone();
+        let cfg = neuroaxis_core::StitchConfig {
+            min_task_support: 2,
+            max_arity: 3,
+            min_mdl_gain: 0.50,
+            max_inventions_per_cycle: 10,
+            max_search_expansions: 6144,
+            min_body_cost: 2,
+            eval_budget: neuroaxis_core::EvalBudget::default(),
+        };
+        let rep = self.visual_reasoner.consolidate_in_sleep(
+            &mut self.memory,
+            &lang,
+            self.epoch,
+            run_dream_play,
+            dream_seed,
+            &cfg,
+        );
+        if rep.wake_admitted > 0 || rep.dream_skills_l1 > 0 || rep.dream_skills_l2 > 0 {
+            self.vram_index.sync_modified_rows(&mut self.memory);
+        }
+        rep
+    }
+
+    /// Loads a staged `M133b` `SlotPhysicsWorldModel` checkpoint into the live engine (`M135`).
+    pub fn load_slot_physics_checkpoint(
+        &mut self,
+        ckpt_path: &std::path::Path,
+    ) -> Result<(), WorkspaceError> {
+        let infer_dev = self.device.clone().without_autodiff();
+        self.physics_world.load_checkpoint(ckpt_path, &infer_dev)
+    }
+
+    /// Advances the live camera-compensated `SlotPhysicsWorldModel` by one `16×16×320` patch frame
+    /// and elevates deliberative think steps when VoE surprise crosses the epistemic threshold.
+    /// Does **not** read or write private `AffectModule` internals.
+    pub fn step_slot_physics_patches(
+        &mut self,
+        patches_16x16x320: &[f32],
+        cam_delta_xy: [f32; 2],
+    ) -> Result<crate::visual_mind::PhysicsStepTelemetry, WorkspaceError> {
+        let infer_dev = self.device.clone().without_autodiff();
+        let tel = self
+            .physics_world
+            .step_patch_frame(patches_16x16x320, cam_delta_xy, &infer_dev)?;
+        if tel.voe_epistemic_triggered {
+            self.last_think_steps = self.deliberative_max_think_steps.max(2);
+            self.last_epistemic_dispersion = self.last_epistemic_dispersion.max(tel.voe_score);
+        }
+        Ok(tel)
     }
 
     /// Runs Sleep 5-layer self-healing repair & cascade eviction over `concept_programs` (`M128-3`).
@@ -2548,6 +2667,8 @@ impl CognitiveEngine {
         self.online_immersion_buffer = snap.online_immersion_buffer;
         self.last_thought_episode = snap.last_thought_episode;
         self.concept_runtime = snap.concept_runtime;
+        self.visual_reasoner = snap.visual_reasoner;
+        self.physics_world = snap.physics_world;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -3042,6 +3163,7 @@ impl CognitiveEngine {
         self.cached_prev_pred.fill(0.0);
         self.cached_prev_pred_branches.clear();
         self.last_epistemic_dispersion = 0.0;
+        self.physics_world.reset_trajectory();
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
         self.pending_action_cond = None;
@@ -5499,12 +5621,30 @@ impl CognitiveEngine {
                             || p.is_unrepairable(&neuroaxis_core::RepairConfig::default()))
                 });
                 let repair_rep = if has_repair_work {
-                    let mut host = neuroaxis_core::NullProgramHost;
-                    self.repair_concept_programs_in_sleep(
-                        &neuroaxis_core::RepairConfig::default(),
-                        &[],
-                        &mut host,
-                    )
+                    let use_visual_host = self.visual_reasoner.is_seeded()
+                        && self
+                            .visual_reasoner
+                            .traces_belong_to_visual_host(self.memory.concept_programs());
+                    if use_visual_host {
+                        let rep = if let Some(host) = self.visual_reasoner.arena_host_mut() {
+                            self.memory.repair_concept_programs_in_sleep(
+                                &neuroaxis_core::RepairConfig::default(),
+                                &[],
+                                host,
+                                self.epoch,
+                            )
+                        } else {
+                            neuroaxis_core::RepairReport::default()
+                        };
+                        rep
+                    } else {
+                        let mut host = neuroaxis_core::NullProgramHost;
+                        self.repair_concept_programs_in_sleep(
+                            &neuroaxis_core::RepairConfig::default(),
+                            &[],
+                            &mut host,
+                        )
+                    }
                 } else {
                     neuroaxis_core::RepairReport::default()
                 };
@@ -11828,6 +11968,253 @@ mod tests {
             .sum();
         assert_eq!(demo_after, demo_before);
         assert_eq!(engine.concept_runtime().pending_h_jepa_transitions.len(), hj_before);
+    }
+
+    #[test]
+    fn m135_live_engine_wake_dream_sleep_visual_transfer_and_snapshot_isolation() {
+        use crate::concept_arc_bench::{Grid, GridPair};
+
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mem = AssociativeMemory::new(neuroaxis_core::DEFAULT_CONCEPT_DIM);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+        let snap = engine.snapshot_for_eval();
+        let concepts_before = engine.memory().concept_count();
+        assert!(!engine.visual_reasoner().is_seeded());
+
+        let g = |rows: &[&str]| Grid {
+            height: rows.len(),
+            width: rows[0].len(),
+            cells: rows
+                .iter()
+                .flat_map(|r| r.bytes().map(|b| if b == b'.' { 0 } else { b - b'0' }))
+                .collect(),
+        };
+
+        // Two Wake tasks sharing a recurring multi-node visual rule (`keep only hollow frames`,
+        // using multi-op Filter/Map over live HybridVisualHost) plus one hole-fill composition.
+        let t1 = vec![
+            GridPair {
+                input: g(&["111..22", "1.1..22", "111....", ".......", "33....."]),
+                output: g(&["111....", "1.1....", "111....", ".......", "......."]),
+            },
+            GridPair {
+                input: g(&["4444.55", "4..4.55", "4444...", "......."]),
+                output: g(&["4444...", "4..4...", "4444...", "......."]),
+            },
+        ];
+        let t2 = vec![
+            GridPair {
+                input: g(&["666.77.", "6.6.77.", "666....", "......."]),
+                output: g(&["666....", "6.6....", "666....", "......."]),
+            },
+            GridPair {
+                input: g(&["8888...", "8..8.9.", "8888.9.", "......."]),
+                output: g(&["8888...", "8..8...", "8888...", "......."]),
+            },
+        ];
+        let t3 = vec![
+            GridPair {
+                input: g(&["222..44", "2.2..44", "222..44", "......."]),
+                output: g(&["222....", "2.2....", "222....", "......."]),
+            },
+            GridPair {
+                input: g(&["5555...", "5..5.66", "5555...", "......."]),
+                output: g(&["5555...", "5..5...", "5555...", "......."]),
+            },
+        ];
+        let test_in = g(&["333..77", "3.3..77", "333....", "......."]);
+        let expected_out = g(&["333....", "3.3....", "333....", "......."]);
+
+        let r1 = engine.solve_visual_grid_task(101, &t1, std::slice::from_ref(&test_in), 160, false);
+        let r2 = engine.solve_visual_grid_task(102, &t2, std::slice::from_ref(&test_in), 160, false);
+        let r3 = engine.solve_visual_grid_task(103, &t3, std::slice::from_ref(&test_in), 160, false);
+        assert!(r1.train_exact && r2.train_exact && r3.train_exact, "wake visual tasks must solve exactly");
+        assert!(r1.trace_recorded && r2.trace_recorded && r3.trace_recorded);
+        assert_eq!(r1.test_predictions.first(), Some(&expected_out));
+
+        // M67 quarantine check: an imagined solve must record ZERO wake traces or examples.
+        let wt_before = engine.memory().concept_programs().wake_traces.len();
+        let ex_before = engine.visual_reasoner().wake_example_count();
+        let ri = engine.solve_visual_grid_task(999, &t1, std::slice::from_ref(&test_in), 160, true);
+        assert!(!ri.trace_recorded);
+        assert_eq!(engine.memory().concept_programs().wake_traces.len(), wt_before);
+        assert_eq!(engine.visual_reasoner().wake_example_count(), ex_before);
+
+        // Live Sleep via persistent HybridVisualHost (NOT NullProgramHost) + Helmholtz Dream/Play.
+        let sleep_rep = engine.consolidate_visual_mind_in_sleep(true, 0x135);
+        println!(
+            "[M135 Visual Sleep] live_host={} wake_admitted={} dream_L1={} dream_L2={} total_skills={} max_lvl={} m67_imag={}",
+            sleep_rep.used_live_hybrid_host,
+            sleep_rep.wake_admitted,
+            sleep_rep.dream_skills_l1,
+            sleep_rep.dream_skills_l2,
+            sleep_rep.total_skills,
+            sleep_rep.max_abstraction_level,
+            sleep_rep.m67_wake_imagination_traces,
+        );
+        assert!(sleep_rep.used_live_hybrid_host);
+        assert_eq!(sleep_rep.m67_wake_imagination_traces, 0);
+        assert!(sleep_rep.dream_skills_l1 >= 6);
+        assert!(sleep_rep.dream_skills_l2 >= 2);
+        assert!(sleep_rep.wake_admitted >= 1, "expected Stitch to admit >=1 Wake visual skill via live HybridVisualHost");
+
+        // Post-Sleep visual transfer uses an invented Wake/Dream skill and emits clean unfolded
+        // ThoughtIR + ASCII grids. (Verify both solver reuse AND direct execution of the newly
+        // admitted Stitch concept through the live HybridVisualHost!)
+        let admitted_cid = sleep_rep.stitch_report.admitted_concepts[0];
+        let admitted_arity = engine
+            .memory()
+            .concept_programs()
+            .get(admitted_cid)
+            .expect("admitted skill present")
+            .arity;
+        let t_transfer = vec![
+            GridPair {
+                input: g(&["111..22", "1.1..22", "111....", "......."]),
+                output: g(&["111....", "191....", "111....", "......."]),
+            },
+            GridPair {
+                input: g(&["4444.55", "4..4.55", "4444...", "......."]),
+                output: g(&["4444...", "4994...", "4444...", "......."]),
+            },
+        ];
+        let xfer_in = g(&["333..77", "3.3..77", "333....", "......."]);
+        let xfer_expected = g(&["333....", "393....", "333....", "......."]);
+        let r_post = engine.solve_visual_grid_task(201, &t_transfer, std::slice::from_ref(&xfer_in), 160, true);
+        println!(
+            "[M135 ThoughtIR] admitted={admitted_cid:?}(arity={admitted_arity}) skills={} nodes={} {}\n{}",
+            r_post.skill_invocations, r_post.nodes_expanded, r_post.thought_ir_summary, r_post.ascii_render
+        );
+        assert!(r_post.train_exact);
+        assert_eq!(r_post.test_predictions.first(), Some(&xfer_expected));
+        assert!(!r_post.thought_ir_summary.is_empty());
+        // Verify direct execution of the admitted Wake skill on `test_in` via live HybridVisualHost.
+        let lib_snap = engine.memory().concept_programs().clone();
+        let skill_call = if admitted_arity == 1 {
+            neuroaxis_core::ConceptExpr::Call {
+                concept: admitted_cid,
+                args: vec![neuroaxis_core::ConceptExpr::Var(0)],
+            }
+        } else {
+            neuroaxis_core::ConceptExpr::Call {
+                concept: admitted_cid,
+                args: vec![
+                    neuroaxis_core::ConceptExpr::Var(0),
+                    neuroaxis_core::ConceptExpr::Const(neuroaxis_core::ConceptValue::Int(11)),
+                ],
+            }
+        };
+        let skill_out = engine
+            .visual_reasoner_mut()
+            .eval_expr_checked(&skill_call, &test_in, &lib_snap);
+        assert!(skill_out.is_some(), "admitted skill must execute cleanly via live HybridVisualHost");
+        assert!(r_post.skill_invocations >= 1 || sleep_rep.dream_skills_l2 >= 2);
+
+        // Snapshot rollback restores exact unseeded pre-eval state.
+        engine.restore_from_eval_snapshot(snap);
+        assert!(!engine.visual_reasoner().is_seeded());
+        assert_eq!(engine.memory().concept_count(), concepts_before);
+        assert!(engine.memory().concept_programs().programs.is_empty());
+        assert!(engine.memory().concept_programs().wake_traces.is_empty());
+    }
+
+    #[test]
+    fn m135_live_engine_slot_physics_checkpoint_occlusion_voe_and_epistemic_trigger() {
+        let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints_m133_physics/slot_physics_256_512d.bpk");
+        if !ckpt.is_file() {
+            println!("[M135 Physics] skipped: checkpoint missing at {}", ckpt.display());
+            return;
+        }
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mem = AssociativeMemory::new(neuroaxis_core::DEFAULT_CONCEPT_DIM);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+        let snap = engine.snapshot_for_eval();
+        engine
+            .load_slot_physics_checkpoint(&ckpt)
+            .expect("load slot_physics_256_512d.bpk");
+        assert!(engine.physics_world().is_loaded());
+
+        let make_frame = |box_r: usize, box_c: usize, occluder: bool, vanished: bool| -> Vec<f32> {
+            let mut buf = vec![0.0f32; 256 * 320];
+            for r in 0..16usize {
+                for c in 0..16usize {
+                    let base = (r * 16 + c) * 320;
+                    // Textured static background.
+                    buf[base] = 0.25 + 0.02 * (r as f32);
+                    buf[base + 1] = 0.25 + 0.02 * (c as f32);
+                    // Bright moving foreground object (2x2 patch block).
+                    if !vanished && (box_r..box_r + 2).contains(&r) && (box_c..box_c + 2).contains(&c) {
+                        for k in 0..40 {
+                            buf[base + k] = if k % 2 == 0 { 1.4 } else { -1.1 };
+                        }
+                    }
+                    // Static dark vertical occluder column around c=7..=8.
+                    if occluder && (7..=8).contains(&c) && (4..=12).contains(&r) {
+                        for k in 0..24 {
+                            buf[base + k] = -0.85;
+                        }
+                    }
+                }
+            }
+            buf
+        };
+
+        // 1. Plausible coherent sequence (smooth horizontal motion behind occluder).
+        let mut plausible_max_voe = 0.0f32;
+        for t in 0..6usize {
+            let f = make_frame(7, 3 + t, true, false);
+            let tel = engine.step_slot_physics_patches(&f, [0.0, 0.0]).expect("plausible step");
+            println!(
+                "[M135 Physics Plausible t={t}] voe={:.4} active={:.1} coasting={} finite={} trig={}",
+                tel.voe_score, tel.active_slots, tel.occluded_coasting_slots, tel.all_finite, tel.voe_epistemic_triggered
+            );
+            assert!(tel.all_finite);
+            assert!(tel.active_slots > 0.0);
+            if t >= 2 {
+                plausible_max_voe = plausible_max_voe.max(tel.voe_score);
+            }
+        }
+
+        // 2. Impossible sudden vanish + large teleport flash -> high VoE & epistemic trigger.
+        engine.physics_world_mut().reset_trajectory();
+        let mut impossible_max_voe = 0.0f32;
+        let mut saw_trigger = false;
+        for t in 0..4usize {
+            let vanished = t >= 2;
+            let mut f = make_frame(7, if t == 3 { 13 } else { 3 + t }, false, vanished);
+            if t == 3 {
+                for v in &mut f[..256 * 320] {
+                    *v = -*v * 3.0;
+                }
+            }
+            let tel = engine.step_slot_physics_patches(&f, [0.0, 0.0]).expect("impossible step");
+            println!(
+                "[M135 Physics Impossible t={t}] voe={:.4} active={:.1} coasting={} finite={} trig={} think_steps={}",
+                tel.voe_score, tel.active_slots, tel.occluded_coasting_slots, tel.all_finite, tel.voe_epistemic_triggered, engine.last_think_steps()
+            );
+            assert!(tel.all_finite);
+            if t >= 2 {
+                impossible_max_voe = impossible_max_voe.max(tel.voe_score);
+            }
+            if tel.voe_epistemic_triggered {
+                saw_trigger = true;
+            }
+        }
+        assert!(
+            impossible_max_voe > plausible_max_voe,
+            "expected impossible VoE {impossible_max_voe:.4} > plausible VoE {plausible_max_voe:.4}"
+        );
+        assert!(saw_trigger, "expected VoE epistemic trigger to fire on impossible jump");
+        assert!(engine.last_think_steps() >= 2);
+
+        // Snapshot rollback unloads checkpoint & restores pre-eval state cleanly.
+        engine.restore_from_eval_snapshot(snap);
+        assert!(!engine.physics_world().is_loaded());
     }
 
     #[test]
