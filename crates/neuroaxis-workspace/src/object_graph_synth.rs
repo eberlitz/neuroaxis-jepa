@@ -11,7 +11,76 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
+
+/// Deterministic parallel map over a slice using scoped worker threads (`8 MiB` stacks) and
+/// dynamic `AtomicUsize` work-stealing. Outputs are returned strictly in input index order `0..N`
+/// so downstream stateful replay is 100% bit-for-bit identical to single-threaded execution.
+pub(crate) fn par_map_deterministic<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    let len = items.len();
+    if len <= 1 {
+        return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(len)
+        .min(16);
+    if n_workers <= 1 {
+        return items.iter().enumerate().map(|(i, x)| f(i, x)).collect();
+    }
+    let next_idx = AtomicUsize::new(0);
+    let mut all_chunks: Vec<Vec<(usize, R)>> = Vec::with_capacity(n_workers);
+    std::thread::scope(|sc| {
+        let mut handles = Vec::with_capacity(n_workers);
+        for _ in 0..n_workers {
+            let next_ref = &next_idx;
+            let f_ref = &f;
+            let builder = std::thread::Builder::new().stack_size(8 * 1024 * 1024);
+            match builder.spawn_scoped(sc, move || {
+                let mut local = Vec::new();
+                loop {
+                    let i = next_ref.fetch_add(1, AtomicOrdering::Relaxed);
+                    if i >= len {
+                        break;
+                    }
+                    local.push((i, f_ref(i, &items[i])));
+                }
+                local
+            }) {
+                Ok(h) => handles.push(h),
+                Err(_) => break,
+            }
+        }
+        // Main thread participates (and handles everything if thread spawning failed).
+        let mut main_local = Vec::new();
+        loop {
+            let i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
+            if i >= len {
+                break;
+            }
+            main_local.push((i, f(i, &items[i])));
+        }
+        all_chunks.push(main_local);
+        for h in handles {
+            if let Ok(chunk) = h.join() {
+                all_chunks.push(chunk);
+            }
+        }
+    });
+    let mut indexed: Vec<(usize, R)> = Vec::with_capacity(len);
+    for chunk in all_chunks {
+        indexed.extend(chunk);
+    }
+    indexed.sort_unstable_by_key(|(i, _)| *i);
+    indexed.into_iter().map(|(_, r)| r).collect()
+}
 
 use neuroaxis_core::{
     AbstractionStatus, ConceptExpr, ConceptId, ConceptProgramLibrary, ConceptValue,
@@ -1862,6 +1931,121 @@ fn expr_has_and(expr: &ConceptExpr, library: &ConceptProgramLibrary, depth: u8) 
     }
 }
 
+fn collect_expr_concepts_unfolded(
+    expr: &ConceptExpr,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+    out: &mut Vec<ConceptId>,
+) {
+    if depth > 6 {
+        return;
+    }
+    match expr {
+        ConceptExpr::Call { concept, args } => {
+            if !out.contains(concept) {
+                out.push(*concept);
+            }
+            if let Some(prog) = library.get(*concept) {
+                collect_expr_concepts_unfolded(&prog.body, library, depth + 1, out);
+            }
+            for a in args {
+                collect_expr_concepts_unfolded(a, library, depth + 1, out);
+            }
+        }
+        ConceptExpr::Compose { first, second } => {
+            collect_expr_concepts_unfolded(first, library, depth + 1, out);
+            collect_expr_concepts_unfolded(second, library, depth + 1, out);
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            collect_expr_concepts_unfolded(body, library, depth + 1, out);
+        }
+        ConceptExpr::Map { list, func } => {
+            collect_expr_concepts_unfolded(list, library, depth + 1, out);
+            collect_expr_concepts_unfolded(func, library, depth + 1, out);
+        }
+        ConceptExpr::Filter { list, pred } => {
+            collect_expr_concepts_unfolded(list, library, depth + 1, out);
+            collect_expr_concepts_unfolded(pred, library, depth + 1, out);
+        }
+        ConceptExpr::Fold { list, init, func } => {
+            collect_expr_concepts_unfolded(list, library, depth + 1, out);
+            collect_expr_concepts_unfolded(init, library, depth + 1, out);
+            collect_expr_concepts_unfolded(func, library, depth + 1, out);
+        }
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_expr_concepts_unfolded(cond, library, depth + 1, out);
+            collect_expr_concepts_unfolded(then_br, library, depth + 1, out);
+            collect_expr_concepts_unfolded(else_br, library, depth + 1, out);
+        }
+        ConceptExpr::Seq(xs) | ConceptExpr::And(xs) | ConceptExpr::Fallback(xs) => {
+            for x in xs {
+                collect_expr_concepts_unfolded(x, library, depth + 1, out);
+            }
+        }
+        ConceptExpr::RelMatch { predicate, args } => {
+            if !out.contains(predicate) {
+                out.push(*predicate);
+            }
+            for a in args {
+                collect_expr_concepts_unfolded(a, library, depth + 1, out);
+            }
+        }
+        ConceptExpr::RepeatUntil { cond, body, .. } => {
+            collect_expr_concepts_unfolded(cond, library, depth + 1, out);
+            collect_expr_concepts_unfolded(body, library, depth + 1, out);
+        }
+        ConceptExpr::Cmp { left, right, .. } => {
+            collect_expr_concepts_unfolded(left, library, depth + 1, out);
+            collect_expr_concepts_unfolded(right, library, depth + 1, out);
+        }
+        ConceptExpr::Var(_) | ConceptExpr::Const(_) => {}
+    }
+}
+
+/// Lightweight invariant effect signature inferred for a `Stitch`-invented visual skill (`R-326`/`R-336`)
+/// used to gate incompatible macro expansions before burning node budget.
+#[derive(Debug, Clone, Copy, Default)]
+struct VisualSkillEffectSig {
+    preserves_dims: bool,
+    crops_smaller: bool,
+    expands_larger: bool,
+}
+
+fn infer_skill_effect_sig(
+    prog: &neuroaxis_core::ConceptProgram,
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+) -> VisualSkillEffectSig {
+    let mut cids = Vec::new();
+    collect_expr_concepts_unfolded(&prog.body, library, 0, &mut cids);
+    let mut crops_smaller = cids.contains(&reg.cid(OgOp::GridCropAboveDivider))
+        || cids.contains(&reg.cid(OgOp::GridCropBelowDivider))
+        || cids.contains(&reg.cid(OgOp::GridExtractCenterCell));
+    let mut expands_larger = false;
+    if let Some(mr) = micro_reg {
+        if cids.contains(&mr.cid(crate::visual_micro_kernel::VisualMicroOp::GridCropMask)) {
+            crops_smaller = true;
+        }
+        if cids.contains(&mr.cid(crate::visual_micro_kernel::VisualMicroOp::GridSubgrid))
+            || cids.contains(&mr.cid(crate::visual_micro_kernel::VisualMicroOp::GridResample))
+        {
+            expands_larger = true;
+            crops_smaller = true;
+        }
+    }
+    let preserves_dims = !crops_smaller && !expands_larger;
+    VisualSkillEffectSig {
+        preserves_dims,
+        crops_smaller,
+        expands_larger,
+    }
+}
+
 fn expr_fragility_penalty(
     expr: &ConceptExpr,
     reg: &ObjectGraphRegistry,
@@ -1871,7 +2055,8 @@ fn expr_fragility_penalty(
     list_slice_cid: ConceptId,
 ) -> f32 {
     let mut pen = 0.0f32;
-    let cids = collect_expr_concepts(expr);
+    let mut cids = Vec::new();
+    collect_expr_concepts_unfolded(expr, library, 0, &mut cids);
     if cids.contains(&list_slice_cid) {
         pen += 1.8;
     }
@@ -1888,6 +2073,234 @@ fn expr_fragility_penalty(
         pen += 0.75;
     }
     pen
+}
+
+fn unfolded_occam_cost(
+    expr: &ConceptExpr,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+) -> f32 {
+    if depth > 6 {
+        return expr_occam_cost(expr, library, 0);
+    }
+    match expr {
+        ConceptExpr::Var(_) | ConceptExpr::Const(_) => 0.5,
+        ConceptExpr::Call { concept, args } => {
+            let head_cost = if let Some(p) = library.get(*concept) {
+                unfolded_occam_cost(&p.body, library, depth + 1)
+            } else {
+                1.0
+            };
+            head_cost
+                + args
+                    .iter()
+                    .map(|a| unfolded_occam_cost(a, library, depth + 1))
+                    .sum::<f32>()
+        }
+        ConceptExpr::Compose { first, second } => {
+            unfolded_occam_cost(first, library, depth + 1)
+                + unfolded_occam_cost(second, library, depth + 1)
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            0.5 + unfolded_occam_cost(body, library, depth + 1)
+        }
+        ConceptExpr::Map { list, func } => {
+            1.0 + unfolded_occam_cost(list, library, depth + 1)
+                + unfolded_occam_cost(func, library, depth + 1)
+        }
+        ConceptExpr::Filter { list, pred } => {
+            1.0 + unfolded_occam_cost(list, library, depth + 1)
+                + unfolded_occam_cost(pred, library, depth + 1)
+        }
+        ConceptExpr::Fold { list, init, func } => {
+            1.0 + unfolded_occam_cost(list, library, depth + 1)
+                + unfolded_occam_cost(init, library, depth + 1)
+                + unfolded_occam_cost(func, library, depth + 1)
+        }
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            1.0 + unfolded_occam_cost(cond, library, depth + 1)
+                + unfolded_occam_cost(then_br, library, depth + 1)
+                + unfolded_occam_cost(else_br, library, depth + 1)
+        }
+        ConceptExpr::Seq(xs) | ConceptExpr::And(xs) | ConceptExpr::Fallback(xs) => {
+            xs.iter()
+                .map(|x| unfolded_occam_cost(x, library, depth + 1))
+                .sum::<f32>()
+        }
+        ConceptExpr::RelMatch { args, .. } => {
+            1.0 + args
+                .iter()
+                .map(|a| unfolded_occam_cost(a, library, depth + 1))
+                .sum::<f32>()
+        }
+        ConceptExpr::RepeatUntil { cond, body, .. } => {
+            1.0 + unfolded_occam_cost(cond, library, depth + 1)
+                + unfolded_occam_cost(body, library, depth + 1)
+        }
+        ConceptExpr::Cmp { left, right, .. } => {
+            1.0 + unfolded_occam_cost(left, library, depth + 1)
+                + unfolded_occam_cost(right, library, depth + 1)
+        }
+    }
+}
+
+fn extract_root_seg_mode(
+    expr: &ConceptExpr,
+    reg: &ObjectGraphRegistry,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+) -> Option<SegmentationMode> {
+    if depth > 6 {
+        return None;
+    }
+    match expr {
+        ConceptExpr::Call { concept, args } => {
+            if let Some(op) = reg.cid_to_op.get(concept).copied() {
+                match op {
+                    OgOp::Objects4Conn => return Some(SegmentationMode::Conn4),
+                    OgOp::Objects8Conn => return Some(SegmentationMode::Conn8),
+                    OgOp::ObjectsByColor => return Some(SegmentationMode::ByColor),
+                    OgOp::ObjectsMulticolor => return Some(SegmentationMode::Multicolor4),
+                    _ => {}
+                }
+            } else if let Some(prog) = library.get(*concept) {
+                if let Some(m) = extract_root_seg_mode(&prog.body, reg, library, depth + 1) {
+                    return Some(m);
+                }
+            }
+            for a in args {
+                if let Some(m) = extract_root_seg_mode(a, reg, library, depth + 1) {
+                    return Some(m);
+                }
+            }
+            None
+        }
+        ConceptExpr::Compose { first, second } => {
+            extract_root_seg_mode(first, reg, library, depth + 1)
+                .or_else(|| extract_root_seg_mode(second, reg, library, depth + 1))
+        }
+        ConceptExpr::Map { list, .. }
+        | ConceptExpr::Filter { list, .. }
+        | ConceptExpr::Fold { list, .. } => extract_root_seg_mode(list, reg, library, depth + 1),
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            extract_root_seg_mode(body, reg, library, depth + 1)
+        }
+        ConceptExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => extract_root_seg_mode(cond, reg, library, depth + 1)
+            .or_else(|| extract_root_seg_mode(then_br, reg, library, depth + 1))
+            .or_else(|| extract_root_seg_mode(else_br, reg, library, depth + 1)),
+        _ => None,
+    }
+}
+
+fn compute_clean_seg_modes(
+    init_grids: &[GridState],
+    train: &[GridPair],
+    prof: &TaskConstraintProfile,
+) -> Vec<SegmentationMode> {
+    let mut best_tier = 0u8;
+    let mut by_mode: Vec<(SegmentationMode, u8)> = Vec::new();
+    for mode in [
+        SegmentationMode::Conn4,
+        SegmentationMode::Conn8,
+        SegmentationMode::ByColor,
+        SegmentationMode::Multicolor4,
+    ] {
+        let lists: Vec<Vec<VisualObject>> = init_grids
+            .iter()
+            .map(|g| eval_context_objects(g, Some(mode)))
+            .collect();
+        let w = ObjectDiffWitness::analyze(&lists, init_grids, train, prof);
+        let tier = if w.has_clean_delete_partition || w.has_clean_modify_partition {
+            2
+        } else if w.target_marker.iter().any(|v| v.iter().any(|&b| b)) {
+            1
+        } else {
+            0
+        };
+        if tier > best_tier {
+            best_tier = tier;
+        }
+        by_mode.push((mode, tier));
+    }
+    if best_tier > 0 {
+        by_mode
+            .into_iter()
+            .filter(|&(_, t)| t == best_tier)
+            .map(|(m, _)| m)
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn expr_skill_ids(
+    expr: &ConceptExpr,
+    library: &ConceptProgramLibrary,
+) -> Vec<ConceptId> {
+    collect_expr_concepts(expr)
+        .into_iter()
+        .filter(|cid| {
+            library.get(*cid).is_some_and(|p| {
+                p.status != AbstractionStatus::Retired
+                    && (p.arity == 1 || p.mdl_gain >= 4.0)
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn skill_mdl_credit(
+    expr: &ConceptExpr,
+    reg: &ObjectGraphRegistry,
+    library: &ConceptProgramLibrary,
+    prof: &TaskConstraintProfile,
+    train_len: usize,
+    list_slice_cid: ConceptId,
+    clean_seg_modes: Option<&[SegmentationMode]>,
+    proposer_scores: Option<&HashMap<ConceptId, f32>>,
+) -> f32 {
+    let frag = expr_fragility_penalty(expr, reg, library, prof, train_len, list_slice_cid);
+    if frag > 0.50 {
+        return 0.0;
+    }
+    let skill_ids = expr_skill_ids(expr, library);
+    if skill_ids.is_empty() {
+        return 0.0;
+    }
+    // Eliminate hardcoded-segmentation macro tie-break regressions (e.g. Conn4 skill beating
+    // a cleaner Multicolor4/8-conn/ByColor exact program on witness object boundaries).
+    if let Some(clean) = clean_seg_modes {
+        if !clean.is_empty() {
+            if let Some(m) = extract_root_seg_mode(expr, reg, library, 0) {
+                if !clean.contains(&m) {
+                    return 0.0;
+                }
+            }
+        }
+    }
+    let unfolded = unfolded_occam_cost(expr, library, 0);
+    let surface = expr_occam_cost(expr, library, 0);
+    let compression = (unfolded - surface).max(0.0);
+    if let Some(ps) = proposer_scores {
+        let best_p = skill_ids
+            .iter()
+            .filter_map(|cid| ps.get(cid).copied())
+            .fold(0.5f32, f32::max);
+        let base = if compression >= 3.0 { 0.03 } else { 0.015 };
+        -(base + 0.05 * best_p)
+    } else if compression >= 3.0 {
+        -0.03
+    } else {
+        -0.02
+    }
 }
 
 type OeAltMap = HashMap<(u64, u64), Vec<(ConceptExpr, usize, f32)>>;
@@ -2631,6 +3044,31 @@ pub(crate) fn synthesize_concept_arc_expr(
     max_depth: usize,
     collect_training_states: bool,
 ) -> SynthOutput {
+    synthesize_concept_arc_expr_with_micro(
+        train,
+        reg,
+        None,
+        library,
+        proposer,
+        h_jepa,
+        max_nodes,
+        max_depth,
+        collect_training_states,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_concept_arc_expr_with_micro(
+    train: &[GridPair],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    h_jepa: Option<&HashMap<ConceptId, HJepaMacroPredictor>>,
+    max_nodes: usize,
+    max_depth: usize,
+    collect_training_states: bool,
+) -> SynthOutput {
     let prof = TaskConstraintProfile::from_train_pairs(train);
     let task_ctx = task_graph_delta_512d(train);
     let task_delta = task_pure_delta_128d(train);
@@ -2680,9 +3118,27 @@ pub(crate) fn synthesize_concept_arc_expr(
 
     let h0 = grids_heuristic(&init_grids, train);
     let list_slice_cid = reg.cid(OgOp::ListSlice);
+    // Compute clean root segmentation modes from ObjectDiffWitness so hardcoded Conn4 macros
+    // never win Occam ties against cleaner Multicolor4/Conn8/ByColor segmentations.
+    let clean_seg_modes = compute_clean_seg_modes(&init_grids, train, &prof);
     let rank_cost = |expr: &ConceptExpr| -> f32 {
-        expr_occam_cost(expr, library, 0)
+        let eff_occam = unfolded_occam_cost(expr, library, 0);
+        eff_occam
             + expr_fragility_penalty(expr, reg, library, &prof, train.len(), list_slice_cid)
+            + skill_mdl_credit(
+                expr,
+                reg,
+                library,
+                &prof,
+                train.len(),
+                list_slice_cid,
+                if clean_seg_modes.is_empty() {
+                    None
+                } else {
+                    Some(&clean_seg_modes)
+                },
+                if use_jepa { Some(&prop_scores) } else { None },
+            )
     };
     let mut exact_attempts: Vec<SynthAttempt> = Vec::new();
     let mut exact_sigs: HashSet<String> = HashSet::new();
@@ -2846,48 +3302,79 @@ pub(crate) fn synthesize_concept_arc_expr(
             + 0.06 * (p.abstraction_level as f32)
             + 0.01 * p.mdl_gain.min(20.0)
     };
-    let mut ranked_arity1_macros: Vec<(ConceptId, f32)> = library
-        .programs
-        .iter()
-        .filter(|p| {
-            p.status != AbstractionStatus::Retired
-                && !library.is_tombstoned(&p.canonical_signature())
-                && p.arity == 1
-                && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
+    // Separate OgOp vs MicroKernel quotas so dream skills never crowd out Wake OgOp macros!
+    let is_micro_prog = |p: &neuroaxis_core::ConceptProgram| -> bool {
+        micro_reg.is_some_and(|mr| {
+            let mut cids = Vec::new();
+            collect_expr_concepts_unfolded(&p.body, library, 0, &mut cids);
+            !cids.is_empty()
+                && cids.iter().all(|c| {
+                    mr.cid_to_op.contains_key(c) || library.get(*c).is_some()
+                })
         })
-        .map(|p| (p.concept_id, score_macro(p)))
-        .collect();
-    ranked_arity1_macros.sort_by(|a, b| {
+    };
+    let mut ranked_og_a1: Vec<(ConceptId, f32)> = Vec::new();
+    let mut ranked_micro_a1: Vec<(ConceptId, f32)> = Vec::new();
+    for p in &library.programs {
+        if p.status != AbstractionStatus::Retired
+            && !library.is_tombstoned(&p.canonical_signature())
+            && p.arity == 1
+            && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
+        {
+            if is_micro_prog(p) {
+                ranked_micro_a1.push((p.concept_id, score_macro(p)));
+            } else {
+                ranked_og_a1.push((p.concept_id, score_macro(p)));
+            }
+        }
+    }
+    ranked_og_a1.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.0.0.cmp(&b.0.0))
     });
-    let mut ranked_param_macros: Vec<(ConceptId, f32)> = library
-        .programs
-        .iter()
-        .filter(|p| {
-            p.status != AbstractionStatus::Retired
-                && !library.is_tombstoned(&p.canonical_signature())
-                && p.arity >= 2
-                && p.arity <= 3
-                && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
-        })
-        .map(|p| (p.concept_id, score_macro(p)))
-        .collect();
-    ranked_param_macros.sort_by(|a, b| {
+    ranked_micro_a1.sort_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.0.0.cmp(&b.0.0))
     });
-    let mut top_macros: Vec<ConceptId> = ranked_arity1_macros
+    let mut ranked_og_param: Vec<(ConceptId, f32)> = Vec::new();
+    let mut ranked_micro_param: Vec<(ConceptId, f32)> = Vec::new();
+    for p in &library.programs {
+        if p.status != AbstractionStatus::Retired
+            && !library.is_tombstoned(&p.canonical_signature())
+            && p.arity >= 2
+            && p.arity <= 3
+            && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
+        {
+            if is_micro_prog(p) {
+                ranked_micro_param.push((p.concept_id, score_macro(p)));
+            } else {
+                ranked_og_param.push((p.concept_id, score_macro(p)));
+            }
+        }
+    }
+    ranked_og_param.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.0.cmp(&b.0.0))
+    });
+    ranked_micro_param.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.0.0.cmp(&b.0.0))
+    });
+    let mut top_macros: Vec<ConceptId> = ranked_og_a1
         .into_iter()
         .take(4)
+        .chain(ranked_micro_a1.into_iter().take(2))
         .map(|(c, _)| c)
         .collect();
     top_macros.extend(
-        ranked_param_macros
+        ranked_og_param
             .into_iter()
-            .take(10)
+            .take(8)
+            .chain(ranked_micro_param.into_iter().take(2))
             .map(|(c, _)| c),
     );
     let mut ranked_obj_macros: Vec<(ConceptId, f32)> = library
@@ -3075,7 +3562,7 @@ pub(crate) fn synthesize_concept_arc_expr(
             } else {
                 20
             };
-            if nodes_expanded >= n1.saturating_add(window) {
+            if nodes_expanded >= n1.max(28).saturating_add(window) {
                 break;
             }
         }
@@ -3097,17 +3584,32 @@ pub(crate) fn synthesize_concept_arc_expr(
                     Vec::new();
                 if node.depth <= 2 {
                     let mut hit_cap = false;
+                    let mut depth1_multi_used = 0usize;
+                    let mut macro_host = crate::visual_micro_kernel::HybridVisualHost::new(
+                        ObjectGraphHost::from_registry(reg),
+                        micro_reg,
+                    );
                     for &cid in &top_macros {
                         let Some(prog) = library.get(cid) else {
                             continue;
                         };
                         if node.depth >= 1 && prog.arity > 1 {
+                            if depth1_multi_used >= 4 {
+                                continue;
+                            }
+                            depth1_multi_used += 1;
+                        }
+                        // Witness effect-signature precondition gate (R-326/R-336).
+                        let eff_sig = infer_skill_effect_sig(prog, reg, micro_reg, library);
+                        if prof.all_same_dims && eff_sig.crops_smaller && !eff_sig.expands_larger {
                             continue;
                         }
                         let prior = prop_scores.get(&cid).copied().unwrap_or(0.5);
                         let slot_kinds_for_cap = infer_program_param_slots(prog, reg, library);
-                        let max_combos = if prog.arity == 1 {
+                        let mut max_combos = if prog.arity == 1 {
                             1
+                        } else if node.depth >= 1 {
+                            4
                         } else if prog.arity == 2
                             && slot_kinds_for_cap.get(1) == Some(&ParamSlotKind::IntSortKey)
                         {
@@ -3115,6 +3617,13 @@ pub(crate) fn synthesize_concept_arc_expr(
                         } else {
                             12
                         };
+                        if node.depth == 0
+                            && !prof.all_same_dims
+                            && eff_sig.preserves_dims
+                            && max_depth >= 3
+                        {
+                            max_combos = max_combos.min(2);
+                        }
                         let arg_sets = build_macro_arg_sets(
                             prog,
                             &node.expr,
@@ -3135,7 +3644,7 @@ pub(crate) fn synthesize_concept_arc_expr(
                         for args in arg_sets {
                             candidate_evals += 1;
                             let call = ConceptExpr::Call { concept: cid, args };
-                            let mut host = ObjectGraphHost::from_registry(reg);
+                            macro_host.reset();
                             let budget = EvalBudget {
                                 max_eval_steps: 20_000,
                                 max_call_depth: 10,
@@ -3144,10 +3653,11 @@ pub(crate) fn synthesize_concept_arc_expr(
                             let mut next_gs = Vec::with_capacity(gs.len());
                             let mut ok = true;
                             for (pi, _) in gs.iter().enumerate() {
-                                let gh = host.insert_grid(GridState::from_input(&train[pi].input));
-                                match evaluate_expr(&call, &[gh], library, &mut host, budget) {
+                                let gh = macro_host
+                                    .insert_grid(GridState::from_input(&train[pi].input));
+                                match evaluate_expr(&call, &[gh], library, &mut macro_host, budget) {
                                     Ok(v) => {
-                                        if let Some(st) = host.get_grid(&v) {
+                                        if let Some(st) = macro_host.get_grid(&v) {
                                             next_gs.push(st.clone());
                                         } else {
                                             ok = false;
@@ -3192,8 +3702,9 @@ pub(crate) fn synthesize_concept_arc_expr(
                                 },
                             );
                             if node.depth == 0
-                                && h_next < h0 - 0.06
-                                && (h_next <= 0.48 || !prof.all_same_dims)
+                                && pending_grid_macro_cands.len() < 3
+                                && h_next < h0 - 0.10
+                                && (h_next <= 0.42 || !prof.all_same_dims)
                             {
                                 let rk = h_next
                                     - if use_jepa {
@@ -3491,7 +4002,7 @@ pub(crate) fn synthesize_concept_arc_expr(
                             };
                             // Decouple depth compression (`depth = 1`) from heap priority (`2`)
                             // so macro intermediates never cut ahead of better primitive states.
-                            let f = score_node(&st, h_val, 2, prior);
+                            let f = score_node(&st, h_val, 3, prior);
                             heap.push(FrontierNode {
                                 f_bits: f.to_bits(),
                                 depth: 1,
@@ -3697,7 +4208,7 @@ pub(crate) fn synthesize_concept_arc_expr(
                         if 1 < max_depth {
                             seq_counter += 1;
                             let st = SynthState::Grid(next_gs);
-                            let f = score_node(&st, h_val, 2, prior);
+                            let f = score_node(&st, h_val, 3, prior);
                             heap.push(FrontierNode {
                                 f_bits: f.to_bits(),
                                 depth: 1,
@@ -3759,6 +4270,11 @@ pub(crate) fn synthesize_concept_arc_expr(
                         for key in 0..4i64 {
                             renders.push((OgOp::ReorderObjectsInSlots, None, key, -1));
                         }
+                        renders.push((OgOp::ReorderColorsInSlots, None, -1, -1));
+                        for key in [8i64, 9, 10, 11] {
+                            renders.push((OgOp::SortAndPackH, None, key, -1));
+                            renders.push((OgOp::SortAndPackV, None, key, -1));
+                        }
                     }
                 }
                 if !prof.all_same_dims && !prof.all_larger {
@@ -3781,7 +4297,7 @@ pub(crate) fn synthesize_concept_arc_expr(
                     }
                 }
                 if !prof.all_same_dims && !prof.all_larger {
-                    for key in [0i64, 1, 2] {
+                    for key in [0i64, 1, 2, 3, 4, 5, 12, 13, 14] {
                         renders.push((OgOp::SortAndPackH, None, key, -1));
                         renders.push((OgOp::SortAndPackV, None, key, -1));
                     }
@@ -5303,7 +5819,13 @@ pub(crate) fn synthesize_concept_arc_expr(
                         map_ops.push((OgOp::ObjFillInterior, c, None));
                         map_ops.push((OgOp::ObjFillBbox, c, None));
                         map_ops.push((OgOp::ObjMarkCenter, c, None));
+                        if prof.has_hollow_all_train && (0..=9).contains(&c) {
+                            map_ops.push((OgOp::ObjMarkCenter, 10 + c, None));
+                        }
                         map_ops.push((OgOp::ObjRecolor, c, None));
+                    }
+                    if prof.has_hollow_all_train {
+                        map_ops.push((OgOp::ObjMarkCenter, -2, None));
                     }
                     if is_root_grid {
                         for dir in 0..4i64 {
@@ -6354,52 +6876,419 @@ fn synthesize_hybrid_visual_expr(
             };
         }
     }
+    let Some(mreg) = micro_reg else {
+        return synthesize_concept_arc_expr(
+            train,
+            reg,
+            library,
+            proposer,
+            h_jepa,
+            max_nodes,
+            max_depth,
+            collect_training_states,
+        );
+    };
+    // Unified joint Wake/Sleep/Dream synthesis strictly inside `max_nodes`:
+    // 1. Run fast deductive micro-kernel probe FIRST with arm-invariant budget (restores Pass 4b's
+    //    `Order 8/15 & 8/30` and `TopBottom2D 24/30`), then run `ObjectGraph` with arm-invariant
+    //    `og_budget = max_nodes - micro_probe_budget`, plus an unused-budget micro fallback when
+    //    neither found an exact solution!
     let same_dims = !train.is_empty()
         && train
             .iter()
             .all(|p| p.input.height == p.output.height && p.input.width == p.output.width);
-    let og_cap = if same_dims && micro_reg.is_some() {
-        max_nodes.saturating_sub(48).max(max_nodes / 2)
+    let micro_probe_budget = if same_dims {
+        48usize.min(max_nodes / 4)
     } else {
-        max_nodes
+        56usize.min(max_nodes / 4)
     };
-    let mut syn = synthesize_concept_arc_expr(
+    let (mut ms_probe, _micro_inters) =
+        crate::visual_micro_kernel::synthesize_micro_kernel_with_intermediates(
+            train,
+            mreg,
+            library,
+            proposer,
+            micro_probe_budget,
+            true,
+        );
+    let og_budget = max_nodes.saturating_sub(micro_probe_budget).max(max_nodes / 2);
+    let mut syn = synthesize_concept_arc_expr_with_micro(
         train,
         reg,
+        Some(mreg),
         library,
         proposer,
         h_jepa,
-        og_cap,
+        og_budget,
         max_depth,
         collect_training_states,
     );
-    let og_exact = syn.attempts.first().is_some_and(|a| a.train_exact);
-    if same_dims && !og_exact {
-        if let Some(mreg) = micro_reg {
-            let rem = max_nodes.saturating_sub(syn.nodes_expanded).min(48);
-            if rem > 0 {
-                let ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
-                    train, mreg, library, proposer, rem, true,
+    let mut nodes_used = (syn.nodes_expanded + ms_probe.nodes_used).min(max_nodes);
+    let mut evals_used = syn.candidate_evals + ms_probe.nodes_used;
+    let og_has_exact = syn.attempts.iter().any(|a| a.train_exact);
+    if !og_has_exact && !ms_probe.train_exact && nodes_used + 24 < max_nodes {
+        let rem_micro = (max_nodes - nodes_used).min(104);
+        let ms_deep = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+            train, mreg, library, proposer, rem_micro, true,
+        );
+        nodes_used = (nodes_used + ms_deep.nodes_used).min(max_nodes);
+        evals_used += ms_deep.nodes_used;
+        if ms_deep.train_exact {
+            ms_probe = ms_deep;
+        }
+    }
+
+    // 2. Merge exact solutions from BOTH paradigms into one unified pool ranked by pure unfolded
+    //    Occam MDL + fragility + clean_seg_modes + concrete semantic skill credit.
+    let prof = TaskConstraintProfile::from_train_pairs(train);
+    let init_grids: Vec<GridState> = train.iter().map(|p| GridState::from_input(&p.input)).collect();
+    let clean_seg_modes = compute_clean_seg_modes(&init_grids, train, &prof);
+    let list_slice_cid = reg.cid(OgOp::ListSlice);
+    let prop_scores = proposer
+        .filter(|p| p.trained)
+        .map(|p| {
+            let d128 = task_pure_delta_128d(train);
+            let ctx = task_graph_delta_512d(train);
+            let q = if p.input_dim <= d128.len() { &d128 } else { &ctx };
+            p.propose_scores_calibrated(q, &d128).0
+        });
+    let joint_rank = |expr: &ConceptExpr| -> f32 {
+        unfolded_occam_cost(expr, library, 0)
+            + expr_fragility_penalty(expr, reg, library, &prof, train.len(), list_slice_cid)
+            + skill_mdl_credit(
+                expr,
+                reg,
+                library,
+                &prof,
+                train.len(),
+                list_slice_cid,
+                if clean_seg_modes.is_empty() {
+                    None
+                } else {
+                    Some(&clean_seg_modes)
+                },
+                prop_scores.as_ref(),
+            )
+    };
+    let mut exact_pool: Vec<SynthAttempt> = syn
+        .attempts
+        .iter()
+        .filter(|a| a.train_exact)
+        .cloned()
+        .collect();
+    if ms_probe.train_exact {
+        if let Some(mexpr) = ms_probe.expr.clone() {
+            let msig = mexpr.canonical_signature(0);
+            if !exact_pool.iter().any(|a| a.expr.canonical_signature(0) == msig) {
+                exact_pool.push(SynthAttempt {
+                    expr: mexpr,
+                    train_exact: true,
+                    train_heuristic: 0.0,
+                    skill_invocations: ms_probe.skill_invocations,
+                    depth: 1,
+                });
+            }
+        }
+    }
+    if !exact_pool.is_empty() {
+        exact_pool.sort_by(|a, b| {
+            joint_rank(&a.expr)
+                .partial_cmp(&joint_rank(&b.expr))
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.skill_invocations.cmp(&a.skill_invocations))
+        });
+        let top1 = exact_pool[0].clone();
+        let top1_sig = top1.expr.canonical_signature(0);
+        let top1_is_micro = crate::visual_micro_kernel::expr_uses_only_micro_and_skills(
+            &top1.expr, mreg, library,
+        );
+        let mut out_attempts = vec![top1];
+        // Prefer cross-paradigm (`OgOp` vs `VisualMicroOp`) diversity for Top-2!
+        if let Some(cross) = exact_pool.iter().skip(1).find(|a| {
+            a.expr.canonical_signature(0) != top1_sig
+                && crate::visual_micro_kernel::expr_uses_only_micro_and_skills(
+                    &a.expr, mreg, library,
+                ) != top1_is_micro
+        }) {
+            out_attempts.push(cross.clone());
+        } else if let Some(other) = exact_pool
+            .iter()
+            .skip(1)
+            .find(|a| a.expr.canonical_signature(0) != top1_sig)
+        {
+            out_attempts.push(other.clone());
+        }
+        syn.attempts = out_attempts;
+        syn.nodes_expanded = nodes_used;
+        syn.candidate_evals = evals_used;
+        return syn;
+    }
+
+    // 3. Skill-Guided Residual Subgoal Chaining (strictly inside `max_nodes`):
+    //    Apply top learned active unary & arity-2 Grid->Grid Stitch skills as 1-node jumps
+    //    `skill(input)->mid` and solve `mid -> output` via MicroKernel OR `OgOp` (`Skill o OgOp`).
+    if !library.programs.is_empty() && nodes_used + 16 < max_nodes {
+        let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+        let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+        let total_cells = outputs
+            .iter()
+            .map(|g| g.height * g.width)
+            .sum::<usize>()
+            .max(1) as f32;
+        let h0 = grids_heuristic(&init_grids, train);
+        let default_color = prof.inferred_new_colors.first().copied().unwrap_or(-1);
+        let mut ranked_a1: Vec<(f32, ConceptId)> = library
+            .programs
+            .iter()
+            .filter(|p| p.status != AbstractionStatus::Retired && p.arity == 1)
+            .map(|p| {
+                let pr = prop_scores
+                    .as_ref()
+                    .and_then(|m| m.get(&p.concept_id).copied())
+                    .unwrap_or_else(|| (p.support as f32 * 0.1 + p.mdl_gain * 0.05).min(0.9));
+                (pr, p.concept_id)
+            })
+            .collect();
+        ranked_a1.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.0.cmp(&b.1.0))
+        });
+        let mut ranked_a2: Vec<(f32, ConceptId)> = library
+            .programs
+            .iter()
+            .filter(|p| p.status != AbstractionStatus::Retired && p.arity == 2)
+            .map(|p| {
+                let pr = prop_scores
+                    .as_ref()
+                    .and_then(|m| m.get(&p.concept_id).copied())
+                    .unwrap_or_else(|| (p.support as f32 * 0.1 + p.mdl_gain * 0.05).min(0.9));
+                (pr, p.concept_id)
+            })
+            .collect();
+        ranked_a2.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.0.cmp(&b.1.0))
+        });
+        let mut skill_calls: Vec<ConceptExpr> = ranked_a1
+            .into_iter()
+            .take(4)
+            .map(|(_, cid)| ConceptExpr::Call {
+                concept: cid,
+                args: vec![ConceptExpr::Var(0)],
+            })
+            .collect();
+        skill_calls.extend(ranked_a2.into_iter().take(2).map(|(_, cid)| ConceptExpr::Call {
+            concept: cid,
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(default_color)),
+            ],
+        }));
+        let mut skill_mids: Vec<(f32, ConceptExpr, Vec<Grid>)> = Vec::new();
+        for call in skill_calls {
+            if nodes_used >= max_nodes {
+                break;
+            }
+            nodes_used += 1;
+            evals_used += 1;
+            let mut mids = Vec::with_capacity(inputs.len());
+            let mut ok = true;
+            for g in &inputs {
+                if let Some(mg) = eval_hybrid_expr_on_grid(&call, g, reg, Some(mreg), library) {
+                    mids.push(mg);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok || mids == inputs {
+                continue;
+            }
+            let mid_states: Vec<GridState> = mids.iter().map(GridState::from_input).collect();
+            let h_mid = grids_heuristic(&mid_states, train);
+            let same_mid = mids
+                .iter()
+                .zip(&outputs)
+                .all(|(m, o)| m.height == o.height && m.width == o.width);
+            if same_mid {
+                let matched: usize = mids
+                    .iter()
+                    .zip(&outputs)
+                    .map(|(m, o)| {
+                        m.cells
+                            .iter()
+                            .zip(&o.cells)
+                            .filter(|&(&a, &b)| a == b)
+                            .count()
+                    })
+                    .sum();
+                let raw_acc = matched as f32 / total_cells;
+                let prog_sc = crate::visual_micro_kernel::compose_progress_score(
+                    &call, &mids, &inputs, &outputs, raw_acc, library,
                 );
-                syn.nodes_expanded = (syn.nodes_expanded + ms.nodes_used).min(max_nodes);
-                syn.candidate_evals += ms.nodes_used;
-                if ms.train_exact {
-                    if let Some(expr) = ms.expr {
-                        syn.attempts.insert(
-                            0,
-                            SynthAttempt {
-                                expr,
-                                train_exact: true,
-                                train_heuristic: 0.0,
-                                skill_invocations: ms.skill_invocations,
-                                depth: 1,
-                            },
-                        );
-                    }
+                if prog_sc > raw_acc + 0.04 || h_mid < h0 - 0.08 {
+                    skill_mids.push((prog_sc.max(1.0 - h_mid), call, mids));
+                }
+            } else if h_mid < h0 - 0.08 {
+                skill_mids.push((1.0 - h_mid, call, mids));
+            }
+        }
+        skill_mids.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        for (_, s1_expr, mid_grids) in skill_mids.into_iter().take(2) {
+            if nodes_used + 12 >= max_nodes {
+                break;
+            }
+            let res_train: Vec<GridPair> = mid_grids
+                .into_iter()
+                .zip(train.iter())
+                .map(|(input, p)| GridPair {
+                    input,
+                    output: p.output.clone(),
+                })
+                .collect();
+            let rem_m = (max_nodes - nodes_used).min(32);
+            let res_ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                &res_train, mreg, library, proposer, rem_m, true,
+            );
+            nodes_used = (nodes_used + res_ms.nodes_used).min(max_nodes);
+            evals_used += res_ms.nodes_used;
+            if res_ms.train_exact {
+                if let Some(r_expr) = res_ms.expr {
+                    let composed = ConceptExpr::Compose {
+                        first: Box::new(s1_expr),
+                        second: Box::new(r_expr),
+                    };
+                    syn.attempts.insert(
+                        0,
+                        SynthAttempt {
+                            expr: composed,
+                            train_exact: true,
+                            train_heuristic: 0.0,
+                            skill_invocations: 1 + res_ms.skill_invocations,
+                            depth: 2,
+                        },
+                    );
+                    syn.attempts.truncate(2);
+                    syn.nodes_expanded = nodes_used;
+                    syn.candidate_evals = evals_used;
+                    return syn;
+                }
+            }
+            if nodes_used + 20 < max_nodes {
+                let rem_og = (max_nodes - nodes_used).min(36);
+                let res_og = synthesize_concept_arc_expr_with_micro(
+                    &res_train,
+                    reg,
+                    Some(mreg),
+                    library,
+                    proposer,
+                    h_jepa,
+                    rem_og,
+                    3,
+                    false,
+                );
+                nodes_used = (nodes_used + res_og.nodes_expanded).min(max_nodes);
+                evals_used += res_og.candidate_evals;
+                if let Some(r_att) = res_og.attempts.first().filter(|a| a.train_exact) {
+                    let composed = ConceptExpr::Compose {
+                        first: Box::new(s1_expr),
+                        second: Box::new(r_att.expr.clone()),
+                    };
+                    syn.attempts.insert(
+                        0,
+                        SynthAttempt {
+                            expr: composed,
+                            train_exact: true,
+                            train_heuristic: 0.0,
+                            skill_invocations: 1 + r_att.skill_invocations,
+                            depth: 2,
+                        },
+                    );
+                    syn.attempts.truncate(2);
+                    syn.nodes_expanded = nodes_used;
+                    syn.candidate_evals = evals_used;
+                    return syn;
                 }
             }
         }
     }
+
+    // 4. Cross-layer near-miss residual subgoal decomposition (partial OgOp -> target).
+    if nodes_used + 16 < max_nodes {
+        let mut partial_seeds: Vec<(ConceptExpr, Vec<Grid>, usize)> = Vec::new();
+        for fb in syn.attempts.iter().take(2) {
+            if fb.train_heuristic < 0.45 {
+                let mut preds = Vec::with_capacity(train.len());
+                let mut ok = true;
+                for p in train {
+                    if let Some(g) =
+                        eval_hybrid_expr_on_grid(&fb.expr, &p.input, reg, Some(mreg), library)
+                    {
+                        preds.push(g);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    partial_seeds.push((fb.expr.clone(), preds, fb.skill_invocations));
+                }
+            }
+        }
+        for (stage1_expr, mid_grids, s1_inv) in partial_seeds {
+            if nodes_used >= max_nodes {
+                break;
+            }
+            let same_mid = mid_grids
+                .iter()
+                .zip(train.iter())
+                .all(|(m, p)| m.height == p.output.height && m.width == p.output.width);
+            if !same_mid {
+                continue;
+            }
+            let res_train: Vec<GridPair> = mid_grids
+                .into_iter()
+                .zip(train.iter())
+                .map(|(input, p)| GridPair {
+                    input,
+                    output: p.output.clone(),
+                })
+                .collect();
+            let rem = (max_nodes - nodes_used).min(36);
+            let res_ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                &res_train, mreg, library, proposer, rem, true,
+            );
+            nodes_used = (nodes_used + res_ms.nodes_used).min(max_nodes);
+            evals_used += res_ms.nodes_used;
+            if res_ms.train_exact {
+                if let Some(r_expr) = res_ms.expr {
+                    let composed = ConceptExpr::Compose {
+                        first: Box::new(stage1_expr),
+                        second: Box::new(r_expr),
+                    };
+                    syn.attempts.insert(
+                        0,
+                        SynthAttempt {
+                            expr: composed,
+                            train_exact: true,
+                            train_heuristic: 0.0,
+                            skill_invocations: s1_inv + res_ms.skill_invocations,
+                            depth: 2,
+                        },
+                    );
+                    syn.attempts.truncate(2);
+                    syn.nodes_expanded = nodes_used;
+                    syn.candidate_evals = evals_used;
+                    return syn;
+                }
+            }
+        }
+    }
+
+    syn.nodes_expanded = nodes_used;
+    syn.candidate_evals = evals_used;
     syn
 }
 
@@ -6428,7 +7317,7 @@ fn eval_og_arm(
     let mut total_depth = 0usize;
     let mut outcomes = Vec::with_capacity(eval_tasks.len());
 
-    for task in eval_tasks {
+    let per_task = par_map_deterministic(eval_tasks, |_, task| {
         let syn = synthesize_hybrid_visual_expr(
             &task.train,
             reg,
@@ -6441,27 +7330,17 @@ fn eval_og_arm(
             false,
             bootstrap_accelerator,
         );
-        total_nodes += syn.nodes_expanded;
-        total_evals += syn.candidate_evals;
-
         let a1 = syn.attempts.first();
         let a2 = syn.attempts.get(1);
         let tr_ex = a1.is_some_and(|a| a.train_exact);
-        if tr_ex {
-            train_exact_count += 1;
-        }
         let inv = a1.map(|a| a.skill_invocations).unwrap_or(0);
         let dep = a1.map(|a| a.depth as usize).unwrap_or(0);
-        total_inv += inv;
-        total_depth += dep;
-
         let mut m1 = Vec::with_capacity(task.test.len());
         let mut m2 = Vec::with_capacity(task.test.len());
         let mut raw_pred0 = None;
         for (ti, pair) in task.test.iter().enumerate() {
-            total_test_grids += 1;
-            let p1 =
-                a1.and_then(|a| eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library));
+            let p1 = a1
+                .and_then(|a| eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library));
             if ti == 0 {
                 raw_pred0 = p1.clone();
             }
@@ -6474,6 +7353,46 @@ fn eval_og_arm(
                     .is_some_and(|g| g == pair.output);
             m1.push(ok1);
             m2.push(ok2);
+        }
+        let ts1 = !m1.is_empty() && m1.iter().all(|&b| b);
+        let ts2 = !m2.is_empty() && m2.iter().all(|&b| b);
+        (
+            syn.nodes_expanded,
+            syn.candidate_evals,
+            tr_ex,
+            inv,
+            dep,
+            OgTaskOutcome {
+                task_id: task.id.clone(),
+                group: task.group.clone(),
+                train_exact: tr_ex,
+                task_solve_at_1: ts1,
+                task_solve_at_2: ts2,
+                test_grid_matches_1: m1,
+                test_grid_matches_2: m2,
+                nodes_expanded: syn.nodes_expanded,
+                skill_invocations: inv,
+                top1_expr: a1.map(|a| a.expr.clone()),
+                raw_pred_test0: raw_pred0,
+                raw_exp_test0: task.test.first().map(|p| p.output.clone()),
+            },
+        )
+    });
+
+    for (ne, ce, tr_ex, inv, dep, outcome) in per_task {
+        total_nodes += ne;
+        total_evals += ce;
+        if tr_ex {
+            train_exact_count += 1;
+        }
+        total_inv += inv;
+        total_depth += dep;
+        for (&ok1, &ok2) in outcome
+            .test_grid_matches_1
+            .iter()
+            .zip(outcome.test_grid_matches_2.iter())
+        {
+            total_test_grids += 1;
             if ok1 {
                 test_grid_solve_at_1 += 1;
             }
@@ -6481,28 +7400,13 @@ fn eval_og_arm(
                 test_grid_solve_at_2 += 1;
             }
         }
-        let ts1 = !m1.is_empty() && m1.iter().all(|&b| b);
-        let ts2 = !m2.is_empty() && m2.iter().all(|&b| b);
-        if ts1 {
+        if outcome.task_solve_at_1 {
             task_solve_at_1 += 1;
         }
-        if ts2 {
+        if outcome.task_solve_at_2 {
             task_solve_at_2 += 1;
         }
-        outcomes.push(OgTaskOutcome {
-            task_id: task.id.clone(),
-            group: task.group.clone(),
-            train_exact: tr_ex,
-            task_solve_at_1: ts1,
-            task_solve_at_2: ts2,
-            test_grid_matches_1: m1,
-            test_grid_matches_2: m2,
-            nodes_expanded: syn.nodes_expanded,
-            skill_invocations: inv,
-            top1_expr: a1.map(|a| a.expr.clone()),
-            raw_pred_test0: raw_pred0,
-            raw_exp_test0: task.test.first().map(|p| p.output.clone()),
-        });
+        outcomes.push(outcome);
     }
 
     let n_tasks = eval_tasks.len().max(1) as f32;
@@ -6813,12 +7717,13 @@ pub fn run_concept_arc_object_graph_bench(
     };
 
     let mut wake1_solved_exact = 0usize;
-    for (ti, task) in wake_tasks.iter().enumerate() {
+    let wake1_lib_ref = ws_mem.concept_programs();
+    let wake1_results = par_map_deterministic(wake_tasks, |_, task| {
         let syn = synthesize_hybrid_visual_expr(
             &task.train,
             &ws_reg,
             ws_micro.as_ref(),
-            ws_mem.concept_programs(),
+            wake1_lib_ref,
             None,
             None,
             cfg.wake_max_nodes,
@@ -6826,21 +7731,43 @@ pub fn run_concept_arc_object_graph_bench(
             true,
             cfg.bootstrap_accelerator,
         );
-        for dv in syn.on_path_states {
-            value_examples.push((dv, true));
-        }
-        for dv in syn.off_path_states {
-            value_examples.push((dv, false));
-        }
-        if let Some(top1) = syn.attempts.first().filter(|a| a.train_exact) {
-            wake1_solved_exact += 1;
-            wake1_sigs.insert(ti, top1.expr.canonical_signature(0));
-            let cost = expr_occam_cost(&top1.expr, ws_mem.concept_programs(), 0);
-            let max_wake_cost = 8.5 + 1.5 * (task.train.len() as f32);
+        let extra = syn.attempts.first().filter(|a| a.train_exact).map(|top1| {
+            let cost = expr_occam_cost(&top1.expr, wake1_lib_ref, 0);
+            let is_compose = matches!(top1.expr, ConceptExpr::Compose { .. });
+            let max_wake_cost = if is_compose {
+                22.0
+            } else {
+                14.0 + 2.0 * (task.train.len() as f32)
+            };
+            let sig = top1.expr.canonical_signature(0);
             if cost <= max_wake_cost && count_nested_filters(&top1.expr) < 3 {
+                let expr_canon = if let Some(mreg) = ws_micro.as_ref() {
+                    crate::visual_micro_kernel::canonicalize_visual_trace_expr(&top1.expr, mreg)
+                } else {
+                    top1.expr.clone()
+                };
                 let ctx = task_graph_delta_512d(&task.train);
                 let d128 = task_pure_delta_128d(&task.train);
-                let cids = collect_expr_concepts(&top1.expr);
+                let cids = collect_expr_concepts(&expr_canon);
+                (sig, Some((ctx, d128, cids, expr_canon)))
+            } else {
+                (sig, None)
+            }
+        });
+        (syn.on_path_states, syn.off_path_states, extra)
+    });
+    for (ti, (on_path, off_path, extra)) in wake1_results.into_iter().enumerate() {
+        for dv in on_path {
+            value_examples.push((dv, true));
+        }
+        for dv in off_path {
+            value_examples.push((dv, false));
+        }
+        if let Some((sig, keep)) = extra {
+            wake1_solved_exact += 1;
+            wake1_sigs.insert(ti, sig);
+            if let Some((ctx, d128, cids, expr)) = keep {
+                let task = &wake_tasks[ti];
                 merge_concept_ex(&mut wake_concept_map, ti, ctx, cids.clone());
                 merge_concept_ex(&mut wake_delta_map, ti, d128, cids);
                 let io_samples = task
@@ -6855,7 +7782,7 @@ pub fn run_concept_arc_object_graph_bench(
                 let _ = ws_mem.record_wake_program_trace(
                     ProgramTrace {
                         task_id: ti as u64,
-                        expr: top1.expr.clone(),
+                        expr,
                         io_samples,
                         epoch: 1,
                         is_imagination: false,
@@ -6897,10 +7824,43 @@ pub fn run_concept_arc_object_graph_bench(
         }
         out
     };
+    // Behavioral equivalence clustering across Wake traces before Stitch (R-323).
     let mut stitch_host_1 =
         crate::visual_micro_kernel::HybridVisualHost::new(host.clone(), ws_micro.as_ref());
+    if ws_micro.is_some() {
+        let mut traces_tmp: Vec<ProgramTrace> = ws_mem
+            .concept_programs()
+            .wake_traces
+            .iter()
+            .cloned()
+            .collect();
+        let lib_snap = ws_mem.concept_programs().clone();
+        if crate::visual_micro_kernel::cluster_behavioral_equivalents_in_traces(
+            &mut traces_tmp,
+            &stitch_host_1,
+            &lib_snap,
+            cfg.seed,
+        ) > 0
+        {
+            ws_mem.concept_programs_mut().wake_traces = traces_tmp.into();
+        }
+    }
     let s1 = ws_mem.consolidate_concept_programs_stitch(&stitch_cfg, Some(&mut stitch_host_1), 1);
     let sleep1_admitted = s1.admitted_concepts.len();
+    // Bounded M67-quarantined Helmholtz Dream/Play in Sleep 1 (populates universal L1/L2 skills
+    // without touching `wake_traces`; powers both `--no-bootstrap-accelerator` and hybrid search).
+    let mut dream_play_proposer: Option<JepaProgramProposer> = None;
+    if cfg.enable_helmholtz_dreams {
+        if let Some(mreg) = ws_micro.as_ref() {
+            let (dp, _drep) = crate::visual_micro_kernel::run_helmholtz_play_dream_phase(
+                &mut ws_mem,
+                mreg,
+                cfg.seed,
+                24,
+            );
+            dream_play_proposer = Some(dp);
+        }
+    }
     let (hjepa1, rewritten_ex1) = fit_program_effects_and_hjepa_from_traces(&mut ws_mem, wake_tasks);
     for (ti, cids) in rewritten_ex1 {
         if let Some(entry) = wake_concept_map.get_mut(&ti) {
@@ -6935,12 +7895,16 @@ pub fn run_concept_arc_object_graph_bench(
     let mut proposer = JepaProgramProposer::new(128, 48, cfg.seed);
     proposer.train_on_wake_examples_regularized(&train_delta_ex1, &bal_val1, 14, 0.05, 8e-3, 0.08);
     // R-342 counterpoint: calibrate KNN-OOD strictly on real Wake examples!
-    proposer.fit_knn_ood_and_calibrate(&delta_ex1, &bal_val1);
+    if !delta_ex1.is_empty() {
+        proposer.fit_knn_ood_and_calibrate(&delta_ex1, &bal_val1);
+    } else if let Some(dp) = dream_play_proposer {
+        proposer = dp;
+    }
 
     // Wake 2 (with Sleep-1 ConceptPrograms + JEPA-2 proposer active)
     let mut wake2_solved_exact = 0usize;
     let lib_after_s1 = ws_mem.concept_programs().clone();
-    for (ti, task) in wake_tasks.iter().enumerate() {
+    let wake2_results = par_map_deterministic(wake_tasks, |_, task| {
         let syn = synthesize_hybrid_visual_expr(
             &task.train,
             &ws_reg,
@@ -6953,22 +7917,48 @@ pub fn run_concept_arc_object_graph_bench(
             true,
             cfg.bootstrap_accelerator,
         );
-        for dv in syn.on_path_states {
-            value_examples.push((dv, true));
-        }
-        for dv in syn.off_path_states {
-            value_examples.push((dv, false));
-        }
-        if let Some(top1) = syn.attempts.first().filter(|a| a.train_exact) {
-            wake2_solved_exact += 1;
+        let extra = syn.attempts.first().filter(|a| a.train_exact).map(|top1| {
             let sig = top1.expr.canonical_signature(0);
-            let is_dup = wake1_sigs.get(&ti).is_some_and(|prev| prev == &sig);
             let cost = expr_occam_cost(&top1.expr, &lib_after_s1, 0);
-            let max_wake_cost = 8.5 + 1.5 * (task.train.len() as f32);
+            let is_compose = matches!(top1.expr, ConceptExpr::Compose { .. });
+            let max_wake_cost = if is_compose {
+                22.0
+            } else {
+                14.0 + 2.0 * (task.train.len() as f32)
+            };
             if cost <= max_wake_cost && count_nested_filters(&top1.expr) < 3 {
+                let expr_canon = if let Some(mreg) = ws_micro.as_ref() {
+                    crate::visual_micro_kernel::canonicalize_visual_trace_expr(&top1.expr, mreg)
+                } else {
+                    top1.expr.clone()
+                };
                 let ctx = task_graph_delta_512d(&task.train);
                 let d128 = task_pure_delta_128d(&task.train);
-                let cids = collect_expr_concepts(&top1.expr);
+                let cids = collect_expr_concepts(&expr_canon);
+                (
+                    sig,
+                    cost,
+                    top1.skill_invocations,
+                    Some((ctx, d128, cids, expr_canon)),
+                )
+            } else {
+                (sig, cost, top1.skill_invocations, None)
+            }
+        });
+        (syn.on_path_states, syn.off_path_states, extra)
+    });
+    for (ti, (on_path, off_path, extra)) in wake2_results.into_iter().enumerate() {
+        for dv in on_path {
+            value_examples.push((dv, true));
+        }
+        for dv in off_path {
+            value_examples.push((dv, false));
+        }
+        if let Some((sig, cost, skill_inv, keep)) = extra {
+            wake2_solved_exact += 1;
+            let is_dup = wake1_sigs.get(&ti).is_some_and(|prev| prev == &sig);
+            if let Some((ctx, d128, cids, expr)) = keep {
+                let task = &wake_tasks[ti];
                 merge_concept_ex(&mut wake_concept_map, ti, ctx, cids.clone());
                 merge_concept_ex(&mut wake_delta_map, ti, d128, cids);
                 // M129f: never fabricate duplicate `10_000 + ti` task_ids; replace the task's
@@ -6995,9 +7985,9 @@ pub fn run_concept_arc_object_graph_bench(
                     if !is_dup
                         && (cost < existing_cost - 1e-4
                             || ((cost - existing_cost).abs() < 1e-4
-                                && top1.skill_invocations > existing_inv))
+                                && skill_inv > existing_inv))
                     {
-                        ws_mem.concept_programs_mut().wake_traces[pos].expr = top1.expr.clone();
+                        ws_mem.concept_programs_mut().wake_traces[pos].expr = expr;
                         ws_mem.concept_programs_mut().wake_traces[pos].epoch = 2;
                     }
                 } else {
@@ -7013,7 +8003,7 @@ pub fn run_concept_arc_object_graph_bench(
                     let _ = ws_mem.record_wake_program_trace(
                         ProgramTrace {
                             task_id: ti as u64,
-                            expr: top1.expr.clone(),
+                            expr,
                             io_samples,
                             epoch: 2,
                             is_imagination: false,
@@ -8269,5 +9259,85 @@ mod tests {
             mem.concept_programs().wake_traces.is_empty(),
             "M67 quarantine: dreams must never enter wake_traces"
         );
+    }
+
+    #[test]
+    fn m129i_behavioral_equivalence_zero_contradiction_and_helmholtz_l2() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let og_reg = ObjectGraphRegistry::seed_into(&mut mem, &lang);
+        let micro_reg = crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let mut host = crate::visual_micro_kernel::HybridVisualHost::new(
+            ObjectGraphHost::from_registry(&og_reg),
+            Some(&micro_reg),
+        );
+
+        // Two syntactically distinct commutative masks (And(A,B) vs And(B,A)) must canonicalize identically.
+        let a = ConceptExpr::Call {
+            concept: micro_reg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskNonZero),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        let b = ConceptExpr::Call {
+            concept: micro_reg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskColorEq),
+            args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-1))],
+        };
+        let e1 = ConceptExpr::Call {
+            concept: micro_reg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskAnd),
+            args: vec![a.clone(), b.clone()],
+        };
+        let e2 = ConceptExpr::Call {
+            concept: micro_reg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskAnd),
+            args: vec![b, a],
+        };
+        assert_eq!(
+            crate::visual_micro_kernel::canonicalize_visual_trace_expr(&e1, &micro_reg)
+                .canonical_signature(0),
+            crate::visual_micro_kernel::canonicalize_visual_trace_expr(&e2, &micro_reg)
+                .canonical_signature(0)
+        );
+
+        // Behavioral clustering preserves zero-contradiction io_samples and never leaks imagination traces.
+        let g_in = Grid {
+            height: 3,
+            width: 3,
+            cells: vec![0, 2, 0, 2, 2, 2, 0, 2, 0],
+        };
+        let ih = host.insert_grid(GridState::from_input(&g_in));
+        let mut traces = vec![
+            ProgramTrace {
+                task_id: 1,
+                expr: e1.clone(),
+                io_samples: vec![(vec![ih.clone()], ConceptValue::Bool(true))],
+                epoch: 1,
+                is_imagination: false,
+            },
+            ProgramTrace {
+                task_id: 2,
+                expr: e2,
+                io_samples: vec![(vec![ih], ConceptValue::Bool(false))],
+                epoch: 1,
+                is_imagination: false,
+            },
+        ];
+        let lib_snap = mem.concept_programs().clone();
+        let merged = crate::visual_micro_kernel::cluster_behavioral_equivalents_in_traces(
+            &mut traces,
+            &host,
+            &lib_snap,
+            127,
+        );
+        assert_eq!(merged, 0, "contradicting io_samples must never merge");
+
+        // Helmholtz Dream/Play discovers L1 + L2 compositional skills with M67 wake_traces == 0.
+        let (_, rep) = crate::visual_micro_kernel::run_helmholtz_play_dream_phase(
+            &mut mem,
+            &micro_reg,
+            127,
+            24,
+        );
+        assert_eq!(rep.wake_traces_imagination, 0);
+        assert!(mem.concept_programs().wake_traces.is_empty());
+        assert!(rep.dream_skills_l1 >= 6, "expected dream_L1 >= 6, got {rep:?}");
+        assert!(rep.dream_skills_l2 >= 2, "expected dream_L2 >= 2, got {rep:?}");
     }
 }

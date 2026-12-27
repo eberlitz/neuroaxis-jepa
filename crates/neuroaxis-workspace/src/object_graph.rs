@@ -10,6 +10,7 @@
 //! Zero task-specific or group-name rules; zero panics outside `#[cfg(test)]`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use neuroaxis_core::{
     ConceptExpr, ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, EvalFailure, LanguageTag,
@@ -74,13 +75,27 @@ impl VisualObject {
     }
 
     pub fn interior_cells(&self) -> Vec<(usize, usize)> {
+        if self.is_rect {
+            return Vec::new();
+        }
         let (min_r, max_r, min_c, max_c) = self.bbox;
         let bh = max_r.saturating_sub(min_r) + 1;
         let bw = max_c.saturating_sub(min_c) + 1;
         if bh < 3 || bw < 3 {
             return Vec::new();
         }
-        let mut occupied = vec![false; bh * bw];
+        let n = bh * bw;
+        let mut occupied_stack = [false; 900];
+        let mut reachable_stack = [false; 900];
+        let mut occupied_heap;
+        let mut reachable_heap;
+        let (occupied, reachable): (&mut [bool], &mut [bool]) = if n <= 900 {
+            (&mut occupied_stack[..n], &mut reachable_stack[..n])
+        } else {
+            occupied_heap = vec![false; n];
+            reachable_heap = vec![false; n];
+            (&mut occupied_heap[..], &mut reachable_heap[..])
+        };
         for &(r, c, _) in &self.cells {
             let lr = r.saturating_sub(min_r);
             let lc = c.saturating_sub(min_c);
@@ -88,12 +103,7 @@ impl VisualObject {
                 occupied[lr * bw + lc] = true;
             }
         }
-        // Flood-fill empty bbox cells from the border using 4-connectivity (stops at 8-conn
-        // diagonal walls? No — 4-conn border flood CAN leak across diagonals! Use 4-conn wall
-        // check: an empty cell leaks to border only via 4-conn steps, and we also mark an empty
-        // cell enclosed if a 4-conn flood blocked by 8-conn diagonal adjacency can't reach border.)
-        let mut reachable = vec![false; bh * bw];
-        let mut q = VecDeque::new();
+        let mut q = VecDeque::with_capacity(bh.min(bw) * 4);
         for lr in 0..bh {
             for lc in 0..bw {
                 if (lr == 0 || lc == 0 || lr + 1 == bh || lc + 1 == bw) && !occupied[lr * bw + lc] {
@@ -132,8 +142,11 @@ impl VisualObject {
         }
         // Diagonal-wall fallback: check enclosed cells for 8-connected hollow shapes (e.g. diamonds)
         // by blocking diagonal corner cuts between two adjacent occupied cells.
-        let mut diag_reach = vec![false; bh * bw];
-        let mut dq = VecDeque::new();
+        reachable.fill(false);
+        let diag_reach = reachable;
+        q.clear();
+        let dq = q;
+        let mut dq = dq;
         for lr in 0..bh {
             for lc in 0..bw {
                 if (lr == 0 || lc == 0 || lr + 1 == bh || lc + 1 == bw) && !occupied[lr * bw + lc] {
@@ -163,8 +176,6 @@ impl VisualObject {
                 if occupied[idx] || diag_reach[idx] {
                     continue;
                 }
-                // Check if stepping from (lr,lc) to (nr,nc) passes through a closed diagonal gate:
-                // e.g. moving vertically, both side neighbors on destination or origin form a diagonal corner.
                 let squeezed = if dr != 0 {
                     (has_occ(lr as isize, lc as isize - 1) && has_occ(nr, nc + 1))
                         || (has_occ(lr as isize, lc as isize + 1) && has_occ(nr, nc - 1))
@@ -273,6 +284,25 @@ impl VisualObject {
     }
 
     pub fn cells_touching(&self, other: &Self) -> bool {
+        if self.bbox.1 + 1 < other.bbox.0
+            || other.bbox.1 + 1 < self.bbox.0
+            || self.bbox.3 + 1 < other.bbox.2
+            || other.bbox.3 + 1 < self.bbox.2
+        {
+            return false;
+        }
+        if self.cells.len() * other.cells.len() <= 64 {
+            for &(r1, c1, _) in &self.cells {
+                for &(r2, c2, _) in &other.cells {
+                    let dr = r1.abs_diff(r2);
+                    let dc = c1.abs_diff(c2);
+                    if dr <= 1 && dc <= 1 && (dr != 0 || dc != 0) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         let mut set: HashSet<(usize, usize)> = HashSet::with_capacity(self.cells.len());
         for &(r, c, _) in &self.cells {
             set.insert((r, c));
@@ -892,7 +922,7 @@ impl OgOp {
 #[derive(Debug, Clone)]
 pub struct ObjectGraphRegistry {
     pub op_to_cid: HashMap<OgOp, ConceptId>,
-    pub cid_to_op: HashMap<ConceptId, OgOp>,
+    pub cid_to_op: Arc<HashMap<ConceptId, OgOp>>,
 }
 
 fn og_splitmix64(state: &mut u64) -> u64 {
@@ -941,7 +971,7 @@ impl ObjectGraphRegistry {
         }
         Self {
             op_to_cid,
-            cid_to_op,
+            cid_to_op: Arc::new(cid_to_op),
         }
     }
 
@@ -960,7 +990,7 @@ impl ObjectGraphRegistry {
         }
         Some(Self {
             op_to_cid,
-            cid_to_op,
+            cid_to_op: Arc::new(cid_to_op),
         })
     }
 
@@ -1176,7 +1206,7 @@ pub struct ObjectGraphHost {
     pub grids: Vec<GridState>,
     pub objects: Vec<VisualObject>,
     pub seg_cache: HashMap<(u64, SegmentationMode), Vec<ConceptValue>>,
-    pub cid_to_op: HashMap<ConceptId, OgOp>,
+    pub cid_to_op: Arc<HashMap<ConceptId, OgOp>>,
 }
 
 impl ObjectGraphHost {
@@ -1185,8 +1215,14 @@ impl ObjectGraphHost {
             grids: Vec::new(),
             objects: Vec::new(),
             seg_cache: HashMap::new(),
-            cid_to_op: reg.cid_to_op.clone(),
+            cid_to_op: Arc::clone(&reg.cid_to_op),
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.grids.clear();
+        self.objects.clear();
+        self.seg_cache.clear();
     }
 
     pub fn insert_grid(&mut self, state: GridState) -> ConceptValue {
@@ -1521,7 +1557,7 @@ pub fn transform_object(
         }
         OgOp::ObjMarkCenter => {
             let mut cells = obj.cells.clone();
-            let (cr, cc, mark_col) = if param == -2 || (10..=19).contains(&param) {
+            let ((r0, r1, c0, c1), mark_col) = if param == -2 || (10..=19).contains(&param) {
                 let mc = if (10..=19).contains(&param) {
                     (param - 10) as u8
                 } else {
@@ -1533,19 +1569,47 @@ pub fn transform_object(
                     let max_r = int.iter().map(|p| p.0).max().unwrap_or(obj.bbox.1);
                     let min_c = int.iter().map(|p| p.1).min().unwrap_or(obj.bbox.2);
                     let max_c = int.iter().map(|p| p.1).max().unwrap_or(obj.bbox.3);
-                    ((min_r + max_r) / 2, (min_c + max_c) / 2, mc)
+                    (
+                        (
+                            (min_r + max_r) / 2,
+                            (min_r + max_r).div_ceil(2),
+                            (min_c + max_c) / 2,
+                            (min_c + max_c).div_ceil(2),
+                        ),
+                        mc,
+                    )
                 } else {
-                    let (r0, c0) = obj.center_cell();
-                    (r0, c0, mc)
+                    (
+                        (
+                            (obj.bbox.0 + obj.bbox.1) / 2,
+                            (obj.bbox.0 + obj.bbox.1).div_ceil(2),
+                            (obj.bbox.2 + obj.bbox.3) / 2,
+                            (obj.bbox.2 + obj.bbox.3).div_ceil(2),
+                        ),
+                        mc,
+                    )
                 }
             } else {
-                let (r0, c0) = obj.center_cell();
-                (r0, c0, col)
+                (
+                    (
+                        (obj.bbox.0 + obj.bbox.1) / 2,
+                        (obj.bbox.0 + obj.bbox.1).div_ceil(2),
+                        (obj.bbox.2 + obj.bbox.3) / 2,
+                        (obj.bbox.2 + obj.bbox.3).div_ceil(2),
+                    ),
+                    col,
+                )
             };
-            if let Some(pos) = cells.iter().position(|&(r, c, _)| r == cr && c == cc) {
-                cells[pos].2 = mark_col;
-            } else {
-                cells.push((cr, cc, mark_col));
+            for cr in r0..=r1 {
+                for cc in c0..=c1 {
+                    if cr < h && cc < w {
+                        if let Some(pos) = cells.iter().position(|&(r, c, _)| r == cr && c == cc) {
+                            cells[pos].2 = mark_col;
+                        } else {
+                            cells.push((cr, cc, mark_col));
+                        }
+                    }
+                }
             }
             VisualObject::from_cells_with_mode(cells, h, w, bg, obj.seg_mode)
         }
@@ -2107,14 +2171,18 @@ pub fn render_objects_op(
                 return Some(out);
             }
             let preserve_order = (4..=7).contains(&param1);
-            let gap = if matches!(param1, 5 | 7) { 0usize } else { 1usize };
+            let gap = if matches!(param1, 5 | 7 | 12 | 13 | 14) {
+                0usize
+            } else {
+                1usize
+            };
             let far_align = matches!(param1, 6 | 7);
             let mut sorted: Vec<&VisualObject> = objs.iter().collect();
             if !preserve_order {
                 match param1 {
-                    0 => sorted.sort_by_key(|o| o.area),
-                    1 => sorted.sort_by_key(|o| std::cmp::Reverse(o.area)),
-                    2 => sorted.sort_by_key(|o| o.primary_color),
+                    0 | 12 => sorted.sort_by_key(|o| o.area),
+                    1 | 13 => sorted.sort_by_key(|o| std::cmp::Reverse(o.area)),
+                    2 | 14 => sorted.sort_by_key(|o| o.primary_color),
                     _ => sorted.sort_by_key(|o| (o.bbox.0, o.bbox.2)),
                 }
             }
@@ -2205,14 +2273,47 @@ pub fn render_objects_op(
             let (tcr, tcc) = tpl.center_cell();
             let mut g = base.current.clone();
             let use_target_color = op == OgOp::StampTemplateInTargetColor;
+            let tpl_multicolor = tpl.cells.iter().any(|&(_, _, c)| c != tpl.primary_color);
             for t in objs {
-                if t == tpl {
+                if t == tpl
+                    || t.cells.iter().any(|&(r, c, _)| {
+                        tpl.cells.iter().any(|&(tr, tc, _)| r == tr && c == tc)
+                    })
+                {
                     continue;
                 }
-                let (cr, cc) = t.center_cell();
+                // Keypoint alignment for multicolor templates: if target is small (<= 4 cells)
+                // and template has a unique cell matching target's primary color, align on it.
+                let (anc_r, anc_c) = if tpl_multicolor && t.cells.len() <= 4 {
+                    let mut matches = tpl
+                        .cells
+                        .iter()
+                        .filter(|&&(_, _, cl)| cl == t.primary_color);
+                    match (matches.next(), matches.next()) {
+                        (Some(&(kr, kc, _)), None) => (kr, kc),
+                        _ => (tcr, tcc),
+                    }
+                } else {
+                    (tcr, tcc)
+                };
+                // Container centering: if target is hollow and template fits inside, center in hole bbox.
+                let (cr, cc) = if t.has_hole && tpl.bbox_h() <= t.bbox_h() && tpl.bbox_w() <= t.bbox_w() {
+                    let int = t.interior_cells();
+                    if !int.is_empty() {
+                        let min_r = int.iter().map(|p| p.0).min().unwrap_or(t.bbox.0);
+                        let max_r = int.iter().map(|p| p.0).max().unwrap_or(t.bbox.1);
+                        let min_c = int.iter().map(|p| p.1).min().unwrap_or(t.bbox.2);
+                        let max_c = int.iter().map(|p| p.1).max().unwrap_or(t.bbox.3);
+                        ((min_r + max_r) / 2, (min_c + max_c) / 2)
+                    } else {
+                        t.center_cell()
+                    }
+                } else {
+                    t.center_cell()
+                };
                 for &(r, c, cl) in &tpl.cells {
-                    let nr = cr as isize + (r as isize - tcr as isize);
-                    let nc = cc as isize + (c as isize - tcc as isize);
+                    let nr = cr as isize + (r as isize - anc_r as isize);
+                    let nc = cc as isize + (c as isize - anc_c as isize);
                     if nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
                         let paint = if use_target_color { t.primary_color } else { cl };
                         g.set(nr as usize, nc as usize, paint);
@@ -3018,7 +3119,15 @@ pub fn apply_grid_op(op: OgOp, g: &GridState, other: Option<&GridState>, p1: i64
             } else {
                 src.dominant_fg_color(bg).unwrap_or(1)
             };
-            dst.set(h / 2, w / 2, col);
+            let cr0 = h.saturating_sub(1) / 2;
+            let cr1 = h / 2;
+            let cc0 = w.saturating_sub(1) / 2;
+            let cc1 = w / 2;
+            for r in cr0..=cr1 {
+                for c in cc0..=cc1 {
+                    dst.set(r, c, col);
+                }
+            }
             dst
         }
         OgOp::GridCropAboveDivider => {
@@ -5222,5 +5331,57 @@ mod tests {
         };
         let prof = TaskConstraintProfile::from_train_pairs(&[p1, p2]);
         assert_eq!(prof.universal_in_colors, vec![3]);
+    }
+
+    #[test]
+    fn m129i_parity_obj_center_and_template_overlap_skip() {
+        // Even 4x4 hollow frame gets parity-symmetric 2x2 center mark in interior (rows 1..=2, cols 1..=2).
+        let g = grid_from_str(&[
+            "1111",
+            "1001",
+            "1001",
+            "1111",
+        ]);
+        let st = GridState::from_input(&g);
+        let objs = segment_grid(&st.current, st.bg, SegmentationMode::Conn4);
+        let frame = objs.first().expect("frame");
+        let marked = transform_object(OgOp::ObjMarkCenter, frame, None, None, 15).expect("mark");
+        for r in 1..=2 {
+            for c in 1..=2 {
+                assert!(
+                    marked.cells.iter().any(|&(rr, cc, cl)| rr == r && cc == c && cl == 5),
+                    "expected parity center cell ({r},{c}) marked 5"
+                );
+            }
+        }
+
+        // Template stamping skips any target sharing cells with the template (prevents self-stamp).
+        let tg = grid_from_str(&[
+            "23000",
+            "22000",
+            "00000",
+            "00030",
+            "00000",
+        ]);
+        let tst = GridState::from_input(&tg);
+        let multi = segment_grid(&tst.current, tst.bg, SegmentationMode::Multicolor4);
+        let tpl = multi.iter().find(|o| o.cells.len() == 4).expect("tpl");
+        let single_c4 = segment_grid(&tst.current, tst.bg, SegmentationMode::Conn4);
+        let stamped = render_objects_op(
+            OgOp::StampTemplateAtTargets,
+            &tst,
+            &single_c4,
+            Some(tpl),
+            -1,
+            -1,
+        )
+        .expect("stamp");
+        // Keypoint alignment maps template's unique color-3 cell (0,1) onto target dot (3,3),
+        // while template's own Conn4 sub-component at (0,1) is skipped rather than self-stamped.
+        assert_eq!(stamped.current.cells[3 * 5 + 2], 2);
+        assert_eq!(stamped.current.cells[3 * 5 + 3], 3);
+        assert_eq!(stamped.current.cells[4 * 5 + 2], 2);
+        assert_eq!(stamped.current.cells[4 * 5 + 3], 2);
+        assert_eq!(stamped.current.cells[2], 0);
     }
 }

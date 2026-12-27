@@ -628,31 +628,30 @@ pub fn run_open_visual_bench(
     {
         let mut og_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
         let og_reg = ObjectGraphRegistry::seed_into(&mut og_mem, &lang);
-        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for task in &tasks {
+        let lib = og_mem.concept_programs();
+        let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
             let syn = synthesize_concept_arc_expr(
                 &task.train,
                 &og_reg,
-                og_mem.concept_programs(),
+                lib,
                 None,
                 None,
                 eval_max_nodes,
                 5,
                 false,
             );
-            nodes_sum += syn.nodes_expanded;
+            let mut h = crate::object_graph::ObjectGraphHost::from_registry(&og_reg);
             let exacts: usize = task
                 .test
                 .iter()
                 .filter(|tp| {
                     syn.attempts.first().is_some_and(|a| {
-                        let mut h = crate::object_graph::ObjectGraphHost::from_registry(&og_reg);
+                        h.reset();
                         let gh = h.insert_grid(GridState::from_input(&tp.input));
                         neuroaxis_core::evaluate_expr(
                             &a.expr,
                             &[gh],
-                            og_mem.concept_programs(),
+                            lib,
                             &mut h,
                             EvalBudget::default(),
                         )
@@ -662,13 +661,19 @@ pub fn run_open_visual_bench(
                     })
                 })
                 .count();
-            if task.tier == 1 {
+            (task.tier, task.test.len(), exacts, syn.nodes_expanded)
+        });
+        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for (tier, ntest, exacts, ne) in per_task {
+            nodes_sum += ne;
+            if tier == 1 {
                 t1_ok += exacts;
-                t1_tot += task.test.len();
+                t1_tot += ntest;
             } else {
                 t2_ok += exacts;
-                t2_tot += task.test.len();
-                t2_nodes += syn.nodes_expanded;
+                t2_tot += ntest;
+                t2_nodes += ne;
                 t2_n += 1;
             }
         }
@@ -690,39 +695,43 @@ pub fn run_open_visual_bench(
         });
     }
 
-    // Arm 1: Micro-Kernel Flat (16 atoms, zero Dream/Play, zero Stitch)
+    // Arm 1: Micro-Kernel Flat (universal atoms, zero Dream/Play, zero Stitch)
     {
         let mut flat_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
         let micro_reg = MicroKernelRegistry::seed_into(&mut flat_mem, &lang);
-        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for task in &tasks {
+        let lib = flat_mem.concept_programs();
+        let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
             let syn = synthesize_micro_kernel_expr(
                 &task.train,
                 &micro_reg,
-                flat_mem.concept_programs(),
+                lib,
                 None,
                 eval_max_nodes,
                 true,
             );
-            nodes_sum += syn.nodes_used;
             let exacts: usize = task
                 .test
                 .iter()
                 .filter(|tp| {
                     syn.expr.as_ref().is_some_and(|e| {
-                        eval_micro_on_grid_pair(e, &tp.input, &micro_reg, flat_mem.concept_programs())
+                        eval_micro_on_grid_pair(e, &tp.input, &micro_reg, lib)
                             .is_some_and(|g| g == tp.output)
                     })
                 })
                 .count();
-            if task.tier == 1 {
+            (task.tier, task.test.len(), exacts, syn.nodes_used)
+        });
+        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for (tier, ntest, exacts, ne) in per_task {
+            nodes_sum += ne;
+            if tier == 1 {
                 t1_ok += exacts;
-                t1_tot += task.test.len();
+                t1_tot += ntest;
             } else {
                 t2_ok += exacts;
-                t2_tot += task.test.len();
-                t2_nodes += syn.nodes_used;
+                t2_tot += ntest;
+                t2_nodes += ne;
                 t2_n += 1;
             }
         }
@@ -753,47 +762,50 @@ pub fn run_open_visual_bench(
     // Wake-Sleep over Tier-1 solved traces (real wake traces, strictly non-imagination).
     let mut host = MicroKernelHost::from_registry(&micro_reg);
     let mut wake_admitted = 0usize;
-    for (ti, task) in tasks.iter().enumerate() {
+    let wake_lib = mem.concept_programs();
+    let wake_solved = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
         if task.tier != 1 {
-            continue;
+            return None;
         }
         let syn = synthesize_micro_kernel_expr(
             &task.train,
             &micro_reg,
-            mem.concept_programs(),
+            wake_lib,
             Some(&proposer),
             eval_max_nodes,
             false,
         );
-        if syn.train_exact {
-            if let Some(expr) = syn.expr {
-                let io_samples = task
-                    .train
-                    .iter()
-                    .map(|p| {
-                        let ih = host.insert_grid(GridState::from_input(&p.input));
-                        let oh = host.insert_grid(GridState::from_input(&p.output));
-                        (vec![ih], oh)
-                    })
-                    .collect();
-                let _ = mem.record_wake_program_trace(
-                    ProgramTrace {
-                        task_id: ti as u64,
-                        expr,
-                        io_samples,
-                        epoch: 1,
-                        is_imagination: false,
-                    },
-                    false,
-                );
-            }
+        if syn.train_exact { syn.expr } else { None }
+    });
+    for (ti, maybe_expr) in wake_solved.into_iter().enumerate() {
+        if let Some(expr) = maybe_expr {
+            let expr = crate::visual_micro_kernel::canonicalize_visual_trace_expr(&expr, &micro_reg);
+            let io_samples = tasks[ti]
+                .train
+                .iter()
+                .map(|p| {
+                    let ih = host.insert_grid(GridState::from_input(&p.input));
+                    let oh = host.insert_grid(GridState::from_input(&p.output));
+                    (vec![ih], oh)
+                })
+                .collect();
+            let _ = mem.record_wake_program_trace(
+                ProgramTrace {
+                    task_id: ti as u64,
+                    expr,
+                    io_samples,
+                    epoch: 1,
+                    is_imagination: false,
+                },
+                false,
+            );
         }
     }
     let s_cfg = StitchConfig {
         min_task_support: 2,
         max_arity: 2,
-        min_mdl_gain: 0.50,
-        max_inventions_per_cycle: 6,
+        min_mdl_gain: 0.40,
+        max_inventions_per_cycle: 8,
         max_search_expansions: 4096,
         min_body_cost: 2,
         eval_budget: EvalBudget::default(),
@@ -812,29 +824,33 @@ pub fn run_open_visual_bench(
     {
         let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n, mut skill_hits) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for task in &tasks {
+        let lib = mem.concept_programs();
+        let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
             let syn = synthesize_micro_kernel_expr(
                 &task.train,
                 &micro_reg,
-                mem.concept_programs(),
+                lib,
                 Some(&proposer),
                 eval_max_nodes,
                 true,
             );
-            nodes_sum += syn.nodes_used;
-            if syn.skill_invocations > 0 {
-                skill_hits += 1;
-            }
             let matches: Vec<bool> = task
                 .test
                 .iter()
                 .map(|tp| {
                     syn.expr.as_ref().is_some_and(|e| {
-                        eval_micro_on_grid_pair(e, &tp.input, &micro_reg, mem.concept_programs())
+                        eval_micro_on_grid_pair(e, &tp.input, &micro_reg, lib)
                             .is_some_and(|g| g == tp.output)
                     })
                 })
                 .collect();
+            (syn, matches)
+        });
+        for (task, (syn, matches)) in tasks.iter().zip(per_task) {
+            nodes_sum += syn.nodes_used;
+            if syn.skill_invocations > 0 {
+                skill_hits += 1;
+            }
             let exacts = matches.iter().filter(|&&b| b).count();
             if task.tier == 1 {
                 t1_ok += exacts;
@@ -890,13 +906,12 @@ pub fn run_open_visual_bench(
     {
         let mut hyb_mem = mem.clone();
         let og_reg = ObjectGraphRegistry::seed_into(&mut hyb_mem, &lang);
-        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n, mut skill_hits) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for task in &tasks {
+        let lib = hyb_mem.concept_programs();
+        let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
             let micro_syn = synthesize_micro_kernel_expr(
                 &task.train,
                 &micro_reg,
-                hyb_mem.concept_programs(),
+                lib,
                 Some(&proposer),
                 eval_max_nodes,
                 true,
@@ -905,11 +920,12 @@ pub fn run_open_visual_bench(
                 (micro_syn.expr, micro_syn.nodes_used, micro_syn.skill_invocations)
             } else {
                 let rem = eval_max_nodes.saturating_sub(micro_syn.nodes_used).max(16);
-                let og_syn = synthesize_concept_arc_expr(
+                let og_syn = crate::object_graph_synth::synthesize_concept_arc_expr_with_micro(
                     &task.train,
                     &og_reg,
-                    hyb_mem.concept_programs(),
-                    None,
+                    Some(&micro_reg),
+                    lib,
+                    Some(&proposer),
                     None,
                     rem,
                     5,
@@ -922,24 +938,21 @@ pub fn run_open_visual_bench(
                     (micro_syn.expr, tot_n, micro_syn.skill_invocations)
                 }
             };
-            nodes_sum += nodes;
-            if skills > 0 {
-                skill_hits += 1;
-            }
+            let mut h = HybridVisualHost::new(
+                crate::object_graph::ObjectGraphHost::from_registry(&og_reg),
+                Some(&micro_reg),
+            );
             let exacts: usize = task
                 .test
                 .iter()
                 .filter(|tp| {
                     chosen_expr.as_ref().is_some_and(|e| {
-                        let mut h = HybridVisualHost::new(
-                            crate::object_graph::ObjectGraphHost::from_registry(&og_reg),
-                            Some(&micro_reg),
-                        );
+                        h.reset();
                         let gh = h.insert_grid(GridState::from_input(&tp.input));
                         neuroaxis_core::evaluate_expr(
                             e,
                             &[gh],
-                            hyb_mem.concept_programs(),
+                            lib,
                             &mut h,
                             EvalBudget::default(),
                         )
@@ -949,12 +962,21 @@ pub fn run_open_visual_bench(
                     })
                 })
                 .count();
-            if task.tier == 1 {
+            (task.tier, task.test.len(), exacts, nodes, skills)
+        });
+        let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n, mut skill_hits) =
+            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for (tier, ntest, exacts, nodes, skills) in per_task {
+            nodes_sum += nodes;
+            if skills > 0 {
+                skill_hits += 1;
+            }
+            if tier == 1 {
                 t1_ok += exacts;
-                t1_tot += task.test.len();
+                t1_tot += ntest;
             } else {
                 t2_ok += exacts;
-                t2_tot += task.test.len();
+                t2_tot += ntest;
                 t2_nodes += nodes;
                 t2_n += 1;
             }

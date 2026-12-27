@@ -16,6 +16,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use neuroaxis_core::{
     AbstractionStatus, ConceptExpr, ConceptId, ConceptProgramLibrary, ConceptValue, EvalBudget,
@@ -140,10 +141,26 @@ pub enum VisualMicroOp {
     GridShift,
     /// `(base_grid, overlay_grid, mask) -> grid`: per-cell `if mask { overlay } else { base }`
     GridCompose,
+    /// `(grid, conn_and_mode, rank_key) -> mask`:
+    /// `conn_and_mode`: `0=4c same-col, 1=8c same-col, 2=4c any-nz, 3=8c any-nz`;
+    /// `rank_key`: `0=largest, 1=smallest, 2=unique/rarest col, 3=unique area, 4=top, 5=bot,
+    /// `6=left, 7=right, 8=center, 9=has-hole, 10=non-rect, 11=rect, 12=area>=2`.
+    MaskComponentSelect,
+    /// `(grid, mask) -> grid`: crop tightly to bbox of `true` cells in `mask`
+    GridCropMask,
+    /// `(grid, mode, param) -> grid`:
+    /// `0=auto divider panel select`, `1=half-panel combine`, `2=tile/mirror-tile/kronecker`
+    GridSubgrid,
+    /// `(grid, mode, factor) -> grid`:
+    /// `0=integer upscale`, `1=block-majority downsample`, `2=1D count/color/projection strip`
+    GridResample,
+    /// `(grid, mask, dir_and_mode) -> grid`:
+    /// `0..4=slide/gravity`, `4..8=ray-extend`, `8..12=pack flush to edge`
+    GridSlideMask,
 }
 
 impl VisualMicroOp {
-    pub const ALL: [VisualMicroOp; 16] = [
+    pub const ALL: [VisualMicroOp; 21] = [
         Self::MaskNonZero,
         Self::MaskColorEq,
         Self::MaskCoordMod,
@@ -160,6 +177,11 @@ impl VisualMicroOp {
         Self::GridPaintMask,
         Self::GridShift,
         Self::GridCompose,
+        Self::MaskComponentSelect,
+        Self::GridCropMask,
+        Self::GridSubgrid,
+        Self::GridResample,
+        Self::GridSlideMask,
     ];
 
     pub fn label(self) -> &'static str {
@@ -180,20 +202,50 @@ impl VisualMicroOp {
             Self::GridPaintMask => "paint masked cells",
             Self::GridShift => "shift grid",
             Self::GridCompose => "compose grids by mask",
+            Self::MaskComponentSelect => "select connected component mask",
+            Self::GridCropMask => "crop grid to mask",
+            Self::GridSubgrid => "transform subgrid panels",
+            Self::GridResample => "resample or summarize grid",
+            Self::GridSlideMask => "slide or extend masked cells",
         }
     }
 
     pub fn arity(self) -> usize {
         match self {
             Self::MaskNonZero | Self::MaskNot => 1,
-            Self::MaskColorEq | Self::MaskRayVisible | Self::MaskAnd | Self::MaskOr | Self::MaskXor | Self::MaskReflect => 2,
-            Self::MaskN4Count | Self::MaskN8Count | Self::MaskShift | Self::MaskFloodFrom | Self::GridPaintMask | Self::GridShift | Self::GridCompose => 3,
+            Self::MaskColorEq
+            | Self::MaskRayVisible
+            | Self::MaskAnd
+            | Self::MaskOr
+            | Self::MaskXor
+            | Self::MaskReflect
+            | Self::GridCropMask => 2,
+            Self::MaskN4Count
+            | Self::MaskN8Count
+            | Self::MaskShift
+            | Self::MaskFloodFrom
+            | Self::GridPaintMask
+            | Self::GridShift
+            | Self::GridCompose
+            | Self::MaskComponentSelect
+            | Self::GridSubgrid
+            | Self::GridResample
+            | Self::GridSlideMask => 3,
             Self::MaskCoordMod => 4,
         }
     }
 
     pub fn returns_grid(self) -> bool {
-        matches!(self, Self::GridPaintMask | Self::GridShift | Self::GridCompose)
+        matches!(
+            self,
+            Self::GridPaintMask
+                | Self::GridShift
+                | Self::GridCompose
+                | Self::GridCropMask
+                | Self::GridSubgrid
+                | Self::GridResample
+                | Self::GridSlideMask
+        )
     }
 }
 
@@ -216,7 +268,7 @@ fn micro_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
 #[derive(Debug, Clone)]
 pub struct MicroKernelRegistry {
     pub op_to_cid: HashMap<VisualMicroOp, ConceptId>,
-    pub cid_to_op: HashMap<ConceptId, VisualMicroOp>,
+    pub cid_to_op: Arc<HashMap<ConceptId, VisualMicroOp>>,
 }
 
 impl MicroKernelRegistry {
@@ -242,7 +294,7 @@ impl MicroKernelRegistry {
         }
         Self {
             op_to_cid,
-            cid_to_op,
+            cid_to_op: Arc::new(cid_to_op),
         }
     }
 
@@ -265,7 +317,7 @@ impl MicroKernelRegistry {
         }
         Some(Self {
             op_to_cid,
-            cid_to_op,
+            cid_to_op: Arc::new(cid_to_op),
         })
     }
 }
@@ -286,67 +338,67 @@ const DIRS_8: [(isize, isize); 8] = [
     (1, 1),
 ];
 
-fn color_freq_fg(grid: &Grid) -> [usize; 10] {
+fn color_freq_fg(grid: &Grid, bg: u8) -> [usize; 10] {
     let mut cnt = [0usize; 10];
     for &c in &grid.cells {
-        if c > 0 && (c as usize) < 10 {
+        if c != bg && (c as usize) < 10 {
             cnt[c as usize] += 1;
         }
     }
     cnt
 }
 
-fn dominant_fg(grid: &Grid) -> u8 {
-    let cnt = color_freq_fg(grid);
-    let mut best_c = 1u8;
+fn dominant_fg(grid: &Grid, bg: u8) -> u8 {
+    let cnt = color_freq_fg(grid, bg);
+    let mut best_c = if bg == 0 { 1u8 } else { 0u8 };
     let mut best_n = 0usize;
-    for (c, &n) in cnt.iter().enumerate().skip(1) {
-        if n > best_n {
+    for (c, &n) in cnt.iter().enumerate() {
+        if c as u8 != bg && n > best_n {
             best_n = n;
             best_c = c as u8;
         }
     }
-    if best_n > 0 { best_c } else { 0 }
+    if best_n > 0 { best_c } else { bg }
 }
 
-fn rarest_fg(grid: &Grid) -> u8 {
-    let cnt = color_freq_fg(grid);
-    let mut best_c = 0u8;
+fn rarest_fg(grid: &Grid, bg: u8) -> u8 {
+    let cnt = color_freq_fg(grid, bg);
+    let mut best_c = bg;
     let mut best_n = usize::MAX;
-    for (c, &n) in cnt.iter().enumerate().skip(1) {
-        if n > 0 && n < best_n {
+    for (c, &n) in cnt.iter().enumerate() {
+        if c as u8 != bg && n > 0 && n < best_n {
             best_n = n;
             best_c = c as u8;
         }
     }
-    if best_n < usize::MAX { best_c } else { 0 }
+    if best_n < usize::MAX { best_c } else { bg }
 }
 
-fn majority_neighbor_fg(grid: &Grid, r: usize, c: usize, dirs: &[(isize, isize)]) -> u8 {
+fn majority_neighbor_fg(grid: &Grid, bg: u8, r: usize, c: usize, dirs: &[(isize, isize)]) -> u8 {
     let mut cnt = [0usize; 10];
     for &(dr, dc) in dirs {
         let nr = r as isize + dr;
         let nc = c as isize + dc;
         if nr >= 0 && nc >= 0 && (nr as usize) < grid.height && (nc as usize) < grid.width {
             let v = grid.cells[nr as usize * grid.width + nc as usize];
-            if v > 0 && (v as usize) < 10 {
+            if v != bg && (v as usize) < 10 {
                 cnt[v as usize] += 1;
             }
         }
     }
-    let mut best_c = 0u8;
+    let mut best_c = bg;
     let mut best_n = 0usize;
-    for (col, &n) in cnt.iter().enumerate().skip(1) {
-        if n > best_n {
+    for (col, &n) in cnt.iter().enumerate() {
+        if col as u8 != bg && n > best_n {
             best_n = n;
             best_c = col as u8;
         }
     }
-    if best_n > 0 { best_c } else { dominant_fg(grid) }
+    if best_n > 0 { best_c } else { dominant_fg(grid, bg) }
 }
 
-fn nearest_ray_fg(grid: &Grid, r: usize, c: usize) -> u8 {
-    let mut best_c = 0u8;
+fn nearest_ray_fg(grid: &Grid, bg: u8, r: usize, c: usize) -> u8 {
+    let mut best_c = bg;
     let mut best_d = usize::MAX;
     for &(dr, dc) in &DIRS_4 {
         let mut nr = r as isize + dr;
@@ -354,7 +406,7 @@ fn nearest_ray_fg(grid: &Grid, r: usize, c: usize) -> u8 {
         let mut d = 1usize;
         while nr >= 0 && nc >= 0 && (nr as usize) < grid.height && (nc as usize) < grid.width {
             let v = grid.cells[nr as usize * grid.width + nc as usize];
-            if v > 0 {
+            if v != bg {
                 if d < best_d {
                     best_d = d;
                     best_c = v;
@@ -366,7 +418,7 @@ fn nearest_ray_fg(grid: &Grid, r: usize, c: usize) -> u8 {
             d += 1;
         }
     }
-    if best_c > 0 { best_c } else { dominant_fg(grid) }
+    if best_c != bg { best_c } else { dominant_fg(grid, bg) }
 }
 
 pub fn eval_micro_op(
@@ -424,7 +476,7 @@ pub fn eval_micro_op(
                 });
             };
             let g = get_g(grids, gv).ok_or_else(|| err("MaskNonZero expected grid"))?;
-            let bits = g.current.cells.iter().map(|&c| c != 0).collect();
+            let bits = g.current.cells.iter().map(|&c| c != g.bg).collect();
             let m = GridMask::from_bits(g.current.height, g.current.width, bits)
                 .ok_or_else(|| err("invalid grid dims"))?;
             Ok(ins_m(masks, m))
@@ -439,8 +491,9 @@ pub fn eval_micro_op(
             let g = get_g(grids, gv).ok_or_else(|| err("MaskColorEq expected grid"))?;
             let mode = get_i(cv).ok_or_else(|| err("MaskColorEq expected int mode"))?;
             let target = match mode {
-                -1 => dominant_fg(&g.current),
-                -2 => rarest_fg(&g.current),
+                -1 => dominant_fg(&g.current, g.bg),
+                -2 => rarest_fg(&g.current, g.bg),
+                -6 => g.bg,
                 0..=9 => mode as u8,
                 _ => return Err(err("MaskColorEq color mode out of range")),
             };
@@ -467,6 +520,17 @@ pub fn eval_micro_op(
             let mut bits = vec![false; h * w];
             for r in 0..h {
                 for c in 0..w {
+                    if axis == 6 {
+                        // Parity-symmetric grid center cell(s): 1x1 for odd dims, 2x2/1x2/2x1 for even.
+                        let cr0 = h.saturating_sub(1) / 2;
+                        let cr1 = h / 2;
+                        let cc0 = w.saturating_sub(1) / 2;
+                        let cc1 = w / 2;
+                        if (cr0..=cr1).contains(&r) && (cc0..=cc1).contains(&c) {
+                            bits[r * w + c] = true;
+                        }
+                        continue;
+                    }
                     let coord = match axis {
                         0 => r as i64,
                         1 => c as i64,
@@ -691,8 +755,8 @@ pub fn eval_micro_op(
             if g.current.height != m.h || g.current.width != m.w {
                 return Err(err("GridPaintMask dimension mismatch"));
             }
-            let dom = dominant_fg(&g.current);
-            let rar = rarest_fg(&g.current);
+            let dom = dominant_fg(&g.current, g.bg);
+            let rar = rarest_fg(&g.current, g.bg);
             let mut next = g.current.clone();
             for r in 0..m.h {
                 for c in 0..m.w {
@@ -702,9 +766,10 @@ pub fn eval_micro_op(
                             0..=9 => mode as u8,
                             -1 => dom,
                             -2 => rar,
-                            -3 => majority_neighbor_fg(&g.current, r, c, &DIRS_4),
-                            -4 => majority_neighbor_fg(&g.current, r, c, &DIRS_8),
-                            -5 => nearest_ray_fg(&g.current, r, c),
+                            -3 => majority_neighbor_fg(&g.current, g.bg, r, c, &DIRS_4),
+                            -4 => majority_neighbor_fg(&g.current, g.bg, r, c, &DIRS_8),
+                            -5 => nearest_ray_fg(&g.current, g.bg, r, c),
+                            -6 => g.bg,
                             _ => return Err(err("GridPaintMask invalid color_mode")),
                         };
                         next.cells[idx] = col;
@@ -793,7 +858,1428 @@ pub fn eval_micro_op(
                 },
             ))
         }
+        VisualMicroOp::MaskComponentSelect => {
+            let [gv, cmv, rkv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("MaskComponentSelect expected grid"))?;
+            let conn_mode =
+                get_i(cmv).ok_or_else(|| err("MaskComponentSelect expected conn_mode"))?;
+            let rank_key =
+                get_i(rkv).ok_or_else(|| err("MaskComponentSelect expected rank_key"))?;
+            let m = eval_component_select_mask(&g.current, g.bg, conn_mode, rank_key)
+                .ok_or_else(|| err("MaskComponentSelect failed"))?;
+            Ok(ins_m(masks, m))
+        }
+        VisualMicroOp::GridCropMask => {
+            let [gv, mv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 2,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("GridCropMask expected grid"))?;
+            let m = get_m(masks, mv).ok_or_else(|| err("GridCropMask expected mask"))?;
+            let cropped = eval_crop_to_mask(&g.current, &m, g.bg)
+                .ok_or_else(|| err("GridCropMask empty or mismatch"))?;
+            Ok(ins_g(
+                grids,
+                GridState {
+                    current: cropped,
+                    original: g.original,
+                    bg: g.bg,
+                },
+            ))
+        }
+        VisualMicroOp::GridSubgrid => {
+            let [gv, modev, paramv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("GridSubgrid expected grid"))?;
+            let mode = get_i(modev).ok_or_else(|| err("GridSubgrid expected mode"))?;
+            let param = get_i(paramv).ok_or_else(|| err("GridSubgrid expected param"))?;
+            let out = eval_grid_subgrid(&g.current, g.bg, mode, param)
+                .ok_or_else(|| err("GridSubgrid invalid"))?;
+            Ok(ins_g(
+                grids,
+                GridState {
+                    current: out,
+                    original: g.original,
+                    bg: g.bg,
+                },
+            ))
+        }
+        VisualMicroOp::GridResample => {
+            let [gv, modev, factorv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("GridResample expected grid"))?;
+            let mode = get_i(modev).ok_or_else(|| err("GridResample expected mode"))?;
+            let factor = get_i(factorv).ok_or_else(|| err("GridResample expected factor"))?;
+            let out = eval_grid_resample(&g.current, g.bg, mode, factor)
+                .ok_or_else(|| err("GridResample invalid"))?;
+            Ok(ins_g(
+                grids,
+                GridState {
+                    current: out,
+                    original: g.original,
+                    bg: g.bg,
+                },
+            ))
+        }
+        VisualMicroOp::GridSlideMask => {
+            let [gv, mv, dmv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("GridSlideMask expected grid"))?;
+            let m = get_m(masks, mv).ok_or_else(|| err("GridSlideMask expected mask"))?;
+            let dm = get_i(dmv).ok_or_else(|| err("GridSlideMask expected dir_and_mode"))?;
+            let out = eval_grid_slide_mask(&g.current, &m, g.bg, dm)
+                .ok_or_else(|| err("GridSlideMask invalid"))?;
+            Ok(ins_g(
+                grids,
+                GridState {
+                    current: out,
+                    original: g.original,
+                    bg: g.bg,
+                },
+            ))
+        }
     }
+}
+
+#[derive(Clone)]
+struct MicroComp {
+    cells: Vec<(usize, usize)>,
+    color: u8,
+    min_r: usize,
+    max_r: usize,
+    min_c: usize,
+    max_c: usize,
+    is_rect: bool,
+    has_hole: bool,
+}
+
+fn extract_micro_components(g: &Grid, bg: u8, conn_mode: i64) -> Vec<MicroComp> {
+    let (h, w) = (g.height, g.width);
+    let same_col = conn_mode == 0 || conn_mode == 1;
+    let diag = conn_mode == 1 || conn_mode == 3;
+    let dirs: &[(isize, isize)] = if diag {
+        &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)]
+    } else {
+        &[(-1, 0), (1, 0), (0, -1), (0, 1)]
+    };
+    let mut vis = vec![false; h * w];
+    let mut comps = Vec::new();
+    let mut q = VecDeque::new();
+    for r in 0..h {
+        for c in 0..w {
+            let idx = r * w + c;
+            let col = g.cells[idx];
+            if vis[idx] || col == bg {
+                continue;
+            }
+            vis[idx] = true;
+            q.clear();
+            q.push_back((r, c));
+            let mut cells = Vec::new();
+            let (mut min_r, mut max_r, mut min_c, mut max_c) = (r, r, c, c);
+            while let Some((cr, cc)) = q.pop_front() {
+                cells.push((cr, cc));
+                min_r = min_r.min(cr);
+                max_r = max_r.max(cr);
+                min_c = min_c.min(cc);
+                max_c = max_c.max(cc);
+                for &(dr, dc) in dirs {
+                    let nr = cr as isize + dr;
+                    let nc = cc as isize + dc;
+                    if nr < 0 || nc < 0 || (nr as usize) >= h || (nc as usize) >= w {
+                        continue;
+                    }
+                    let (ur, uc) = (nr as usize, nc as usize);
+                    let nidx = ur * w + uc;
+                    let ncol = g.cells[nidx];
+                    if !vis[nidx] && ncol != bg && (!same_col || ncol == col) {
+                        vis[nidx] = true;
+                        q.push_back((ur, uc));
+                    }
+                }
+            }
+            let bh = max_r - min_r + 1;
+            let bw = max_c - min_c + 1;
+            let is_rect = cells.len() == bh * bw;
+            let has_hole = if is_rect || bh < 3 || bw < 3 {
+                false
+            } else {
+                let mut occ = vec![false; bh * bw];
+                let mut reach = vec![false; bh * bw];
+                for &(cr, cc) in &cells {
+                    occ[(cr - min_r) * bw + (cc - min_c)] = true;
+                }
+                let mut bq = VecDeque::new();
+                for lr in 0..bh {
+                    for lc in 0..bw {
+                        if (lr == 0 || lc == 0 || lr + 1 == bh || lc + 1 == bw)
+                            && !occ[lr * bw + lc]
+                        {
+                            reach[lr * bw + lc] = true;
+                            bq.push_back((lr, lc));
+                        }
+                    }
+                }
+                while let Some((lr, lc)) = bq.pop_front() {
+                    for &(dr, dc) in &[(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                        let nr = lr as isize + dr;
+                        let nc = lc as isize + dc;
+                        if nr >= 0 && nc >= 0 && (nr as usize) < bh && (nc as usize) < bw {
+                            let ni = nr as usize * bw + nc as usize;
+                            if !occ[ni] && !reach[ni] {
+                                reach[ni] = true;
+                                bq.push_back((nr as usize, nc as usize));
+                            }
+                        }
+                    }
+                }
+                (0..bh * bw).any(|i| !occ[i] && !reach[i])
+            };
+            comps.push(MicroComp {
+                cells,
+                color: col,
+                min_r,
+                max_r,
+                min_c,
+                max_c,
+                is_rect,
+                has_hole,
+            });
+        }
+    }
+    comps
+}
+
+fn eval_component_select_mask(g: &Grid, bg: u8, conn_mode: i64, rank_key: i64) -> Option<GridMask> {
+    let (h, w) = (g.height, g.width);
+    let mut bits = vec![false; h * w];
+    let comps = extract_micro_components(g, bg, conn_mode);
+    if comps.is_empty() {
+        return GridMask::from_bits(h, w, bits);
+    }
+    let mark = |bits: &mut [bool], c: &MicroComp| {
+        for &(r, col) in &c.cells {
+            bits[r * w + col] = true;
+        }
+    };
+    match rank_key {
+        0 => {
+            if let Some(mx) = comps.iter().map(|c| c.cells.len()).max() {
+                for c in comps.iter().filter(|c| c.cells.len() == mx) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        1 => {
+            if let Some(mn) = comps.iter().map(|c| c.cells.len()).min() {
+                for c in comps.iter().filter(|c| c.cells.len() == mn) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        2 => {
+            let mut cnt = [0usize; 10];
+            for c in &comps {
+                if (c.color as usize) < 10 {
+                    cnt[c.color as usize] += 1;
+                }
+            }
+            let min_c = comps
+                .iter()
+                .filter(|c| (c.color as usize) < 10)
+                .map(|c| cnt[c.color as usize])
+                .min()
+                .unwrap_or(0);
+            for c in comps
+                .iter()
+                .filter(|c| (c.color as usize) < 10 && cnt[c.color as usize] == min_c)
+            {
+                mark(&mut bits, c);
+            }
+        }
+        3 => {
+            let mut acnt: HashMap<usize, usize> = HashMap::new();
+            for c in &comps {
+                *acnt.entry(c.cells.len()).or_insert(0) += 1;
+            }
+            let min_f = acnt.values().copied().min().unwrap_or(0);
+            if min_f < comps.len() {
+                for c in comps.iter().filter(|c| acnt.get(&c.cells.len()) == Some(&min_f)) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        4 => {
+            if let Some(v) = comps.iter().map(|c| c.min_r).min() {
+                for c in comps.iter().filter(|c| c.min_r == v) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        5 => {
+            if let Some(v) = comps.iter().map(|c| c.max_r).max() {
+                for c in comps.iter().filter(|c| c.max_r == v) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        6 => {
+            if let Some(v) = comps.iter().map(|c| c.min_c).min() {
+                for c in comps.iter().filter(|c| c.min_c == v) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        7 => {
+            if let Some(v) = comps.iter().map(|c| c.max_c).max() {
+                for c in comps.iter().filter(|c| c.max_c == v) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        8 => {
+            let gr = (h as f32 - 1.0) * 0.5;
+            let gc = (w as f32 - 1.0) * 0.5;
+            if let Some(best) = comps.iter().min_by(|a, b| {
+                let da = ((a.min_r + a.max_r) as f32 * 0.5 - gr).powi(2)
+                    + ((a.min_c + a.max_c) as f32 * 0.5 - gc).powi(2);
+                let db = ((b.min_r + b.max_r) as f32 * 0.5 - gr).powi(2)
+                    + ((b.min_c + b.max_c) as f32 * 0.5 - gc).powi(2);
+                da.partial_cmp(&db).unwrap_or(Ordering::Equal)
+            }) {
+                mark(&mut bits, best);
+            }
+        }
+        9 => {
+            for c in comps.iter().filter(|c| c.has_hole) {
+                mark(&mut bits, c);
+            }
+        }
+        10 => {
+            for c in comps.iter().filter(|c| !c.is_rect) {
+                mark(&mut bits, c);
+            }
+        }
+        11 => {
+            for c in comps.iter().filter(|c| c.is_rect) {
+                mark(&mut bits, c);
+            }
+        }
+        12 => {
+            for c in comps.iter().filter(|c| c.cells.len() >= 2) {
+                mark(&mut bits, c);
+            }
+        }
+        13 => {
+            // Strictly inside another component's bounding box (InsideOutside).
+            for (i, c) in comps.iter().enumerate() {
+                let inside = comps.iter().enumerate().any(|(j, o)| {
+                    j != i
+                        && o.min_r < c.min_r
+                        && o.max_r > c.max_r
+                        && o.min_c < c.min_c
+                        && o.max_c > c.max_c
+                });
+                if inside {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        14 => {
+            // Outer / unenclosed components.
+            for (i, c) in comps.iter().enumerate() {
+                let inside = comps.iter().enumerate().any(|(j, o)| {
+                    j != i
+                        && o.min_r < c.min_r
+                        && o.max_r > c.max_r
+                        && o.min_c < c.min_c
+                        && o.max_c > c.max_c
+                });
+                if !inside {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        15 | 16 => {
+            // Unique (15) or repeated (16) normalized shape signature.
+            let norm_sig = |c: &MicroComp| -> Vec<(usize, usize)> {
+                let mut pts: Vec<(usize, usize)> = c
+                    .cells
+                    .iter()
+                    .map(|&(r, col)| (r - c.min_r, col - c.min_c))
+                    .collect();
+                pts.sort_unstable();
+                pts
+            };
+            let sigs: Vec<Vec<(usize, usize)>> = comps.iter().map(norm_sig).collect();
+            let mut cnts: HashMap<Vec<(usize, usize)>, usize> = HashMap::new();
+            for s in &sigs {
+                *cnts.entry(s.clone()).or_insert(0) += 1;
+            }
+            for (c, s) in comps.iter().zip(&sigs) {
+                let f = cnts.get(s).copied().unwrap_or(0);
+                if (rank_key == 15 && f == 1) || (rank_key == 16 && f >= 2) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        17 => {
+            // Horizontal-aspect components (bw > bh).
+            for c in comps
+                .iter()
+                .filter(|c| (c.max_c - c.min_c) > (c.max_r - c.min_r))
+            {
+                mark(&mut bits, c);
+            }
+        }
+        18 => {
+            // Vertical-aspect components (bh > bw).
+            for c in comps
+                .iter()
+                .filter(|c| (c.max_r - c.min_r) > (c.max_c - c.min_c))
+            {
+                mark(&mut bits, c);
+            }
+        }
+        19 => {
+            // 2nd-largest component area.
+            let mut areas: Vec<usize> = comps.iter().map(|c| c.cells.len()).collect();
+            areas.sort_unstable();
+            areas.dedup();
+            if areas.len() >= 2 {
+                let second = areas[areas.len() - 2];
+                for c in comps.iter().filter(|c| c.cells.len() == second) {
+                    mark(&mut bits, c);
+                }
+            }
+        }
+        20 => {
+            // Interior bbox cells of hollow components.
+            for c in comps.iter().filter(|c| c.has_hole) {
+                for r in (c.min_r + 1)..c.max_r {
+                    for col in (c.min_c + 1)..c.max_c {
+                        bits[r * w + col] = true;
+                    }
+                }
+            }
+        }
+        21 => {
+            // Per-component parity-symmetric geometric center cell(s).
+            for c in &comps {
+                let cr0 = (c.min_r + c.max_r) / 2;
+                let cr1 = (c.min_r + c.max_r).div_ceil(2);
+                let cc0 = (c.min_c + c.max_c) / 2;
+                let cc1 = (c.min_c + c.max_c).div_ceil(2);
+                for r in cr0..=cr1 {
+                    for col in cc0..=cc1 {
+                        if r < h && col < w {
+                            bits[r * w + col] = true;
+                        }
+                    }
+                }
+            }
+        }
+        22 => {
+            // Solid components without enclosed holes.
+            for c in comps.iter().filter(|c| !c.has_hole) {
+                mark(&mut bits, c);
+            }
+        }
+        23 | 24 => {
+            // Morphological 2x2 foreground opening: cells in any solid 2x2 block (23)
+            // vs 1px barnacles / isolated speckles outside any 2x2 block (24).
+            let same_col = conn_mode == 1 || conn_mode == 3;
+            let mut in_2x2 = vec![false; h * w];
+            for r in 0..h.saturating_sub(1) {
+                for col in 0..w.saturating_sub(1) {
+                    let c0 = g.cells[r * w + col];
+                    let c1 = g.cells[r * w + col + 1];
+                    let c2 = g.cells[(r + 1) * w + col];
+                    let c3 = g.cells[(r + 1) * w + col + 1];
+                    let ok = c0 != bg
+                        && c1 != bg
+                        && c2 != bg
+                        && c3 != bg
+                        && (!same_col || (c0 == c1 && c0 == c2 && c0 == c3));
+                    if ok {
+                        in_2x2[r * w + col] = true;
+                        in_2x2[r * w + col + 1] = true;
+                        in_2x2[(r + 1) * w + col] = true;
+                        in_2x2[(r + 1) * w + col + 1] = true;
+                    }
+                }
+            }
+            for i in 0..(h * w) {
+                bits[i] = if rank_key == 23 {
+                    in_2x2[i]
+                } else {
+                    g.cells[i] != bg && !in_2x2[i]
+                };
+            }
+        }
+        _ => {
+            for c in comps.iter().filter(|c| c.cells.len() >= 2) {
+                mark(&mut bits, c);
+            }
+        }
+    }
+    GridMask::from_bits(h, w, bits)
+}
+
+fn eval_crop_to_mask(g: &Grid, m: &GridMask, _bg: u8) -> Option<Grid> {
+    if g.height != m.h || g.width != m.w {
+        return None;
+    }
+    let (mut min_r, mut max_r, mut min_c, mut max_c) = (m.h, 0usize, m.w, 0usize);
+    let mut any = false;
+    for r in 0..m.h {
+        for c in 0..m.w {
+            if m.bits[r * m.w + c] {
+                any = true;
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let nh = max_r - min_r + 1;
+    let nw = max_c - min_c + 1;
+    let mut cells = Vec::with_capacity(nh * nw);
+    for r in min_r..=max_r {
+        for c in min_c..=max_c {
+            cells.push(g.cells[r * g.width + c]);
+        }
+    }
+    Some(Grid {
+        height: nh,
+        width: nw,
+        cells,
+    })
+}
+
+fn dom_fg_color(g: &Grid, bg: u8) -> u8 {
+    let mut cnt = [0usize; 10];
+    for &c in &g.cells {
+        if c != bg && (c as usize) < 10 {
+            cnt[c as usize] += 1;
+        }
+    }
+    cnt.iter()
+        .enumerate()
+        .max_by_key(|&(_, &v)| v)
+        .map(|(i, &v)| if v > 0 { i as u8 } else { 1 })
+        .unwrap_or(1)
+}
+
+fn split_spans(len: usize, seps: &[usize]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for &s in seps {
+        if s > start {
+            spans.push((start, s));
+        }
+        start = s + 1;
+    }
+    if start < len {
+        spans.push((start, len));
+    }
+    spans
+}
+
+fn eval_grid_subgrid(g: &Grid, bg: u8, mode: i64, param: i64) -> Option<Grid> {
+    let (h, w) = (g.height, g.width);
+    match mode {
+        0 => {
+            if param == 4 {
+                // Parity-symmetric grid center subgrid (1x1, 1x2, 2x1, or 2x2).
+                let cr0 = h.saturating_sub(1) / 2;
+                let cr1 = h / 2;
+                let cc0 = w.saturating_sub(1) / 2;
+                let cc1 = w / 2;
+                let ph = cr1 - cr0 + 1;
+                let pw = cc1 - cc0 + 1;
+                let mut cells = Vec::with_capacity(ph * pw);
+                for r in cr0..=cr1 {
+                    for c in cc0..=cc1 {
+                        cells.push(g.cells[r * w + c]);
+                    }
+                }
+                return Some(Grid {
+                    height: ph,
+                    width: pw,
+                    cells,
+                });
+            }
+            // Auto-detect uniform full-span divider lines (row or col of a single color != bg).
+            let mut h_seps = Vec::new();
+            for r in 1..h.saturating_sub(1) {
+                let c0 = g.cells[r * w];
+                if c0 != bg && (1..w).all(|c| g.cells[r * w + c] == c0) {
+                    h_seps.push(r);
+                }
+            }
+            let mut v_seps = Vec::new();
+            for c in 1..w.saturating_sub(1) {
+                let c0 = g.cells[c];
+                if c0 != bg && (1..h).all(|r| g.cells[r * w + c] == c0) {
+                    v_seps.push(c);
+                }
+            }
+            if h_seps.is_empty() && v_seps.is_empty() {
+                return None;
+            }
+            let rsp = split_spans(h, &h_seps);
+            let csp = split_spans(w, &v_seps);
+            let mut panels = Vec::new();
+            for &(r0, r1) in &rsp {
+                for &(c0, c1) in &csp {
+                    let ph = r1 - r0;
+                    let pw = c1 - c0;
+                    let mut cells = Vec::with_capacity(ph * pw);
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            cells.push(g.cells[r * w + c]);
+                        }
+                    }
+                    panels.push(Grid {
+                        height: ph,
+                        width: pw,
+                        cells,
+                    });
+                }
+            }
+            if panels.is_empty() {
+                return None;
+            }
+            match param {
+                -1 => panels
+                    .into_iter()
+                    .max_by_key(|p| p.cells.iter().filter(|&&c| c != bg).count()),
+                -2 => panels
+                    .into_iter()
+                    .min_by_key(|p| p.cells.iter().filter(|&&c| c != bg).count()),
+                k if k >= 0 => panels.into_iter().nth(k as usize),
+                _ => None,
+            }
+        }
+        1 => {
+            // Half-panel boolean/overlay combination:
+            // param / 4: 0 = auto (H if h>=w && h even else W), 1 = top/bottom, 2 = left/right.
+            let axis = match param / 4 {
+                1 => 0,
+                2 => 1,
+                _ => {
+                    if h >= w && h % 2 == 0 {
+                        0
+                    } else {
+                        1
+                    }
+                }
+            };
+            let op = param.rem_euclid(4);
+            let (p1, p2, ph, pw) = if axis == 0 && h >= 2 {
+                let half = h / 2;
+                let off = if h % 2 == 1 { half + 1 } else { half };
+                (
+                    g.cells[..half * w].to_vec(),
+                    g.cells[off * w..(off + half) * w].to_vec(),
+                    half,
+                    w,
+                )
+            } else if axis == 1 && w >= 2 {
+                let half = w / 2;
+                let off = if w % 2 == 1 { half + 1 } else { half };
+                let mut a = Vec::with_capacity(h * half);
+                let mut b = Vec::with_capacity(h * half);
+                for r in 0..h {
+                    for c in 0..half {
+                        a.push(g.cells[r * w + c]);
+                        b.push(g.cells[r * w + off + c]);
+                    }
+                }
+                (a, b, h, half)
+            } else {
+                return None;
+            };
+            let dom = dom_fg_color(g, bg);
+            let cells = p1
+                .into_iter()
+                .zip(p2)
+                .map(|(a, b)| {
+                    let fa = a != bg;
+                    let fb = b != bg;
+                    match op {
+                        0 => {
+                            if fa {
+                                a
+                            } else {
+                                b
+                            }
+                        }
+                        1 => {
+                            if fa && fb {
+                                dom
+                            } else {
+                                bg
+                            }
+                        }
+                        2 => {
+                            if fa ^ fb {
+                                dom
+                            } else {
+                                bg
+                            }
+                        }
+                        _ => {
+                            if !fa && !fb {
+                                dom
+                            } else {
+                                bg
+                            }
+                        }
+                    }
+                })
+                .collect();
+            Some(Grid {
+                height: ph,
+                width: pw,
+                cells,
+            })
+        }
+        2 => {
+            // Tiling / mirror-tiling / Kronecker fractal.
+            match param {
+                0 => {
+                    let (nh, nw) = (h * 2, w * 2);
+                    if nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                        return None;
+                    }
+                    let mut cells = vec![bg; nh * nw];
+                    for r in 0..nh {
+                        for c in 0..nw {
+                            cells[r * nw + c] = g.cells[(r % h) * w + (c % w)];
+                        }
+                    }
+                    Some(Grid {
+                        height: nh,
+                        width: nw,
+                        cells,
+                    })
+                }
+                1 => {
+                    let (nh, nw) = (h * 2, w * 2);
+                    if nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                        return None;
+                    }
+                    let mut cells = vec![bg; nh * nw];
+                    for r in 0..h {
+                        for c in 0..w {
+                            let v = g.cells[r * w + c];
+                            cells[r * nw + c] = v;
+                            cells[r * nw + (nw - 1 - c)] = v;
+                            cells[(nh - 1 - r) * nw + c] = v;
+                            cells[(nh - 1 - r) * nw + (nw - 1 - c)] = v;
+                        }
+                    }
+                    Some(Grid {
+                        height: nh,
+                        width: nw,
+                        cells,
+                    })
+                }
+                2 => {
+                    let nw = w * 2;
+                    if nw > MAX_GRID_DIM {
+                        return None;
+                    }
+                    let mut cells = vec![bg; h * nw];
+                    for r in 0..h {
+                        for c in 0..w {
+                            let v = g.cells[r * w + c];
+                            cells[r * nw + c] = v;
+                            cells[r * nw + (nw - 1 - c)] = v;
+                        }
+                    }
+                    Some(Grid {
+                        height: h,
+                        width: nw,
+                        cells,
+                    })
+                }
+                3 => {
+                    let nh = h * 2;
+                    if nh > MAX_GRID_DIM {
+                        return None;
+                    }
+                    let mut cells = vec![bg; nh * w];
+                    for r in 0..h {
+                        for c in 0..w {
+                            let v = g.cells[r * w + c];
+                            cells[r * w + c] = v;
+                            cells[(nh - 1 - r) * w + c] = v;
+                        }
+                    }
+                    Some(Grid {
+                        height: nh,
+                        width: w,
+                        cells,
+                    })
+                }
+                4 => {
+                    let (nh, nw) = (h * h, w * w);
+                    if nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                        return None;
+                    }
+                    let mut cells = vec![bg; nh * nw];
+                    for br in 0..h {
+                        for bc in 0..w {
+                            if g.cells[br * w + bc] == bg {
+                                continue;
+                            }
+                            for r in 0..h {
+                                for c in 0..w {
+                                    cells[(br * h + r) * nw + (bc * w + c)] = g.cells[r * w + c];
+                                }
+                            }
+                        }
+                    }
+                    Some(Grid {
+                        height: nh,
+                        width: nw,
+                        cells,
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_grid_resample(g: &Grid, bg: u8, mode: i64, factor: i64) -> Option<Grid> {
+    let (h, w) = (g.height, g.width);
+    match mode {
+        0 => {
+            let (fy, fx) = match factor {
+                2 => (2, 2),
+                3 => (3, 3),
+                4 => (1, 2),
+                5 => (2, 1),
+                _ => return None,
+            };
+            let (nh, nw) = (h * fy, w * fx);
+            if nh > MAX_GRID_DIM || nw > MAX_GRID_DIM {
+                return None;
+            }
+            let mut cells = vec![bg; nh * nw];
+            for r in 0..nh {
+                for c in 0..nw {
+                    cells[r * nw + c] = g.cells[(r / fy) * w + (c / fx)];
+                }
+            }
+            Some(Grid {
+                height: nh,
+                width: nw,
+                cells,
+            })
+        }
+        1 => {
+            let f = if factor == 0 {
+                // Auto-detect uniform block factor (try 2, 3, 4).
+                let mut found = None;
+                for k in [2usize, 3, 4] {
+                    if h % k == 0 && w % k == 0 && h / k >= 1 && w / k >= 1 {
+                        let ok = (0..(h / k)).all(|br| {
+                            (0..(w / k)).all(|bc| {
+                                let c0 = g.cells[(br * k) * w + bc * k];
+                                (0..k).all(|dr| {
+                                    (0..k).all(|dc| {
+                                        g.cells[(br * k + dr) * w + bc * k + dc] == c0
+                                    })
+                                })
+                            })
+                        });
+                        if ok {
+                            found = Some(k);
+                            break;
+                        }
+                    }
+                }
+                found?
+            } else {
+                factor as usize
+            };
+            if f < 2 || h % f != 0 || w % f != 0 {
+                return None;
+            }
+            let (nh, nw) = (h / f, w / f);
+            let mut cells = Vec::with_capacity(nh * nw);
+            for br in 0..nh {
+                for bc in 0..nw {
+                    let mut cnt = [0usize; 10];
+                    for dr in 0..f {
+                        for dc in 0..f {
+                            let c = g.cells[(br * f + dr) * w + bc * f + dc];
+                            if (c as usize) < 10 {
+                                cnt[c as usize] += 1;
+                            }
+                        }
+                    }
+                    let maj = cnt
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|&(col, &v)| (v, usize::from(col as u8 != bg)))
+                        .map(|(col, _)| col as u8)
+                        .unwrap_or(bg);
+                    cells.push(maj);
+                }
+            }
+            Some(Grid {
+                height: nh,
+                width: nw,
+                cells,
+            })
+        }
+        2 => match factor {
+            0 => {
+                let comps = extract_micro_components(g, bg, 2);
+                let n = comps.len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: vec![dom; n],
+                })
+            }
+            1 => {
+                let mut cnt = [0usize; 10];
+                for &c in &g.cells {
+                    if c != bg && (c as usize) < 10 {
+                        cnt[c as usize] += 1;
+                    }
+                }
+                let mut cols: Vec<(usize, u8)> = cnt
+                    .iter()
+                    .enumerate()
+                    .filter(|&(c, &v)| c as u8 != bg && v > 0)
+                    .map(|(c, &v)| (v, c as u8))
+                    .collect();
+                cols.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                if cols.is_empty() {
+                    return None;
+                }
+                let n = cols.len().min(MAX_GRID_DIM);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: cols.into_iter().take(n).map(|(_, c)| c).collect(),
+                })
+            }
+            2 => {
+                let keep_r: Vec<usize> = (0..h)
+                    .filter(|&r| (0..w).any(|c| g.cells[r * w + c] != bg))
+                    .collect();
+                let keep_c: Vec<usize> = (0..w)
+                    .filter(|&c| (0..h).any(|r| g.cells[r * w + c] != bg))
+                    .collect();
+                if keep_r.is_empty() || keep_c.is_empty() {
+                    return None;
+                }
+                let mut cells = Vec::with_capacity(keep_r.len() * keep_c.len());
+                for &r in &keep_r {
+                    for &c in &keep_c {
+                        cells.push(g.cells[r * w + c]);
+                    }
+                }
+                Some(Grid {
+                    height: keep_r.len(),
+                    width: keep_c.len(),
+                    cells,
+                })
+            }
+            3 => {
+                let n = extract_micro_components(g, bg, 2).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: n,
+                    width: 1,
+                    cells: vec![dom; n],
+                })
+            }
+            4 => {
+                let n = extract_micro_components(g, bg, 0).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: vec![dom; n],
+                })
+            }
+            5 => {
+                let n = extract_micro_components(g, bg, 0).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: n,
+                    width: 1,
+                    cells: vec![dom; n],
+                })
+            }
+            6 => {
+                let n = extract_micro_components(g, bg, 3).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: vec![dom; n],
+                })
+            }
+            7 => {
+                let n = extract_micro_components(g, bg, 2).len().min(h * w);
+                let dom = dom_fg_color(g, bg);
+                let mut cells = vec![bg; h * w];
+                for dst in cells.iter_mut().take(n) {
+                    *dst = dom;
+                }
+                Some(Grid {
+                    height: h,
+                    width: w,
+                    cells,
+                })
+            }
+            8 => {
+                // 1x1 dominant non-bg color swatch.
+                if !g.cells.iter().any(|&c| c != bg) {
+                    return None;
+                }
+                Some(Grid {
+                    height: 1,
+                    width: 1,
+                    cells: vec![dom_fg_color(g, bg)],
+                })
+            }
+            9 => {
+                // 1x1 exact center cell.
+                if h == 0 || w == 0 {
+                    return None;
+                }
+                Some(Grid {
+                    height: 1,
+                    width: 1,
+                    cells: vec![g.cells[(h / 2) * w + (w / 2)]],
+                })
+            }
+            10..=40 => {
+                // Fixed-width 1 x fw 8-conn component count bar.
+                let fw = (factor - 10) as usize;
+                if fw == 0 || fw > MAX_GRID_DIM {
+                    return None;
+                }
+                let n = extract_micro_components(g, bg, 2).len().min(fw);
+                let dom = dom_fg_color(g, bg);
+                let mut cells = vec![bg; fw];
+                for dst in cells.iter_mut().take(n) {
+                    *dst = dom;
+                }
+                Some(Grid {
+                    height: 1,
+                    width: fw,
+                    cells,
+                })
+            }
+            41 => {
+                // Variable n x 1 same-color 8-conn component count bar.
+                let n = extract_micro_components(g, bg, 3).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: n,
+                    width: 1,
+                    cells: vec![dom; n],
+                })
+            }
+            42 => {
+                // Variable 1 x n same-color 4-conn component count bar.
+                let n = extract_micro_components(g, bg, 1).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: vec![dom; n],
+                })
+            }
+            43 => {
+                // Variable n x 1 same-color 4-conn component count bar.
+                let n = extract_micro_components(g, bg, 1).len().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: n,
+                    width: 1,
+                    cells: vec![dom; n],
+                })
+            }
+            44 => {
+                // Variable 1 x n_px non-bg pixel count bar.
+                let n = g.cells.iter().filter(|&&c| c != bg).count().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: 1,
+                    width: n,
+                    cells: vec![dom; n],
+                })
+            }
+            45 => {
+                // Variable n_px x 1 non-bg pixel count bar.
+                let n = g.cells.iter().filter(|&&c| c != bg).count().clamp(1, MAX_GRID_DIM);
+                let dom = dom_fg_color(g, bg);
+                Some(Grid {
+                    height: n,
+                    width: 1,
+                    cells: vec![dom; n],
+                })
+            }
+            100..=130 => {
+                // Fixed-height fh x 1 8-conn component count bar.
+                let fh = (factor - 100) as usize;
+                if fh == 0 || fh > MAX_GRID_DIM {
+                    return None;
+                }
+                let n = extract_micro_components(g, bg, 2).len().min(fh);
+                let dom = dom_fg_color(g, bg);
+                let mut cells = vec![bg; fh];
+                for dst in cells.iter_mut().take(n) {
+                    *dst = dom;
+                }
+                Some(Grid {
+                    height: fh,
+                    width: 1,
+                    cells,
+                })
+            }
+            200..=230 => {
+                // Fixed-width 1 x fw 4-conn component count bar.
+                let fw = (factor - 200) as usize;
+                if fw == 0 || fw > MAX_GRID_DIM {
+                    return None;
+                }
+                let n = extract_micro_components(g, bg, 0).len().min(fw);
+                let dom = dom_fg_color(g, bg);
+                let mut cells = vec![bg; fw];
+                for dst in cells.iter_mut().take(n) {
+                    *dst = dom;
+                }
+                Some(Grid {
+                    height: 1,
+                    width: fw,
+                    cells,
+                })
+            }
+            300..=330 => {
+                // Fixed-width 1 x fw same-color 8-conn component count bar.
+                let fw = (factor - 300) as usize;
+                if fw == 0 || fw > MAX_GRID_DIM {
+                    return None;
+                }
+                let n = extract_micro_components(g, bg, 3).len().min(fw);
+                let dom = dom_fg_color(g, bg);
+                let mut cells = vec![bg; fw];
+                for dst in cells.iter_mut().take(n) {
+                    *dst = dom;
+                }
+                Some(Grid {
+                    height: 1,
+                    width: fw,
+                    cells,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn eval_grid_slide_mask(g: &Grid, m: &GridMask, bg: u8, dir_and_mode: i64) -> Option<Grid> {
+    if g.height != m.h || g.width != m.w {
+        return None;
+    }
+    let (h, w) = (g.height, g.width);
+    if dir_and_mode == 12 {
+        // Translate selected mask's bbox center to grid center (parity-safe).
+        let sel: Vec<(usize, usize, u8)> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| (r, c)))
+            .filter(|&(r, c)| m.bits[r * w + c] && g.cells[r * w + c] != bg)
+            .map(|(r, c)| (r, c, g.cells[r * w + c]))
+            .collect();
+        if sel.is_empty() {
+            return Some(g.clone());
+        }
+        let min_r = sel.iter().map(|x| x.0).min()?;
+        let max_r = sel.iter().map(|x| x.0).max()?;
+        let min_c = sel.iter().map(|x| x.1).min()?;
+        let max_c = sel.iter().map(|x| x.1).max()?;
+        let bh = max_r - min_r + 1;
+        let bw = max_c - min_c + 1;
+        let target_r = h.saturating_sub(bh) / 2;
+        let target_c = w.saturating_sub(bw) / 2;
+        let mut cells = g.cells.clone();
+        for &(r, c, _) in &sel {
+            cells[r * w + c] = bg;
+        }
+        for &(r, c, col) in &sel {
+            let nr = target_r + (r - min_r);
+            let nc = target_c + (c - min_c);
+            if nr < h && nc < w {
+                cells[nr * w + nc] = col;
+            }
+        }
+        return Some(Grid {
+            height: h,
+            width: w,
+            cells,
+        });
+    }
+    if (13..=16).contains(&dir_and_mode) {
+        // Per-component rigid gravity slide sorted front-to-back along (dr, dc).
+        // Build masked grid strictly over cells where `m` is true so unselected touching shapes
+        // never merge into the moving component!
+        let (dr, dc): (isize, isize) = match dir_and_mode - 13 {
+            0 => (-1, 0),
+            1 => (1, 0),
+            2 => (0, -1),
+            _ => (0, 1),
+        };
+        let masked_cells: Vec<u8> = g
+            .cells
+            .iter()
+            .zip(&m.bits)
+            .map(|(&c, &flag)| if flag { c } else { bg })
+            .collect();
+        let masked_g = Grid {
+            height: h,
+            width: w,
+            cells: masked_cells,
+        };
+        let mut all_comps = extract_micro_components(&masked_g, bg, 0);
+        if all_comps.is_empty() {
+            return Some(g.clone());
+        }
+        let mut working = g.cells.clone();
+        for comp in &all_comps {
+            for &(r, col) in &comp.cells {
+                working[r * w + col] = bg;
+            }
+        }
+        all_comps.sort_by_key(|c| match (dr, dc) {
+            (-1, 0) => (c.min_r as isize, c.min_c as isize),
+            (1, 0) => (-(c.max_r as isize), c.min_c as isize),
+            (0, -1) => (c.min_c as isize, c.min_r as isize),
+            _ => (-(c.max_c as isize), c.min_r as isize),
+        });
+        for comp in &all_comps {
+            let mut steps = 0isize;
+            'slide: loop {
+                let ns = steps + 1;
+                for &(r, col) in &comp.cells {
+                    let nr = r as isize + dr * ns;
+                    let nc = col as isize + dc * ns;
+                    if nr < 0 || nc < 0 || (nr as usize) >= h || (nc as usize) >= w {
+                        break 'slide;
+                    }
+                    if working[nr as usize * w + nc as usize] != bg {
+                        break 'slide;
+                    }
+                }
+                steps = ns;
+                if steps as usize > h.max(w) {
+                    break;
+                }
+            }
+            for &(r, col) in &comp.cells {
+                let nr = (r as isize + dr * steps) as usize;
+                let nc = (col as isize + dc * steps) as usize;
+                working[nr * w + nc] = g.cells[r * w + col];
+            }
+        }
+        return Some(Grid {
+            height: h,
+            width: w,
+            cells: working,
+        });
+    }
+    let dir = dir_and_mode.rem_euclid(4);
+    let mode = dir_and_mode.div_euclid(4);
+    let (dr, dc): (isize, isize) = match dir {
+        0 => (-1, 0),
+        1 => (1, 0),
+        2 => (0, -1),
+        _ => (0, 1),
+    };
+    let mut cells = g.cells.clone();
+    match mode {
+        0 => {
+            // Slide selected cells together as a rigid object until boundary or unselected fg barrier.
+            let sel: Vec<(usize, usize, u8)> = (0..h)
+                .flat_map(|r| (0..w).map(move |c| (r, c)))
+                .filter(|&(r, c)| m.bits[r * w + c] && g.cells[r * w + c] != bg)
+                .map(|(r, c)| (r, c, g.cells[r * w + c]))
+                .collect();
+            if sel.is_empty() {
+                return Some(Grid {
+                    height: h,
+                    width: w,
+                    cells,
+                });
+            }
+            let mut steps = 0isize;
+            'outer: loop {
+                let next_s = steps + 1;
+                for &(r, c, _) in &sel {
+                    let nr = r as isize + dr * next_s;
+                    let nc = c as isize + dc * next_s;
+                    if nr < 0 || nc < 0 || (nr as usize) >= h || (nc as usize) >= w {
+                        break 'outer;
+                    }
+                    let ni = nr as usize * w + nc as usize;
+                    if !m.bits[ni] && g.cells[ni] != bg {
+                        break 'outer;
+                    }
+                }
+                steps = next_s;
+                if steps as usize > h.max(w) {
+                    break;
+                }
+            }
+            for &(r, c, _) in &sel {
+                cells[r * w + c] = bg;
+            }
+            for &(r, c, col) in &sel {
+                let nr = (r as isize + dr * steps) as usize;
+                let nc = (c as isize + dc * steps) as usize;
+                cells[nr * w + nc] = col;
+            }
+        }
+        1 => {
+            // Ray-extend each selected fg cell along `dir` until boundary or any fg barrier.
+            for r in 0..h {
+                for c in 0..w {
+                    if !m.bits[r * w + c] {
+                        continue;
+                    }
+                    let col = g.cells[r * w + c];
+                    if col == bg {
+                        continue;
+                    }
+                    let mut nr = r as isize + dr;
+                    let mut nc = c as isize + dc;
+                    while nr >= 0 && nc >= 0 && (nr as usize) < h && (nc as usize) < w {
+                        let ni = nr as usize * w + nc as usize;
+                        if g.cells[ni] != bg {
+                            break;
+                        }
+                        cells[ni] = col;
+                        nr += dr;
+                        nc += dc;
+                    }
+                }
+            }
+        }
+        _ => {
+            // Pack selected cells flush against `dir` edge, preserving order along each row/col.
+            if dr != 0 {
+                for c in 0..w {
+                    let mut vals = Vec::new();
+                    for r in 0..h {
+                        if m.bits[r * w + c] && g.cells[r * w + c] != bg {
+                            vals.push(g.cells[r * w + c]);
+                            cells[r * w + c] = bg;
+                        }
+                    }
+                    if dr < 0 {
+                        let mut wr = 0usize;
+                        for v in vals {
+                            while wr < h && cells[wr * w + c] != bg {
+                                wr += 1;
+                            }
+                            if wr < h {
+                                cells[wr * w + c] = v;
+                                wr += 1;
+                            }
+                        }
+                    } else {
+                        let mut wr = h as isize - 1;
+                        for v in vals.into_iter().rev() {
+                            while wr >= 0 && cells[wr as usize * w + c] != bg {
+                                wr -= 1;
+                            }
+                            if wr >= 0 {
+                                cells[wr as usize * w + c] = v;
+                                wr -= 1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for r in 0..h {
+                    let mut vals = Vec::new();
+                    for c in 0..w {
+                        if m.bits[r * w + c] && g.cells[r * w + c] != bg {
+                            vals.push(g.cells[r * w + c]);
+                            cells[r * w + c] = bg;
+                        }
+                    }
+                    if dc < 0 {
+                        let mut wc = 0usize;
+                        for v in vals {
+                            while wc < w && cells[r * w + wc] != bg {
+                                wc += 1;
+                            }
+                            if wc < w {
+                                cells[r * w + wc] = v;
+                                wc += 1;
+                            }
+                        }
+                    } else {
+                        let mut wc = w as isize - 1;
+                        for v in vals.into_iter().rev() {
+                            while wc >= 0 && cells[r * w + wc as usize] != bg {
+                                wc -= 1;
+                            }
+                            if wc >= 0 {
+                                cells[r * w + wc as usize] = v;
+                                wc -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(Grid {
+        height: h,
+        width: w,
+        cells,
+    })
 }
 
 fn shared_value_equal(
@@ -872,7 +2358,7 @@ fn shared_value_semantic_key(
 pub struct MicroKernelHost {
     pub grids: Vec<GridState>,
     pub masks: Vec<GridMask>,
-    pub cid_to_op: HashMap<ConceptId, VisualMicroOp>,
+    pub cid_to_op: Arc<HashMap<ConceptId, VisualMicroOp>>,
 }
 
 impl MicroKernelHost {
@@ -880,7 +2366,7 @@ impl MicroKernelHost {
         Self {
             grids: Vec::new(),
             masks: Vec::new(),
-            cid_to_op: reg.cid_to_op.clone(),
+            cid_to_op: Arc::clone(&reg.cid_to_op),
         }
     }
 
@@ -1006,7 +2492,7 @@ impl ProgramHost for MicroKernelHost {
 pub struct HybridVisualHost {
     pub og: ObjectGraphHost,
     pub masks: Vec<GridMask>,
-    pub micro_cid_to_op: HashMap<ConceptId, VisualMicroOp>,
+    pub micro_cid_to_op: Arc<HashMap<ConceptId, VisualMicroOp>>,
 }
 
 impl HybridVisualHost {
@@ -1015,7 +2501,7 @@ impl HybridVisualHost {
             og,
             masks: Vec::new(),
             micro_cid_to_op: micro_reg
-                .map(|r| r.cid_to_op.clone())
+                .map(|r| Arc::clone(&r.cid_to_op))
                 .unwrap_or_default(),
         }
     }
@@ -1083,12 +2569,15 @@ impl ProgramHost for HybridVisualHost {
         support: usize,
         mdl_gain: f32,
     ) -> bool {
+        if arity == 0 {
+            return true;
+        }
+        if matches!(body, ConceptExpr::Compose { .. }) {
+            return body.ast_cost() > 14 && support < 2;
+        }
         if let ConceptExpr::Call { concept, .. } = body {
-            if self.micro_cid_to_op.contains_key(concept) {
-                if arity == 0 || (body.ast_cost() > 12 && support < 2) {
-                    return true;
-                }
-                return false;
+            if !self.og.cid_to_op.contains_key(concept) {
+                return body.ast_cost() > 14 && support < 2;
             }
         }
         self.og
@@ -1171,7 +2660,7 @@ fn expr_count_skills(expr: &ConceptExpr, library: &ConceptProgramLibrary) -> usi
         .count()
 }
 
-fn expr_uses_only_micro_and_skills(
+pub(crate) fn expr_uses_only_micro_and_skills(
     expr: &ConceptExpr,
     reg: &MicroKernelRegistry,
     library: &ConceptProgramLibrary,
@@ -1224,7 +2713,7 @@ fn mask_f1_single(pred: &GridMask, target: &GridMask) -> f32 {
         }
     }
     if tp == 0 {
-        return 0.0;
+        return if fp == 0 && fn_ == 0 { 1.0 } else { 0.0 };
     }
     (2.0 * tp as f32) / (2.0 * tp as f32 + fp as f32 + fn_ as f32)
 }
@@ -1262,15 +2751,37 @@ fn grid_total_cells(targets: &[Grid]) -> usize {
     targets.iter().map(|t| t.cells.len()).sum()
 }
 
-fn masks_semantic_key(masks: &[GridMask]) -> String {
-    let mut s = String::new();
-    for (i, m) in masks.iter().enumerate() {
-        if i > 0 {
-            s.push('|');
-        }
-        m.canonical_key(&mut s);
+fn masks_semantic_hash(masks: &[GridMask]) -> (u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x517cc1b727220a95u64;
+    for m in masks {
+        let mh = m.hash_u64();
+        h1 = h1.wrapping_mul(0x100000001b3) ^ mh ^ ((m.h as u64) << 16) ^ (m.w as u64);
+        h2 = h2
+            .wrapping_add(mh.wrapping_mul(0x9e3779b97f4a7c15))
+            .rotate_left(17)
+            ^ ((m.h as u64) << 32)
+            ^ (m.w as u64);
     }
-    s
+    (h1, h2)
+}
+
+fn grids_semantic_hash(grids: &[Grid]) -> (u64, u64) {
+    let mut h1 = 0xcbf29ce484222325u64;
+    let mut h2 = 0x517cc1b727220a95u64;
+    for g in grids {
+        let mut gh = 0xcbf29ce484222325u64;
+        for &c in &g.cells {
+            gh = gh.wrapping_mul(0x100000001b3) ^ (c as u64);
+        }
+        h1 = h1.wrapping_mul(0x100000001b3) ^ gh ^ ((g.height as u64) << 16) ^ (g.width as u64);
+        h2 = h2
+            .wrapping_add(gh.wrapping_mul(0x9e3779b97f4a7c15))
+            .rotate_left(17)
+            ^ ((g.height as u64) << 32)
+            ^ (g.width as u64);
+    }
+    (h1, h2)
 }
 
 fn grids_semantic_key(grids: &[Grid]) -> String {
@@ -1305,6 +2816,7 @@ pub struct MicroSynthResult {
 #[derive(Clone)]
 struct MaskCand {
     expr: ConceptExpr,
+    masks: Vec<GridMask>,
     score: f32,
     cost: usize,
 }
@@ -1315,9 +2827,10 @@ fn eval_mask_expr_batch(
     reg: &MicroKernelRegistry,
     library: &ConceptProgramLibrary,
 ) -> Option<Vec<GridMask>> {
+    let mut host = MicroKernelHost::from_registry(reg);
     let mut out = Vec::with_capacity(inputs.len());
     for g in inputs {
-        let mut host = MicroKernelHost::from_registry(reg);
+        host.reset();
         let gh = host.insert_grid(GridState::from_input(g));
         let val = evaluate_expr(expr, &[gh], library, &mut host, EvalBudget::default()).ok()?;
         let m = host.get_mask(&val)?.clone();
@@ -1332,9 +2845,10 @@ fn eval_grid_expr_batch(
     reg: &MicroKernelRegistry,
     library: &ConceptProgramLibrary,
 ) -> Option<Vec<Grid>> {
+    let mut host = MicroKernelHost::from_registry(reg);
     let mut out = Vec::with_capacity(inputs.len());
     for g in inputs {
-        let mut host = MicroKernelHost::from_registry(reg);
+        host.reset();
         let gh = host.insert_grid(GridState::from_input(g));
         let val = evaluate_expr(expr, &[gh], library, &mut host, EvalBudget::default()).ok()?;
         let res = host.get_grid(&val)?.current.clone();
@@ -1345,17 +2859,28 @@ fn eval_grid_expr_batch(
 
 fn infer_witness_color_modes(train: &[GridPair]) -> Vec<i64> {
     let mut modes = Vec::new();
-    let mut painted_colors: BTreeSet<u8> = BTreeSet::new();
+    let mut painted_counts = [0usize; 10];
     let mut all_same_color: Option<u8> = None;
     let mut saw_paint = false;
+    let mut saw_erase_to_bg = false;
+    let mut saw_non_zero_bg = false;
     for p in train {
         if p.input.height != p.output.height || p.input.width != p.output.width {
             continue;
         }
+        let out_bg = GridState::from_input(&p.output).bg;
+        if out_bg != 0 {
+            saw_non_zero_bg = true;
+        }
         for (&ic, &oc) in p.input.cells.iter().zip(p.output.cells.iter()) {
             if ic != oc {
                 saw_paint = true;
-                painted_colors.insert(oc);
+                if (oc as usize) < 10 {
+                    painted_counts[oc as usize] += 1;
+                }
+                if oc == out_bg {
+                    saw_erase_to_bg = true;
+                }
                 if all_same_color.is_none() {
                     all_same_color = Some(oc);
                 } else if all_same_color != Some(oc) {
@@ -1364,16 +2889,56 @@ fn infer_witness_color_modes(train: &[GridPair]) -> Vec<i64> {
             }
         }
     }
+    let mut painted_sorted: Vec<(usize, u8)> = painted_counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &n)| n > 0)
+        .map(|(c, &n)| (n, c as u8))
+        .collect();
+    painted_sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let erase_mode = if saw_non_zero_bg { -6i64 } else { 0i64 };
     if let Some(c) = all_same_color.filter(|&x| x <= 9) {
+        if saw_erase_to_bg && saw_non_zero_bg {
+            modes.push(-6);
+        }
         modes.push(c as i64);
+    } else if all_same_color == Some(255) {
+        // Interleave top painted literal colors with dynamic relational modes so BOTH
+        // 2-step literal-color compositions (`Tier2`) AND multi-color dynamic rules (`-3/-4/-5`)
+        // always appear inside Pass 2a's top-4 color sweep!
+        let mut lit_iter = painted_sorted.iter().map(|&(_, c)| c as i64);
+        if let Some(c1) = lit_iter.next() {
+            modes.push(c1);
+        }
+        modes.push(-3);
+        if let Some(c2) = lit_iter.next() {
+            if !modes.contains(&c2) {
+                modes.push(c2);
+            }
+        }
+        if !modes.contains(&-4) {
+            modes.push(-4);
+        }
+        if saw_erase_to_bg && !modes.contains(&erase_mode) {
+            modes.push(erase_mode);
+        }
+        for m in [-5i64, -1, -2] {
+            if !modes.contains(&m) {
+                modes.push(m);
+            }
+        }
     }
-    for &c in &painted_colors {
+    for &(_, c) in &painted_sorted {
         if c <= 9 && !modes.contains(&(c as i64)) {
             modes.push(c as i64);
         }
     }
-    // Always consider dynamic color modes (dominant/rarest/maj-N4/maj-N8/ray) + bg 0.
-    for m in [-1i64, -2, -3, -4, -5, 0] {
+    if saw_erase_to_bg && !modes.contains(&erase_mode) {
+        let pos = modes.len().min(2);
+        modes.insert(pos, erase_mode);
+    }
+    // Always consider dynamic color modes (dominant/rarest/maj-N4/maj-N8/ray) + bg erase.
+    for m in [-1i64, -2, -3, -4, -5, -6, 0] {
         if !modes.contains(&m) {
             modes.push(m);
         }
@@ -1385,14 +2950,18 @@ fn infer_witness_color_modes(train: &[GridPair]) -> Vec<i64> {
     modes
 }
 
-fn compute_witness_mask_sets(train: &[GridPair]) -> Vec<Vec<GridMask>> {
+fn compute_witness_mask_sets(train: &[GridPair]) -> Vec<(Vec<GridMask>, f32, bool)> {
     let mut out = Vec::new();
     let mut changed = Vec::with_capacity(train.len());
     let mut painted_fg = Vec::with_capacity(train.len());
     let mut erased = Vec::with_capacity(train.len());
     let mut fg_out = Vec::with_capacity(train.len());
     let mut colors_seen: BTreeSet<u8> = BTreeSet::new();
-    for p in train {
+    let out_bgs: Vec<u8> = train
+        .iter()
+        .map(|p| GridState::from_input(&p.output).bg)
+        .collect();
+    for (p, &obg) in train.iter().zip(&out_bgs) {
         let (h, w) = (p.input.height, p.input.width);
         let mut ch = vec![false; h * w];
         let mut pf = vec![false; h * w];
@@ -1401,14 +2970,14 @@ fn compute_witness_mask_sets(train: &[GridPair]) -> Vec<Vec<GridMask>> {
         for (i, (&ic, &oc)) in p.input.cells.iter().zip(p.output.cells.iter()).enumerate() {
             if ic != oc {
                 ch[i] = true;
-                if oc != 0 {
+                if oc != obg {
                     pf[i] = true;
                     colors_seen.insert(oc);
                 } else {
                     er[i] = true;
                 }
             }
-            if oc != 0 {
+            if oc != obg {
                 fo[i] = true;
             }
         }
@@ -1418,16 +2987,16 @@ fn compute_witness_mask_sets(train: &[GridPair]) -> Vec<Vec<GridMask>> {
         fg_out.push(GridMask { h, w, bits: fo });
     }
     if changed.iter().any(|m| !m.is_empty_mask()) {
-        out.push(changed);
+        out.push((changed, 1.0, true));
     }
     if painted_fg.iter().any(|m| !m.is_empty_mask()) {
-        out.push(painted_fg);
+        out.push((painted_fg, 1.0, true));
     }
     if erased.iter().any(|m| !m.is_empty_mask()) {
-        out.push(erased);
+        out.push((erased, 1.0, true));
     }
     if fg_out.iter().any(|m| !m.is_empty_mask()) {
-        out.push(fg_out);
+        out.push((fg_out, 0.72, false));
     }
     for col in colors_seen.into_iter().take(4) {
         let by_c: Vec<GridMask> = train
@@ -1447,17 +3016,25 @@ fn compute_witness_mask_sets(train: &[GridPair]) -> Vec<Vec<GridMask>> {
                 }
             })
             .collect();
-        if by_c.iter().all(|m| !m.is_empty_mask()) {
-            out.push(by_c);
+        if by_c.iter().any(|m| !m.is_empty_mask()) {
+            out.push((by_c, 1.0, true));
         }
     }
     out
 }
 
-fn best_witness_f1(masks: &[GridMask], targets: &[Vec<GridMask>]) -> f32 {
+fn best_witness_f1(masks: &[GridMask], targets: &[(Vec<GridMask>, f32, bool)]) -> f32 {
     targets
         .iter()
-        .map(|t| mask_f1_mean(masks, t))
+        .map(|(t, wt, _)| mask_f1_mean(masks, t) * *wt)
+        .fold(0.0f32, f32::max)
+}
+
+fn best_delta_witness_f1(masks: &[GridMask], targets: &[(Vec<GridMask>, f32, bool)]) -> f32 {
+    targets
+        .iter()
+        .filter(|(_, _, is_delta)| *is_delta)
+        .map(|(t, _, _)| mask_f1_mean(masks, t))
         .fold(0.0f32, f32::max)
 }
 
@@ -1486,8 +3063,8 @@ fn synthesize_micro_single_stage(
     let mut best_acc = 0.0f32;
     let mut best_cost = usize::MAX;
     let mut best_skills = 0usize;
-    let mut seen_masks: HashSet<String> = HashSet::new();
-    let mut seen_grids: HashSet<String> = HashSet::new();
+    let mut seen_masks: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen_grids: HashSet<(u64, u64)> = HashSet::new();
     let mut pool: Vec<MaskCand> = Vec::new();
     let mut intermediates: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::new();
 
@@ -1510,19 +3087,21 @@ fn synthesize_micro_single_stage(
             best_cost = cost;
             best_skills = skills;
         }
-        let gkey = grids_semantic_key(preds);
+        let gkey = grids_semantic_hash(preds);
         if seen_grids.insert(gkey) {
             intermediates.push((expr, preds.to_vec(), acc));
         }
         exact
     };
 
-    // Priority 0: Try unary AND arity-2 Stitch skills directly, tightly capped so learned
-    // skills never starve Stage-1a/2 witness-mask search or narrow Stage-3 Compose branches!
-    let skill_cap = if budget <= 24 {
+    // Priority 0: Try top-ranked unary AND arity-2 Stitch skills directly, tightly bounded
+    // so learned skills never starve Stage-1a/2 primitives (and never push low-progress noise!).
+    let skill_cap = if budget <= 6 {
         0
+    } else if budget <= 24 {
+        (budget / 3).clamp(3, 6)
     } else {
-        (budget / 8).min(8)
+        (budget / 8).clamp(4, 6)
     };
     let mut skill_order: Vec<(f32, ConceptId, u8)> = library
         .programs
@@ -1547,12 +3126,42 @@ fn synthesize_micro_single_stage(
         if nodes_used >= skill_cap {
             break;
         }
+        let body_is_mask = library.get(*cid).is_some_and(|p| {
+            let mut cur = &p.body;
+            while let ConceptExpr::Compose { second, .. } = cur {
+                cur = second;
+            }
+            match cur {
+                ConceptExpr::Call { concept, .. } => reg
+                    .cid_to_op
+                    .get(concept)
+                    .is_some_and(|op| !op.returns_grid()),
+                _ => false,
+            }
+        });
         if *arity == 1 {
-            nodes_used += 1;
             let expr = ConceptExpr::Call {
                 concept: *cid,
                 args: vec![ConceptExpr::Var(0)],
             };
+            if body_is_mask {
+                if let Some(ms) = eval_mask_expr_batch(&expr, &inputs, reg, library) {
+                    if ms.iter().any(|m| !m.is_empty_mask()) {
+                        let mk = masks_semantic_hash(&ms);
+                        if seen_masks.insert(mk) {
+                            let sc = best_delta_witness_f1(&ms, &targets);
+                            pool.push(MaskCand {
+                                expr,
+                                masks: ms,
+                                score: sc,
+                                cost: 1,
+                            });
+                        }
+                    }
+                }
+                continue;
+            }
+            nodes_used += 1;
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
                 if consider_grid(expr.clone(), &preds, 1) {
                     return (
@@ -1567,12 +3176,13 @@ fn synthesize_micro_single_stage(
                     );
                 }
             } else if let Some(ms) = eval_mask_expr_batch(&expr, &inputs, reg, library) {
-                let mk = masks_semantic_key(&ms);
+                let mk = masks_semantic_hash(&ms);
                 if seen_masks.insert(mk) {
-                    let sc = best_witness_f1(&ms, &targets);
+                    let sc = best_delta_witness_f1(&ms, &targets);
                     pool.push(MaskCand {
                         expr,
-                        score: sc + 0.05,
+                        masks: ms,
+                        score: sc,
                         cost: 1,
                     });
                 }
@@ -1611,9 +3221,9 @@ fn synthesize_micro_single_stage(
         }
     }
 
-    // Also try painting directly with any exact-witness-matching Stitch mask skill before expanding!
+    // Also try painting directly with any high-delta-witness-matching Stitch mask skill!
     for mc in &pool {
-        if mc.score >= 0.90 && nodes_used < budget {
+        if mc.score >= 0.92 && nodes_used < budget {
             for &cm in color_modes.iter().take(4) {
                 if nodes_used >= budget {
                     break;
@@ -1646,17 +3256,64 @@ fn synthesize_micro_single_stage(
     }
 
     // Stage 1a: Seed base masks (NonZero, ColorEq, CoordMod, Border).
-    let mut add_mask = |expr: ConceptExpr, cost: usize| {
+    let target_has_full = targets
+        .iter()
+        .any(|(ts, _, _)| ts.iter().all(|m| m.count_true() == m.bits.len()));
+    type FgBgPair<'a> = (&'a ConceptExpr, &'a Option<Vec<GridMask>>, &'a ConceptExpr, &'a Option<Vec<GridMask>>);
+    let mut add_mask_opt = |expr: ConceptExpr, cost: usize, pair_with: Option<FgBgPair<'_>>| {
         if let Some(ms) = eval_mask_expr_batch(&expr, &inputs, reg, library) {
-            if ms.iter().all(|m| !m.is_empty_mask()) {
-                let mk = masks_semantic_key(&ms);
+            let all_full = ms.iter().all(|m| m.count_true() == m.bits.len());
+            if ms.iter().any(|m| !m.is_empty_mask()) && (!all_full || target_has_full) {
+                let mk = masks_semantic_hash(&ms);
                 if seen_masks.insert(mk) {
                     let sc = best_witness_f1(&ms, &targets);
                     pool.push(MaskCand {
-                        expr,
+                        expr: expr.clone(),
+                        masks: ms.clone(),
                         score: sc,
                         cost,
                     });
+                }
+            }
+            if let Some((e_nz, c_nz, e_bg, c_bg)) = pair_with {
+                for (tag_expr, tag_ms_opt) in [(e_nz, c_nz), (e_bg, c_bg)] {
+                    let Some(t_ms) = tag_ms_opt else {
+                        continue;
+                    };
+                    if t_ms.len() != ms.len() {
+                        continue;
+                    }
+                    let mut inter = Vec::with_capacity(ms.len());
+                    let mut ok = true;
+                    for (a, b) in t_ms.iter().zip(&ms) {
+                        if a.h != b.h || a.w != b.w {
+                            ok = false;
+                            break;
+                        }
+                        inter.push(GridMask {
+                            h: a.h,
+                            w: a.w,
+                            bits: a.bits.iter().zip(&b.bits).map(|(&x, &y)| x && y).collect(),
+                        });
+                    }
+                    if ok {
+                        let af = inter.iter().all(|m| m.count_true() == m.bits.len());
+                        if inter.iter().any(|m| !m.is_empty_mask()) && (!af || target_has_full) {
+                            let mk = masks_semantic_hash(&inter);
+                            if seen_masks.insert(mk) {
+                                let sc = best_witness_f1(&inter, &targets);
+                                pool.push(MaskCand {
+                                    expr: ConceptExpr::Call {
+                                        concept: reg.cid(VisualMicroOp::MaskAnd),
+                                        args: vec![tag_expr.clone(), expr.clone()],
+                                    },
+                                    masks: inter,
+                                    score: sc,
+                                    cost: cost + 1,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1666,12 +3323,12 @@ fn synthesize_micro_single_stage(
         concept: reg.cid(VisualMicroOp::MaskNonZero),
         args: vec![ConceptExpr::Var(0)],
     };
-    add_mask(base_nz.clone(), 1);
+    add_mask_opt(base_nz.clone(), 1, None);
     let base_bg = ConceptExpr::Call {
         concept: reg.cid(VisualMicroOp::MaskNot),
         args: vec![base_nz.clone()],
     };
-    add_mask(base_bg.clone(), 2);
+    add_mask_opt(base_bg.clone(), 2, None);
     // Border mask: min(r,H-1-r)==0 OR min(c,W-1-c)==0
     let b_row = ConceptExpr::Call {
         concept: reg.cid(VisualMicroOp::MaskCoordMod),
@@ -1695,10 +3352,15 @@ fn synthesize_micro_single_stage(
         concept: reg.cid(VisualMicroOp::MaskOr),
         args: vec![b_row, b_col],
     };
-    add_mask(border.clone(), 3);
+    add_mask_opt(border.clone(), 3, None);
+    // Pre-cache base_nz and base_bg masks so stencil/ray/shift/reflect masks immediately
+    // generate `base_nz & s` and `base_bg & s` in memory with ZERO extra AST evals!
+    let nz_cached = eval_mask_expr_batch(&base_nz, &inputs, reg, library);
+    let bg_cached = eval_mask_expr_batch(&base_bg, &inputs, reg, library);
+    let fg_bg = Some((&base_nz, &nz_cached, &base_bg, &bg_cached));
     // Checkerboard parity mask: (r+c) % 2 == 0 and == 1
     for rem in [0i64, 1] {
-        add_mask(
+        add_mask_opt(
             ConceptExpr::Call {
                 concept: reg.cid(VisualMicroOp::MaskCoordMod),
                 args: vec![
@@ -1709,16 +3371,18 @@ fn synthesize_micro_single_stage(
                 ],
             },
             1,
+            fg_bg,
         );
     }
     // Common fg colors from input grids (dom/rarest + top 2 exact).
     for cm in [-1i64, -2] {
-        add_mask(
+        add_mask_opt(
             ConceptExpr::Call {
                 concept: reg.cid(VisualMicroOp::MaskColorEq),
                 args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(cm))],
             },
             1,
+            None,
         );
     }
 
@@ -1735,7 +3399,7 @@ fn synthesize_micro_single_stage(
         (VisualMicroOp::MaskN8Count, 3, 3),       // Conway birth == 3
         (VisualMicroOp::MaskN8Count, 0, 0),       // strictly isolated 8-conn
     ] {
-        add_mask(
+        add_mask_opt(
             ConceptExpr::Call {
                 concept: reg.cid(op),
                 args: vec![
@@ -1745,6 +3409,7 @@ fn synthesize_micro_single_stage(
                 ],
             },
             2,
+            fg_bg,
         );
     }
     // Enclosed holes: !flood(border, fg, 4) & !fg
@@ -1764,7 +3429,7 @@ fn synthesize_micro_single_stage(
         concept: reg.cid(VisualMicroOp::MaskAnd),
         args: vec![not_outside, base_bg.clone()],
     };
-    add_mask(holes, 5);
+    add_mask_opt(holes, 5, None);
     // Horizontal & vertical between-walls rays.
     let ray_u = ConceptExpr::Call {
         concept: reg.cid(VisualMicroOp::MaskRayVisible),
@@ -1790,21 +3455,22 @@ fn synthesize_micro_single_stage(
         concept: reg.cid(VisualMicroOp::MaskAnd),
         args: vec![ray_u, ray_d],
     };
-    add_mask(between_h, 3);
-    add_mask(between_v, 3);
+    add_mask_opt(between_h, 3, fg_bg);
+    add_mask_opt(between_v, 3, fg_bg);
     // H-mirror & V-mirror reflection masks (gap completion / symmetry).
     for ax in [0i64, 1, 2] {
-        add_mask(
+        add_mask_opt(
             ConceptExpr::Call {
                 concept: reg.cid(VisualMicroOp::MaskReflect),
                 args: vec![base_nz.clone(), ConceptExpr::Const(ConceptValue::Int(ax))],
             },
             2,
+            fg_bg,
         );
     }
     // Single-step shifts (drop shadows / directional halos).
     for &(dr, dc) in &[(1i64, 1i64), (1, 0), (0, 1), (-1, 0), (0, -1), (-1, -1)] {
-        add_mask(
+        add_mask_opt(
             ConceptExpr::Call {
                 concept: reg.cid(VisualMicroOp::MaskShift),
                 args: vec![
@@ -1814,17 +3480,97 @@ fn synthesize_micro_single_stage(
                 ],
             },
             2,
+            fg_bg,
         );
+    }
+    // Parity-symmetric grid center mask (`Center`).
+    add_mask_opt(
+        ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskCoordMod),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(6)),
+                ConceptExpr::Const(ConceptValue::Int(1)),
+                ConceptExpr::Const(ConceptValue::Int(0)),
+            ],
+        },
+        1,
+        fg_bg,
+    );
+    // Connected-component structural selectors + inverted keep-only masks.
+    // Includes morphological 2x2 opening (23) and 1px barnacle/speckle removal (24).
+    for conn in [0i64, 1, 2, 3] {
+        for rkey in 0..=24i64 {
+            if (conn == 1 || conn == 3)
+                && !matches!(rkey, 0 | 1 | 2 | 8 | 9 | 13 | 15 | 21 | 23 | 24)
+            {
+                continue;
+            }
+            let comp_e = ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskComponentSelect),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Const(ConceptValue::Int(conn)),
+                    ConceptExpr::Const(ConceptValue::Int(rkey)),
+                ],
+            };
+            add_mask_opt(comp_e.clone(), 2, None);
+            add_mask_opt(
+                ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskNot),
+                    args: vec![comp_e],
+                },
+                3,
+                None,
+            );
+        }
     }
 
     // Stage 1b: Boolean pair intersections/unions/xors among top-scored masks.
+    // Always retain core structural primitives (base_nz, base_bg, N4/N8 counts, flood, rays)
+    // alongside top-scoring component selectors so Stage 1b never gets crowded out!
     pool.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.cost.cmp(&b.cost))
     });
-    let top_a: Vec<MaskCand> = pool.iter().take(18).cloned().collect();
+    let mut top_a: Vec<MaskCand> = Vec::with_capacity(22);
+    let mut comp_added = 0usize;
+    let is_comp_expr = |e: &ConceptExpr| -> bool {
+        match e {
+            ConceptExpr::Call { concept, args } => {
+                reg.cid_to_op.get(concept) == Some(&VisualMicroOp::MaskComponentSelect)
+                    || (reg.cid_to_op.get(concept) == Some(&VisualMicroOp::MaskNot)
+                        && args.first().is_some_and(|inner| {
+                            matches!(inner, ConceptExpr::Call { concept: c2, .. } if reg.cid_to_op.get(c2) == Some(&VisualMicroOp::MaskComponentSelect))
+                        }))
+            }
+            _ => false,
+        }
+    };
+    for mc in &pool {
+        if top_a.len() >= 18 {
+            break;
+        }
+        if is_comp_expr(&mc.expr) {
+            if comp_added >= 6 {
+                continue;
+            }
+            comp_added += 1;
+        }
+        top_a.push(mc.clone());
+    }
+    // Always guarantee `base_nz` and `base_bg` participate in Stage 1b pairs.
+    let nz_sig = base_nz.canonical_signature(0);
+    let bg_sig = base_bg.canonical_signature(0);
+    for core_sig in [&nz_sig, &bg_sig] {
+        if !top_a.iter().any(|c| c.expr.canonical_signature(0) == *core_sig) {
+            if let Some(found) = pool.iter().find(|c| c.expr.canonical_signature(0) == *core_sig) {
+                top_a.push(found.clone());
+            }
+        }
+    }
     let mut pair_cands: Vec<MaskCand> = Vec::new();
     for i in 0..top_a.len() {
         for j in 0..top_a.len() {
@@ -1835,22 +3581,50 @@ fn synthesize_micro_single_stage(
                 if matches!(bop, VisualMicroOp::MaskOr | VisualMicroOp::MaskXor) && j < i {
                     continue;
                 }
-                let expr = ConceptExpr::Call {
-                    concept: reg.cid(bop),
-                    args: vec![top_a[i].expr.clone(), top_a[j].expr.clone()],
-                };
-                if let Some(ms) = eval_mask_expr_batch(&expr, &inputs, reg, library) {
-                    if ms.iter().all(|m| !m.is_empty_mask()) {
-                        let sc = best_witness_f1(&ms, &targets);
-                        if sc > top_a[i].score.max(top_a[j].score) + 0.02 || sc >= 0.99 {
-                            let mk = masks_semantic_key(&ms);
-                            if seen_masks.insert(mk) {
-                                pair_cands.push(MaskCand {
-                                    expr,
-                                    score: sc,
-                                    cost: top_a[i].cost + top_a[j].cost + 1,
-                                });
-                            }
+                if top_a[i].masks.len() != top_a[j].masks.len() {
+                    continue;
+                }
+                let mut combined = Vec::with_capacity(top_a[i].masks.len());
+                let mut ok = true;
+                for (ma, mb) in top_a[i].masks.iter().zip(top_a[j].masks.iter()) {
+                    if ma.h != mb.h || ma.w != mb.w {
+                        ok = false;
+                        break;
+                    }
+                    let bits = match bop {
+                        VisualMicroOp::MaskAnd => {
+                            ma.bits.iter().zip(&mb.bits).map(|(&a, &b)| a && b).collect()
+                        }
+                        VisualMicroOp::MaskOr => {
+                            ma.bits.iter().zip(&mb.bits).map(|(&a, &b)| a || b).collect()
+                        }
+                        _ => ma.bits.iter().zip(&mb.bits).map(|(&a, &b)| a ^ b).collect(),
+                    };
+                    combined.push(GridMask {
+                        h: ma.h,
+                        w: ma.w,
+                        bits,
+                    });
+                }
+                let all_full = combined.iter().all(|m| m.count_true() == m.bits.len());
+                if ok
+                    && combined.iter().any(|m| !m.is_empty_mask())
+                    && (!all_full || target_has_full)
+                {
+                    let sc = best_witness_f1(&combined, &targets);
+                    if sc > top_a[i].score.max(top_a[j].score) + 0.02 || sc >= 0.99 {
+                        let mk = masks_semantic_hash(&combined);
+                        if seen_masks.insert(mk) {
+                            let expr = ConceptExpr::Call {
+                                concept: reg.cid(bop),
+                                args: vec![top_a[i].expr.clone(), top_a[j].expr.clone()],
+                            };
+                            pair_cands.push(MaskCand {
+                                expr,
+                                masks: combined,
+                                score: sc,
+                                cost: top_a[i].cost + top_a[j].cost + 1,
+                            });
                         }
                     }
                 }
@@ -1868,12 +3642,12 @@ fn synthesize_micro_single_stage(
     // Stage 2: Paint top-ranked masks, witness-matched colors first so Stage-1 & Compose
     // never waste nodes on irrelevant color modes or low-F1 masks.
     let paint_budget = pool.iter().take(18).cloned().collect::<Vec<_>>();
-    // Pass 2a: top 3 color modes across top 10 masks (<= 30 nodes, finds almost all Tier-1!).
+    // Pass 2a: top 4 color modes across top 10 masks (interleaves literal colors + -3/-4).
     for mc in paint_budget.iter().take(10) {
         if mc.score < 0.20 {
             continue;
         }
-        for &cm in color_modes.iter().take(3) {
+        for &cm in color_modes.iter().take(4) {
             if nodes_used >= budget {
                 break;
             }
@@ -1905,6 +3679,115 @@ fn synthesize_micro_single_stage(
             break;
         }
     }
+    // Run GridShift, GridResample(2, 7), and GridSlideMask (0..=12, including center-translate
+    // mode 12!) BEFORE Pass 2b when budget > 24. Narrow Stage-3 Compose sub-calls skip these so
+    // all branch nodes go to witness-gated skills + mask paints.
+    if budget > 24 {
+        for &(dr, dc) in &[(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1)] {
+            if nodes_used >= budget {
+                break;
+            }
+            nodes_used += 1;
+            let expr = ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridShift),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Const(ConceptValue::Int(dr)),
+                    ConceptExpr::Const(ConceptValue::Int(dc)),
+                ],
+            };
+            if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+                if consider_grid(expr, &preds, 1) {
+                    return (
+                        MicroSynthResult {
+                            expr: best_expr,
+                            train_exact: true,
+                            best_acc: 1.0,
+                            nodes_used,
+                            skill_invocations: best_skills,
+                        },
+                        intermediates,
+                    );
+                }
+            }
+        }
+        // Check `GridResample(2, 7)` (same-dims top-left tally) when counts match output fg cells.
+        if nodes_used < budget {
+            nodes_used += 1;
+            let expr = ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridResample),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Const(ConceptValue::Int(2)),
+                    ConceptExpr::Const(ConceptValue::Int(7)),
+                ],
+            };
+            if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+                if consider_grid(expr, &preds, 1) {
+                    return (
+                        MicroSynthResult {
+                            expr: best_expr,
+                            train_exact: true,
+                            best_acc: 1.0,
+                            nodes_used,
+                            skill_invocations: best_skills,
+                        },
+                        intermediates,
+                    );
+                }
+            }
+        }
+        // Always probe `base_nz` first for GridSlideMask so whole-foreground center/wall slides
+        // are never crowded out when delta-witness F1 is low on overlapping shifts.
+        let mut slide_masks: Vec<ConceptExpr> = vec![base_nz.clone()];
+        let mut slide_sigs: HashSet<String> = HashSet::new();
+        slide_sigs.insert(nz_sig.clone());
+        for mc in &pool {
+            if slide_masks.len() >= 6 {
+                break;
+            }
+            let s = mc.expr.canonical_signature(0);
+            if slide_sigs.insert(s) {
+                slide_masks.push(mc.expr.clone());
+            }
+        }
+        let slide_cap = (nodes_used + (budget / 4).min(28)).min(budget);
+        for mexpr in slide_masks.into_iter().take(3) {
+            // Test center-translate (12), slide/ray/pack (0..12), then per-component rigid slide (13..=16).
+            for dm in [12i64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16] {
+                if nodes_used >= slide_cap {
+                    break;
+                }
+                nodes_used += 1;
+                let expr = ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::GridSlideMask),
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        mexpr.clone(),
+                        ConceptExpr::Const(ConceptValue::Int(dm)),
+                    ],
+                };
+                if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+                    if consider_grid(expr, &preds, 2) {
+                        return (
+                            MicroSynthResult {
+                                expr: best_expr,
+                                train_exact: true,
+                                best_acc: 1.0,
+                                nodes_used,
+                                skill_invocations: best_skills,
+                            },
+                            intermediates,
+                        );
+                    }
+                }
+            }
+            if nodes_used >= slide_cap {
+                break;
+            }
+        }
+    }
+
     // Pass 2b: remaining color modes/masks up to budget.
     for mc in &paint_budget {
         for &cm in &color_modes {
@@ -1940,39 +3823,28 @@ fn synthesize_micro_single_stage(
         }
     }
 
-    // Try GridShift directly.
-    for &(dr, dc) in &[(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1)] {
-        if nodes_used >= budget {
-            break;
-        }
-        nodes_used += 1;
-        let expr = ConceptExpr::Call {
-            concept: reg.cid(VisualMicroOp::GridShift),
-            args: vec![
-                ConceptExpr::Var(0),
-                ConceptExpr::Const(ConceptValue::Int(dr)),
-                ConceptExpr::Const(ConceptValue::Int(dc)),
-            ],
+    // Keep top intermediates sorted by monotone subset progress + learned skill bonus,
+    // deduplicating by mask structure so Stage-3 Compose explores diverse topological steps!
+    intermediates.sort_by(|a, b| {
+        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library);
+        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
+        sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
+    });
+    let mut diverse_inter: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::with_capacity(12);
+    let mut seen_mask_sigs: HashSet<String> = HashSet::new();
+    for item in intermediates {
+        let msig = match &item.0 {
+            ConceptExpr::Call { args, .. } if args.len() >= 2 => args[1].canonical_signature(0),
+            other => other.canonical_signature(0),
         };
-        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-            if consider_grid(expr, &preds, 1) {
-                return (
-                    MicroSynthResult {
-                        expr: best_expr,
-                        train_exact: true,
-                        best_acc: 1.0,
-                        nodes_used,
-                        skill_invocations: best_skills,
-                    },
-                    intermediates,
-                );
+        if seen_mask_sigs.insert(msig) {
+            diverse_inter.push(item);
+            if diverse_inter.len() >= 12 {
+                break;
             }
         }
     }
-
-    // Keep top intermediates sorted by pixel accuracy for Stage-3 Compose.
-    intermediates.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(Ordering::Equal));
-    intermediates.truncate(8);
+    let intermediates = diverse_inter;
 
     (
         MicroSynthResult {
@@ -1986,8 +3858,567 @@ fn synthesize_micro_single_stage(
     )
 }
 
-/// Deductive witness-mask micro-kernel synthesizer with `Stitch` skill expansion and optional
-/// Stage-3 2-step `ConceptExpr::Compose`.
+/// Scores an intermediate grid state for Stage-3 `Compose` & near-miss residual chaining:
+/// rewards learned `Stitch` skill usage and clean monotone subset progress (changes agreeing
+/// with target delta without corrupting already-correct pixels).
+pub(crate) fn compose_progress_score(
+    expr: &ConceptExpr,
+    mids: &[Grid],
+    inputs: &[Grid],
+    outputs: &[Grid],
+    raw_acc: f32,
+    library: &ConceptProgramLibrary,
+) -> f32 {
+    let mut bonus = if expr_count_skills(expr, library) > 0 {
+        0.08
+    } else {
+        0.0
+    };
+    let mut agreed_changes = 0usize;
+    let mut total_changes = 0usize;
+    let mut target_changes = 0usize;
+    for ((mid, inp), tgt) in mids.iter().zip(inputs.iter()).zip(outputs.iter()) {
+        if mid.height != inp.height
+            || mid.width != inp.width
+            || mid.height != tgt.height
+            || mid.width != tgt.width
+        {
+            continue;
+        }
+        for ((&mc, &ic), &tc) in mid.cells.iter().zip(&inp.cells).zip(&tgt.cells) {
+            if ic != tc {
+                target_changes += 1;
+            }
+            if mc != ic {
+                total_changes += 1;
+                if mc == tc {
+                    agreed_changes += 1;
+                }
+            }
+        }
+    }
+    if total_changes > 0 && target_changes > 0 {
+        let prec = agreed_changes as f32 / total_changes as f32;
+        if prec >= 0.80 && agreed_changes > 0 {
+            bonus += 0.12 * prec;
+        } else if prec < 0.25 {
+            bonus -= 0.08;
+        }
+    }
+    raw_acc + bonus
+}
+
+/// Deductive variable-dimension structural synthesis (`GridCropMask`, `GridSubgrid`,
+/// `GridResample`, matching `Stitch` skills, plus optional post-crop same-dim refinement).
+pub(crate) fn synthesize_micro_vardim_expr(
+    train: &[GridPair],
+    reg: &MicroKernelRegistry,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    max_nodes: usize,
+) -> MicroSynthResult {
+    let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let expected_dims: Vec<(usize, usize)> = outputs.iter().map(|g| (g.height, g.width)).collect();
+    let mut nodes_used = 0usize;
+    let mut best_expr: Option<ConceptExpr> = None;
+    let mut best_acc = 0.0f32;
+    let mut best_skills = 0usize;
+    let mut crop_matches: Vec<(ConceptExpr, Vec<Grid>)> = Vec::new();
+
+    let eval_cand = |expr: ConceptExpr,
+                     preds: &[Grid],
+                     nodes_now: usize,
+                     best_expr: &mut Option<ConceptExpr>,
+                     best_acc: &mut f32,
+                     best_skills: &mut usize|
+     -> Option<MicroSynthResult> {
+        let exact = preds == outputs.as_slice();
+        let skills = expr_count_skills(&expr, library);
+        if exact {
+            *best_expr = Some(expr);
+            *best_acc = 1.0;
+            *best_skills = skills;
+            return Some(MicroSynthResult {
+                expr: best_expr.clone(),
+                train_exact: true,
+                best_acc: 1.0,
+                nodes_used: nodes_now,
+                skill_invocations: skills,
+            });
+        }
+        let dims_ok = preds
+            .iter()
+            .zip(&expected_dims)
+            .all(|(g, &(h, w))| g.height == h && g.width == w);
+        if dims_ok {
+            let total = grid_total_cells(&outputs).max(1) as f32;
+            let acc = grid_matches_count(preds, &outputs) as f32 / total;
+            if acc > *best_acc + 1e-5 {
+                *best_acc = acc;
+                *best_expr = Some(expr);
+                *best_skills = skills;
+            }
+        }
+        None
+    };
+
+    // 1. Active unary Stitch skills whose output dims match target dims.
+    for prog in &library.programs {
+        if nodes_used >= max_nodes {
+            break;
+        }
+        if prog.status == AbstractionStatus::Retired
+            || prog.arity != 1
+            || !expr_uses_only_micro_and_skills(&prog.body, reg, library)
+        {
+            continue;
+        }
+        nodes_used += 1;
+        let expr = ConceptExpr::Call {
+            concept: prog.concept_id,
+            args: vec![ConceptExpr::Var(0)],
+        };
+        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+            if let Some(hit) = eval_cand(
+                expr,
+                &preds,
+                nodes_used,
+                &mut best_expr,
+                &mut best_acc,
+                &mut best_skills,
+            ) {
+                return hit;
+            }
+        }
+    }
+
+    // 2. GridSubgrid (divider panel selection, parity center subgrid, half-panel boolean/overlay, tiling/mirror/kronecker).
+    let subgrid_specs: Vec<(i64, i64)> = vec![
+        (0, 4), (0, -1), (0, -2), (0, 0), (0, 1), (0, 2), (0, 3),
+        (1, 0), (1, 1), (1, 2), (1, 3),
+        (1, 4), (1, 5), (1, 6), (1, 7),
+        (1, 8), (1, 9), (1, 10), (1, 11),
+        (2, 0), (2, 1), (2, 2), (2, 3), (2, 4),
+    ];
+    for (mode, param) in subgrid_specs {
+        if nodes_used >= max_nodes {
+            break;
+        }
+        nodes_used += 1;
+        let expr = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridSubgrid),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(mode)),
+                ConceptExpr::Const(ConceptValue::Int(param)),
+            ],
+        };
+        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+            let dims_ok = preds
+                .iter()
+                .zip(&expected_dims)
+                .all(|(g, &(h, w))| g.height == h && g.width == w);
+            if let Some(hit) = eval_cand(
+                expr.clone(),
+                &preds,
+                nodes_used,
+                &mut best_expr,
+                &mut best_acc,
+                &mut best_skills,
+            ) {
+                return hit;
+            }
+            if dims_ok && crop_matches.len() < 3 {
+                crop_matches.push((expr, preds));
+            }
+        }
+    }
+
+    // 3. GridResample (upscale, auto/integer block downsample, 1D/swatch/fixed-span count/color/projection strip).
+    let mut resample_specs: Vec<(i64, i64)> = vec![
+        (0, 2), (0, 3), (0, 4), (0, 5),
+        (1, 0), (1, 2), (1, 3),
+        (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (2, 6), (2, 7),
+        (2, 41), (2, 42), (2, 43), (2, 44), (2, 45),
+    ];
+    let all_1x1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(eh, ew)| eh == 1 && ew == 1);
+    let all_h1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(eh, _)| eh == 1);
+    let all_w1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(_, ew)| ew == 1);
+    let const_1xw = expected_dims
+        .first()
+        .copied()
+        .filter(|&(eh, ew)| eh == 1 && (1..=30).contains(&ew) && expected_dims.iter().all(|&d| d == (eh, ew)))
+        .map(|(_, ew)| ew);
+    let const_hx1 = expected_dims
+        .first()
+        .copied()
+        .filter(|&(eh, ew)| ew == 1 && (1..=30).contains(&eh) && expected_dims.iter().all(|&d| d == (eh, ew)))
+        .map(|(eh, _)| eh);
+    let mut fixed_bar_factors: Vec<i64> = Vec::new();
+    if all_1x1 {
+        resample_specs.insert(0, (2, 8));
+        resample_specs.insert(1, (2, 9));
+        fixed_bar_factors.push(8);
+    }
+    if let Some(fw) = const_1xw {
+        for f in [10 + fw as i64, 200 + fw as i64, 300 + fw as i64] {
+            resample_specs.insert(0, (2, f));
+            fixed_bar_factors.push(f);
+        }
+    }
+    if let Some(fh) = const_hx1 {
+        let f = 100 + fh as i64;
+        resample_specs.insert(0, (2, f));
+        fixed_bar_factors.push(f);
+    }
+    let mut all_out_colors: Vec<i64> = Vec::new();
+    for g in &outputs {
+        let obg = GridState::from_input(g).bg;
+        for &c in &g.cells {
+            if c != obg && !all_out_colors.contains(&(c as i64)) {
+                all_out_colors.push(c as i64);
+            }
+        }
+    }
+    for (mode, factor) in resample_specs {
+        if nodes_used >= max_nodes {
+            break;
+        }
+        nodes_used += 1;
+        let expr = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridResample),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(mode)),
+                ConceptExpr::Const(ConceptValue::Int(factor)),
+            ],
+        };
+        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+            if let Some(hit) = eval_cand(
+                expr.clone(),
+                &preds,
+                nodes_used,
+                &mut best_expr,
+                &mut best_acc,
+                &mut best_skills,
+            ) {
+                return hit;
+            }
+            // For 1D/count summary bars, also check painting in the output's constant color.
+            if mode == 2 && factor != 1 && factor != 2 && all_out_colors.len() == 1 && nodes_used < max_nodes {
+                let dims_ok = preds
+                    .iter()
+                    .zip(&expected_dims)
+                    .all(|(g, &(h, w))| g.height == h && g.width == w);
+                if dims_ok {
+                    nodes_used += 1;
+                    let recolor = ConceptExpr::Compose {
+                        first: Box::new(expr),
+                        second: Box::new(ConceptExpr::Call {
+                            concept: reg.cid(VisualMicroOp::GridPaintMask),
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Call {
+                                    concept: reg.cid(VisualMicroOp::MaskNonZero),
+                                    args: vec![ConceptExpr::Var(0)],
+                                },
+                                ConceptExpr::Const(ConceptValue::Int(all_out_colors[0])),
+                            ],
+                        }),
+                    };
+                    if let Some(rpreds) = eval_grid_expr_batch(&recolor, &inputs, reg, library) {
+                        if let Some(hit) = eval_cand(
+                            recolor,
+                            &rpreds,
+                            nodes_used,
+                            &mut best_expr,
+                            &mut best_acc,
+                            &mut best_skills,
+                        ) {
+                            return hit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Filtered swatch / fixed-span count bars: Compose(paint(not(sel_mask), -6), GridResample(2, f)).
+    if (!fixed_bar_factors.is_empty() || all_h1 || all_w1 || all_1x1) && nodes_used < max_nodes {
+        let base_nz = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskNonZero),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        let b_row = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskCoordMod),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(4)),
+                ConceptExpr::Const(ConceptValue::Int(8)),
+                ConceptExpr::Const(ConceptValue::Int(0)),
+            ],
+        };
+        let b_col = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskCoordMod),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Const(ConceptValue::Int(5)),
+                ConceptExpr::Const(ConceptValue::Int(8)),
+                ConceptExpr::Const(ConceptValue::Int(0)),
+            ],
+        };
+        let border = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskOr),
+            args: vec![b_row, b_col],
+        };
+        let holes_mask = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskAnd),
+            args: vec![
+                ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskNot),
+                    args: vec![ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskFloodFrom),
+                        args: vec![border, base_nz.clone(), ConceptExpr::Const(ConceptValue::Int(4))],
+                    }],
+                },
+                ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskNot),
+                    args: vec![base_nz],
+                },
+            ],
+        };
+        let mut sel_masks: Vec<ConceptExpr> = vec![
+            holes_mask,
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskColorEq),
+                args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-1))],
+            },
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskColorEq),
+                args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-2))],
+            },
+        ];
+        for conn in [0i64, 2, 3] {
+            for rkey in [0i64, 1, 2, 8, 9, 13, 15, 22, 23] {
+                sel_masks.push(ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskComponentSelect),
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(conn)),
+                        ConceptExpr::Const(ConceptValue::Int(rkey)),
+                    ],
+                });
+            }
+        }
+        let mut res_factors: Vec<i64> = if all_1x1 {
+            vec![8]
+        } else if all_h1 {
+            let mut v = fixed_bar_factors.clone();
+            for f in [0i64, 4, 6, 42, 44] {
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+            }
+            v
+        } else if all_w1 {
+            let mut v = fixed_bar_factors.clone();
+            for f in [3i64, 5, 41, 43, 45] {
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+            }
+            v
+        } else {
+            fixed_bar_factors.clone()
+        };
+        if res_factors.is_empty() {
+            res_factors.extend([0i64, 4]);
+        }
+        let filt_cap = (nodes_used + (max_nodes.saturating_sub(nodes_used) / 2).min(48)).min(max_nodes);
+        for sm in sel_masks {
+            if nodes_used >= filt_cap {
+                break;
+            }
+            let keep_only = ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridPaintMask),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskNot),
+                        args: vec![sm],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int(-6)),
+                ],
+            };
+            for &rf in &res_factors {
+                if nodes_used >= filt_cap {
+                    break;
+                }
+                nodes_used += 1;
+                let expr = ConceptExpr::Compose {
+                    first: Box::new(keep_only.clone()),
+                    second: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::GridResample),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(2)),
+                            ConceptExpr::Const(ConceptValue::Int(rf)),
+                        ],
+                    }),
+                };
+                if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+                    if let Some(hit) = eval_cand(
+                        expr.clone(),
+                        &preds,
+                        nodes_used,
+                        &mut best_expr,
+                        &mut best_acc,
+                        &mut best_skills,
+                    ) {
+                        return hit;
+                    }
+                    if all_out_colors.len() == 1 && nodes_used < filt_cap {
+                        let dims_ok = preds
+                            .iter()
+                            .zip(&expected_dims)
+                            .all(|(g, &(h, w))| g.height == h && g.width == w);
+                        if dims_ok {
+                            let recolor = ConceptExpr::Compose {
+                                first: Box::new(expr),
+                                second: Box::new(ConceptExpr::Call {
+                                    concept: reg.cid(VisualMicroOp::GridPaintMask),
+                                    args: vec![
+                                        ConceptExpr::Var(0),
+                                        ConceptExpr::Call {
+                                            concept: reg.cid(VisualMicroOp::MaskNonZero),
+                                            args: vec![ConceptExpr::Var(0)],
+                                        },
+                                        ConceptExpr::Const(ConceptValue::Int(all_out_colors[0])),
+                                    ],
+                                }),
+                            };
+                            if let Some(rpreds) = eval_grid_expr_batch(&recolor, &inputs, reg, library) {
+                                if let Some(hit) = eval_cand(
+                                    recolor,
+                                    &rpreds,
+                                    nodes_used,
+                                    &mut best_expr,
+                                    &mut best_acc,
+                                    &mut best_skills,
+                                ) {
+                                    return hit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. GridCropMask over nonzero, color masks, and connected-component selectors.
+    let mut crop_masks: Vec<ConceptExpr> = vec![ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskNonZero),
+        args: vec![ConceptExpr::Var(0)],
+    }];
+    for cm in [-1i64, -2] {
+        crop_masks.push(ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskColorEq),
+            args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(cm))],
+        });
+    }
+    for conn in [0i64, 1, 2, 3] {
+        for rkey in 0..=22i64 {
+            crop_masks.push(ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskComponentSelect),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Const(ConceptValue::Int(conn)),
+                    ConceptExpr::Const(ConceptValue::Int(rkey)),
+                ],
+            });
+        }
+    }
+    for mexpr in crop_masks {
+        if nodes_used >= max_nodes {
+            break;
+        }
+        nodes_used += 1;
+        let expr = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridCropMask),
+            args: vec![ConceptExpr::Var(0), mexpr],
+        };
+        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+            let dims_ok = preds
+                .iter()
+                .zip(&expected_dims)
+                .all(|(g, &(h, w))| g.height == h && g.width == w);
+            if let Some(hit) = eval_cand(
+                expr.clone(),
+                &preds,
+                nodes_used,
+                &mut best_expr,
+                &mut best_acc,
+                &mut best_skills,
+            ) {
+                return hit;
+            }
+            if dims_ok && crop_matches.len() < 4 {
+                crop_matches.push((expr, preds));
+            }
+        }
+    }
+
+    // 5. Post-crop/subgrid same-dim refinement (Compose(crop_or_subgrid, same_dim_post)).
+    if !crop_matches.is_empty() && nodes_used + 12 < max_nodes {
+        let per = ((max_nodes - nodes_used) / crop_matches.len().max(1)).max(12);
+        for (first_expr, mid_grids) in crop_matches {
+            if nodes_used >= max_nodes {
+                break;
+            }
+            let mid_train: Vec<GridPair> = mid_grids
+                .into_iter()
+                .zip(outputs.iter().cloned())
+                .map(|(input, output)| GridPair { input, output })
+                .collect();
+            let rem = (max_nodes - nodes_used).min(per);
+            let (sub, _) = synthesize_micro_single_stage(&mid_train, reg, library, proposer, rem);
+            nodes_used = (nodes_used + sub.nodes_used).min(max_nodes);
+            if let Some(second_expr) = sub.expr {
+                let composed = ConceptExpr::Compose {
+                    first: Box::new(first_expr),
+                    second: Box::new(second_expr),
+                };
+                let skills = expr_count_skills(&composed, library);
+                if sub.train_exact {
+                    return MicroSynthResult {
+                        expr: Some(composed),
+                        train_exact: true,
+                        best_acc: 1.0,
+                        nodes_used,
+                        skill_invocations: skills,
+                    };
+                } else if sub.best_acc > best_acc + 1e-5 {
+                    best_acc = sub.best_acc;
+                    best_expr = Some(composed);
+                    best_skills = skills;
+                }
+            }
+        }
+    }
+
+    MicroSynthResult {
+        expr: best_expr,
+        train_exact: best_acc >= 1.0 - 1e-6,
+        best_acc,
+        nodes_used,
+        skill_invocations: best_skills,
+    }
+}
+
+/// Deductive witness-mask micro-kernel synthesizer with `Stitch` skill expansion, variable output
+/// dimensions, and optional Stage-3 2-step `ConceptExpr::Compose`.
 pub fn synthesize_micro_kernel_expr(
     train: &[GridPair],
     reg: &MicroKernelRegistry,
@@ -1996,43 +4427,134 @@ pub fn synthesize_micro_kernel_expr(
     max_nodes: usize,
     allow_compose: bool,
 ) -> MicroSynthResult {
-    if train.is_empty()
-        || max_nodes == 0
-        || train
-            .iter()
-            .any(|p| p.input.height != p.output.height || p.input.width != p.output.width)
-    {
-        return MicroSynthResult {
-            expr: None,
-            train_exact: false,
-            best_acc: 0.0,
-            nodes_used: 0,
-            skill_invocations: 0,
-        };
+    synthesize_micro_kernel_with_intermediates(
+        train,
+        reg,
+        library,
+        proposer,
+        max_nodes,
+        allow_compose,
+    )
+    .0
+}
+
+/// Same as [`synthesize_micro_kernel_expr`], also returning top high-progress intermediate states
+/// for cross-layer residual subgoal chaining in the joint visual synthesizer.
+pub(crate) fn synthesize_micro_kernel_with_intermediates(
+    train: &[GridPair],
+    reg: &MicroKernelRegistry,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    max_nodes: usize,
+    allow_compose: bool,
+) -> (MicroSynthResult, Vec<(ConceptExpr, Vec<Grid>, f32)>) {
+    if train.is_empty() || max_nodes == 0 {
+        return (
+            MicroSynthResult {
+                expr: None,
+                train_exact: false,
+                best_acc: 0.0,
+                nodes_used: 0,
+                skill_invocations: 0,
+            },
+            Vec::new(),
+        );
+    }
+    let same_dims = train
+        .iter()
+        .all(|p| p.input.height == p.output.height && p.input.width == p.output.width);
+    if !same_dims {
+        return (
+            synthesize_micro_vardim_expr(train, reg, library, proposer, max_nodes),
+            Vec::new(),
+        );
     }
 
     let stage1_budget = if allow_compose {
-        (max_nodes * 45 / 100).max(24).min(max_nodes)
+        (max_nodes * 45 / 100).max(36).min(max_nodes)
     } else {
         max_nodes
     };
     let (mut best, mut intermediates) =
         synthesize_micro_single_stage(train, reg, library, proposer, stage1_budget);
     if best.train_exact || !allow_compose || best.nodes_used >= max_nodes {
-        return best;
+        return (best, intermediates);
     }
 
-    // Prioritize intermediates that actually improved accuracy (and reward Stitch skills).
+    let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    // Ensure top active unary AND arity-2 Stitch skills are represented as explicit Stage-1
+    // pre-transforms so Stage-3 Compose can chain `skill_1 o stage2` inside the same `max_nodes`
+    // (zero cost on `flat`, where `library.programs` is empty!).
+    let skill_prop_scores: HashMap<ConceptId, f32> = proposer
+        .filter(|pr| pr.trained)
+        .map(|pr| {
+            let d128 = task_pure_delta_128d(train);
+            pr.propose_scores_calibrated(&d128, &d128).0
+        })
+        .unwrap_or_default();
+    let skill_cmodes = infer_witness_color_modes(train);
+    let mut skill_pre_cands: Vec<(f32, ConceptExpr)> = Vec::new();
+    for prog in library.programs.iter().filter(|p| {
+        p.status != AbstractionStatus::Retired
+            && (p.arity == 1 || p.arity == 2)
+            && expr_uses_only_micro_and_skills(&p.body, reg, library)
+    }) {
+        let sc = skill_prop_scores.get(&prog.concept_id).copied().unwrap_or(0.5);
+        if prog.arity == 1 {
+            skill_pre_cands.push((
+                sc,
+                ConceptExpr::Call {
+                    concept: prog.concept_id,
+                    args: vec![ConceptExpr::Var(0)],
+                },
+            ));
+        } else {
+            for &cm in skill_cmodes.iter().take(2) {
+                skill_pre_cands.push((
+                    sc,
+                    ConceptExpr::Call {
+                        concept: prog.concept_id,
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(cm)),
+                        ],
+                    },
+                ));
+            }
+        }
+    }
+    skill_pre_cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    let mut extra_skill_inters: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::new();
+    for (_, expr) in skill_pre_cands.into_iter().take(6) {
+        if extra_skill_inters.len() >= 4 {
+            break;
+        }
+        let sig = expr.canonical_signature(0);
+        if intermediates.iter().any(|x| x.0.canonical_signature(0) == sig) {
+            continue;
+        }
+        if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+            if preds != inputs {
+                let total = grid_total_cells(&outputs).max(1) as f32;
+                let acc = grid_matches_count(&preds, &outputs) as f32 / total;
+                extra_skill_inters.push((expr.clone(), preds.clone(), acc));
+                intermediates.push((expr, preds, acc));
+            }
+        }
+    }
     intermediates.sort_by(|a, b| {
-        let sa = a.2 + if expr_count_skills(&a.0, library) > 0 { 0.02 } else { 0.0 };
-        let sb = b.2 + if expr_count_skills(&b.0, library) > 0 { 0.02 } else { 0.0 };
+        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library);
+        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
         sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
     });
-    let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
-    let branch_cnt = intermediates.len().clamp(1, 5);
-    let per_branch = ((max_nodes - best.nodes_used) / branch_cnt).max(12);
-    for (first_expr, mid_grids, _) in intermediates.into_iter().take(5) {
-        if best.nodes_used >= max_nodes {
+    let saved_inter = intermediates.iter().take(4).cloned().collect::<Vec<_>>();
+    // Never shrink primitive Stage-3 budget when learned skills are present (prevents starving `Order`!).
+    let prim_max_nodes = max_nodes;
+    let branch_cnt = intermediates.len().clamp(1, 6);
+    let per_branch = ((prim_max_nodes.saturating_sub(best.nodes_used)) / branch_cnt).max(16);
+    for (first_expr, mid_grids, _) in intermediates.into_iter().take(6) {
+        if best.nodes_used >= prim_max_nodes {
             break;
         }
         let mid_train: Vec<GridPair> = mid_grids
@@ -2040,7 +4562,7 @@ pub fn synthesize_micro_kernel_expr(
             .zip(outputs.iter().cloned())
             .map(|(input, output)| GridPair { input, output })
             .collect();
-        let rem = (max_nodes - best.nodes_used).min(per_branch);
+        let rem = (prim_max_nodes - best.nodes_used).min(per_branch);
         let (sub, _) = synthesize_micro_single_stage(&mid_train, reg, library, proposer, rem);
         best.nodes_used = (best.nodes_used + sub.nodes_used).min(max_nodes);
         if let Some(second_expr) = sub.expr {
@@ -2054,7 +4576,7 @@ pub fn synthesize_micro_kernel_expr(
                 best.train_exact = true;
                 best.best_acc = 1.0;
                 best.skill_invocations = skills;
-                return best;
+                return (best, saved_inter);
             } else if sub.best_acc > best.best_acc + 1e-5 {
                 best.expr = Some(composed);
                 best.best_acc = sub.best_acc;
@@ -2062,7 +4584,268 @@ pub fn synthesize_micro_kernel_expr(
             }
         }
     }
-    best
+    // Dedicated skill-seeded residual pass using reserved nodes (0 cost in `flat`).
+    if !extra_skill_inters.is_empty() && best.nodes_used + 8 <= max_nodes {
+        extra_skill_inters.sort_by(|a, b| {
+            let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library);
+            let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
+            sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
+        });
+        for (first_expr, mid_grids, _) in extra_skill_inters.into_iter().take(2) {
+            if best.nodes_used + 8 > max_nodes {
+                break;
+            }
+            let mid_train: Vec<GridPair> = mid_grids
+                .into_iter()
+                .zip(outputs.iter().cloned())
+                .map(|(input, output)| GridPair { input, output })
+                .collect();
+            let rem = (max_nodes - best.nodes_used).min(16);
+            let (sub, _) = synthesize_micro_single_stage(&mid_train, reg, library, proposer, rem);
+            best.nodes_used = (best.nodes_used + sub.nodes_used).min(max_nodes);
+            if let Some(second_expr) = sub.expr {
+                let composed = ConceptExpr::Compose {
+                    first: Box::new(first_expr),
+                    second: Box::new(second_expr),
+                };
+                let skills = expr_count_skills(&composed, library);
+                if sub.train_exact {
+                    best.expr = Some(composed);
+                    best.train_exact = true;
+                    best.best_acc = 1.0;
+                    best.skill_invocations = skills;
+                    return (best, saved_inter);
+                } else if sub.best_acc > best.best_acc + 1e-5 {
+                    best.expr = Some(composed);
+                    best.best_acc = sub.best_acc;
+                    best.skill_invocations = skills;
+                }
+            }
+        }
+    }
+    (best, saved_inter)
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Canonical Normalization & Behavioral Equivalence Clustering (`R-323`)
+// ---------------------------------------------------------------------------
+
+/// Canonicalizes commutative binary micro-kernel / relational ops and flattens double negations
+/// / identity compositions so syntactically different equivalent traces pool support in `Stitch`.
+pub fn canonicalize_visual_trace_expr(
+    expr: &ConceptExpr,
+    reg: &MicroKernelRegistry,
+) -> ConceptExpr {
+    let is_comm = |cid: ConceptId| -> bool {
+        matches!(
+            reg.cid_to_op.get(&cid),
+            Some(VisualMicroOp::MaskAnd | VisualMicroOp::MaskOr | VisualMicroOp::MaskXor)
+        )
+    };
+    let is_not = |cid: ConceptId| -> bool {
+        matches!(reg.cid_to_op.get(&cid), Some(VisualMicroOp::MaskNot))
+    };
+    match expr {
+        ConceptExpr::Call { concept, args } => {
+            let mut c_args: Vec<ConceptExpr> = args
+                .iter()
+                .map(|a| canonicalize_visual_trace_expr(a, reg))
+                .collect();
+            if is_not(*concept) && c_args.len() == 1 {
+                if let ConceptExpr::Call {
+                    concept: inner_c,
+                    args: inner_a,
+                } = &c_args[0]
+                {
+                    if is_not(*inner_c) && inner_a.len() == 1 {
+                        return inner_a[0].clone();
+                    }
+                }
+            }
+            if is_comm(*concept) && c_args.len() == 2 {
+                let s0 = c_args[0].canonical_signature(0);
+                let s1 = c_args[1].canonical_signature(0);
+                if s1 < s0 {
+                    c_args.swap(0, 1);
+                }
+            }
+            ConceptExpr::Call {
+                concept: *concept,
+                args: c_args,
+            }
+        }
+        ConceptExpr::Compose { first, second } => {
+            let f = canonicalize_visual_trace_expr(first, reg);
+            let s = canonicalize_visual_trace_expr(second, reg);
+            if matches!(f, ConceptExpr::Var(0)) {
+                return s;
+            }
+            if matches!(s, ConceptExpr::Var(0)) {
+                return f;
+            }
+            ConceptExpr::Compose {
+                first: Box::new(f),
+                second: Box::new(s),
+            }
+        }
+        ConceptExpr::Lambda { params, body } => ConceptExpr::Lambda {
+            params: *params,
+            body: Box::new(canonicalize_visual_trace_expr(body, reg)),
+        },
+        ConceptExpr::Not(inner) => {
+            ConceptExpr::Not(Box::new(canonicalize_visual_trace_expr(inner, reg)))
+        }
+        ConceptExpr::Seq(xs) => ConceptExpr::Seq(
+            xs.iter()
+                .map(|x| canonicalize_visual_trace_expr(x, reg))
+                .collect(),
+        ),
+        ConceptExpr::And(xs) => {
+            let mut ys: Vec<ConceptExpr> = xs
+                .iter()
+                .map(|x| canonicalize_visual_trace_expr(x, reg))
+                .collect();
+            ys.sort_by_key(|e| e.canonical_signature(0));
+            ConceptExpr::And(ys)
+        }
+        ConceptExpr::Fallback(xs) => ConceptExpr::Fallback(
+            xs.iter()
+                .map(|x| canonicalize_visual_trace_expr(x, reg))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Evaluates canonical 4-grid probes to cluster syntactically distinct but behaviorally
+/// identical `Grid->Grid` / `Grid->Mask` subexpressions onto the smallest canonical AST (`R-323`).
+pub fn cluster_behavioral_equivalents_in_traces(
+    traces: &mut [ProgramTrace],
+    host_template: &HybridVisualHost,
+    library: &ConceptProgramLibrary,
+    seed: u64,
+) -> usize {
+    if traces.len() < 2 {
+        return 0;
+    }
+    let probes = generate_synthetic_play_tasks(seed ^ 0xB3A7_1290_0001, 4);
+    let probe_grids: Vec<Grid> = probes.into_iter().filter_map(|mut v| v.pop()).collect();
+    if probe_grids.len() < 4 {
+        return 0;
+    }
+    let probe_key = |expr: &ConceptExpr| -> Option<(u64, u64)> {
+        let mut h = host_template.clone();
+        let mut h1 = 0xcbf29ce484222325u64;
+        let mut h2 = 0x517cc1b727220a95u64;
+        let mut any_non_trivial = false;
+        for g in &probe_grids {
+            h.reset();
+            let gh = h.insert_grid(GridState::from_input(g));
+            let val =
+                evaluate_expr(expr, &[gh], library, &mut h, EvalBudget::default()).ok()?;
+            let item_h = if let Some(gs) = h.get_grid(&val) {
+                if gs.current != *g {
+                    any_non_trivial = true;
+                }
+                let mut kh = 0x101u64 ^ ((gs.current.height as u64) << 16) ^ (gs.current.width as u64);
+                for &c in &gs.current.cells {
+                    kh = kh.wrapping_mul(0x100000001b3) ^ (c as u64);
+                }
+                kh
+            } else {
+                let m = h.masks.get(match &val {
+                    ConceptValue::Handle { domain, id } if domain == "mask" => *id as usize,
+                    _ => return None,
+                })?;
+                if !m.is_empty_mask() && m.count_true() < m.bits.len() {
+                    any_non_trivial = true;
+                }
+                0x202u64 ^ m.hash_u64()
+            };
+            h1 = h1.wrapping_mul(0x100000001b3) ^ item_h;
+            h2 = h2
+                .wrapping_add(item_h.wrapping_mul(0x9e3779b97f4a7c15))
+                .rotate_left(13);
+        }
+        if !any_non_trivial {
+            return None;
+        }
+        Some((h1, h2))
+    };
+    let ast_size = |e: &ConceptExpr| -> usize { e.canonical_signature(0).len() };
+    let mut reps: HashMap<(u64, u64), (usize, ConceptExpr)> = HashMap::new();
+    let collect_sub = |e: &ConceptExpr, reps: &mut HashMap<(u64, u64), (usize, ConceptExpr)>| {
+        if let ConceptExpr::Call { .. } | ConceptExpr::Compose { .. } = e {
+            let sz = ast_size(e);
+            if sz >= 10 {
+                if let Some(k) = probe_key(e) {
+                    let entry = reps.entry(k).or_insert_with(|| (sz, e.clone()));
+                    if sz < entry.0
+                        || (sz == entry.0
+                            && e.canonical_signature(0) < entry.1.canonical_signature(0))
+                    {
+                        *entry = (sz, e.clone());
+                    }
+                }
+            }
+        }
+    };
+    for tr in traces.iter() {
+        collect_sub(&tr.expr, &mut reps);
+        if let ConceptExpr::Compose { first, second } = &tr.expr {
+            collect_sub(first, &mut reps);
+            collect_sub(second, &mut reps);
+        }
+    }
+    let mut rewrites = 0usize;
+    let rewrite_node = |e: &ConceptExpr, reps: &HashMap<(u64, u64), (usize, ConceptExpr)>| -> (ConceptExpr, usize) {
+        if let Some(k) = probe_key(e) {
+            if let Some((_, rep)) = reps.get(&k) {
+                if rep.canonical_signature(0) != e.canonical_signature(0) {
+                    return (rep.clone(), 1);
+                }
+            }
+        }
+        (e.clone(), 0)
+    };
+    // Zero-contradiction guard: only keep a behavioral rewrite on a trace if 100% of its
+    // real `io_samples` still evaluate identically to `expected`!
+    for tr in traces.iter_mut() {
+        let orig = tr.expr.clone();
+        let candidate = if let ConceptExpr::Compose { first, second } = &tr.expr {
+            let (f2, r1) = rewrite_node(first, &reps);
+            let (s2, r2) = rewrite_node(second, &reps);
+            if r1 + r2 > 0 {
+                Some((
+                    ConceptExpr::Compose {
+                        first: Box::new(f2),
+                        second: Box::new(s2),
+                    },
+                    r1 + r2,
+                ))
+            } else {
+                None
+            }
+        } else {
+            let (e2, r) = rewrite_node(&tr.expr, &reps);
+            if r > 0 { Some((e2, r)) } else { None }
+        };
+        if let Some((new_expr, n_rew)) = candidate {
+            let mut h = host_template.clone();
+            let all_ok = tr.io_samples.iter().all(|(inputs, expected)| {
+                evaluate_expr(&new_expr, inputs, library, &mut h, EvalBudget::default())
+                    .ok()
+                    .is_some_and(|actual| h.values_equal(&actual, expected))
+            });
+            if all_ok {
+                tr.expr = new_expr;
+                rewrites += n_rew;
+            } else {
+                tr.expr = orig;
+            }
+        }
+    }
+    rewrites
 }
 
 // ---------------------------------------------------------------------------
@@ -2452,11 +5235,12 @@ pub fn run_helmholtz_play_dream_phase(
             continue;
         }
         let mut cids = Vec::new();
-        expr_collect_concepts(expr, &mut cids);
+        let canon = canonicalize_visual_trace_expr(expr, reg);
+        expr_collect_concepts(&canon, &mut cids);
         dream_examples.push((task_pure_delta_128d(&pairs), cids));
         dream_traces_r1.push(ProgramTrace {
             task_id: 50_000 + mi as u64,
-            expr: expr.clone(),
+            expr: canon,
             io_samples,
             epoch: 0,
             is_imagination: true,
@@ -2467,7 +5251,7 @@ pub fn run_helmholtz_play_dream_phase(
         min_task_support: 2,
         max_arity: 2,
         min_mdl_gain: 0.50,
-        max_inventions_per_cycle: 8,
+        max_inventions_per_cycle: 10,
         max_search_expansions: 4096,
         min_body_cost: 2,
         eval_budget: EvalBudget::default(),
@@ -2475,90 +5259,149 @@ pub fn run_helmholtz_play_dream_phase(
     let s1 = mem.consolidate_dream_program_traces(&mut dream_traces_r1, &stitch_cfg, Some(&mut host), 0);
     degen_rejected += s1.rejected_degenerate;
 
-    // Round 2: compose pairs of newly discovered L1 skills on fresh synthetic play tasks.
-    let l1_skills: Vec<ConceptId> = mem
-        .concept_programs()
-        .programs
-        .iter()
-        .filter(|p| {
-            p.status != AbstractionStatus::Retired
-                && p.arity == 1
-                && expr_uses_only_micro_and_skills(&p.body, reg, mem.concept_programs())
-        })
-        .map(|p| p.concept_id)
-        .collect();
-    let mut dream_traces_r2: Vec<ProgramTrace> = Vec::new();
-    let mut pair_idx = 0usize;
-    for &c1 in l1_skills.iter().take(6) {
-        for &c2 in l1_skills.iter().take(6) {
-            if c1 == c2 {
-                continue;
+    // Round 2: compose pairs of newly discovered L1 GRID->GRID skills (wrapping mask skills
+    // with GridPaintMask so every composed pair is a valid Grid->Grid transformer!) across
+    // 2 distinct play task slices so cross-task support >= 2 unlocks genuine L2 skills (`M67` quarantined).
+    let probe_grid = &play_tasks[0][0];
+    let mut l1_grid_exprs: Vec<ConceptExpr> = Vec::new();
+    let mut seen_l1_wrap: HashSet<String> = HashSet::new();
+    for p in &mem.concept_programs().programs {
+        if p.status == AbstractionStatus::Retired
+            || !(p.arity == 1 || p.arity == 2)
+            || !expr_uses_only_micro_and_skills(&p.body, reg, mem.concept_programs())
+        {
+            continue;
+        }
+        let call = if p.arity == 1 {
+            ConceptExpr::Call {
+                concept: p.concept_id,
+                args: vec![ConceptExpr::Var(0)],
             }
-            let expr = ConceptExpr::Compose {
-                first: Box::new(ConceptExpr::Call {
-                    concept: c1,
-                    args: vec![ConceptExpr::Var(0)],
-                }),
-                second: Box::new(ConceptExpr::Call {
-                    concept: c2,
-                    args: vec![ConceptExpr::Var(0)],
-                }),
+        } else {
+            ConceptExpr::Call {
+                concept: p.concept_id,
+                args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(5))],
+            }
+        };
+        let cand_grid = if eval_micro_on_grid_pair(&call, probe_grid, reg, mem.concept_programs())
+            .is_some()
+        {
+            call
+        } else {
+            // Wrap mask-returning L1 skill in GridPaintMask so it composes as Grid->Grid!
+            let wrapped = ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridPaintMask),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    call,
+                    ConceptExpr::Const(ConceptValue::Int(5)),
+                ],
             };
-            let inputs = &play_tasks[(macros.len() + pair_idx) % play_tasks.len()];
-            pair_idx += 1;
-            let mut pairs = Vec::with_capacity(inputs.len());
-            let mut io_samples = Vec::with_capacity(inputs.len());
-            let mut out_grids = Vec::with_capacity(inputs.len());
-            let mut ok = true;
-            let mut any_diff = false;
-            for g in inputs {
-                let Some(og) = eval_micro_on_grid_pair(&expr, g, reg, mem.concept_programs()) else {
-                    ok = false;
-                    break;
-                };
-                let df = grids_diff_fraction(g, &og);
-                if (0.02..=0.90).contains(&df) {
-                    any_diff = true;
-                }
-                let ih = host.insert_grid(GridState::from_input(g));
-                let oh = host.insert_grid(GridState::from_input(&og));
-                io_samples.push((vec![ih], oh));
-                pairs.push(GridPair {
-                    input: g.clone(),
-                    output: og.clone(),
-                });
-                out_grids.push(og);
-            }
-            if !ok || !any_diff {
+            if eval_micro_on_grid_pair(&wrapped, probe_grid, reg, mem.concept_programs()).is_some()
+            {
+                wrapped
+            } else {
                 continue;
             }
-            let bkey = grids_semantic_key(&out_grids);
-            if !seen_behavior.insert(bkey) {
-                continue;
-            }
-            let mut cids = Vec::new();
-            expr_collect_concepts(&expr, &mut cids);
-            dream_examples.push((task_pure_delta_128d(&pairs), cids));
-            dream_traces_r2.push(ProgramTrace {
-                task_id: 60_000 + pair_idx as u64,
-                expr,
-                io_samples,
-                epoch: 0,
-                is_imagination: true,
-            });
-            if dream_traces_r2.len() >= 18 {
+        };
+        let sig = cand_grid.canonical_signature(0);
+        if seen_l1_wrap.insert(sig) {
+            l1_grid_exprs.push(cand_grid);
+            if l1_grid_exprs.len() >= 8 {
                 break;
             }
         }
-        if dream_traces_r2.len() >= 18 {
+    }
+    let mut dream_traces_r2: Vec<ProgramTrace> = Vec::new();
+    let mut pair_idx = 0usize;
+    let mut admitted_pairs = 0usize;
+    for i in 0..l1_grid_exprs.len() {
+        for j in 0..l1_grid_exprs.len() {
+            if i == j {
+                continue;
+            }
+            let expr = ConceptExpr::Compose {
+                first: Box::new(l1_grid_exprs[i].clone()),
+                second: Box::new(l1_grid_exprs[j].clone()),
+            };
+            let mut motif_traces: Vec<ProgramTrace> = Vec::new();
+            let mut motif_examples: Vec<(Vec<f32>, Vec<ConceptId>)> = Vec::new();
+            for rep_i in 0..4usize {
+                let inputs = &play_tasks[(macros.len() + pair_idx + rep_i * 5) % play_tasks.len()];
+                let mut pairs = Vec::with_capacity(inputs.len());
+                let mut io_samples = Vec::with_capacity(inputs.len());
+                let mut out_grids = Vec::with_capacity(inputs.len());
+                let mut ok = true;
+                let mut any_diff = false;
+                for g in inputs {
+                    let Some(og) = eval_micro_on_grid_pair(&expr, g, reg, mem.concept_programs())
+                    else {
+                        ok = false;
+                        break;
+                    };
+                    let df = grids_diff_fraction(g, &og);
+                    if (0.02..=0.90).contains(&df) {
+                        any_diff = true;
+                    }
+                    let ih = host.insert_grid(GridState::from_input(g));
+                    let oh = host.insert_grid(GridState::from_input(&og));
+                    io_samples.push((vec![ih], oh));
+                    pairs.push(GridPair {
+                        input: g.clone(),
+                        output: og.clone(),
+                    });
+                    out_grids.push(og);
+                }
+                if !ok || !any_diff {
+                    continue;
+                }
+                let bkey = grids_semantic_key(&out_grids);
+                if !seen_behavior.insert(bkey) {
+                    continue;
+                }
+                let mut cids = Vec::new();
+                expr_collect_concepts(&expr, &mut cids);
+                motif_examples.push((task_pure_delta_128d(&pairs), cids));
+                motif_traces.push(ProgramTrace {
+                    task_id: 60_000 + (pair_idx * 8 + rep_i) as u64,
+                    expr: expr.clone(),
+                    io_samples,
+                    epoch: 0,
+                    is_imagination: true,
+                });
+            }
+            pair_idx += 1;
+            if motif_traces.len() >= 3 {
+                dream_examples.extend(motif_examples);
+                dream_traces_r2.extend(motif_traces);
+                admitted_pairs += 1;
+                if admitted_pairs >= 16 {
+                    break;
+                }
+            }
+        }
+        if admitted_pairs >= 16 {
             break;
         }
     }
-
+    let stitch_cfg_r2 = StitchConfig {
+        min_task_support: 2,
+        max_arity: 2,
+        min_mdl_gain: 0.40,
+        max_inventions_per_cycle: 8,
+        max_search_expansions: 4096,
+        min_body_cost: 2,
+        eval_budget: EvalBudget::default(),
+    };
     let s2 = if dream_traces_r2.is_empty() {
         Default::default()
     } else {
-        mem.consolidate_dream_program_traces(&mut dream_traces_r2, &stitch_cfg, Some(&mut host), 1)
+        mem.consolidate_dream_program_traces(
+            &mut dream_traces_r2,
+            &stitch_cfg_r2,
+            Some(&mut host),
+            1,
+        )
     };
     degen_rejected += s2.rejected_degenerate;
 
@@ -2745,5 +5588,91 @@ mod tests {
         let out = host.get_grid(&val).expect("grid output");
         assert_eq!(out.current.cells[2 * 5 + 2], 7);
         assert_eq!(out.current.cells[0], 0);
+    }
+
+    #[test]
+    fn m129i_21_atoms_bg_invariant_per_comp_slide_swatch_count_and_opening() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let reg = MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let mut host = MicroKernelHost::from_registry(&reg);
+
+        // 1. Non-zero background (bg=8): MaskNonZero excludes bg=8, GridPaintMask(-6) erases to 8.
+        let g_nzbg = g_from(&[
+            "8888",
+            "8228",
+            "8228",
+            "8888",
+        ]);
+        let gh = host.insert_grid(GridState {
+            current: g_nzbg.clone(),
+            original: g_nzbg.clone(),
+            bg: 8,
+        });
+        let m_val = evaluate_expr(
+            &ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskNonZero),
+                args: vec![ConceptExpr::Var(0)],
+            },
+            std::slice::from_ref(&gh),
+            mem.concept_programs(),
+            &mut host,
+            EvalBudget::default(),
+        )
+        .expect("MaskNonZero bg=8");
+        assert_eq!(host.get_mask(&m_val).expect("mask").count_true(), 4);
+        let erased_val = evaluate_expr(
+            &ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridPaintMask),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskNonZero),
+                        args: vec![ConceptExpr::Var(0)],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int(-6)),
+                ],
+            },
+            std::slice::from_ref(&gh),
+            mem.concept_programs(),
+            &mut host,
+            EvalBudget::default(),
+        )
+        .expect("GridPaintMask erase to bg=8");
+        assert!(host.get_grid(&erased_val).expect("erased").current.cells.iter().all(|&c| c == 8));
+
+        // 2. Swatch (2, 8) and fixed-span count bar (2, 14) preserve non-zero bg=8.
+        let sw = eval_grid_resample(&g_nzbg, 8, 2, 8).expect("swatch");
+        assert_eq!((sw.height, sw.width, sw.cells), (1, 1, vec![2]));
+        let bar = eval_grid_resample(&g_nzbg, 8, 2, 14).expect("fixed 1x4 bar");
+        assert_eq!((bar.height, bar.width, bar.cells), (1, 4, vec![2, 8, 8, 8]));
+
+        // 3. Per-component masked rigid slide (13..=16) moves ONLY masked cells downward.
+        let g_sl = g_from(&[
+            "203",
+            "000",
+            "000",
+        ]);
+        let m_left = GridMask::from_bits(
+            3,
+            3,
+            vec![true, false, false, false, false, false, false, false, false],
+        )
+        .expect("mask");
+        let slid = eval_grid_slide_mask(&g_sl, &m_left, 0, 14).expect("slide down");
+        assert_eq!(slid.cells[0], 0);
+        assert_eq!(slid.cells[2 * 3], 2);
+        assert_eq!(slid.cells[2], 3, "unmasked object must remain stationary");
+
+        // 4. Morphological 2x2 opening (rank_key=23) separates 2x2 block from 1px speckle.
+        let g_op = g_from(&[
+            "2200",
+            "2204",
+            "0000",
+            "0000",
+        ]);
+        let open_m = eval_component_select_mask(&g_op, 0, 0, 23).expect("opening");
+        assert_eq!(open_m.count_true(), 4);
+        assert!(!open_m.get(1, 3));
     }
 }

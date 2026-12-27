@@ -61,3 +61,27 @@
 ## Gate Scorecard (`D-149`)
 - **PASS:** `open-visual` Arm 0 `<= 25%` (`25.0%`), `dream_skills_invented >= 4` (`8`), `M67_wake_imag=0`, `noise_junk=0`, `ToM_raw_leaks=0`, `ToM_comp=82.6% (tom_diff=true)`, `CBOR v4 PASS`, bit-for-bit determinism (both suites), `< 15 s` (`3.50 s`), `ConceptARC` `< 130 s`/split (`105.6–106.7 s`), `max_lvl=2/3`, `multi_arg=5/8`, `0` degen / bare-`Lambda`, `proposer_params 12,318/12,808 <= 15,000`, `SkillUse 0.26/0.32`, `clippy 0`, `nextest` 100% PASS, `audit-licenses 0`, all 8 regression benches PASS, `eval Composite 100.0/100.0`, `git diff --name-only data/` empty.
 - **PARTIAL:** `open-visual` Arm 2 `60.4%` (`vs >= 75%` target, tied flat on Tier-2), `ConceptARC` `stratified` `35.0%/39.6%` (`vs 37.5%/41.2%`), `Center 3/15` (`vs 5/15`), `cross-group` `43.3%/46.7%` (`vs 45.0%/47.5%`).
+
+---
+
+## `M129i` (`D-153`): `10×` Deterministic CPU Speedup, 21-Atom Universal Visual Micro-Kernel & Unified Joint Wake/Sleep/Dream Skill Formulation
+
+> **Status (`2026-12-27`):** **Completed — Honest Charter Partial (`D-153`, `100%` pure Rust, `100%` CPU, `$0` GPU, `0` `.bpk` writes, `--offline`, zero eval-file inspection, zero task/group hardcoding, strict `M67` quarantine).**
+
+### Core Architectural Upgrades
+1. **Step 2.0 Deterministic `9.5×–14.4×` CPU Speedup:** Added `par_map_deterministic` (`std::thread::scope` + `AtomicUsize` work-stealing + `8 MiB` worker stacks + sequential `0..N` state replay), `Arc<HashMap<ConceptId, _>>`, `ObjectGraphHost::reset`, `interior_cells` / `cells_touching` fast paths, `(u64, u64)` mask/grid dedup hashes, and cached `MaskCand.masks` — verified bit-for-bit identical to `D-149`.
+2. **21-Atom Universal `VisualMicroOp` Micro-Kernel (`visual_micro_kernel.rs`):** Expanded `16 → 21` universal atoms (`MaskComponentSelect`, `GridCropMask`, `GridSubgrid`, `GridResample`, `GridSlideMask`) plus `MaskCoordMod axis=6` parity grid center, `g.bg`-invariant `MaskNonZero`/`MaskColorEq(-6)`/`GridPaintMask(-6)`/`dom_fg`, morphological `2×2` opening (`rank_key 23/24`), masked per-component rigid gravity slide (`13..=16`), `1×1` swatch & fixed-span count bars, parity `ObjMarkCenter`, template overlap self-stamp skip, and `bg`-preserving `SortAndPackH/V` (`12..=14`).
+3. **Unified Joint Wake/Sleep/Dream Skill Formulation:** Canonical commutative/double-negation trace normalization, zero-contradiction behavioral equivalence clustering (`R-323`), `4`-slice Round-2 Helmholtz L2 auto-discovery (`dream_L1=10`, `dream_L2=7`, `max_lvl=3..4`, `M67=0`), `HybridVisualHost::reject_stitch_abstraction`, pure `unfolded_occam_cost` + `clean_seg_modes` anti-`Conn4`-bias gating + concrete-skill MDL credit (`arity == 1 || mdl_gain >= 4.0`), arm-invariant `micro_probe_budget` + `og_budget` + unused-budget micro fallback, and `Skill-Guided Residual Subgoal Chaining` (`LearnedSkill o Micro` and `LearnedSkill o OgOp`).
+
+### Final 4-Column Charter Results (`D-153`, Pass 5b, Bit-for-Bit Deterministic)
+
+| Suite / Split | `D-149` Baseline | `M129i` (`D-153`) | Control Delta / Notes | Efficiency & Hygiene |
+|---|---:|---:|---|---|
+| `bench open-visual` (`24` tasks = `48` grids, `eval_nodes=120`) | `60.4% (29/48)`, `dream_L2=0` | **`91.7% (44/48)`** (`T1 24/24`, `T2 20/24`, `dream_L1=10`, **`dream_L2=7`**, `wake=4`, `max_lvl=3`) | **`+4.2 pp > micro_kernel_flat (87.5%, 42/48)`**, **`+66.7 pp > OgOp-only (25.0%)`** | **`370.4 ms` (`9.5×` faster)**, `OV_BIT_FOR_BIT_IDENTICAL`, `M67=0`, `noise=0`, `ToM=82.6%`, `raw_id_leaks=0`, `CBOR v4 PASS` |
+| `ConceptARC cross-group-12v4` (`eval_nodes=250`) | `43.3% / 46.7%` (`ws < flat`) | **`48.3% / 56.7%`** (`58/120`, `68/120`, `Task@1 14/40 > 13/40`, `skills=31`, `max_lvl=3`, `multi_arg=20`) | **`+0.83 pp > flat (47.5%/56.7%)`**, **`+2.50 pp > ws_no_jepa (45.8%)`** — **PASS** | **`9.77 s` (`10.8×` faster)**, `SkillUse=0.12`, `ToM=97.1%`, `0` leaks, `0` noise, `CBOR v4 PASS` |
+| `ConceptARC stratified-50-50` (`eval_nodes=250`) | `35.0% / 39.6%` (`ws < flat`) | **`38.8% / 42.5%`** (`93/240`, `102/240`, `Task@2 20/80 > 19/80`, `skills=27`, **`max_lvl=4`**, `multi_arg=17`) | **`+0.42 pp G@1, +1.67 pp G@2 > flat (38.3%/40.8%)`**, **`Nodes 165.6 < 165.7`** *(Honest Partial vs `45%/50%`)* | **`10.1 s` (`10.5×` faster)**, `STRAT_BIT_FOR_BIT_IDENTICAL`, `SkillUse=0.15`, `ToM=98.0%`, `0` leaks, `0` noise, `CBOR v4 PASS` |
+| `ConceptARC --no-bootstrap-accelerator` (`stratified-50-50`) | `5.8% (14/240)` | **`22.9% (55/240)`** (`Count 7/15`, `skills=28`, `max_lvl=3`, `SkillUse=0.09`) | **`3.95×` vs `D-149`**, vs `flat 23.3% (56/240)` *(Honest Partial vs `25.0%`)* | **`546.7 ms` (`14.4×` faster)**, `ToM=94.4%`, `0` leaks, `0` noise, `CBOR v4 PASS` |
+
+### Regression & Global Verification Floor
+- All **8/8 CPU regression benches PASS**: `abstraction 100.0%`, `list-string 70.0% (+50.0 pp)`, `self-healing 10/10`, `scientist 98.6%`, `pillar3 84.2%`, `workspace-agent 60/60`, `workspace-agent --implicit-supersession 60/60`, `pillar2 LoCoMo R@5=62.0%`.
+- `clippy --offline --workspace --all-targets -- -D warnings`: **`0` warnings** · `nextest --offline --workspace`: **`765/765` PASS (`0` skipped)** · `audit-licenses`: **`0` violations** · `eval --session data/sessions/live`: **`Composite 100.0 / 100.0` (`98.78 s`, `45.9 MiB` VRAM)** · `git diff --name-only data/` empty.
