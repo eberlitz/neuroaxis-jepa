@@ -1,0 +1,89 @@
+# `M136`: Unified 3D Video-Native Visual Cortex (`Unified3dVisionCortex`), Metric/Relative 3D Depth & Ego-Motion, 3D Object-File Physics & Legacy 2D Vision Stack Sunset
+
+> **Status (`2026-12-27`, `D-155`):** **Planned — Full Vision Stack Unification (`M136-0` .. `M136-5`), `Arm B → Distill` Strategy (Invariant 5 + Invariant 6 Clean Cut).**
+>
+> **Core Thesis (`R-109`, `R-110`, `R-112`, `R-113`, `R-155`, `R-338`–`R-340`, `R-348`–`R-355`):**
+> `M133b` (`D-152`, `6.27M` 2D slots on frozen `10.77M` 2D single-frame patches) reached **`55.8%`** (`v9b 56.6%`, `Run 1 57.1%`) on blind `IntPhys 2 Main` — already within ~1–2 pp of Meta FAIR's `1.2B`-param `1M`-hour 2D **`V-JEPA 2`** (`57.5%`). Both stall far below human `~92–96%` for the exact same structural reason: **2D single-frame/video patches without 3D depth `Z`, 6-DoF camera ego-motion, and 3D z-buffer occlusion geometry cannot separate moving-camera parallax from physical violations**, nor distinguish *"passed behind a closer occluder"* from *"vanished in foreground air"* or *"phased through a co-planar wall."*
+>
+> Rather than bolting a sixth separate visual checkpoint onto the repo, `M136` **aligns the 3D depth change with the video-native encoder upgrade** to collapse **5 fragmented 2D vision modules (`80.39 MiB` across 4 `.bpk`s + `PoseQueriedCanvas`)** into **ONE unified 3D video-native visual cortex** feeding the **frozen `512d` `JEPA-2 Core v3` hub** (zero retraining of `Core v3`, `AssociativeMemory`, Text, or Audio):
+> 1. **Prove the 3D+Video Ceiling First (`Arm B`, `M136-1`..`M136-2`):** Plug in strictly permissive **`V-JEPA 2.1 ViT-B/384`** (`MIT`, `86.8M` enc + `22.9M` pred, dense intermediate features `R-155`/`R-352`) + **`Depth-Anything-V2-Small`** (`Apache-2.0`, `24.8M`, `R-351`) behind `swap-encoder` (Invariant 5) to drive streaming relative 6-DoF ego-motion (`MeRoPE` `R-109`) and **3D `(X, Y, Z, vX, vY, vZ)` Persistent Object-File Physics** (`SlotPhysicsWorldModel` v2). Gate on **blind `IntPhys 2 Main >= 62.0%`** before running heavy distillation.
+> 2. **Distill into One Compact Native Pure-Rust `Burn` Cortex (`Arm A`, `M136-3`..`M136-4`):** Distill Arm B (`Synthetic-distillable`, disclosed per `D-066`) jointly with ground-truth permissive 3D RGB-D + Camera-Pose video (`Kubric/MOVi` `Apache-2.0`, `TartanAir` `CC BY 4.0`, `PointOdyssey` `MIT`, `CLEVRER` `CC BY 4.0`, self-rendered `neuroaxis-mujoco` RGB-D+Pose) into a single **`~25–35M`** pure-Rust `Burn` **`Unified3dVisionCortex`** (`vision_3d_cortex_512d.bpk`).
+> 3. **Clean Sunset of Legacy 2D Vision (`M136-5`, Invariant 6):** Once native Arm A clears all Charter gates (`IntPhys 2 >= 60.0%`, `COCO`/`SugarCrepe` parity+, `vision-bind-bench` parity+, `Orbia` revisit `100%`, `Composite 100.0`), promote `vision_3d_cortex_512d.bpk` and **permanently delete** the 5 fragmented 2D vision modules and legacy `.bpk`s (mirroring `M134-4`'s sunset of legacy `BD3-LM` vocoders).
+
+---
+
+## 1. Structural Consolidation: 5 Fragmented 2D Modules → 1 Unified 3D Visual Cortex
+
+### Before (`main` @ `a61cb99` — `80.39 MiB` across 4 disconnected `.bpk`s + `camera.rs`, plus `10.1 MiB` fallback)
+
+| Legacy Module / Checkpoint | Size | Params | Structural Bottleneck |
+|---|---:|---:|---|
+| `vision_dual_tower_512d.bpk` (`vision_dual_tower.rs`) | `41.09 MiB` | `10.77M` | 2D single-frame RGB only (`2D-RoPE`); velocity-blind (`R-284`); zero depth `Z` or camera motion |
+| `temporal_vision_512d.bpk` (`trimodal_pretrain.rs`) | `10.93 MiB` | `2.86M` | Coarse `8×8`, 4-frame (`0.8 s`) window; no depth/parallax or object files |
+| `vision_bind_512d.bpk` (`vision_bind.rs`) | `4.44 MiB` | `~1.1M` | `SR-RoPE` uses `(cx, cy, log_scale)` — 2D + scale only, no depth `Z` or 3D camera frame |
+| `PoseQueriedCanvas` (`camera.rs`) | CPU struct | — | `MeRoPE` 6-DoF memory requires an **external** pose sensor; cannot estimate ego-motion from monocular video |
+| `slot_physics_256_512d.bpk` (`physics_slots.rs`, staged) | `23.93 MiB` | `6.27M` | 2D `(cy, cx, vy, vx)` slots + coarse 2D integer shift `[-4..=4]`; cannot reproject 3D parallax or check `Z_obj > Z_surface` occlusion |
+| *(Temp fallback)* `vision_encoder_512d.bpk` (`neural_encoders.rs`) | `10.10 MiB` | `~2.6M` | Retained temporarily for `M66`/`M92`/`M94`/`M113` legacy callers |
+| **Total Fragmented 2D Stack** | **`80.39 MiB`** *(90.49 w/ fallback)* | **`~21.0M`** | 5 separate models that do not share spatiotemporal features, 3D geometry, or camera ego-motion |
+
+### After (`M136-5` — ONE Unified 3D Video-Native Visual Cortex + Frozen `512d` Hub)
+
+```mermaid
+flowchart LR
+  IN["Monocular RGB Stream T=1..16 (or Optional RGB-D/MuJoCo)"] --> TOK["Unified Image/Video 3D-Tubelet Tokenizer + 3D-RoPE (x,y,t)"]
+  TOK --> ENC["Unified3dVisionCortex Backbone (~20-26M Burn ViT/ConvNeXt-3D, Dense Tap @75% + Final)"]
+  ENC --> HUB["Plane 1: M119 RMSNorm + z_shared/z_private -> Frozen 512d Core v3 Hub (Zero Retrain!)"]
+  ENC --> GEO["3D Geometry Head: Scale-Consistent Inv-Depth (1/Z), Normals, Conf + Streaming 6-DoF Δpose (MeRoPE / CUT3R state)"]
+  GEO --> CANVAS["3D MeRoPE Foveated Canvas (absorbs VisionBind + PoseQueriedCanvas; auto-pose on monocular --cam)"]
+  ENC --> SLOTS["3D Persistent Object-File Physics (K=16: X,Y,Z,vX,vY,vZ,r,vis_state + Z-Buffer Occlusion & 3D Parallax Warp)"]
+  GEO --> SLOTS
+  SLOTS --> VOE["Scale-Invariant Bidirectional 3D VoE -> CognitiveEngine Epistemic Trigger & Salience"]
+  CANVAS --> IMG["Detached ImaginationRenderer (M66/M92/M94) + Orbia 3D Revisit Persistence"]
+  HUB --> CORE["Frozen JEPA-2 Core v3 (16 slots) + AssociativeMemory + VisualMind"]
+```
+
+- **Zero Core Retraining (Invariant 5):** `JEPA-2 Core v3` (`workspace_jepa_v3_512d.bpk`), `AssociativeMemory`, Text, and Audio checkpoints remain **100% frozen**. The cortex projects into the exact `512d` hub via `M119` `RMSNorm + α_k` + `z_shared`/`z_private` alignment.
+- **Plane 1 / Plane 2 / Plane 3 Discipline:**
+  - **Plane 1:** Multi-slot `512d` semantic+3D object embeddings (`SensoryFrame.slots` + 3D centroids).
+  - **Plane 2 (`vision_focus`):** `APT` entropy saliency + `FoveaTer` adaptive glimpses upgraded from 2D `(cx, cy, log_scale)` `SR-RoPE` to true **3D `(cx, cy, log_z)` / `MeRoPE` (`R-109`)** camera-frame coordinates.
+  - **Plane 3 (`VisualDetailBank`):** Detached verbatim reference patches + optional raw depth buffer (RAM-only, TTL'd, strictly `M67` quarantined, outside JEPA autodiff).
+
+---
+
+## 2. Counterpoint-Driven Design Guardrails (Avoiding Known 3D / Depth Traps)
+
+1. **Monocular Depth Scale-Shift Drift (`R-353` MiDaS/Eigen Counterpoint):**
+   - *Trap:* Monocular depth networks (`Depth-Anything-V2-Small`) output **affine-invariant inverse depth** $d = a \cdot (1/Z) + b$, not calibrated meters. Frame-to-frame scale jitter $(a_t, b_t)$ makes a physically valid moving object look like it accelerated or teleported, causing **false VoE spikes**.
+   - *Fix:* Enforce **(a) temporal scale-shift alignment** via least-squares affine fit on low-motion background patches between $t-1$ and $t$ before computing 3D reprojection; **(b) scale-free ordinal occlusion checks** (`Z_obj > Z_surface(u, v) + margin` depends only on monotonic depth order, invariant to positive affine scaling); and **(c) `CUT3R`/`StreamVGGT`-style recurrent 3D state (`R-349`, `R-350`)** rather than independent per-frame depth estimates.
+2. **Intermediate-Layer Geometric Utility & Final-Frame Shortcut (`R-352` Punzo et al. Counterpoint):**
+   - *Trap:* Layerwise probing of video foundation models (`V-JEPA 2`) shows semantic final layers discard fine spatial/depth geometry (which peaks around **~75% encoder depth**), and pure video predictors lean on final-context-frame shortcuts instead of long-range permanence memory.
+   - *Fix:* Tap **multi-layer dense features** (intermediate geometric layer `~75%` depth + final semantic layer, matching `V-JEPA 2.1` Deep Self-Supervision `R-155`) to feed both the 3D Geometry Head and the **3D Persistent Object-File Slots** (explicitly preserving multi-second occlusion memory across `W = 8..16` frames).
+3. **Strict Permissive Licensing & `Synthetic-distillable` Disclosure (`D-066`, `docs/DATA_LICENSES.md`):**
+   - **Permitted Arm B Teachers (Default Permissive Pack):** ONLY **`V-JEPA 2.1 ViT-B/384`** (`MIT` license, `86.8M` enc + `22.9M` pred) and **`Depth-Anything-V2-Small`** (`Apache-2.0`, `24.8M`).
+   - **Strictly Excluded from Default Pack:** `Depth-Anything-V2-Base/Large/Giant` (`CC-BY-NC-4.0`) and `VGGT-1B` (`CC-BY-NC-4.0`) are **forbidden** as default-pack teachers.
+   - All distilled native weights (`vision_3d_cortex_512d.bpk`) carry `synthetic_distillable_teacher: true` + explicit `ATTRIBUTION.json` entries and pass `cargo xtask audit-licenses` (`0` violations).
+4. **Zero Eval Contamination (`EVAL_CHARTER` Invariant 7):**
+   - `data/eval/intphys2/` (`CC BY-NC 4.0`, eval-only), `COCO val2017`, and `SugarCrepe` **never** enter Arm B alignment, distillation, shard generation, or hyperparameter selection. All 3D depth/pose/physics training uses strictly permissive train splits: **`Kubric/MOVi-C..E`** (`Apache-2.0`, `R-354`), **`TartanAir`** (`CC BY 4.0`, `R-354`), **`PointOdyssey`** (`MIT`, `R-354`), **`CLEVRER`** (`CC BY 4.0`, already on disk), self-rendered **`neuroaxis-mujoco`** RGB + exact Z-depth + 6-DoF pose, and **`PD12M`/`DOCCI`** train images (dHash-deduped against `COCO val2017`).
+
+---
+
+## 3. Continual, Independently Gated Execution Plan (`M136-0` .. `M136-5`)
+
+Every stage is independently evaluable under the **[4-Column Brain Evaluation Charter](EVAL_CHARTER.md)**; frozen `data/checkpoints/` remain **100% untouched** until `M136-5` after all gates pass.
+
+| Step | Scope & Engineering Details | Pre-Registered 4-Column Charter Gate | Compute / Hardware |
+|---|---|---|---|
+| **`M136-0`** | **Step-0 Freeze, `neuroaxis-mujoco` RGB-D+Pose Extractor & Permissive 3D Shard Pipeline (`M36D` format):** Freeze baseline JSON `data/baselines/m136_step0_vision3d.json` (`IntPhys 2` `55.8%`/`53.6%`, `COCO R@10`, `SugarCrepe`, `vision-bind-bench`, `Orbia` revisit, `M64` `--cam` pose). Extend `crates/neuroaxis-mujoco/src/sim.rs` to export exact metric Z-depth + 6-DoF camera extrinsics alongside RGB; add pure-Rust `cargo xtask build-vision3d-shards` for permissive `Kubric/MOVi-C..E`, `TartanAir`, `PointOdyssey`, `CLEVRER`, and `MuJoCo` (`RGB + inv-depth + 6-DoF Δpose + instance masks` when present, `COCO val2017` dHash-deduped, `0` `IntPhys 2` overlap). | Frozen baseline JSON committed; `0` license violations (`audit-licenses`); `0` eval overlap; deterministic shard loader unit tests PASS. | CPU + disk (`~15–25 GB` shard cache) |
+| **`M136-1`** | **Arm B Swappable Pretrained 3D+Video Sensor Bridge (Invariant 5 — Prove Representation First):** Add isolated opt-in sensor bridge (`crates/neuroaxis-workspace/src/vision3d_sensor.rs` + Colab/local feature extractor for `MIT` `V-JEPA 2.1 ViT-B/384` tapping intermediate `~75%` + final dense tokens & `Apache-2.0` `Depth-Anything-V2-Small` inverse depth). Align to the **frozen `512d` hub** via closed-form `swap-encoder` (`M31`/`M120`). Implement streaming **scale-shift-aligned inverse depth** + lightweight **6-DoF relative camera ego-motion head (`Δpose_t`)** trained on `TartanAir` + `Kubric/MOVi` + `MuJoCo` poses, wired into `MeRoPE` `PoseQueriedCanvas` (`camera.rs`). | **Sensor & Geometry Gate:** Zero-retrain `512d` hub alignment `COCO R@10 >= 60.0%` & `SugarCrepe >= 65.0%` (beating frozen `VisionDualTower`); monocular `PoseQueriedCanvas` look-away revisit **`>= 95%`** with **zero external pose input**; held-out `TartanAir`/`MuJoCo` relative depth ordering accuracy **`>= 92%`** and 6-DoF rotation/translation error `< 5°` / `< 0.08` normalized. | Colab `A100`/`L4` or Strix Halo (`~1–2 h`) |
+| **`M136-2`** | **3D Persistent Object-File Physics (`SlotPhysicsWorldModel` v2) over Arm B 3D+Video Features:** Upgrade `physics_slots.rs` from 2D `(cy, cx, vy, vx)` to **3D object files `(X, Y, Z, vX, vY, vZ, r, vis_state)`**: (1) per-patch **3D depth-aware camera reprojection** using `(inv_depth_t, Δpose_t)` instead of 2D shift `[-4..=4]`; (2) **explicit z-buffer occlusion gate** (`Z_obj > Z_surface(u, v)` allows inertial 3D coasting; vanishing in unobstructed foreground triggers Permanence VoE; passing through obstacle at `|Z_obj - Z_obs| < r` triggers Solidity VoE); (3) scale-invariant bidirectional causal VoE (`0.5 * fwd + 0.5 * bwd`); trained on `Kubric/MOVi` + `PointOdyssey` + `TartanAir` + `CLEVRER` + `MuJoCo` + synthetic 3D counterfactuals. | **Hard Go/No-Go Physics Gate (Before Distillation!):** Blind `IntPhys 2 Main` (`394` pairs, `frozen_checkpoints_unchanged=true`): **`ALL >= 62.0%`** (stretch `>= 65.0%`, beating Meta's `1.2B` 2D `V-JEPA 2` `57.5%` and all zero-model controls at BOTH `fps=3` and `fps=2`), **`camera:Moving >= 60.0%`**, and **all 4 principles (`cont`, `imm`, `perm`, `sol`) `>= 56.0%`**. *(If Arm B misses `62.0%`, diagnose 3D geometry/reprojection before spending GPU-h on distillation.)* | Strix Halo / Colab (`~2–4 GPU-h`) |
+| **`M136-3`** | **Arm A Compact Native Pure-Rust `Burn` `Unified3dVisionCortex` (`~25–35M`) Distillation:** Build `crates/neuroaxis-workspace/src/vision_3d_cortex.rs` (`~25–35M` params, `~50–70 MiB` BF16): unified `T=1..16` image/video tubelet tokenizer + `3D-RoPE (x, y, t)` + intermediate dense tap (`75%` depth, `V-JEPA 2.1` Dense Predictive Loss `R-155` + `DINOv3` Gram Anchoring `R-101`) + decoupled `Depth/Normal/Δpose` head + 3D `MeRoPE`/`SR-RoPE (cx, cy, log_z)` foveated canvas + integrated 3D `SlotPhysics` head + `M119` `512d` hub projection. Train jointly with **teacher distillation from `MIT` `V-JEPA 2.1` + `Apache-2.0` `Depth-Anything-V2-Small`** AND **ground-truth 3D RGB-D+Pose (`Kubric/MOVi`, `TartanAir`, `PointOdyssey`, `MuJoCo`, `CLEVRER`) + `PD12M`/`DOCCI` images**. Stage in `data/checkpoints_m136_vision3d/vision_3d_cortex_512d.bpk` + `ATTRIBUTION.json`. | **Distilled Native Cortex Gate:** Compact `<= 35M` params (`<= 140 MiB` FP32 / `<= 70 MiB` BF16), pure-Rust `Burn` inference `< 25 ms`/frame on Strix Halo; retains **`>= 95%` of Arm B's `IntPhys 2` gain (`ALL >= 60.0%` at `fps=3`, `Moving >= 58.0%`, beats all controls at `fps=3` & `fps=2`)**; beats frozen `VisionDualTower` on `COCO R@10` (`> 60%`) and `SugarCrepe` (`> 61.8%`); matches/beats `vision-bind-bench` (`bind_swap >= 77.8%`, `384px small_obj >= 70.8%`, `APT 100%`, `dyn_fresh/static_retain 100%`). | Colab `A100` (`~6–10 GPU-h`, zero local contention) + Strix Halo validation |
+| **`M136-4`** | **End-to-End Integration (`CognitiveEngine`, Live `--cam`, `MuJoCo`, `ImaginationRenderer`):** Wire `Unified3dVisionCortex` into `perceptual.rs`, `visual_mind.rs`, `engine.rs` (`EngineEvalSnapshot` `O(1)` `Arc` rollback), `camera.rs` (monocular self-estimated 6-DoF `PoseQueriedCanvas`), `daemon.rs`, and `ImaginationRenderer` (`M66`/`M92`/`M94` 3D-pose-consistent rollouts verified on `Orbia` revisit `R-113`). Keep opt-in `Arm B` `swap-encoder` plug-in strictly behind explicit `--vision3d-sensor` flag. | Live `m136_*` engine tests PASS (monocular `--cam` look-away revisit without external pose, 3D occlusion VoE elevating `think_steps` only on true foreground vanish / wall-passthrough, `EngineEvalSnapshot` rollback exact, `M67 == 0`, zero private `AffectModule` reads); raw 3D slot/depth/VoE inspection logged in `docs/JOURNAL.md`. | CPU + Light GPU |
+| **`M136-5`** | **Physical Sunset & Deletion of Fragmented Legacy 2D Vision Stack (Invariant 6 Clean Cut):** Promote `vision_3d_cortex_512d.bpk` into `data/checkpoints/`. Permanently remove legacy 2D vision modules & weights (`vision_dual_tower_512d.bpk`, `temporal_vision_512d.bpk`, `vision_bind_512d.bpk`, `vision_encoder_512d.bpk`, staged `data/checkpoints_m133_physics/slot_physics_256_512d.bpk`, and dead 2D-only pipelines in `vision_dual_tower.rs`, `vision_bind.rs`, `neural_encoders.rs`, `trimodal_pretrain.rs` — zero legacy flags or compat shims). | **Clean-Cut Gate:** `5` fragmented 2D vision modules replaced by **1** unified 3D cortex (`-80.4..-90.5 MiB` legacy 2D weights removed); `0` dead vision shims; `clippy -D warnings 0`; `nextest --workspace 100%` (incl. all 4 invariant tests); `audit-licenses 0`; `eval --session data/sessions/live Composite 100.0 / 100.0`; `README.md` & `docs/ARCHITECTURE.md` updated. | CPU + local GPU verify |
+
+---
+
+## 4. Relationship to Other Roadmap Tracks
+
+- **Decoupled from `M126` (`136.5M` Serial Realizer) & `M134` (Brain-Code Eye):** `M136` touches strictly the **visual cortex & 3D physics plane** (`vision_3d_cortex.rs`, `physics_slots.rs`, `camera.rs`, `perceptual.rs`, `visual_mind.rs`), while `M126`/`M134` touch Broca/Code realization and delete legacy `BD3-LM` vocoders (`-522.8 MiB`). Together, **`M134-4` + `M136-5`** cut **`> 600 MiB`** of fragmented legacy checkpoints before `M76c` exports the lean permissive starter pack!
+- **Complementary to `M129j` (Pure-CPU ConceptARC Closure):** `M129j` runs 100% on CPU (`$0` GPU, `0` `.bpk` writes) to close `M129i`'s remaining symbolic/abstract grid reasoning gates (`ConceptARC stratified 45%/50%` & `--no-bootstrap-accelerator 25%`), while `M136` upgrades continuous real-world 3D visual perception & intuitive physics (`IntPhys 2 >= 62%` Arm B / `>= 60%` native Arm A).
+- **Verified Literature Anchor:** `R-101` (`DINOv3` Gram anchoring), `R-109` (`MeRoPE`), `R-110` (`MoGe-2`, `LaCT`), `R-112` (`WorldCrafter`), `R-113` (`Orbia`), `R-155` (`V-JEPA 2.1`), `R-182` (`IntPhys 2`), `R-283`–`R-286` (V-JEPA L1 VoE, TI-JEPA, In-JEPA, TimeSformer), `R-338`–`R-340` (`PLATO`/`SlotFormer`/`DINOSAUR`), `R-348` (`VGGT`), `R-349` (`CUT3R`), `R-350` (`StreamVGGT`), `R-351` (`Depth Anything V2`), `R-352` (`[counterpoint]` Punzo et al. layerwise intuitive physics probing), `R-353` (`[counterpoint]` MiDaS/Eigen scale-shift ambiguity), `R-354` (`Kubric`/`TartanAir`/`PointOdyssey` permissive 3D RGB-D+Pose corpora).

@@ -82,7 +82,9 @@
 | `M124` | Honest fluency gate, 10-ch `OutputRouter`, live `SpatialTemporalPredictor` & Invariant 1 cleanup *(M124-1..7 done, `D-129`–`D-131`; custom 60M LM track aborted)* | `CLOSURE` | Full Stack |
 | `M125` | **`ThoughtIR`-first output + Option 2 local dumb-mouth debugger → Recursive Concept & Abstraction Invention Loop** *(Active North-Star)* | `BRAIN-9` | Brain / Output |
 | `M126` | **Option 1: Dedicated `136.5M` serial `ThoughtIR → Text` neural realizer** *(Active Stage A — feeds `M134` unified Broca)* | `IO-2` | Output |
+| `M129j` | **Pure-CPU `ConceptARC` closure: execution-guided `JEPA-2` search, multi-step subgoal factoring & 4 universal micro-atoms** *(Planned, `$0` GPU)* | `BRAIN-10` | Brain / Visual |
 | `M134` | **Brain-like code perception (Language-Zero Structural Eye), `CodeEditIR` via `136.5M` realizer & full legacy `TextVocoder`/`CodeVocoder` deletion** *(Active Stage B)* | `CODE-6` | Code / Output |
+| `M136` | **Unified 3D Video-Native Visual Cortex (`Arm B → Distill`), metric/relative 3D depth & 6-DoF ego-motion, 3D `(X,Y,Z)` slot physics & legacy 2D vision sunset** *(Planned)* | `VISION-7` | Vision / Physics |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -107,6 +109,7 @@ flowchart TD
     M95["M95 fixation mask head (optional)"]
     M113["M113 selective Mind's Eye/Ear monitor & sketchpad"]
     M120["M120 compact I-JEPA + SigLIP vision dual-tower"]
+    M136["M136 Unified 3D Video-Native Cortex + Depth/Pose + 3D Slots + 2D Vision Sunset"]
   end
   subgraph B["Brain track"]
     M68["M68 compute interoception"]
@@ -119,6 +122,7 @@ flowchart TD
     M119["M119 fusion hygiene (RMSNorm, dropout, shared/private)"]
     M125["M125 ThoughtIR + Option 2 debugger -> Recursive Concept/Abstraction Loop"]
     M126["M126 Option 1: 100M-300M Serial ThoughtIR-to-Text Realizer"]
+    M129j["M129j ConceptARC Closure: Execution-Guided JEPA-2 + Subgoals + 25 Micro-Atoms"]
   end
   subgraph C["Code and I/O track"]
     M70["M70 CodeLang registry + ToolchainSpec"]
@@ -205,6 +209,12 @@ flowchart TD
   M126 --> M134
   M126 -.-> M76c
   M134 -.-> M76c
+  M125 --> M129j
+  M120 --> M136
+  M119 --> M136
+  M136 -.-> M91
+  M136 -.-> M66
+  M136 -.-> M76c
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -649,6 +659,27 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - **`M129b` Follow-Up (`D-138`, Honest Negative/Mixed A/B):** Added `ConceptExpr::Compose` (De Bruijn-safe `Stitch` + `ThoughtIR`) and 11 ordinal/`Fold` ops (`116 -> 127`, appended to `OgOp::ALL`). Across 2 blind passes, `flat_zero_sleep` genuinely improved on both splits (`stratified 27.5%->28.3%`, `TrainFit 28->32/80`, `Nodes 174.2->166.5`; `cross-group 35.0%->35.8%`, `Nodes 161.8->144.4`, `Order 0->1/30`), but `depth 6–8` Wake-Sleep `Compose`/`Fold` overfit `2–4`-demo tasks and poisoned `Stitch` MDL + `JepaProgramProposer` (`ws_jepa_full < ws_no_jepa`, reversing `WS-Flat`). Kept verified `Compose`/11-op infrastructure; restored `M129` default synthesizer (`nextest 715/715`, `eval 100.0/100.0`, `audit-licenses 0`).
 - **Depends on:** `M128` *(done, `9336114`)*. **Cost:** `100%` CPU (`$0` GPU).
 
+### Milestone 129j — Pure-CPU `ConceptARC` Closure: Execution-Guided `JEPA-2` Search, Multi-Step Subgoal Factoring & 4 Universal Micro-Atoms *(Planned — `D-155` — [docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md](docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md))*
+- **Why (`D-153` → `D-155`):** `M129i` (`0c146e0`) cleared `bench open-visual` (`91.7% > 87.5% flat`), `ConceptARC cross-group-12v4` (`48.3%/56.7% > 47.5% flat`), and `ws_jepa_full > flat` on both splits at `10×` speedup, but stopped as Honest Charter Partial on `stratified-50-50` (`38.8%/42.5%` vs `45.0%/50.0%`) and `--no-bootstrap-accelerator` (`22.9%` vs `25.0%`) due to open-loop search depth, 1-hop residual chaining, and 4 missing universal geometric/relational micro-atoms.
+- **Scope (`M129j-1` .. `M129j-4`, 100% pure-Rust CPU, `$0` GPU, `0` `.bpk` writes, zero eval-file inspection):**
+  1. Closed-loop **execution-guided step-by-step `JEPA-2` proposer** (`(current_partial_grid, target_grid) -> next_op`, `R-294`/`R-295`/`R-327`, `<= 15,000` params, real-only OOD gating);
+  2. **Multi-step meet-in-the-middle / output-mask witness subgoal factoring** (`2`–`3` stages with `(u64, u64)` OE dedup, `R-328`/`R-337`);
+  3. **4 universal micro-atoms (`21 → 25`)**: `MaskRayCast`, `MaskSymmetryAxis`, `GridPeriodicTile`, `MaskSpatialRelation`;
+  4. **Multi-object & variable-dimension Helmholtz Dream/Play** (`is_imagination: true`, `M67 == 0`, `R-341`–`R-343`) preserving live `M135` `CognitiveEngine` integration.
+- **Verification gate (`eval_nodes=250`, bit-for-bit deterministic):** `stratified-50-50 >= 45.0%` Grid@1 / `>= 50.0%` Grid@2 (`ws_jepa_full > flat`, `Nodes <= flat_nodes`), `--no-bootstrap-accelerator >= 25.0%` (`ws_jepa_full > flat`), `cross-group >= 48.3%/56.7%`, `open-visual >= 91.7%`, `M67 == 0`, `noise == 0`, `ToM_raw_leaks == 0`, `CBOR v4 PASS`, `Composite 100.0/100.0`.
+- **Depends on:** `M129i` *(done, `0c146e0`)*, `M135` *(done, `70b9209`)*. **Cost:** `100%` CPU (`$0` GPU).
+
+### Milestone 136 — Unified 3D Video-Native Visual Cortex (`Arm B → Distill`), Metric/Relative 3D Depth & Ego-Motion, 3D Object-File Physics & Legacy 2D Vision Sunset *(Planned — `D-155` — [docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md](docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md))*
+- **Why (`D-152` → `D-155`):** `M133b` (`887b181`, `6.27M` 2D slots on frozen `10.77M` 2D single-frame patches) reached `55.8%` (`v9b 56.6%`) on blind `IntPhys 2 Main` — already within ~1–2 pp of Meta's `1.2B`-param 2D `V-JEPA 2` (`57.5%`). Both stall because **2D perception without 3D depth `Z`, 6-DoF ego-motion, and z-buffer occlusion physics cannot resolve moving-camera parallax or distinguish foreground disappearance from behind-occluder coasting** (`R-348`–`R-353`). Meanwhile, `neuroaxis` currently fragments vision across **5 separate 2D modules** (`vision_dual_tower_512d.bpk` `41.1 MiB`, `temporal_vision_512d.bpk` `10.9 MiB`, `vision_bind_512d.bpk` `4.4 MiB`, `PoseQueriedCanvas` requiring external pose, and staged `slot_physics_256_512d.bpk` `23.9 MiB` = `80.39 MiB` total).
+- **Scope (`M136-0` .. `M136-5`, `Arm B → Distill`, keeping `512d` `JEPA-2 Core v3` hub frozen):**
+  - **`M136-0`:** Freeze `data/baselines/m136_step0_vision3d.json`, add exact Z-depth + 6-DoF camera export to `neuroaxis-mujoco`, and build pure-Rust permissive `M36D` RGB-D+Pose shard pipeline (`Kubric/MOVi` `Apache-2.0`, `TartanAir` `CC BY 4.0`, `PointOdyssey` `MIT`, `CLEVRER` `CC BY 4.0`, `MuJoCo`; `0` `IntPhys 2` / `COCO val2017` overlap).
+  - **`M136-1` (Arm B Swappable Pretrained Sensor Bridge, Invariant 5):** Plug in strictly permissive **`V-JEPA 2.1 ViT-B/384`** (`MIT`, tapping ~75% intermediate + final dense layers, `R-155`/`R-352`) + **`Depth-Anything-V2-Small`** (`Apache-2.0`, `R-351`, scale-shift-aligned `R-353`) + streaming 6-DoF relative ego-motion (`MeRoPE`/`CUT3R`/`StreamVGGT`, `R-109`/`R-349`/`R-350`), powering zero-external-pose `PoseQueriedCanvas` (`>= 95%` revisit) and zero-retrain `512d` hub alignment (`COCO R@10 >= 60%`, `SugarCrepe >= 65%`).
+  - **`M136-2` (3D Persistent Object-File Physics — Go/No-Go Gate Before Distillation):** Upgrade `SlotPhysicsWorldModel` to 3D `(X, Y, Z, vX, vY, vZ, r, vis_state)` with per-patch 3D depth-aware camera reprojection + z-buffer occlusion gate (`Z_obj > Z_surface`) + bidirectional scale-invariant VoE. **Must pass blind `IntPhys 2 Main ALL >= 62.0%` (stretch `>= 65.0%`, `Moving >= 60.0%`, all 4 principles `>= 56.0%`) on Arm B before distillation.**
+  - **`M136-3` (Arm A Distilled Compact Pure-Rust `Burn` `Unified3dVisionCortex`, `~25–35M`):** Distill `MIT`/`Apache-2.0` Arm B teachers (`Synthetic-distillable`, disclosed in `ATTRIBUTION.json`) + train jointly on ground-truth permissive RGB-D+Pose video + `PD12M`/`DOCCI` images (`3D-RoPE (x,y,t)`, `V-JEPA 2.1` Dense Predictive Loss `R-155`, `DINOv3` Gram Anchoring `R-101`, 3D `MeRoPE`/`SR-RoPE (cx, cy, log_z)` foveated canvas, 3D slots, `M119` hub projection) into one `vision_3d_cortex_512d.bpk` (`<= 35M` params, `< 25 ms`/frame on Strix Halo, retaining `>= 95%` of Arm B's `IntPhys 2` gain = **`>= 60.0%`**).
+  - **`M136-4` & `M136-5` (Integration & Legacy 2D Vision Sunset, Invariant 6):** Wire into `CognitiveEngine`, live monocular `--cam`, `MuJoCo`, and `ImaginationRenderer` (`Orbia` revisit); then promote `vision_3d_cortex_512d.bpk` and **permanently delete** the 5 fragmented legacy 2D vision modules & `.bpk`s (`-80.4..-90.5 MiB` removed, zero legacy shims).
+- **Verification gate:** Arm B `IntPhys 2 Main >= 62.0%`; native distilled Arm A `IntPhys 2 Main >= 60.0%` (`Moving >= 58.0%`, beating all controls at `fps=3` & `fps=2`), `COCO R@10 > 60%`, `SugarCrepe > 61.8%`, `vision-bind-bench` parity+, monocular `PoseQueriedCanvas >= 95%`, `0` Core v3 writes, `audit-licenses 0`, `clippy -D warnings 0`, `nextest 100%`, `eval Composite 100.0/100.0`.
+- **Depends on:** `M119` *(done)*, `M120` *(done)*, `M135` *(done, `70b9209`)*. **Cost:** Arm B validation `~3–6 GPU-h`; Arm A distillation `~6–10 GPU-h` (Colab `A100` / Strix Halo).
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -680,13 +711,17 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 | Pure Symbolic Construction Grammar as primary natural-prose writer (Option 3) | Rejected | Brittle and robotic on idioms, co-reference, and multi-paragraph nuance; replaced by explicit `ThoughtIR` + two-stage neural realization (`M125` Option 2 local dumb mouth → `M126` Option 1 dedicated `100M–300M` serial realizer). |
 | Scaling custom `60M` parallel `BD3-LM` `TextVocoder` into an open-ended general LM | Aborted (`D-131`) | Conditioning parallel block diffusion on blurry `512d` slots conflates thinking with 1D linguistic realization; superseded by `ThoughtIR` + serial `ThoughtIR → Text` realization (`M125`–`M126`). |
 
-## Recommended Next 3 Steps
+## Recommended Next Steps (Two Decoupled Active Tracks → `M76c` Lean Release Pack)
 
-*(Continual Progressive Broca & Brain-Like Coding Track (`D-151`): prove `M126` `136.5M` serial prose realization and `M134-0..2` CPU-only code foveation/debugging independently, unify localized `CodeEditIR` lowering on `136.5M` in `M134-3`, then permanently delete legacy `BD3-LM` `TextVocoder` & `CodeVocoder` in `M134-4`.)*
+*(Both major architectural consolidations are mutually decoupled and can execute in parallel or in either order — together `M134-4` (`-522.8 MiB`) and `M136-5` (`-80.4..-90.5 MiB`) retire `> 600 MiB` of fragmented legacy weights before `M76c` exports the lean permissive starter pack:)*
 
-1. **`M126` (`M126-1` .. `M126-5`) — Dedicated Serial `ThoughtIR → Text` Realizer (`136.5M` Prefix-LM, Stage A):** Implement `ThoughtRealizerPrefixLM`, distill faithfulness-filtered EN/PT/ES/DE `(ThoughtIR → prose)` data from `Apache-2.0` `Qwen3-4B-Instruct-2507`, validate `Pilot65M` → `Primary136M`, and promote behind `ThoughtIrRealizer` ([`docs/PLAN_M126_SERIAL_REALIZER.md`](docs/PLAN_M126_SERIAL_REALIZER.md)).
-2. **`M134` (`M134-0` .. `M134-4`) — Brain-Like Code Perception ("Language-Zero Structural Eye"), `CodeEditIR` on `136.5M` & Legacy Vocoder Sunset (Stage B):** Build the 3-layer Language-Zero Structural Eye + optional open-book `CodeGraphTool` (`M134-1`), wire `JEPA-2` `16`-slot code foveation + `M62` API lookup + `M63` compiler-oracle debugging (`M134-2`), add the `(CodeEditIR → localized hunk)` SFT slice to `136.5M` (`M134-3`), and physically delete legacy `TextVocoder` & `CodeVocoder` (`~522.8 MiB` reclaimed, `M134-4`; [`docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md`](docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md)).
-3. **`M76c` — Reproducible Permissive Starter Pack & Release Hygiene:** Export the dramatically leaner permissive starter pack once `M134-4` removes the `~523 MiB` legacy diffusion vocoders.
+1. **Track A — Unified `136.5M` Serial Broca & Brain-Like Coding (`D-151`):**
+   - **`M126` (`M126-1` .. `M126-5`):** Implement pure-Rust `Burn` `ThoughtRealizerPrefixLM`, distill faithfulness-filtered EN/PT/ES/DE `(ThoughtIR → prose)` pairs (Colab GPU), beat `m126_step0_option2_realizer.json`, and promote behind `ThoughtIrRealizer` ([`docs/PLAN_M126_SERIAL_REALIZER.md`](docs/PLAN_M126_SERIAL_REALIZER.md)).
+   - **`M134` (`M134-0` .. `M134-4`):** Build the 3-layer Language-Zero Structural Eye + `CodeGraphTool` sleep distillation (`M134-1`, CPU), wire `JEPA-2` `16`-slot code foveation + `M62`/`M63` compiler-oracle debugging (`M134-2`, CPU), add `(CodeEditIR → hunk)` SFT + LoRA packs (`M134-3`), and delete legacy `TextVocoder`/`CodeVocoder` (`-522.8 MiB`, `M134-4`; [`docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md`](docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md)).
+2. **Track B — Visual Mind Closure & Unified 3D Video-Native Vision Cortex (`D-155`):**
+   - **`M129j` (`M129j-1` .. `M129j-4`, 100% CPU, `$0` GPU):** Close `M129i`'s remaining `ConceptARC` gates (`stratified >= 45%/50%`, `--no-bootstrap-accelerator >= 25%`) via execution-guided step-by-step `JEPA-2` search, multi-step subgoal factoring, 4 universal micro-atoms (`21 → 25`), and multi-object Helmholtz Dream/Play ([`docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md`](docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md)).
+   - **`M136` (`M136-0` .. `M136-5`, `Arm B → Distill`):** Prove 3D depth + video-native `IntPhys 2 >= 62.0%` via permissive `MIT` `V-JEPA 2.1` + `Apache-2.0` `Depth-Anything-V2-Small` + 3D `(X,Y,Z)` z-buffer slot physics, distill into one compact `~25–35M` pure-Rust `Burn` `Unified3dVisionCortex` on permissive RGB-D+Pose video (`Kubric/MOVi`, `TartanAir`, `PointOdyssey`, `MuJoCo`, `CLEVRER`), and permanently delete all 5 fragmented legacy 2D vision modules (`-80.4..-90.5 MiB`, [`docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md`](docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md)).
+3. **`M76c` — Reproducible Permissive Starter Pack & Release Hygiene:** Export the ultra-lean permissive starter pack after `M134-4` and `M136-5` complete both legacy sunsets.
    - *(Recent completed milestones: `M129h` `D-149` [`docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md`](docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md), `M133`/`M133b` `D-150`/`D-152` [`docs/PLAN_M133_INTUITIVE_PHYSICS.md`](docs/PLAN_M133_INTUITIVE_PHYSICS.md), `M129i` `D-153`, and `M135` `D-154` [`docs/HANDOVER_VISUAL_MIND.md`](docs/HANDOVER_VISUAL_MIND.md); prior `M124-1..7`, `M125-1..6`, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129`–`M129g` `D-137`/`D-138`/`D-144`–`D-148`, `M130`/`M130b` `D-139`/`D-143`, `M131` `D-140`, `M132`–`M132c` `D-141`–`D-143`.)*
 
 ## Open Questions for the User
