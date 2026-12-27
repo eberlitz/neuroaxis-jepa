@@ -773,6 +773,36 @@ impl VisionDualTowerEncoder {
         (out.z_shared, out.spatial_map)
     }
 
+    /// Returns `(spatial_tok [B, hh*ww, 320], grid_h, grid_w)` directly on GPU for arbitrary
+    /// `(height, width)` divisible by 16 without CPU readback.
+    pub fn encode_chw_hw_batch_spatial_tensor(
+        &self,
+        flat_chw: &[f32],
+        batch_n: usize,
+        height: usize,
+        width: usize,
+        infer_device: &Device,
+    ) -> Result<(Tensor<3>, usize, usize), WorkspaceError> {
+        if batch_n == 0 {
+            return Ok((Tensor::<3>::zeros([0, 0, 0], infer_device), 0, 0));
+        }
+        let expected_len = batch_n * 3 * height * width;
+        if flat_chw.len() != expected_len {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected_len} CHW floats for batch_n={batch_n} ({height}x{width}), got {}",
+                flat_chw.len()
+            )));
+        }
+        let t = Tensor::<4>::from_data(
+            TensorData::new(flat_chw.to_vec(), [batch_n, 3, height, width]),
+            infer_device,
+        );
+        let (_z, feat) = self.forward_with_spatial_map(t);
+        let [b, c, hh, ww] = feat.dims();
+        let tokens = feat.reshape([b, c, hh * ww]).swap_dims(1, 2);
+        Ok((tokens, hh, ww))
+    }
+
     /// Returns `(z_shared_flat, spatial_tok_flat, grid_h, grid_w)` for arbitrary `(height, width)`
     /// divisible by 16.
     pub fn encode_chw_hw_batch_with_spatial(

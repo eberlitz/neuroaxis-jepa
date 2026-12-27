@@ -7846,58 +7846,1146 @@ pub(crate) fn run_m91_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Applies a deterministic smooth synthetic camera pan or opaque vertical occluder barrier
-/// directly to decoded `256×256` RGB frames for `M133` intuitive-physics pre-training.
-fn augment_m133_clip_frames(
-    frames: &mut [neuroaxis_workspace::RgbImageFrame],
-    mode: usize,
+/// Decodes an MP4 at native resolution into `RgbImageFrame`s via host `ffmpeg` at `fps`.
+fn decode_video_frames_native(
+    path: &Path,
+    fps: usize,
+) -> Result<Vec<neuroaxis_workspace::RgbImageFrame>, String> {
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=s=x:p=0",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed spawning ffprobe: {e}"))?;
+    let dims_str = String::from_utf8_lossy(&probe.stdout);
+    let mut parts = dims_str.trim().split('x');
+    let (Some(w), Some(h)) = (
+        parts.next().and_then(|s| s.parse::<usize>().ok()),
+        parts.next().and_then(|s| s.parse::<usize>().ok()),
+    ) else {
+        return Err(format!("could not parse dims '{}'", dims_str.trim()));
+    };
+    if w < 64 || h < 64 || w > 1920 || h > 1080 {
+        return Err(format!("unexpected video dims {w}x{h}"));
+    }
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-vf", &format!("fps={fps}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+        .output()
+        .map_err(|e| format!("failed spawning ffmpeg: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffmpeg failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out
+        .stdout
+        .chunks_exact(w * h * 3)
+        .map(|c| neuroaxis_workspace::RgbImageFrame {
+            width: w as u32,
+            height: h as u32,
+            rgb: c.to_vec(),
+        })
+        .collect())
+}
+
+fn m133b_splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn m133b_rand_f32(state: &mut u64) -> f32 {
+    (m133b_splitmix(state) >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Bilinearly crops and resizes a moving+zooming square frustum from a native RGB frame into `256×256`
+/// (zero border-clamp streak artifacts).
+fn crop_zoom_bilinear_256(
+    src: &neuroaxis_workspace::RgbImageFrame,
+    cx_norm: f32,
+    cy_norm: f32,
+    crop_side_px: f32,
+) -> neuroaxis_workspace::RgbImageFrame {
+    let sw = src.width as usize;
+    let sh = src.height as usize;
+    let out_sz = 256usize;
+    let side = crop_side_px.clamp(64.0, sw.min(sh) as f32);
+    let half = side * 0.5;
+    let cx = cx_norm.clamp(0.0, 1.0) * (sw as f32 - side) + half;
+    let cy = cy_norm.clamp(0.0, 1.0) * (sh as f32 - side) + half;
+    let x0 = cx - half;
+    let y0 = cy - half;
+    let step = side / out_sz as f32;
+
+    let mut rgb = vec![0u8; out_sz * out_sz * 3];
+    for r in 0..out_sz {
+        let sy = (y0 + (r as f32 + 0.5) * step - 0.5).clamp(0.0, sh as f32 - 1.001);
+        let ry0 = sy.floor() as usize;
+        let ry1 = (ry0 + 1).min(sh - 1);
+        let fy = sy - ry0 as f32;
+        let wy0 = 1.0 - fy;
+        let wy1 = fy;
+        for c in 0..out_sz {
+            let sx = (x0 + (c as f32 + 0.5) * step - 0.5).clamp(0.0, sw as f32 - 1.001);
+            let rx0 = sx.floor() as usize;
+            let rx1 = (rx0 + 1).min(sw - 1);
+            let fx = sx - rx0 as f32;
+            let wx0 = 1.0 - fx;
+            let wx1 = fx;
+            let w00 = wy0 * wx0;
+            let w01 = wy0 * wx1;
+            let w10 = wy1 * wx0;
+            let w11 = wy1 * wx1;
+            let i00 = (ry0 * sw + rx0) * 3;
+            let i01 = (ry0 * sw + rx1) * 3;
+            let i10 = (ry1 * sw + rx0) * 3;
+            let i11 = (ry1 * sw + rx1) * 3;
+            let dst = (r * out_sz + c) * 3;
+            for ch in 0..3 {
+                let v = src.rgb[i00 + ch] as f32 * w00
+                    + src.rgb[i01 + ch] as f32 * w01
+                    + src.rgb[i10 + ch] as f32 * w10
+                    + src.rgb[i11 + ch] as f32 * w11;
+                rgb[dst + ch] = v.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    neuroaxis_workspace::RgbImageFrame {
+        width: out_sz as u32,
+        height: out_sz as u32,
+        rgb,
+    }
+}
+
+/// Applies native-resolution moving+zooming frustum crop and optional depth-parallax textured
+/// foreground occluder pillar positioned over the clip's active motion region.
+fn build_m133b_clevrer_clip_frames(
+    native_frames: &[neuroaxis_workspace::RgbImageFrame],
     clip_idx: usize,
-) {
-    let sz = 256usize;
-    if mode == 1 {
-        // Smooth synthetic camera pan via shifted crop + edge clamp.
-        let dir = if clip_idx.is_multiple_of(2) { 1i32 } else { -1i32 };
-        let max_dx = 24i32;
-        let max_dy = if (clip_idx / 2).is_multiple_of(2) { 12i32 } else { -12i32 };
-        let n = frames.len().max(2) as f32 - 1.0;
-        for (ti, f) in frames.iter_mut().enumerate() {
-            let frac = ti as f32 / n;
-            let dx = (dir as f32 * max_dx as f32 * (frac - 0.5)).round() as i32;
-            let dy = (max_dy as f32 * (frac - 0.5)).round() as i32;
-            let mut next = vec![0u8; sz * sz * 3];
-            for r in 0..sz {
-                let sr = (r as i32 + dy).clamp(0, sz as i32 - 1) as usize;
-                for c in 0..sz {
-                    let sc = (c as i32 + dx).clamp(0, sz as i32 - 1) as usize;
-                    let dst = (r * sz + c) * 3;
-                    let src = (sr * sz + sc) * 3;
-                    next[dst..dst + 3].copy_from_slice(&f.rgb[src..src + 3]);
+    n_out: usize,
+) -> Vec<neuroaxis_workspace::RgbImageFrame> {
+    let mut rng = (clip_idx as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x133B_C1E7;
+    let sw = native_frames[0].width as f32;
+    let sh = native_frames[0].height as f32;
+    let max_side = sw.min(sh);
+    let moving_cam = (clip_idx % 10) >= 4; // 60% moving pan+zoom, 40% static
+    let add_occ = (clip_idx % 20) < 9; // 45% trajectory-intersecting foreground occluder
+
+    let z0 = if moving_cam { 0.85 + m133b_rand_f32(&mut rng) * 0.15 } else { 1.0 };
+    let z1 = if moving_cam { 0.85 + m133b_rand_f32(&mut rng) * 0.15 } else { 1.0 };
+    let cx0 = if moving_cam { m133b_rand_f32(&mut rng) } else { 0.5 };
+    let cx1 = if moving_cam { m133b_rand_f32(&mut rng) } else { 0.5 };
+    let cy0 = if moving_cam { 0.2 + m133b_rand_f32(&mut rng) * 0.6 } else { 0.5 };
+    let cy1 = if moving_cam { 0.2 + m133b_rand_f32(&mut rng) * 0.6 } else { 0.5 };
+
+    let denom = (n_out.max(2) - 1) as f32;
+    let mut out: Vec<neuroaxis_workspace::RgbImageFrame> = Vec::with_capacity(n_out);
+    for (ti, f) in native_frames.iter().take(n_out).enumerate() {
+        let frac = ti as f32 / denom;
+        let side = max_side * (z0 + (z1 - z0) * frac);
+        let cx = cx0 + (cx1 - cx0) * frac;
+        let cy = cy0 + (cy1 - cy0) * frac;
+        out.push(crop_zoom_bilinear_256(f, cx, cy, side));
+    }
+
+    if add_occ && out.len() >= 10 {
+        // Estimate active horizontal motion center across frames 3..10 so the occluder pillar
+        // genuinely intercepts moving objects for 2-5 frames and lets them re-emerge.
+        let sz = 256usize;
+        let mut col_motion = [0u64; 256];
+        for ti in 3..(out.len() - 1).min(10) {
+            let a = &out[ti].rgb;
+            let b = &out[ti + 1].rgb;
+            for r in (16..sz - 16).step_by(4) {
+                for c in (16..sz - 16).step_by(2) {
+                    let off = (r * sz + c) * 3;
+                    let d = (a[off] as i32 - b[off] as i32).abs()
+                        + (a[off + 1] as i32 - b[off + 1] as i32).abs()
+                        + (a[off + 2] as i32 - b[off + 2] as i32).abs();
+                    if d > 28 {
+                        col_motion[c] += d as u64;
+                    }
                 }
             }
-            f.rgb = next;
         }
-    } else if mode == 2 {
-        // Textured opaque vertical occluder barrier (56 px wide) spanning frames.
-        let col0 = 64 + ((clip_idx * 37) % 88);
-        let col1 = (col0 + 56).min(sz);
-        for f in frames.iter_mut() {
+        let best_col = col_motion
+            .iter()
+            .enumerate()
+            .skip(48)
+            .take(160)
+            .max_by_key(|(_, v)| **v)
+            .map(|(i, _)| i)
+            .unwrap_or(128);
+        let occ_w = 42 + (m133b_splitmix(&mut rng) as usize % 24);
+        let base_r = 65 + (m133b_splitmix(&mut rng) as u8 % 90);
+        let base_g = 65 + (m133b_splitmix(&mut rng) as u8 % 90);
+        let base_b = 70 + (m133b_splitmix(&mut rng) as u8 % 90);
+        let pan_shift_px = if moving_cam { (cx0 - cx1) * 140.0 } else { 0.0 };
+
+        for (ti, f) in out.iter_mut().enumerate() {
+            let frac = ti as f32 / denom;
+            let shift = (pan_shift_px * 1.25 * (frac - 0.5)).round() as i32;
+            let c_mid = (best_col as i32 + shift).clamp(24, sz as i32 - 24);
+            let c0 = (c_mid - occ_w as i32 / 2).max(0) as usize;
+            let c1 = (c_mid + occ_w as i32 / 2).min(sz as i32) as usize;
             for r in 0..sz {
-                for c in col0..col1 {
+                for c in c0..c1 {
                     let dst = (r * sz + c) * 3;
-                    let tex = (((r / 8) + (c / 8)) % 2) as u8 * 18;
-                    f.rgb[dst] = 70 + tex;
-                    f.rgb[dst + 1] = 74 + tex;
-                    f.rgb[dst + 2] = 82 + tex;
+                    let tx = ((r / 8) ^ (c / 8)) & 1;
+                    let shade = ((c - c0) as f32 / occ_w.max(1) as f32 - 0.5).abs() * -28.0 + 14.0;
+                    let grain = if tx == 0 { 10i32 } else { -10i32 } + shade as i32;
+                    f.rgb[dst] = (base_r as i32 + grain).clamp(20, 235) as u8;
+                    f.rgb[dst + 1] = (base_g as i32 + grain).clamp(20, 235) as u8;
+                    f.rgb[dst + 2] = (base_b as i32 + grain).clamp(20, 235) as u8;
                 }
             }
         }
     }
+    out
+}
+
+/// Renders a deterministic procedural textured 2.5D rigid-body physics clip (gravity, bounce,
+/// elastic collisions, solid wall, foreground textured occluder pillars, fixed/moving camera).
+fn generate_procedural_25d_physics_clip(
+    clip_idx: usize,
+    n_frames: usize,
+    bg_tex: Option<&neuroaxis_workspace::RgbImageFrame>,
+) -> Vec<neuroaxis_workspace::RgbImageFrame> {
+    let sz = 256usize;
+    let mut rng = (clip_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95) ^ 0x25D0_ABCD_9911;
+    let moving_cam = (clip_idx % 10) >= 4;
+    let has_gravity = clip_idx.is_multiple_of(3);
+    let floor_y = 200.0 + m133b_rand_f32(&mut rng) * 28.0;
+
+    // Precompute 320x320 textured background canvas (natural image texture or procedural).
+    let cw = 320usize;
+    let ch = 320usize;
+    let mut bg = vec![0u8; cw * ch * 3];
+    let bg_r = 120 + (m133b_splitmix(&mut rng) as u8 % 70);
+    let bg_g = 122 + (m133b_splitmix(&mut rng) as u8 % 70);
+    let bg_b = 125 + (m133b_splitmix(&mut rng) as u8 % 70);
+    for r in 0..ch {
+        for c in 0..cw {
+            let dst = (r * cw + c) * 3;
+            if let Some(tex) = bg_tex {
+                let tr = (r * tex.height as usize) / ch;
+                let tc = (c * tex.width as usize) / cw;
+                let src = (tr * tex.width as usize + tc) * 3;
+                bg[dst..dst + 3].copy_from_slice(&tex.rgb[src..src + 3]);
+            } else {
+                let is_floor = r as f32 >= floor_y + 32.0;
+                let check = (((r / 16) + (c / 16)) % 2) as i32 * 18 - 9;
+                let grad = (r as f32 / ch as f32 * 24.0) as i32;
+                let (br, bb_g, bb_b) = if is_floor {
+                    (bg_r as i32 - 30, bg_g as i32 - 28, bg_b as i32 - 22)
+                } else {
+                    (bg_r as i32 + grad, bg_g as i32 + grad, bg_b as i32 + grad)
+                };
+                bg[dst] = (br + check).clamp(15, 240) as u8;
+                bg[dst + 1] = (bb_g + check).clamp(15, 240) as u8;
+                bg[dst + 2] = (bb_b + check).clamp(15, 240) as u8;
+            }
+        }
+    }
+
+    struct Body25D {
+        x: f32,
+        y: f32,
+        vx: f32,
+        vy: f32,
+        rad: f32,
+        shape: u8, // 0=sphere, 1=box, 2=cylinder
+        rgb: [u8; 3],
+    }
+    let n_obj = 2 + (m133b_splitmix(&mut rng) as usize % 3); // 2..=4 objects
+    let mut bodies = Vec::with_capacity(n_obj);
+    for i in 0..n_obj {
+        let rad = 14.0 + m133b_rand_f32(&mut rng) * 14.0;
+        let x = 50.0 + m133b_rand_f32(&mut rng) * (cw as f32 - 100.0);
+        let y = if has_gravity {
+            60.0 + m133b_rand_f32(&mut rng) * 90.0
+        } else {
+            90.0 + (i as f32) * 42.0 + m133b_rand_f32(&mut rng) * 20.0
+        };
+        let speed = 5.0 + m133b_rand_f32(&mut rng) * 11.0;
+        let dir = if m133b_splitmix(&mut rng).is_multiple_of(2) { 1.0 } else { -1.0 };
+        bodies.push(Body25D {
+            x,
+            y,
+            vx: dir * speed,
+            vy: if has_gravity { -3.0 + m133b_rand_f32(&mut rng) * 4.0 } else { (m133b_rand_f32(&mut rng) - 0.5) * 4.0 },
+            rad,
+            shape: (m133b_splitmix(&mut rng) % 3) as u8,
+            rgb: [
+                50 + (m133b_splitmix(&mut rng) as u8 % 190),
+                50 + (m133b_splitmix(&mut rng) as u8 % 190),
+                50 + (m133b_splitmix(&mut rng) as u8 % 190),
+            ],
+        });
+    }
+
+    // 1-2 foreground textured occluder pillars (full occlusion + clean re-emergence).
+    let n_occ = if (clip_idx % 5) < 4 { 1 + (clip_idx % 2) } else { 0 };
+    let mut occ_cols = Vec::with_capacity(n_occ);
+    for oi in 0..n_occ {
+        let x_c = if n_occ == 1 {
+            110.0 + m133b_rand_f32(&mut rng) * 100.0
+        } else if oi == 0 {
+            95.0 + m133b_rand_f32(&mut rng) * 35.0
+        } else {
+            195.0 + m133b_rand_f32(&mut rng) * 35.0
+        };
+        let half_w = 20.0 + m133b_rand_f32(&mut rng) * 16.0;
+        let col = [
+            45 + (m133b_splitmix(&mut rng) as u8 % 90),
+            48 + (m133b_splitmix(&mut rng) as u8 % 90),
+            52 + (m133b_splitmix(&mut rng) as u8 % 90),
+        ];
+        occ_cols.push((x_c, half_w, col));
+    }
+
+    let cam_x0 = if moving_cam { m133b_rand_f32(&mut rng) * 48.0 } else { 32.0 };
+    let cam_x1 = if moving_cam { m133b_rand_f32(&mut rng) * 48.0 } else { 32.0 };
+    let cam_y0 = if moving_cam { 16.0 + m133b_rand_f32(&mut rng) * 32.0 } else { 32.0 };
+    let cam_y1 = if moving_cam { 16.0 + m133b_rand_f32(&mut rng) * 32.0 } else { 32.0 };
+    let denom = (n_frames.max(2) - 1) as f32;
+
+    let mut frames = Vec::with_capacity(n_frames);
+    for ti in 0..n_frames {
+        let mut canvas = bg.clone();
+        // Draw bodies (back-to-front by radius).
+        for b in &bodies {
+            let r0 = (b.y - b.rad).floor().max(0.0) as usize;
+            let r1 = (b.y + b.rad).ceil().min(ch as f32) as usize;
+            let c0 = (b.x - b.rad).floor().max(0.0) as usize;
+            let c1 = (b.x + b.rad).ceil().min(cw as f32) as usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let dy = r as f32 - b.y;
+                    let dx = c as f32 - b.x;
+                    let inside = match b.shape {
+                        0 => dx * dx + dy * dy <= b.rad * b.rad,
+                        1 => dx.abs() <= b.rad * 0.85 && dy.abs() <= b.rad * 0.85,
+                        _ => dx.abs() <= b.rad * 0.72 && dy.abs() <= b.rad * 1.05,
+                    };
+                    if inside {
+                        let nx = dx / b.rad.max(1.0);
+                        let ny = dy / b.rad.max(1.0);
+                        let light = (1.0 - (nx * 0.4 + ny * 0.55)).clamp(0.45, 1.25);
+                        let dst = (r * cw + c) * 3;
+                        canvas[dst] = (b.rgb[0] as f32 * light).clamp(0.0, 255.0) as u8;
+                        canvas[dst + 1] = (b.rgb[1] as f32 * light).clamp(0.0, 255.0) as u8;
+                        canvas[dst + 2] = (b.rgb[2] as f32 * light).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        // Draw foreground occluder pillars with slight depth parallax.
+        let frac = ti as f32 / denom;
+        let cam_x = cam_x0 + (cam_x1 - cam_x0) * frac;
+        let cam_y = cam_y0 + (cam_y1 - cam_y0) * frac;
+        let parallax_dx = (cam_x - 32.0) * -0.25;
+        for &(xc, hw, col) in &occ_cols {
+            let c0 = (xc + parallax_dx - hw).floor().max(0.0) as usize;
+            let c1 = (xc + parallax_dx + hw).ceil().min(cw as f32) as usize;
+            let r0 = 36usize;
+            let r1 = (floor_y + 42.0).min(ch as f32) as usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let dst = (r * cw + c) * 3;
+                    let stripe = if ((r / 10) + (c / 10)) % 2 == 0 { 12i32 } else { -12i32 };
+                    canvas[dst] = (col[0] as i32 + stripe).clamp(15, 240) as u8;
+                    canvas[dst + 1] = (col[1] as i32 + stripe).clamp(15, 240) as u8;
+                    canvas[dst + 2] = (col[2] as i32 + stripe).clamp(15, 240) as u8;
+                }
+            }
+        }
+
+        // Crop 256×256 camera viewport.
+        let cx0 = cam_x.round().clamp(0.0, (cw - sz) as f32) as usize;
+        let cy0 = cam_y.round().clamp(0.0, (ch - sz) as f32) as usize;
+        let mut rgb = vec![0u8; sz * sz * 3];
+        for r in 0..sz {
+            let src = ((cy0 + r) * cw + cx0) * 3;
+            let dst = r * sz * 3;
+            rgb[dst..dst + sz * 3].copy_from_slice(&canvas[src..src + sz * 3]);
+        }
+        frames.push(neuroaxis_workspace::RgbImageFrame {
+            width: sz as u32,
+            height: sz as u32,
+            rgb,
+        });
+
+        // Advance physics step (gravity + floor bounce + wall bounce + elastic body collisions).
+        for b in &mut bodies {
+            if has_gravity {
+                b.vy += 1.6;
+            }
+            b.x += b.vx;
+            b.y += b.vy;
+            if b.x - b.rad < 8.0 {
+                b.x = 8.0 + b.rad;
+                b.vx = b.vx.abs();
+            } else if b.x + b.rad > cw as f32 - 8.0 {
+                b.x = cw as f32 - 8.0 - b.rad;
+                b.vx = -b.vx.abs();
+            }
+            if b.y + b.rad > floor_y + 32.0 {
+                b.y = floor_y + 32.0 - b.rad;
+                b.vy = -b.vy.abs() * 0.85;
+            } else if b.y - b.rad < 16.0 {
+                b.y = 16.0 + b.rad;
+                b.vy = b.vy.abs();
+            }
+        }
+        for i in 0..bodies.len() {
+            for j in (i + 1)..bodies.len() {
+                let dx = bodies[j].x - bodies[i].x;
+                let dy = bodies[j].y - bodies[i].y;
+                let min_d = bodies[i].rad + bodies[j].rad;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 1e-4 && d2 < min_d * min_d {
+                    let d = d2.sqrt();
+                    let nx = dx / d;
+                    let ny = dy / d;
+                    let overlap = (min_d - d) * 0.5;
+                    bodies[i].x -= nx * overlap;
+                    bodies[i].y -= ny * overlap;
+                    bodies[j].x += nx * overlap;
+                    bodies[j].y += ny * overlap;
+                    let dvx = bodies[j].vx - bodies[i].vx;
+                    let dvy = bodies[j].vy - bodies[i].vy;
+                    let rel = dvx * nx + dvy * ny;
+                    if rel < 0.0 {
+                        bodies[i].vx += rel * nx;
+                        bodies[i].vy += rel * ny;
+                        bodies[j].vx -= rel * nx;
+                        bodies[j].vy -= rel * ny;
+                    }
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// Grounded 2.5D solid-barrier collision clip (`M133b` v6): rigid bodies bounce elastically or
+/// inelastically off floor-grounded thick brick/stone walls and stepped ledges (teaching true
+/// Newtonian solidity & support, distinct from non-colliding foreground occluders).
+fn generate_procedural_25d_solid_clip(
+    clip_idx: usize,
+    n_frames: usize,
+    bg_tex: Option<&[u8]>,
+) -> Vec<neuroaxis_workspace::RgbImageFrame> {
+    let cw = 320usize;
+    let ch = 320usize;
+    let sz = 256usize;
+    let mut rng = (clip_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5011_D8A2_2026_0001;
+    let mut bg = vec![0u8; cw * ch * 3];
+    let floor_y = 228.0 + (m133b_rand_f32(&mut rng) * 22.0);
+    if let Some(tex) = bg_tex.filter(|t| t.len() == cw * ch * 3) {
+        bg.copy_from_slice(tex);
+    } else {
+        let base_r = 42 + (m133b_splitmix(&mut rng) as u8 % 58);
+        let base_g = 46 + (m133b_splitmix(&mut rng) as u8 % 58);
+        let base_b = 56 + (m133b_splitmix(&mut rng) as u8 % 58);
+        for r in 0..ch {
+            let is_floor = r as f32 >= floor_y;
+            for c in 0..cw {
+                let checker = ((r / 20) + (c / 20)) % 2;
+                let shade: i32 = if is_floor {
+                    if checker == 0 { 28 } else { -18 }
+                } else if (r / 32) % 2 == 0 {
+                    6
+                } else {
+                    -6
+                };
+                let dst = (r * cw + c) * 3;
+                bg[dst] = (base_r as i32 + shade).clamp(10, 240) as u8;
+                bg[dst + 1] = (base_g as i32 + shade).clamp(10, 240) as u8;
+                bg[dst + 2] = (base_b as i32 + shade).clamp(10, 240) as u8;
+            }
+        }
+    }
+
+    // 1..=2 grounded solid AABB obstacles (x0, y0, x1, y1, rgb).
+    let n_obs = 1 + (m133b_splitmix(&mut rng) as usize % 2);
+    let mut obstacles: Vec<(f32, f32, f32, f32, [u8; 3])> = Vec::with_capacity(n_obs);
+    let ground_y = floor_y + 32.0;
+    for oi in 0..n_obs {
+        let col = [
+            120 + (m133b_splitmix(&mut rng) as u8 % 75),
+            100 + (m133b_splitmix(&mut rng) as u8 % 65),
+            85 + (m133b_splitmix(&mut rng) as u8 % 65),
+        ];
+        if oi == 0 {
+            let xc = 128.0 + m133b_rand_f32(&mut rng) * 64.0;
+            let hw = 18.0 + m133b_rand_f32(&mut rng) * 18.0;
+            let top = ground_y - (72.0 + m133b_rand_f32(&mut rng) * 68.0);
+            obstacles.push((xc - hw, top, xc + hw, ground_y, col));
+        } else {
+            let left_side = (m133b_splitmix(&mut rng) & 1) == 0;
+            let x0 = if left_side { 28.0 } else { cw as f32 - 96.0 };
+            let x1 = x0 + 52.0 + m133b_rand_f32(&mut rng) * 20.0;
+            let top = ground_y - (44.0 + m133b_rand_f32(&mut rng) * 48.0);
+            obstacles.push((x0, top, x1, ground_y, col));
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Body {
+        x: f32,
+        y: f32,
+        vx: f32,
+        vy: f32,
+        rad: f32,
+        rgb: [u8; 3],
+        shape: u8,
+        rest: f32,
+    }
+    let has_gravity = (m133b_splitmix(&mut rng) % 10) < 7;
+    let moving_cam = (m133b_splitmix(&mut rng) % 100) < 65;
+    let n_bodies = 2 + (m133b_splitmix(&mut rng) as usize % 2);
+    let mut bodies = Vec::with_capacity(n_bodies);
+    for bi in 0..n_bodies {
+        let rad = 14.0 + m133b_rand_f32(&mut rng) * 14.0;
+        let side = if bi % 2 == 0 { 0.0 } else { 1.0 };
+        let x = if side < 0.5 {
+            42.0 + m133b_rand_f32(&mut rng) * 60.0
+        } else {
+            218.0 + m133b_rand_f32(&mut rng) * 60.0
+        };
+        let y = 76.0 + m133b_rand_f32(&mut rng) * 105.0;
+        let speed = 6.0 + m133b_rand_f32(&mut rng) * 11.0;
+        let vx = if side < 0.5 { speed } else { -speed };
+        let vy = (m133b_rand_f32(&mut rng) - 0.5) * 8.0;
+        let rgb = [
+            85 + (m133b_splitmix(&mut rng) as u8 % 165),
+            85 + (m133b_splitmix(&mut rng) as u8 % 165),
+            85 + (m133b_splitmix(&mut rng) as u8 % 165),
+        ];
+        let shape = (m133b_splitmix(&mut rng) % 3) as u8;
+        let rest = 0.35 + m133b_rand_f32(&mut rng) * 0.55;
+        bodies.push(Body {
+            x,
+            y,
+            vx,
+            vy,
+            rad,
+            rgb,
+            shape,
+            rest,
+        });
+    }
+
+    let cam_x0 = if moving_cam { m133b_rand_f32(&mut rng) * 48.0 } else { 32.0 };
+    let cam_x1 = if moving_cam { m133b_rand_f32(&mut rng) * 48.0 } else { 32.0 };
+    let cam_y0 = if moving_cam { 16.0 + m133b_rand_f32(&mut rng) * 32.0 } else { 32.0 };
+    let cam_y1 = if moving_cam { 16.0 + m133b_rand_f32(&mut rng) * 32.0 } else { 32.0 };
+    let denom = (n_frames.max(2) - 1) as f32;
+
+    let mut frames = Vec::with_capacity(n_frames);
+    for ti in 0..n_frames {
+        let mut canvas = bg.clone();
+        // Grounded solid obstacles with contact shadow & top bevel highlight.
+        for &(x0, y0, x1, y1, col) in &obstacles {
+            let r0 = y0.floor().max(0.0) as usize;
+            let r1 = y1.ceil().min(ch as f32) as usize;
+            let c0 = x0.floor().max(0.0) as usize;
+            let c1 = x1.ceil().min(cw as f32) as usize;
+            let sr0 = (r1.saturating_sub(2)).min(ch);
+            let sr1 = (r1 + 8).min(ch);
+            for r in sr0..sr1 {
+                for c in c0.saturating_sub(4)..(c1 + 6).min(cw) {
+                    let dst = (r * cw + c) * 3;
+                    canvas[dst] /= 2;
+                    canvas[dst + 1] /= 2;
+                    canvas[dst + 2] /= 2;
+                }
+            }
+            for r in r0..r1 {
+                let bevel = if r < r0 + 5 { 34i32 } else if r + 4 >= r1 { -28i32 } else { 0 };
+                for c in c0..c1 {
+                    let brick = if ((r / 12) + (c / 16)) % 2 == 0 { 10i32 } else { -10i32 };
+                    let edge = if c < c0 + 3 { 22i32 } else if c + 3 >= c1 { -24i32 } else { 0 };
+                    let dst = (r * cw + c) * 3;
+                    canvas[dst] = (col[0] as i32 + brick + bevel + edge).clamp(15, 245) as u8;
+                    canvas[dst + 1] = (col[1] as i32 + brick + bevel + edge).clamp(15, 245) as u8;
+                    canvas[dst + 2] = (col[2] as i32 + brick + bevel + edge).clamp(15, 245) as u8;
+                }
+            }
+        }
+        for b in &bodies {
+            let r0 = (b.y - b.rad).floor().max(0.0) as usize;
+            let r1 = (b.y + b.rad).ceil().min(ch as f32) as usize;
+            let c0 = (b.x - b.rad).floor().max(0.0) as usize;
+            let c1 = (b.x + b.rad).ceil().min(cw as f32) as usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    let dy = r as f32 - b.y;
+                    let dx = c as f32 - b.x;
+                    let inside = match b.shape {
+                        0 => dx * dx + dy * dy <= b.rad * b.rad,
+                        1 => dx.abs() <= b.rad * 0.85 && dy.abs() <= b.rad * 0.85,
+                        _ => dx.abs() <= b.rad * 0.72 && dy.abs() <= b.rad * 1.05,
+                    };
+                    if inside {
+                        let nx = dx / b.rad.max(1.0);
+                        let ny = dy / b.rad.max(1.0);
+                        let light = (1.0 - (nx * 0.4 + ny * 0.55)).clamp(0.45, 1.25);
+                        let dst = (r * cw + c) * 3;
+                        canvas[dst] = (b.rgb[0] as f32 * light).clamp(0.0, 255.0) as u8;
+                        canvas[dst + 1] = (b.rgb[1] as f32 * light).clamp(0.0, 255.0) as u8;
+                        canvas[dst + 2] = (b.rgb[2] as f32 * light).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        let frac = ti as f32 / denom;
+        let cam_x = cam_x0 + (cam_x1 - cam_x0) * frac;
+        let cam_y = cam_y0 + (cam_y1 - cam_y0) * frac;
+        let cx0 = cam_x.round().clamp(0.0, (cw - sz) as f32) as usize;
+        let cy0 = cam_y.round().clamp(0.0, (ch - sz) as f32) as usize;
+        let mut rgb = vec![0u8; sz * sz * 3];
+        for r in 0..sz {
+            let src = ((cy0 + r) * cw + cx0) * 3;
+            let dst = r * sz * 3;
+            rgb[dst..dst + sz * 3].copy_from_slice(&canvas[src..src + sz * 3]);
+        }
+        frames.push(neuroaxis_workspace::RgbImageFrame {
+            width: sz as u32,
+            height: sz as u32,
+            rgb,
+        });
+
+        // Advance Newtonian physics with solid AABB obstacle collisions + restitution.
+        for b in &mut bodies {
+            if has_gravity {
+                b.vy += 1.5;
+            }
+            b.x += b.vx;
+            b.y += b.vy;
+            if b.x - b.rad < 8.0 {
+                b.x = 8.0 + b.rad;
+                b.vx = b.vx.abs() * b.rest;
+            } else if b.x + b.rad > cw as f32 - 8.0 {
+                b.x = cw as f32 - 8.0 - b.rad;
+                b.vx = -b.vx.abs() * b.rest;
+            }
+            if b.y + b.rad > ground_y {
+                b.y = ground_y - b.rad;
+                b.vy = -b.vy.abs() * b.rest;
+            } else if b.y - b.rad < 16.0 {
+                b.y = 16.0 + b.rad;
+                b.vy = b.vy.abs() * b.rest;
+            }
+            for &(x0, y0, x1, y1, _) in &obstacles {
+                let cx = b.x.clamp(x0, x1);
+                let cy = b.y.clamp(y0, y1);
+                let dx = b.x - cx;
+                let dy = b.y - cy;
+                let d2 = dx * dx + dy * dy;
+                if d2 < b.rad * b.rad {
+                    let d = d2.sqrt().max(1e-4);
+                    let nx = if d > 1e-3 { dx / d } else if b.x < (x0 + x1) * 0.5 { -1.0 } else { 1.0 };
+                    let ny = if d > 1e-3 { dy / d } else { 0.0 };
+                    let pen = b.rad - d;
+                    b.x += nx * pen;
+                    b.y += ny * pen;
+                    let vn = b.vx * nx + b.vy * ny;
+                    if vn < 0.0 {
+                        b.vx -= (1.0 + b.rest) * vn * nx;
+                        b.vy -= (1.0 + b.rest) * vn * ny;
+                    }
+                }
+            }
+        }
+        for i in 0..bodies.len() {
+            for j in (i + 1)..bodies.len() {
+                let dx = bodies[j].x - bodies[i].x;
+                let dy = bodies[j].y - bodies[i].y;
+                let min_d = bodies[i].rad + bodies[j].rad;
+                let d2 = dx * dx + dy * dy;
+                if d2 > 1e-4 && d2 < min_d * min_d {
+                    let d = d2.sqrt();
+                    let nx = dx / d;
+                    let ny = dy / d;
+                    let overlap = (min_d - d) * 0.5;
+                    bodies[i].x -= nx * overlap;
+                    bodies[i].y -= ny * overlap;
+                    bodies[j].x += nx * overlap;
+                    bodies[j].y += ny * overlap;
+                    let dvx = bodies[j].vx - bodies[i].vx;
+                    let dvy = bodies[j].vy - bodies[i].vy;
+                    let rel = dvx * nx + dvy * ny;
+                    if rel < 0.0 {
+                        bodies[i].vx += rel * nx;
+                        bodies[i].vy += rel * ny;
+                        bodies[j].vx -= rel * nx;
+                        bodies[j].vy -= rel * ny;
+                    }
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// Generates a `256×256` 3D pinhole-perspective z-buffered rigid-body clip with:
+/// - Smooth yaw + pitch + dolly camera motion (`65%` moving, `35%` static)
+/// - Perspective-correct textured/checkerboard 3D ground plane with cast floor shadows
+/// - Depth-separated foreground 3D occluders (`55%`) so moving objects pass behind & emerge
+/// - Grounded 3D solid walls/barriers (`60%`) with true 3D Newtonian collision & restitution
+/// - `1/Z` foreshortening and Lambertian/specular 3D shaded spheres/boxes/cylinders.
+fn generate_procedural_3d_pinhole_clip(
+    clip_idx: usize,
+    n_frames: usize,
+    bg_tex: Option<&[u8]>,
+) -> Vec<neuroaxis_workspace::RgbImageFrame> {
+    let sz = 256usize;
+    let fx = 215.0_f32;
+    let fy = 215.0_f32;
+    let cx = 128.0_f32;
+    let cy = 128.0_f32;
+    let mut rng = (clip_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x3D91_F00D_2026_0007;
+
+    let moving_cam = (m133b_splitmix(&mut rng) % 100) < 65;
+    let has_occluder = (m133b_splitmix(&mut rng) % 100) < 55;
+    let has_solid_wall = (m133b_splitmix(&mut rng) % 100) < 60;
+    let has_gravity = (m133b_splitmix(&mut rng) % 10) < 6;
+
+    let cam_x0 = if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 2.2 } else { 0.0 };
+    let cam_x1 = if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 2.2 } else { 0.0 };
+    let cam_y0 = 1.65 + if moving_cam { m133b_rand_f32(&mut rng) * 0.65 } else { 0.25 };
+    let cam_y1 = 1.65 + if moving_cam { m133b_rand_f32(&mut rng) * 0.65 } else { 0.25 };
+    let cam_z0 = if moving_cam { -0.4 + m133b_rand_f32(&mut rng) * 1.1 } else { 0.0 };
+    let cam_z1 = if moving_cam { -0.4 + m133b_rand_f32(&mut rng) * 1.1 } else { 0.0 };
+    let yaw0 = if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 0.28 } else { 0.0 };
+    let yaw1 = if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 0.28 } else { 0.0 };
+    let pitch0 = -0.18 + if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 0.09 } else { 0.0 };
+    let pitch1 = -0.18 + if moving_cam { (m133b_rand_f32(&mut rng) - 0.5) * 0.09 } else { 0.0 };
+
+    let sky_r = 44 + (m133b_splitmix(&mut rng) as u8 % 52);
+    let sky_g = 52 + (m133b_splitmix(&mut rng) as u8 % 54);
+    let sky_b = 68 + (m133b_splitmix(&mut rng) as u8 % 56);
+    let flr_r = 76 + (m133b_splitmix(&mut rng) as u8 % 52);
+    let flr_g = 72 + (m133b_splitmix(&mut rng) as u8 % 50);
+    let flr_b = 66 + (m133b_splitmix(&mut rng) as u8 % 50);
+
+    #[derive(Clone, Copy)]
+    struct Box3D {
+        x0: f32,
+        x1: f32,
+        y0: f32,
+        y1: f32,
+        z0: f32,
+        z1: f32,
+        rgb: [u8; 3],
+        is_solid_coll: bool,
+    }
+    let mut boxes: Vec<Box3D> = Vec::with_capacity(2);
+    if has_occluder {
+        let xc = (m133b_rand_f32(&mut rng) - 0.5) * 1.4;
+        let hw = 0.55 + m133b_rand_f32(&mut rng) * 0.45;
+        let zc = 4.5 + m133b_rand_f32(&mut rng) * 1.2;
+        let h = 1.6 + m133b_rand_f32(&mut rng) * 0.9;
+        boxes.push(Box3D {
+            x0: xc - hw,
+            x1: xc + hw,
+            y0: 0.0,
+            y1: h,
+            z0: zc - 0.22,
+            z1: zc + 0.22,
+            rgb: [
+                108 + (m133b_splitmix(&mut rng) as u8 % 60),
+                102 + (m133b_splitmix(&mut rng) as u8 % 55),
+                96 + (m133b_splitmix(&mut rng) as u8 % 55),
+            ],
+            is_solid_coll: false,
+        });
+    }
+    if has_solid_wall {
+        let xc = (m133b_rand_f32(&mut rng) - 0.5) * 1.6;
+        let hw = 0.35 + m133b_rand_f32(&mut rng) * 0.25;
+        let zc = 7.4 + m133b_rand_f32(&mut rng) * 1.6;
+        let h = 1.5 + m133b_rand_f32(&mut rng) * 0.8;
+        boxes.push(Box3D {
+            x0: xc - hw,
+            x1: xc + hw,
+            y0: 0.0,
+            y1: h,
+            z0: zc - 0.45,
+            z1: zc + 0.45,
+            rgb: [
+                130 + (m133b_splitmix(&mut rng) as u8 % 60),
+                92 + (m133b_splitmix(&mut rng) as u8 % 45),
+                74 + (m133b_splitmix(&mut rng) as u8 % 45),
+            ],
+            is_solid_coll: true,
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    struct Body3D {
+        x: f32,
+        y: f32,
+        z: f32,
+        vx: f32,
+        vy: f32,
+        vz: f32,
+        rad: f32,
+        rgb: [u8; 3],
+        shape: u8,
+        rest: f32,
+    }
+    let n_bodies = 2 + (m133b_splitmix(&mut rng) as usize % 2);
+    let mut bodies = Vec::with_capacity(n_bodies);
+    for bi in 0..n_bodies {
+        let rad = 0.36 + m133b_rand_f32(&mut rng) * 0.22;
+        let left = (bi % 2) == 0;
+        let x = if left {
+            -2.4 - m133b_rand_f32(&mut rng) * 1.2
+        } else {
+            2.4 + m133b_rand_f32(&mut rng) * 1.2
+        };
+        let z = 6.9 + m133b_rand_f32(&mut rng) * 2.8;
+        let y = if has_gravity {
+            rad + 0.2 + m133b_rand_f32(&mut rng) * 1.1
+        } else {
+            rad
+        };
+        let spd = 0.36 + m133b_rand_f32(&mut rng) * 0.32;
+        let vx = if left { spd } else { -spd };
+        let vy = if has_gravity { (m133b_rand_f32(&mut rng) - 0.3) * 0.25 } else { 0.0 };
+        let vz = (m133b_rand_f32(&mut rng) - 0.5) * 0.22;
+        bodies.push(Body3D {
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            rad,
+            rgb: [
+                75 + (m133b_splitmix(&mut rng) as u8 % 175),
+                75 + (m133b_splitmix(&mut rng) as u8 % 175),
+                75 + (m133b_splitmix(&mut rng) as u8 % 175),
+            ],
+            shape: (m133b_splitmix(&mut rng) % 3) as u8,
+            rest: 0.45 + m133b_rand_f32(&mut rng) * 0.45,
+        });
+    }
+
+    let denom = (n_frames.max(2) - 1) as f32;
+    let light_dir = {
+        let (lx, ly, lz) = (-0.45_f32, 0.78_f32, -0.43_f32);
+        let ln = (lx * lx + ly * ly + lz * lz).sqrt();
+        (lx / ln, ly / ln, lz / ln)
+    };
+    let tex_ok = bg_tex.filter(|t| t.len() == 320 * 320 * 3);
+    let mut frames = Vec::with_capacity(n_frames);
+    let mut zbuf = vec![f32::INFINITY; sz * sz];
+
+    for ti in 0..n_frames {
+        let frac = ti as f32 / denom;
+        let ex = cam_x0 + (cam_x1 - cam_x0) * frac;
+        let ey = cam_y0 + (cam_y1 - cam_y0) * frac;
+        let ez = cam_z0 + (cam_z1 - cam_z0) * frac;
+        let yaw = yaw0 + (yaw1 - yaw0) * frac;
+        let pitch = pitch0 + (pitch1 - pitch0) * frac;
+        let (sy, cyaw) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+
+        // Camera basis: right, up, forward (world -> camera transpose).
+        let fwd = (sy * cp, sp, cyaw * cp);
+        let right = (cyaw, 0.0_f32, -sy);
+        let up = (-sy * sp, cp, -cyaw * sp);
+
+        let world_to_cam = |wx: f32, wy: f32, wz: f32| -> (f32, f32, f32) {
+            let dx = wx - ex;
+            let dy = wy - ey;
+            let dz = wz - ez;
+            (
+                dx * right.0 + dy * right.1 + dz * right.2,
+                dx * up.0 + dy * up.1 + dz * up.2,
+                dx * fwd.0 + dy * fwd.1 + dz * fwd.2,
+            )
+        };
+
+        let mut rgb = vec![0u8; sz * sz * 3];
+        zbuf.fill(f32::INFINITY);
+
+        // 1. Perspective-correct ray-cast ground plane (y = 0) + sky gradient + soft floor shadows.
+        for r in 0..sz {
+            let py = (cy - r as f32) / fy;
+            for c in 0..sz {
+                let px = (c as f32 - cx) / fx;
+                let rdx = px * right.0 + py * up.0 + fwd.0;
+                let rdy = px * right.1 + py * up.1 + fwd.1;
+                let rdz = px * right.2 + py * up.2 + fwd.2;
+                let idx = r * sz + c;
+                let dst = idx * 3;
+                if rdy < -0.008 {
+                    let t_hit = -ey / rdy;
+                    if t_hit > 0.2 && t_hit < 30.0 {
+                        let wx = ex + t_hit * rdx;
+                        let wz = ez + t_hit * rdz;
+                        let (_, _, cz_cam) = world_to_cam(wx, 0.0, wz);
+                        zbuf[idx] = cz_cam.max(0.2);
+                        let (mut br, mut bg_c, mut bb) = if let Some(tx) = tex_ok {
+                            let tu = ((wx * 0.35).rem_euclid(1.0) * 319.0) as usize;
+                            let tv = ((wz * 0.35).rem_euclid(1.0) * 319.0) as usize;
+                            let tidx = (tv * 320 + tu) * 3;
+                            (tx[tidx] as f32, tx[tidx + 1] as f32, tx[tidx + 2] as f32)
+                        } else {
+                            let chk = (wx.floor() as i32 + wz.floor() as i32).rem_euclid(2);
+                            let sh = if chk == 0 { 1.12_f32 } else { 0.80_f32 };
+                            (flr_r as f32 * sh, flr_g as f32 * sh, flr_b as f32 * sh)
+                        };
+                        let fog = (cz_cam / 22.0).clamp(0.0, 0.68);
+                        // Soft projected floor shadows under bodies & boxes.
+                        let mut sh_mul = 1.0_f32;
+                        for b in &bodies {
+                            let sdx = wx - (b.x + 0.35 * b.y);
+                            let sdz = wz - (b.z + 0.30 * b.y);
+                            if sdx * sdx + sdz * sdz < (b.rad * 1.18).powi(2) {
+                                sh_mul = sh_mul.min(0.48);
+                            }
+                        }
+                        for bx in &boxes {
+                            if wx >= bx.x0 - 0.15 && wx <= bx.x1 + 0.35 && wz >= bx.z0 - 0.15 && wz <= bx.z1 + 0.30 {
+                                sh_mul = sh_mul.min(0.55);
+                            }
+                        }
+                        br = (br * sh_mul) * (1.0 - fog) + sky_r as f32 * fog;
+                        bg_c = (bg_c * sh_mul) * (1.0 - fog) + sky_g as f32 * fog;
+                        bb = (bb * sh_mul) * (1.0 - fog) + sky_b as f32 * fog;
+                        rgb[dst] = br.clamp(0.0, 255.0) as u8;
+                        rgb[dst + 1] = bg_c.clamp(0.0, 255.0) as u8;
+                        rgb[dst + 2] = bb.clamp(0.0, 255.0) as u8;
+                        continue;
+                    }
+                }
+                let tsky = (r as f32 / sz as f32).clamp(0.0, 1.0);
+                rgb[dst] = (sky_r as f32 * (0.85 + 0.25 * tsky)).clamp(0.0, 255.0) as u8;
+                rgb[dst + 1] = (sky_g as f32 * (0.85 + 0.25 * tsky)).clamp(0.0, 255.0) as u8;
+                rgb[dst + 2] = (sky_b as f32 * (0.85 + 0.25 * tsky)).clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        // 2. Z-buffered 3D bodies (spheres / rounded boxes / cylinders with perspective 1/Z).
+        for b in &bodies {
+            let (bcx, bcy, bcz) = world_to_cam(b.x, b.y, b.z);
+            if bcz <= 0.6 {
+                continue;
+            }
+            let scx = cx + fx * (bcx / bcz);
+            let scy = cy - fy * (bcy / bcz);
+            let srad = (fx * b.rad / bcz).max(3.0);
+            let r0 = (scy - srad * 1.15).floor().max(0.0) as usize;
+            let r1 = (scy + srad * 1.15).ceil().min(sz as f32) as usize;
+            let c0 = (scx - srad * 1.15).floor().max(0.0) as usize;
+            let c1 = (scx + srad * 1.15).ceil().min(sz as f32) as usize;
+            for r in r0..r1 {
+                let ny = (scy - r as f32) / srad;
+                for c in c0..c1 {
+                    let nx = (c as f32 - scx) / srad;
+                    let inside = match b.shape {
+                        0 => nx * nx + ny * ny <= 1.0,
+                        1 => nx.abs() <= 0.90 && ny.abs() <= 0.90,
+                        _ => nx.abs() <= 0.72 && ny.abs() <= 1.05,
+                    };
+                    if !inside {
+                        continue;
+                    }
+                    let nz = (1.0 - (nx * nx + ny * ny).min(0.95)).sqrt();
+                    let z_pix = bcz - nz * b.rad;
+                    let idx = r * sz + c;
+                    if z_pix < zbuf[idx] {
+                        zbuf[idx] = z_pix;
+                        let ndl = (nx * light_dir.0 + ny * light_dir.1 - nz * light_dir.2).max(0.0);
+                        let shade = (0.38 + 0.72 * ndl).clamp(0.32, 1.25);
+                        let spec = ndl.powi(10) * 32.0;
+                        let dst = idx * 3;
+                        rgb[dst] = (b.rgb[0] as f32 * shade + spec).clamp(0.0, 255.0) as u8;
+                        rgb[dst + 1] = (b.rgb[1] as f32 * shade + spec).clamp(0.0, 255.0) as u8;
+                        rgb[dst + 2] = (b.rgb[2] as f32 * shade + spec).clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        // 3. Z-buffered foreground 3D occluders & solid walls (exact AABB front/side projection).
+        for bx in &boxes {
+            let corners = [
+                (bx.x0, bx.y0, bx.z0), (bx.x1, bx.y0, bx.z0),
+                (bx.x0, bx.y1, bx.z0), (bx.x1, bx.y1, bx.z0),
+                (bx.x0, bx.y0, bx.z1), (bx.x1, bx.y0, bx.z1),
+                (bx.x0, bx.y1, bx.z1), (bx.x1, bx.y1, bx.z1),
+            ];
+            let mut min_sx = sz as f32;
+            let mut max_sx = 0.0_f32;
+            let mut min_sy = sz as f32;
+            let mut max_sy = 0.0_f32;
+            let mut z_near = f32::INFINITY;
+            for (wx, wy, wz) in corners {
+                let (ccx, ccy, ccz) = world_to_cam(wx, wy, wz);
+                if ccz > 0.4 {
+                    let sx = cx + fx * (ccx / ccz);
+                    let sy_p = cy - fy * (ccy / ccz);
+                    min_sx = min_sx.min(sx);
+                    max_sx = max_sx.max(sx);
+                    min_sy = min_sy.min(sy_p);
+                    max_sy = max_sy.max(sy_p);
+                    z_near = z_near.min(ccz);
+                }
+            }
+            if !z_near.is_finite() {
+                continue;
+            }
+            let r0 = min_sy.floor().max(0.0) as usize;
+            let r1 = max_sy.ceil().min(sz as f32) as usize;
+            let c0 = min_sx.floor().max(0.0) as usize;
+            let c1 = max_sx.ceil().min(sz as f32) as usize;
+            for r in r0..r1 {
+                let bevel = if r < r0 + 4 { 26i32 } else if r + 4 >= r1 { -22i32 } else { 0 };
+                for c in c0..c1 {
+                    let idx = r * sz + c;
+                    if z_near < zbuf[idx] {
+                        zbuf[idx] = z_near;
+                        let brick = if ((r / 10) + (c / 14)) % 2 == 0 { 9i32 } else { -9i32 };
+                        let dst = idx * 3;
+                        rgb[dst] = (bx.rgb[0] as i32 + brick + bevel).clamp(15, 245) as u8;
+                        rgb[dst + 1] = (bx.rgb[1] as i32 + brick + bevel).clamp(15, 245) as u8;
+                        rgb[dst + 2] = (bx.rgb[2] as i32 + brick + bevel).clamp(15, 245) as u8;
+                    }
+                }
+            }
+        }
+
+        frames.push(neuroaxis_workspace::RgbImageFrame {
+            width: sz as u32,
+            height: sz as u32,
+            rgb,
+        });
+
+        // 4. Advance 3D Newtonian physics (gravity + floor + solid-wall AABB + sphere-sphere).
+        for b in &mut bodies {
+            if has_gravity {
+                b.vy -= 0.085;
+            }
+            b.x += b.vx;
+            b.y += b.vy;
+            b.z += b.vz;
+            if b.x - b.rad < -3.8 {
+                b.x = -3.8 + b.rad;
+                b.vx = b.vx.abs() * b.rest;
+            } else if b.x + b.rad > 3.8 {
+                b.x = 3.8 - b.rad;
+                b.vx = -b.vx.abs() * b.rest;
+            }
+            if b.y - b.rad < 0.0 {
+                b.y = b.rad;
+                b.vy = b.vy.abs() * b.rest;
+            } else if b.y + b.rad > 3.2 {
+                b.y = 3.2 - b.rad;
+                b.vy = -b.vy.abs() * b.rest;
+            }
+            if b.z - b.rad < 6.5 {
+                b.z = 6.5 + b.rad;
+                b.vz = b.vz.abs() * b.rest;
+            } else if b.z + b.rad > 11.2 {
+                b.z = 11.2 - b.rad;
+                b.vz = -b.vz.abs() * b.rest;
+            }
+            for bx in &boxes {
+                if !bx.is_solid_coll {
+                    continue;
+                }
+                let nx_c = b.x.clamp(bx.x0, bx.x1);
+                let ny_c = b.y.clamp(bx.y0, bx.y1);
+                let nz_c = b.z.clamp(bx.z0, bx.z1);
+                let dx = b.x - nx_c;
+                let dy = b.y - ny_c;
+                let dz = b.z - nz_c;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < b.rad * b.rad {
+                    let d = d2.sqrt().max(1e-4);
+                    let (nx, ny, nz) = if d > 1e-3 {
+                        (dx / d, dy / d, dz / d)
+                    } else if b.x < (bx.x0 + bx.x1) * 0.5 {
+                        (-1.0, 0.0, 0.0)
+                    } else {
+                        (1.0, 0.0, 0.0)
+                    };
+                    let pen = b.rad - d;
+                    b.x += nx * pen;
+                    b.y += ny * pen;
+                    b.z += nz * pen;
+                    let vn = b.vx * nx + b.vy * ny + b.vz * nz;
+                    if vn < 0.0 {
+                        b.vx -= (1.0 + b.rest) * vn * nx;
+                        b.vy -= (1.0 + b.rest) * vn * ny;
+                        b.vz -= (1.0 + b.rest) * vn * nz;
+                    }
+                }
+            }
+        }
+        for i in 0..bodies.len() {
+            for j in (i + 1)..bodies.len() {
+                let dx = bodies[j].x - bodies[i].x;
+                let dy = bodies[j].y - bodies[i].y;
+                let dz = bodies[j].z - bodies[i].z;
+                let min_d = bodies[i].rad + bodies[j].rad;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 > 1e-5 && d2 < min_d * min_d {
+                    let d = d2.sqrt();
+                    let (nx, ny, nz) = (dx / d, dy / d, dz / d);
+                    let ov = (min_d - d) * 0.5;
+                    bodies[i].x -= nx * ov;
+                    bodies[i].y -= ny * ov;
+                    bodies[i].z -= nz * ov;
+                    bodies[j].x += nx * ov;
+                    bodies[j].y += ny * ov;
+                    bodies[j].z += nz * ov;
+                    let rel = (bodies[j].vx - bodies[i].vx) * nx
+                        + (bodies[j].vy - bodies[i].vy) * ny
+                        + (bodies[j].vz - bodies[i].vz) * nz;
+                    if rel < 0.0 {
+                        bodies[i].vx += rel * nx;
+                        bodies[i].vy += rel * ny;
+                        bodies[i].vz += rel * nz;
+                        bodies[j].vx -= rel * nx;
+                        bodies[j].vy -= rel * ny;
+                        bodies[j].vz -= rel * nz;
+                    }
+                }
+            }
+        }
+    }
+    frames
 }
 
 pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::physics_slots::{
         PHYSICS_CKPT_NAME, PHYSICS_CLIP_FRAMES, PHYSICS_STAGING_DIR, PhysicsClipShard,
-        PhysicsTrainConfig, train_slot_physics_world_model,
+        PhysicsTrainConfig, train_slot_physics_world_model_from_paths,
     };
     use neuroaxis_workspace::vision_dual_tower::{
         VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
@@ -7905,12 +8993,20 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
     use neuroaxis_workspace::neural_encoders::rgb_frame_to_chw_sized;
 
     let smoke = args.iter().any(|a| a == "--smoke");
-    let total_clips = parse_usize_flag(args, "--clips", if smoke { 24 } else { 1200 })?;
-    let epochs = parse_usize_flag(args, "--epochs", if smoke { 2 } else { 14 })?;
-    let batch_size = parse_usize_flag(args, "--batch-size", if smoke { 4 } else { 8 })?;
+    let total_clips = parse_usize_flag(args, "--clips", if smoke { 32 } else { 3000 })?;
+    let solid_clips = parse_usize_flag(args, "--solid-clips", if smoke { 8 } else { 600 })?;
+    let persp3d_clips = parse_usize_flag(args, "--persp3d-clips", if smoke { 12 } else { 800 })?;
+    let epochs = parse_usize_flag(args, "--epochs", if smoke { 3 } else { 18 })?;
+    let batch_size = parse_usize_flag(args, "--batch-size", 8)?;
+    let resume_ckpt = parse_optional_path_flag(args, "--resume")?;
+    let lr = args
+        .windows(2)
+        .find(|w| w[0] == "--lr")
+        .and_then(|w| w[1].parse::<f64>().ok())
+        .unwrap_or(4e-4);
     let seed = parse_usize_flag(args, "--seed", 133)? as u64;
     let cache_dir = parse_optional_path_flag(args, "--cache-dir")?
-        .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m133"));
+        .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m133b"));
     let out_dir = parse_optional_path_flag(args, "--out-dir")?
         .unwrap_or_else(|| PathBuf::from(PHYSICS_STAGING_DIR));
 
@@ -7937,6 +9033,9 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
         return Err(format!("missing CLEVRER archive: {}", zip_path.display()));
     }
 
+    let clevrer_target = (total_clips * 2) / 3;
+    let proc_target = total_clips.saturating_sub(clevrer_target);
+
     // List clip paths deterministically from video_train.zip.
     let list_out = std::process::Command::new("unzip")
         .args(["-Z1"])
@@ -7952,61 +9051,200 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
     if mp4_entries.is_empty() {
         return Err("no .mp4 entries in CLEVRER video_train.zip".to_string());
     }
-    let step = (mp4_entries.len() / total_clips.max(1)).max(1);
+    let step = (mp4_entries.len() / clevrer_target.max(1)).max(1);
     let selected: Vec<String> = mp4_entries
         .iter()
         .step_by(step)
-        .take(total_clips)
+        .take(clevrer_target)
         .cloned()
         .collect();
 
+    // Collect optional natural texture image paths from permissive_vision/ (never data/eval/).
+    let mut tex_paths: Vec<PathBuf> = Vec::new();
+    let manifest_v2 = data_root.join("train/permissive_vision/_v1/manifest_v2.jsonl");
+    if manifest_v2.is_file() {
+        if let Ok(raw) = fs::read_to_string(&manifest_v2) {
+            for line in raw.lines().take(2000) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    if let Some(rel) = v.get("image").and_then(|x| x.as_str()) {
+                        let p = data_root.join("train/permissive_vision").join(rel);
+                        if p.is_file() {
+                            tex_paths.push(p);
+                            if tex_paths.len() >= 128 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     println!(
-        "[m133] Preparing {} CLEVRER 256x256 (16x16x320) shards in {} ...",
+        "[m133b] Preparing {} shards ({} CLEVRER multi-rate + {} procedural 2.5D, {} textures) in {} ...",
+        selected.len() + proc_target,
         selected.len(),
+        proc_target,
+        tex_paths.len(),
         cache_dir.display()
     );
     let t_ext = Instant::now();
-    let mut shards: Vec<PhysicsClipShard> = Vec::with_capacity(selected.len());
-    let tmp_mp4 = std::env::temp_dir().join(format!("m133_clip_{}.mp4", std::process::id()));
+    let mut shard_paths: Vec<PathBuf> = Vec::with_capacity(selected.len() + proc_target);
     let mut extracted_new = 0usize;
 
-    for (ci, entry) in selected.iter().enumerate() {
-        let shard_path = cache_dir.join(format!("clip_{ci:05}.m133"));
+    // Chunked parallel CPU decode + batched GPU encoding (streams paths only; zero 3.5 GiB heap hold).
+    let chunk_size = 16usize;
+    for chunk_start in (0..selected.len()).step_by(chunk_size) {
+        let end = (chunk_start + chunk_size).min(selected.len());
+        let mut need_indices = Vec::new();
+        for ci in chunk_start..end {
+            let shard_path = cache_dir.join(format!("clev_{ci:05}.m33b"));
+            if shard_path.is_file() {
+                if let Ok(frames) = PhysicsClipShard::check_header(&shard_path) {
+                    if frames == PHYSICS_CLIP_FRAMES {
+                        shard_paths.push(shard_path);
+                        continue;
+                    }
+                }
+            }
+            need_indices.push(ci);
+        }
+        if need_indices.is_empty() {
+            continue;
+        }
+        let pid = std::process::id();
+        let decoded: Vec<Option<(usize, Vec<neuroaxis_workspace::RgbImageFrame>)>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = need_indices
+                    .iter()
+                    .map(|&ci| {
+                        let entry = &selected[ci];
+                        let zp = &zip_path;
+                        s.spawn(move || {
+                            let tmp_mp4 =
+                                std::env::temp_dir().join(format!("m133b_clip_{pid}_{ci}.mp4"));
+                            let zip_out = std::process::Command::new("unzip")
+                                .args(["-p"])
+                                .arg(zp)
+                                .arg(entry)
+                                .output()
+                                .ok()?;
+                            if !zip_out.status.success() || zip_out.stdout.is_empty() {
+                                return None;
+                            }
+                            fs::write(&tmp_mp4, &zip_out.stdout).ok()?;
+                            // Multi-rate decoding: 2, 3, 4 fps so model masters fps=2 and fps=3!
+                            let fps_choice = [2usize, 3, 4][ci % 3];
+                            let native = decode_video_frames_native(&tmp_mp4, fps_choice).ok();
+                            let _ = fs::remove_file(&tmp_mp4);
+                            let mut nframes = native?;
+                            if nframes.len() < PHYSICS_CLIP_FRAMES && fps_choice != 4 {
+                                let zip_out2 = std::process::Command::new("unzip")
+                                    .args(["-p"])
+                                    .arg(zp)
+                                    .arg(entry)
+                                    .output()
+                                    .ok()?;
+                                fs::write(&tmp_mp4, &zip_out2.stdout).ok()?;
+                                nframes = decode_video_frames_native(&tmp_mp4, 4).ok()?;
+                                let _ = fs::remove_file(&tmp_mp4);
+                            }
+                            if nframes.len() < PHYSICS_CLIP_FRAMES {
+                                return None;
+                            }
+                            let cropped =
+                                build_m133b_clevrer_clip_frames(&nframes, ci, PHYSICS_CLIP_FRAMES);
+                            Some((ci, cropped))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+
+        for item in decoded.into_iter().flatten() {
+            let (ci, frames) = item;
+            let mut flat_chw = Vec::with_capacity(PHYSICS_CLIP_FRAMES * 3 * 256 * 256);
+            for f in &frames {
+                flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+            }
+            let (_z, tok_vec, hh, ww) = vis_enc
+                .encode_chw_hw_batch_with_spatial(
+                    &flat_chw,
+                    PHYSICS_CLIP_FRAMES,
+                    256,
+                    256,
+                    &infer_dev,
+                )
+                .map_err(|e| e.to_string())?;
+            if hh != 16 || ww != 16 {
+                return Err(format!("expected 16x16 spatial map at 256x256, got {hh}x{ww}"));
+            }
+            let shard = PhysicsClipShard::from_f32(&tok_vec, PHYSICS_CLIP_FRAMES)
+                .map_err(|e| e.to_string())?;
+            let shard_path = cache_dir.join(format!("clev_{ci:05}.m33b"));
+            shard.save_file(&shard_path).map_err(|e| e.to_string())?;
+            shard_paths.push(shard_path);
+            extracted_new += 1;
+        }
+        if end % 160 < chunk_size || end == selected.len() {
+            println!(
+                "[m133b] CLEVRER shards {}/{} (new={}, {:.1}s)",
+                end,
+                selected.len(),
+                extracted_new,
+                t_ext.elapsed().as_secs_f32()
+            );
+        }
+    }
+
+    // Generate procedural textured 2.5D rigid-body physics clips.
+    let mut loaded_tex: Vec<neuroaxis_workspace::RgbImageFrame> = Vec::new();
+    if !smoke {
+        for p in tex_paths.iter().take(48) {
+            if let Ok(out) = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(p)
+                .args(["-vf", "scale=320:320", "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
+                .output()
+            {
+                if out.status.success() && out.stdout.len() == 320 * 320 * 3 {
+                    loaded_tex.push(neuroaxis_workspace::RgbImageFrame {
+                        width: 320,
+                        height: 320,
+                        rgb: out.stdout,
+                    });
+                }
+            }
+        }
+    }
+    for pi in 0..proc_target {
+        let shard_path = cache_dir.join(format!("proc_{pi:05}.m33b"));
         if shard_path.is_file() {
-            if let Ok(sh) = PhysicsClipShard::load_file(&shard_path) {
-                if sh.frames == PHYSICS_CLIP_FRAMES {
-                    shards.push(sh);
+            if let Ok(frames) = PhysicsClipShard::check_header(&shard_path) {
+                if frames == PHYSICS_CLIP_FRAMES {
+                    shard_paths.push(shard_path);
                     continue;
                 }
             }
         }
-        let zip_out = std::process::Command::new("unzip")
-            .args(["-p"])
-            .arg(&zip_path)
-            .arg(entry)
-            .output()
-            .map_err(|e| format!("unzip -p failed on {entry}: {e}"))?;
-        if !zip_out.status.success() || zip_out.stdout.is_empty() {
-            continue;
-        }
-        fs::write(&tmp_mp4, &zip_out.stdout)
-            .map_err(|e| format!("write temp mp4: {e}"))?;
-        let mut frames = match decode_video_frames_hw(&tmp_mp4, 3, 256) {
-            Ok(f) if f.len() >= PHYSICS_CLIP_FRAMES => f,
-            _ => continue,
+        let tex_opt = if !loaded_tex.is_empty() && !pi.is_multiple_of(3) {
+            Some(&loaded_tex[pi % loaded_tex.len()])
+        } else {
+            None
         };
-        frames.truncate(PHYSICS_CLIP_FRAMES);
-        // 50% static, 30% smooth camera pan, 20% opaque vertical occluder barrier.
-        let rmod = ci % 10;
-        let aug_mode = if rmod < 5 { 0 } else if rmod < 8 { 1 } else { 2 };
-        augment_m133_clip_frames(&mut frames, aug_mode, ci);
-
+        let frames = generate_procedural_25d_physics_clip(pi, PHYSICS_CLIP_FRAMES, tex_opt);
         let mut flat_chw = Vec::with_capacity(PHYSICS_CLIP_FRAMES * 3 * 256 * 256);
         for f in &frames {
             flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
         }
         let (_z, tok_vec, hh, ww) = vis_enc
-            .encode_chw_hw_batch_with_spatial(&flat_chw, PHYSICS_CLIP_FRAMES, 256, 256, &infer_dev)
+            .encode_chw_hw_batch_with_spatial(
+                &flat_chw,
+                PHYSICS_CLIP_FRAMES,
+                256,
+                256,
+                &infer_dev,
+            )
             .map_err(|e| e.to_string())?;
         if hh != 16 || ww != 16 {
             return Err(format!("expected 16x16 spatial map at 256x256, got {hh}x{ww}"));
@@ -8014,56 +9252,178 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
         let shard = PhysicsClipShard::from_f32(&tok_vec, PHYSICS_CLIP_FRAMES)
             .map_err(|e| e.to_string())?;
         shard.save_file(&shard_path).map_err(|e| e.to_string())?;
-        shards.push(shard);
+        shard_paths.push(shard_path);
         extracted_new += 1;
-        if (ci + 1) % 50 == 0 || ci + 1 == selected.len() {
+        if (pi + 1) % 200 == 0 || pi + 1 == proc_target {
             println!(
-                "[m133] shards {}/{} (new={}, {:.1}s)",
-                ci + 1,
-                selected.len(),
+                "[m133b] proc2.5D shards {}/{} (total={}, new={}, {:.1}s)",
+                pi + 1,
+                proc_target,
+                shard_paths.len(),
                 extracted_new,
                 t_ext.elapsed().as_secs_f32()
             );
         }
     }
-    let _ = fs::remove_file(&tmp_mp4);
 
-    if shards.len() < 4 {
-        return Err(format!("too few shards prepared: {}", shards.len()));
+    if shard_paths.len() < 4 {
+        return Err(format!("too few shards prepared: {}", shard_paths.len()));
     }
-    let val_n = (shards.len() / 8).clamp(2, 150);
-    let split_idx = shards.len() - val_n;
-    let train_shards = &shards[..split_idx];
-    let val_shards = &shards[split_idx..];
+    // Deterministic interleaved split so val contains BOTH CLEVRER and procedural 2.5D clips
+    // (100% identical val split across runs even when appending solid-barrier shards to train!).
+    let mut train_paths = Vec::with_capacity(shard_paths.len() + solid_clips);
+    let mut val_paths = Vec::with_capacity((shard_paths.len() / 8).max(2));
+    for (i, sp) in shard_paths.into_iter().enumerate() {
+        if i % 8 == 7 && val_paths.len() < 360 {
+            val_paths.push(sp);
+        } else {
+            train_paths.push(sp);
+        }
+    }
+
+    // Generate/cache grounded solid-barrier collision shards strictly into train_paths.
+    for si in 0..solid_clips {
+        let shard_path = cache_dir.join(format!("solid_{si:05}.m33b"));
+        if shard_path.is_file() {
+            if let Ok(frames) = PhysicsClipShard::check_header(&shard_path) {
+                if frames == PHYSICS_CLIP_FRAMES {
+                    train_paths.push(shard_path);
+                    continue;
+                }
+            }
+        }
+        let tex_opt = if !loaded_tex.is_empty() && !si.is_multiple_of(3) {
+            Some(&loaded_tex[si % loaded_tex.len()])
+        } else {
+            None
+        };
+        let frames = generate_procedural_25d_solid_clip(
+            si,
+            PHYSICS_CLIP_FRAMES,
+            tex_opt.map(|f| f.rgb.as_slice()),
+        );
+        let mut flat_chw = Vec::with_capacity(PHYSICS_CLIP_FRAMES * 3 * 256 * 256);
+        for f in &frames {
+            flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+        }
+        let (_z, tok_vec, hh, ww) = vis_enc
+            .encode_chw_hw_batch_with_spatial(
+                &flat_chw,
+                PHYSICS_CLIP_FRAMES,
+                256,
+                256,
+                &infer_dev,
+            )
+            .map_err(|e| e.to_string())?;
+        if hh != 16 || ww != 16 {
+            return Err(format!("expected 16x16 spatial map at 256x256, got {hh}x{ww}"));
+        }
+        let shard = PhysicsClipShard::from_f32(&tok_vec, PHYSICS_CLIP_FRAMES)
+            .map_err(|e| e.to_string())?;
+        shard.save_file(&shard_path).map_err(|e| e.to_string())?;
+        train_paths.push(shard_path);
+        extracted_new += 1;
+        if (si + 1) % 200 == 0 || si + 1 == solid_clips {
+            println!(
+                "[m133b] solid shards {}/{} (train={}, new={}, {:.1}s)",
+                si + 1,
+                solid_clips,
+                train_paths.len(),
+                extracted_new,
+                t_ext.elapsed().as_secs_f32()
+            );
+        }
+    }
+
+    // Generate/cache 3D pinhole-perspective z-buffer shards strictly into train_paths.
+    for pi in 0..persp3d_clips {
+        let shard_path = cache_dir.join(format!("persp3d_{pi:05}.m33b"));
+        if shard_path.is_file() {
+            if let Ok(frames) = PhysicsClipShard::check_header(&shard_path) {
+                if frames == PHYSICS_CLIP_FRAMES {
+                    train_paths.push(shard_path);
+                    continue;
+                }
+            }
+        }
+        let tex_opt = if !loaded_tex.is_empty() && !pi.is_multiple_of(3) {
+            Some(&loaded_tex[pi % loaded_tex.len()])
+        } else {
+            None
+        };
+        let frames = generate_procedural_3d_pinhole_clip(
+            pi,
+            PHYSICS_CLIP_FRAMES,
+            tex_opt.map(|f| f.rgb.as_slice()),
+        );
+        let mut flat_chw = Vec::with_capacity(PHYSICS_CLIP_FRAMES * 3 * 256 * 256);
+        for f in &frames {
+            flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+        }
+        let (_z, tok_vec, hh, ww) = vis_enc
+            .encode_chw_hw_batch_with_spatial(
+                &flat_chw,
+                PHYSICS_CLIP_FRAMES,
+                256,
+                256,
+                &infer_dev,
+            )
+            .map_err(|e| e.to_string())?;
+        if hh != 16 || ww != 16 {
+            return Err(format!("expected 16x16 spatial map at 256x256, got {hh}x{ww}"));
+        }
+        let shard = PhysicsClipShard::from_f32(&tok_vec, PHYSICS_CLIP_FRAMES)
+            .map_err(|e| e.to_string())?;
+        shard.save_file(&shard_path).map_err(|e| e.to_string())?;
+        train_paths.push(shard_path);
+        extracted_new += 1;
+        if (pi + 1) % 200 == 0 || pi + 1 == persp3d_clips {
+            println!(
+                "[m133b] persp3d shards {}/{} (train={}, new={}, {:.1}s)",
+                pi + 1,
+                persp3d_clips,
+                train_paths.len(),
+                extracted_new,
+                t_ext.elapsed().as_secs_f32()
+            );
+        }
+    }
 
     println!(
-        "[m133] Training SlotPhysicsWorldModel: train={} val={} epochs={} bs={} out={}",
-        train_shards.len(),
-        val_shards.len(),
+        "[m133b] Training SlotPhysicsWorldModel v2 (disk-streamed): train={} val={} epochs={} bs={} lr={:.1e} resume={} out={}",
+        train_paths.len(),
+        val_paths.len(),
         epochs,
         batch_size,
+        lr,
+        resume_ckpt
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none".to_string()),
         out_dir.display()
     );
     let cfg = PhysicsTrainConfig {
         epochs,
         batch_size,
-        lr: 3e-4,
+        lr,
         seed,
         out_dir: out_dir.clone(),
+        resume_ckpt,
     };
-    let (_model, _reps) = train_slot_physics_world_model(
-        train_shards,
-        val_shards,
+    let (_model, _reps, sample_diags) = train_slot_physics_world_model_from_paths(
+        &train_paths,
+        &val_paths,
         &cfg,
         &gpu_device,
         |r| {
             println!(
-                "[m133] ep={:02} loss={:.4} val_cos={:.4} val_pred_l1={:.4} copy_l1={:.4} active_slots={:.2} cf_acc={:.1}% ({:.1}s)",
+                "[m133b] ep={:02} loss={:.4} val_cos={:.4} val_pred_l1={:.4} copy_l1={:.4} warp_l1={:.4} active={:.2} cf_acc={:.1}% ({:.1}s)",
                 r.epoch,
                 r.train_loss,
                 r.val_slot_recon_cos,
                 r.val_patch_pred_l1,
                 r.val_copy_last_l1,
+                r.val_warped_copy_l1,
                 r.val_active_slots,
                 r.val_cf_acc * 100.0,
                 r.elapsed_secs
@@ -8071,14 +9431,28 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
         },
     )
     .map_err(|e| e.to_string())?;
+    for sd in &sample_diags {
+        println!(
+            "[m133b-val-sample] clip={:03} cos={:.3} pred={:.4} copy={:.4} warp={:.4} act={} cf_rev={:+.4} cf_tele={:+.4} cf_swap={:+.4}",
+            sd.clip_idx,
+            sd.recon_cos,
+            sd.pred_l1,
+            sd.copy_l1,
+            sd.warp_l1,
+            sd.active_slots,
+            sd.cf_rev_margin,
+            sd.cf_tele_margin,
+            sd.cf_swap_margin
+        );
+    }
 
     let vis_bytes_after = fs::read(&dual_vis_ckpt)
         .map_err(|e| format!("re-read frozen '{}': {e}", dual_vis_ckpt.display()))?;
     if vis_bytes_before != vis_bytes_after {
-        return Err("frozen vision_dual_tower_512d.bpk changed during M133 training!".to_string());
+        return Err("frozen vision_dual_tower_512d.bpk changed during M133b training!".to_string());
     }
     println!(
-        "[m133] Saved best checkpoint to {} (frozen vision_dual_tower unchanged)",
+        "[m133b] Saved best checkpoint to {} (frozen vision_dual_tower unchanged)",
         out_dir.join(PHYSICS_CKPT_NAME).display()
     );
     Ok(())
@@ -8087,8 +9461,8 @@ pub(crate) fn run_train_physics_slots_cli(args: &[String]) -> Result<(), String>
 pub(crate) fn run_m133_bench_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::physics_slots::{
         M133_ARM_NAMES, PHYSICS_CKPT_NAME, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM,
-        PHYSICS_STAGING_DIR, PHYSICS_WINDOW_FRAMES, SlotPhysicsWorldModel,
-        compute_m133_video_voe,
+        PHYSICS_STAGING_DIR, PHYSICS_WINDOW_FRAMES, PhysicsStaticGrids, SlotPhysicsWorldModel,
+        compute_m133_batch_video_voe_with_gpu,
     };
     use neuroaxis_workspace::vision_dual_tower::{
         VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
@@ -8131,6 +9505,7 @@ pub(crate) fn run_m133_bench_cli(args: &[String]) -> Result<(), String> {
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
     let infer_dev = gpu_device.clone().without_autodiff();
+    let grids = PhysicsStaticGrids::new(&infer_dev);
     let vis_enc = VisionDualTowerEncoder::new(dim, &infer_dev)
         .load_checkpoint(&dual_vis_ckpt)
         .map_err(|e| format!("load vision dual tower: {e}"))?
@@ -8143,44 +9518,220 @@ pub(crate) fn run_m133_bench_cli(args: &[String]) -> Result<(), String> {
         .to_device(&infer_dev);
 
     let stride = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
+    let vis_ckpt_len = vis_before.len() as u64;
+    let eval_cache_dir = PathBuf::from(format!(
+        "/var/home/eberlitz/.cache/neuroaxis_m133_eval_bf16/{split}_fps{fps}"
+    ));
+    let _ = fs::create_dir_all(&eval_cache_dir);
+    let mut cache_hits = 0usize;
     let mut surprise: Vec<[Option<f32>; 9]> = vec![[None; 9]; videos.len()];
     let mut failed = 0usize;
     let t0 = Instant::now();
 
-    for (vi, v) in videos.iter().enumerate() {
-        let frames = match decode_video_frames_hw(&split_dir.join(&v.file_name), fps, 256) {
-            Ok(f) if f.len() >= PHYSICS_WINDOW_FRAMES + 2 => f,
-            _ => {
-                failed += 1;
-                continue;
-            }
-        };
-        let mut patches_all = Vec::with_capacity(frames.len() * stride);
-        for chunk in frames.chunks(16) {
-            let mut flat_chw = Vec::with_capacity(chunk.len() * 3 * 256 * 256);
-            for f in chunk {
-                flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
-            }
-            let (_z, tok_vec, hh, ww) = vis_enc
-                .encode_chw_hw_batch_with_spatial(&flat_chw, chunk.len(), 256, 256, &infer_dev)
-                .map_err(|e| e.to_string())?;
-            if hh != 16 || ww != 16 {
-                return Err(format!("expected 16x16 patches, got {hh}x{ww}"));
-            }
-            patches_all.extend_from_slice(&tok_vec);
+    let load_m33e = |path: &Path| -> Option<(Vec<f32>, usize)> {
+        let bytes = fs::read(path).ok()?;
+        if bytes.len() < 16 || &bytes[0..4] != b"M33E" {
+            return None;
         }
-        match compute_m133_video_voe(&model, &patches_all, frames.len(), top_k, &infer_dev) {
-            Ok(vals) => {
-                surprise[vi] = vals.map(|x| if x.is_finite() { Some(x) } else { None });
+        let ckpt_len = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        if ckpt_len != vis_ckpt_len {
+            return None;
+        }
+        let n_frames = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let expected_vals = n_frames.checked_mul(stride)?;
+        if bytes.len() != 16 + expected_vals * 2 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(expected_vals);
+        for &chunk in bytes[16..].as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(chunk);
+            out.push(f32::from_bits((u as u32) << 16));
+        }
+        Some((out, n_frames))
+    };
+
+    let save_m33e = |path: &Path, vals: &[f32], n_frames: usize| {
+        let mut buf = Vec::with_capacity(16 + vals.len() * 2);
+        buf.extend_from_slice(b"M33E");
+        buf.extend_from_slice(&vis_ckpt_len.to_le_bytes());
+        buf.extend_from_slice(&(n_frames as u32).to_le_bytes());
+        for &f in vals {
+            let u = (f.to_bits() >> 16) as u16;
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        let _ = fs::write(path, buf);
+    };
+
+    // Batch B=32 videos per GPU call for ~10s/FPS bidirectional VoE on cached M33E shards.
+    let eval_batch_size = parse_usize_flag(args, "--batch-size", 32)?.clamp(1, 64);
+    let mut done_cnt = 0usize;
+    let mut pending_items: Vec<(usize, Vec<f32>, usize)> = Vec::with_capacity(eval_batch_size);
+
+    let flush_batch = |pending: &mut Vec<(usize, Vec<f32>, usize)>,
+                       surprise: &mut [[Option<f32>; 9]],
+                       failed: &mut usize| {
+        if pending.is_empty() {
+            return;
+        }
+        // Sort indices within batch by n_frames for minimal tail padding.
+        let mut order: Vec<usize> = (0..pending.len()).collect();
+        order.sort_by_key(|&k| pending[k].2);
+        let refs: Vec<(&[f32], usize)> = order
+            .iter()
+            .map(|&k| (pending[k].1.as_slice(), pending[k].2))
+            .collect();
+        match compute_m133_batch_video_voe_with_gpu(&model, &refs, top_k, &infer_dev, &grids) {
+            Ok(batch_vals) => {
+                for (&ord_k, vals) in order.iter().zip(batch_vals) {
+                    let orig_vi = pending[ord_k].0;
+                    surprise[orig_vi] = vals.map(|x| if x.is_finite() { Some(x) } else { None });
+                }
             }
             Err(_) => {
-                failed += 1;
+                // Fall back to single-video scoring so one bad clip never drops the whole batch.
+                for (orig_vi, pv, nf) in pending.iter() {
+                    match compute_m133_batch_video_voe_with_gpu(
+                        &model,
+                        &[(pv.as_slice(), *nf)],
+                        top_k,
+                        &infer_dev,
+                        &grids,
+                    ) {
+                        Ok(mut single) => {
+                            if let Some(vals) = single.pop() {
+                                surprise[*orig_vi] =
+                                    vals.map(|x| if x.is_finite() { Some(x) } else { None });
+                            }
+                        }
+                        Err(_) => {
+                            *failed += 1;
+                        }
+                    }
+                }
             }
         }
-        if (vi + 1) % 50 == 0 {
+        pending.clear();
+    };
+
+    for chunk_start in (0..videos.len()).step_by(eval_batch_size) {
+        let chunk_end = (chunk_start + eval_batch_size).min(videos.len());
+        let cache_paths: Vec<PathBuf> = videos[chunk_start..chunk_end]
+            .iter()
+            .map(|v| {
+                let stem = Path::new(&v.file_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&v.file_name);
+                eval_cache_dir.join(format!("{stem}.m33e"))
+            })
+            .collect();
+        let cached_hits: Vec<Option<(Vec<f32>, usize)>> =
+            std::thread::scope(|sc| {
+                let handles: Vec<_> = cache_paths
+                    .iter()
+                    .map(|cp| sc.spawn(move || load_m33e(cp)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or(None))
+                    .collect()
+            });
+
+        let batch_paths: Vec<(usize, PathBuf)> = videos[chunk_start..chunk_end]
+            .iter()
+            .enumerate()
+            .filter(|(off, _)| cached_hits[*off].is_none())
+            .map(|(off, v)| (off, split_dir.join(&v.file_name)))
+            .collect();
+        let mut decoded_misses: Vec<Option<Vec<neuroaxis_workspace::RgbImageFrame>>> =
+            vec![None; chunk_end - chunk_start];
+        if !batch_paths.is_empty() {
+            let decoded: Vec<(usize, Option<Vec<neuroaxis_workspace::RgbImageFrame>>)> =
+                std::thread::scope(|sc| {
+                    let handles: Vec<_> = batch_paths
+                        .iter()
+                        .map(|(off, p)| {
+                            let off_v = *off;
+                            sc.spawn(move || {
+                                let fr = decode_video_frames_hw(p, fps, 256)
+                                    .ok()
+                                    .filter(|f| f.len() >= PHYSICS_WINDOW_FRAMES + 2);
+                                (off_v, fr)
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+            for (off, fr) in decoded {
+                decoded_misses[off] = fr;
+            }
+        }
+
+        for (offset, hit_opt) in cached_hits.into_iter().enumerate() {
+            let vi = chunk_start + offset;
+            let item_opt = if let Some((pv, nf)) = hit_opt {
+                if nf < PHYSICS_WINDOW_FRAMES + 2 {
+                    None
+                } else {
+                    cache_hits += 1;
+                    Some((pv, nf))
+                }
+            } else if let Some(frames) = decoded_misses[offset].take() {
+                let nf = frames.len();
+                let mut pv = Vec::with_capacity(nf * stride);
+                let mut ok = true;
+                for fchunk in frames.chunks(16) {
+                    let mut flat_chw = Vec::with_capacity(fchunk.len() * 3 * 256 * 256);
+                    for f in fchunk {
+                        flat_chw.extend_from_slice(&rgb_frame_to_chw_sized(f, 256, 256));
+                    }
+                    match vis_enc.encode_chw_hw_batch_spatial_tensor(
+                        &flat_chw,
+                        fchunk.len(),
+                        256,
+                        256,
+                        &infer_dev,
+                    ) {
+                        Ok((tok_gpu, hh, ww)) if hh == 16 && ww == 16 => {
+                            let tok_vec = tok_gpu
+                                .try_into_data()
+                                .ok()
+                                .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok());
+                            if let Some(tv) = tok_vec {
+                                pv.extend_from_slice(&tv);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !pv.is_empty() {
+                    save_m33e(&cache_paths[offset], &pv, nf);
+                    Some((pv, nf))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((pv, nf)) = item_opt {
+                pending_items.push((vi, pv, nf));
+            } else {
+                failed += 1;
+            }
+            done_cnt += 1;
+        }
+        flush_batch(&mut pending_items, &mut surprise, &mut failed);
+        if done_cnt % 64 < eval_batch_size || done_cnt == videos.len() {
             println!(
-                "[m133] {}/{} videos ({:.1}s)",
-                vi + 1,
+                "[m133] {}/{} videos ({:.1}s, cache_hits={cache_hits}, bs={eval_batch_size})",
+                done_cnt,
                 videos.len(),
                 t0.elapsed().as_secs_f32()
             );
