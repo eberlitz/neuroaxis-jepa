@@ -83,6 +83,7 @@
 | `M125` | **`ThoughtIR`-first output + Option 2 local dumb-mouth debugger → Recursive Concept & Abstraction Invention Loop** *(Active North-Star)* | `BRAIN-9` | Brain / Output |
 | `M126` | **Option 1: Dedicated `136.5M` serial `ThoughtIR → Text` neural realizer** *(Completed — 12/12 Gates PASS, `D-159`)* | `IO-2` | Output |
 | `M129j` | **Pure-CPU `ConceptARC` closure: execution-guided `JEPA-2` search, multi-step subgoal factoring & 4 universal micro-atoms** *(Completed — Honest Charter Partial, `D-156`)* | `BRAIN-10` | Brain / Visual |
+| `M129k` | **Pure-CPU Associative-Memory, Modern-Hopfield & Hebbian Spreading-Activation `ConceptExpr` search (`ConceptARC` `>= 45% / 50%` closure, [`docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md`](docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md))** *(Planned)* | `BRAIN-12` | Brain / Memory / Visual |
 | `M134` | **Brain-like code perception (Language-Zero Structural Eye), `CodeEditIR` via `136.5M` realizer & full legacy `TextVocoder`/`CodeVocoder` deletion** *(Completed — ALL Gates PASS, `D-160`)* | `CODE-6` | Code / Output |
 | `M136` | **Two-Stream Modular Dorsal-3D Vision: hybrid monocular depth (`1/Z`), learned 6-DoF ego-motion, 3D `(x,y,z)` object-file physics & redundant 2D `temporal_vision` sunset (Ventral/Fovea/Imagination untouched)** *(Completed — Honest Charter Partial, `D-162`; `M136b` photorealistic scale-up active)* | `VISION-7` | Vision / Physics |
 | `M137` | **Zero-dictionary abstract induction, cross-domain analogy, sleep unification `ConceptProgram` remapping & live `JEPA-1` reflex auto-dispatch** *(Completed — `D-161`)* | `BRAIN-11` | Brain / Language |
@@ -125,6 +126,7 @@ flowchart TD
     M125["M125 ThoughtIR + Option 2 debugger -> Recursive Concept/Abstraction Loop"]
     M126["M126 Option 1: 100M-300M Serial ThoughtIR-to-Text Realizer"]
     M129j["M129j ConceptARC Closure: Execution-Guided JEPA-2 + Subgoals + 25 Micro-Atoms"]
+    M129k["M129k AssociativeMemory + Modern Hopfield + Hebbian Spreading Search"]
   end
   subgraph C["Code and I/O track"]
     M70["M70 CodeLang registry + ToolchainSpec"]
@@ -212,6 +214,7 @@ flowchart TD
   M126 -.-> M76c
   M134 -.-> M76c
   M125 --> M129j
+  M129j --> M129k
   M120 --> M136
   M119 --> M136
   M136 -.-> M91
@@ -718,10 +721,10 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
    - **`M126` (`D-159`, Completed):** Pure-Rust `Burn` `ThoughtRealizerPrefixLM` (`136.5M`, `147.0 MiB` `CpuQ8`, `0.0 MiB` VRAM, `100%` `CF/Jabber` parity) ([`docs/PLAN_M126_SERIAL_REALIZER.md`](docs/PLAN_M126_SERIAL_REALIZER.md)).
    - **`M134` (`D-160`, Completed):** 3-layer Language-Zero Structural Eye (`code_eye.rs`), `16`-slot foveated `CodeBrain` (`code_brain.rs`), polyglot `CodeEditIR` (`24/24`), and full deletion of legacy `TextVocoder`/`CodeVocoder` (`-522.8 MiB`) ([`docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md`](docs/PLAN_M134_BRAIN_CODE_AND_VOCODER_SUNSET.md)).
    - **`M138`–`M138c` (`D-163`–`D-166`, Completed):** Promoted `thought_realizer_136m_m138.bpk` (`SpeakIntent` v2 + Pointer-Copy Gate), migrated all conversational cues to `GrammarRuleStore`, wired live `CodeBrain` + oracle-verified `CodeProceduralSkill` graduation/transfer + sleep `Stitch` MDL schemas into `CodeRealizerPipeline`/`runtime.rs`, rolled `DiscourseDirector` (`ThinkMore`/`MentalSketchpad`) across multi-hop causal/compare/examples/episodic acts, added quarantined re-entrant `InnerVoice` `16`-slot re-anchoring and `M112` sleep `RealizerLoraPack` consolidation, and cleared every `bench dialogue-fluid` quality/diversity gate (`faithful=100.0% (39/39)`, `fluent_faithful=100.0% (39/39)`, `gib_tok=0`, `distinct_2=0.864`, `repeated_opener=7.7%`) ([`docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md`](docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md)).
-2. **Track B — Visual Mind & Two-Stream Modular Dorsal-3D Physics (`D-156`, `D-162` — `M136b` Active):**
-   - **`M129j` (`D-156`, Completed — Honest Charter Partial):** Shipped `25`-atom universal micro-kernel, residual-state `JEPA-2` proposer (`<= 15k` params), multi-step witness factoring, and expanded Dream/Play (`open-visual 91.7%`, `--no-bootstrap-accelerator 25.4% WS / 25.8% flat`; [`docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md`](docs/PLAN_M129J_CONCEPT_ARC_CLOSURE.md)).
+2. **Track B — Visual Mind, Associative-Memory `ConceptExpr` Search & Dorsal-3D Physics (`D-156`, `D-162` — `M129k` & `M136b` Active/Planned):**
+   - **`M129j` (`D-156`, Completed — Honest Charter Partial) → `M129k` (Planned Pure-CPU Associative Search Closure):** Connect `AssociativeMemory` (`512d` `SharedQuantizedSlab` effect deltas + Modern Hopfield 1-shot step exemplars `R-363`/`R-364` + CSLS anti-hubness `R-366` + Hebbian `prev_op → next_op` spreading activation `R-365`, populating slots `396..512` of `task_graph_delta_512d` and scaling `M67`-quarantined Dream/Play to `4,000+` dreams) directly into `visual_micro_kernel.rs` and `object_graph_synth.rs` to clear `ConceptARC stratified-50-50 >= 45.0% / 50.0%` and `WS > flat` across all 3 splits inside `eval_max_nodes = 250` ([`docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md`](docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md)).
    - **`M136` (`D-162`, Completed — Honest Charter Partial) → `M136b` (Active Photorealistic Scale-Up):** Landed `Dorsal3dPhysicsWorldModel` (`8.53M`, `pose=1.17°/0.055`, `occ=90.3%`, `0.0 pp` blind `±30°` roll drop, `immutability=60.5%`, live `--cam` `MonocularPoseTracker`); scaling photorealistic multi-object `Kubric`/`TartanAir`/`PointOdyssey` ratio & multi-step rollout training in `M136b` to clear blind `IntPhys 2 Main >= 60.0%` before retiring `temporal_vision_512d.bpk` ([`docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md`](docs/PLAN_M136_UNIFIED_3D_VISION_PHYSICS.md)).
-3. **`M76c` — Reproducible Permissive Starter Pack & Release Hygiene:** Export the ultra-lean permissive starter pack after `M136b` completes.
+3. **`M76c` — Reproducible Permissive Starter Pack & Release Hygiene:** Export the ultra-lean permissive starter pack after `M136b` (and optionally `M129k`) complete.
    - *(Recent completed milestones: `M138b` `D-164` conversational live-chat polish & audit hardening (`ThoughtIrRoutedDecoder` `SpeakIntent` v2 parity, ordinary-concept lemma recall, real `SurfaceLexicon` gibberish check, deduped `rep_penalty`, soft sentence-stop budget, exact-lemma disambiguation), `M138` `D-163` [`docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md`](docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md) conversational `SpeakIntent` v2, Pointer-Copy Gate & promoted `thought_realizer_136m_m138.bpk` (`100.0%` `dialogue-fluid`, `100.0%` `CF/Jabber`, `24/24` polyglot code), `M129h` `D-149` [`docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md`](docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md), `M133`/`M133b` `D-150`/`D-152` [`docs/PLAN_M133_INTUITIVE_PHYSICS.md`](docs/PLAN_M133_INTUITIVE_PHYSICS.md), `M129i` `D-153`, `M135` `D-154` [`docs/HANDOVER_VISUAL_MIND.md`](docs/HANDOVER_VISUAL_MIND.md), `M126` `D-159`, `M134` `D-160`, and `M137` `D-161` zero-dictionary abstract induction, cross-domain analogy, sleep unification remapping & live `JEPA-1` reflex auto-dispatch; prior `M124-1..7`, `M125-1..6`, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129`–`M129g` `D-137`/`D-138`/`D-144`–`D-148`, `M130`/`M130b` `D-139`/`D-143`, `M131` `D-140`, `M132`–`M132c` `D-141`–`D-143`.)*
 
 ## Open Questions for the User
