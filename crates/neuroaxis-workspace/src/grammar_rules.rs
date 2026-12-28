@@ -1052,6 +1052,7 @@ impl GrammarRuleStore {
             },
         );
 
+        store.seed_conversational_pragmatic_cues(false);
         store
     }
 
@@ -1085,9 +1086,9 @@ impl GrammarRuleStore {
         temp.seed_multilingual_dialogue_rules();
         let mut added = 0usize;
         for rule in temp.rules {
-            if present_langs.contains(rule.lang.as_str())
-                && !self.rules.iter().any(|existing| existing.id == rule.id)
-            {
+            let allow_lang = present_langs.contains(rule.lang.as_str())
+                || matches!(rule.kind, GrammarRuleKind::PragmaticCueRule { .. });
+            if allow_lang && !self.rules.iter().any(|existing| existing.id == rule.id) {
                 self.rules.push(rule);
                 added += 1;
             }
@@ -1311,6 +1312,127 @@ impl GrammarRuleStore {
                 );
             }
         }
+        self.seed_conversational_pragmatic_cues(true);
+    }
+
+    /// Seeds declarative EN/PT (and when `include_multilingual`, ES/DE) conversational
+    /// `PragmaticCueRule`s consumed by `speak_planner.rs` (Invariant 1 — retiring hardcoded arrays).
+    pub fn seed_conversational_pragmatic_cues(&mut self, include_multilingual: bool) {
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let es = LanguageTag::new("es");
+        let de = LanguageTag::new("de");
+
+        let mut push_many = |lang: &LanguageTag, intent: &str, phrases: &[&str]| {
+            if !include_multilingual && (lang.as_str() == "es" || lang.as_str() == "de") {
+                return;
+            }
+            for &phrase in phrases {
+                self.add_seeded_rule(
+                    lang.clone(),
+                    GrammarRuleKind::PragmaticCueRule {
+                        phrase: phrase.to_string(),
+                        intent: intent.to_string(),
+                    },
+                );
+            }
+        };
+
+        // Greetings (`social_greeting`).
+        push_many(&en, "social_greeting", &["hi", "hello", "hey", "greetings", "good morning", "good afternoon", "good evening"]);
+        push_many(&pt, "social_greeting", &["oi", "olá", "ola", "bom dia", "boa tarde", "boa noite"]);
+        push_many(&es, "social_greeting", &["hola", "buenos días", "buenos dias", "buenas tardes", "buenas noches"]);
+        push_many(&de, "social_greeting", &["hallo", "guten tag", "guten morgen", "guten abend", "moin"]);
+
+        // Wellbeing / affect queries (`wellbeing_query`).
+        push_many(&en, "wellbeing_query", &["how are you", "how are u", "how do you feel", "how are you doing"]);
+        push_many(&pt, "wellbeing_query", &["como você está", "como voce esta", "como vc está", "como vai", "como você se sente", "tudo bem"]);
+        push_many(&es, "wellbeing_query", &["cómo estás", "como estas", "cómo te sientes", "como te sientes", "qué tal", "que tal"]);
+        push_many(&de, "wellbeing_query", &["wie geht es dir", "wie geht's", "wie gehts", "wie fühlst du dich", "wie fuhlst du dich"]);
+
+        // Follow-up elaboration (`followup_elaborate`).
+        push_many(&en, "followup_elaborate", &["tell me more", "more about it", "elaborate", "go on", "anything else"]);
+        push_many(&pt, "followup_elaborate", &["me conte mais", "fale mais", "conte mais", "mais sobre isso"]);
+        push_many(&es, "followup_elaborate", &["cuéntame más", "cuentame mas", "dime más", "más sobre eso"]);
+        push_many(&de, "followup_elaborate", &["erzähl mir mehr", "erzahl mir mehr", "mehr darüber", "mehr daruber"]);
+
+        // Meta-dialogue recap (`meta_dialogue_recap`).
+        push_many(&en, "meta_dialogue_recap", &["what did we just talk about", "what did we talk about", "what were we talking about", "what did we discuss", "what were we discussing", "recap our conversation", "what did we just say"]);
+        push_many(&pt, "meta_dialogue_recap", &["sobre o que acabamos de falar", "do que acabamos de falar", "sobre o que falamos", "do que estávamos falando", "do que estavamos falando", "o que conversamos"]);
+        push_many(&es, "meta_dialogue_recap", &["de qué acabamos de hablar", "de que acabamos de hablar", "de qué estábamos hablando", "sobre qué hablamos"]);
+        push_many(&de, "meta_dialogue_recap", &["worüber haben wir gerade gesprochen", "woruber haben wir gerade gesprochen", "worüber haben wir gesprochen", "was haben wir gerade besprochen"]);
+
+        // Speaker self-fact introductions (`speaker_self_name_intro`, `speaker_self_loc_intro`).
+        push_many(&en, "speaker_self_name_intro", &["my name is ", "i am called ", "i'm called "]);
+        push_many(&pt, "speaker_self_name_intro", &["meu nome é ", "meu nome e ", "me chamo "]);
+        push_many(&es, "speaker_self_name_intro", &["mi nombre es ", "me llamo "]);
+        push_many(&de, "speaker_self_name_intro", &["mein name ist ", "ich heiße ", "ich heisse "]);
+
+        push_many(&en, "speaker_self_loc_intro", &["i live in ", "i'm living in ", "i am living in "]);
+        push_many(&pt, "speaker_self_loc_intro", &["eu moro em ", "eu moro no ", "eu moro na ", "moro em ", "moro no ", "moro na "]);
+        push_many(&es, "speaker_self_loc_intro", &["yo vivo en ", "vivo en "]);
+        push_many(&de, "speaker_self_loc_intro", &["ich wohne in ", "ich lebe in "]);
+
+        // Speaker self-fact queries (`speaker_self_name_query`, `speaker_self_loc_query`).
+        push_many(&en, "speaker_self_name_query", &["what is my name", "what's my name", "who am i"]);
+        push_many(&pt, "speaker_self_name_query", &["qual é meu nome", "qual é o meu nome", "qual e meu nome", "qual o meu nome", "como eu me chamo"]);
+        push_many(&es, "speaker_self_name_query", &["cuál es mi nombre", "cual es mi nombre", "cómo me llamo"]);
+        push_many(&de, "speaker_self_name_query", &["wie heiße ich", "wie heisse ich", "was ist mein name"]);
+
+        push_many(&en, "speaker_self_loc_query", &["where do i live", "where am i living"]);
+        push_many(&pt, "speaker_self_loc_query", &["onde eu moro", "onde moro"]);
+        push_many(&es, "speaker_self_loc_query", &["donde vivo", "donde vivo yo", "dónde vivo"]);
+        push_many(&de, "speaker_self_loc_query", &["wo wohne ich", "wo lebe ich"]);
+
+        // Personal statement intros (`personal_self_intro`).
+        push_many(&en, "personal_self_intro", &["i am ", "i'm ", "i feel ", "i felt "]);
+        push_many(&pt, "personal_self_intro", &["eu estou ", "estou ", "eu me sinto ", "me sinto "]);
+        push_many(&es, "personal_self_intro", &["yo estoy ", "estoy ", "me siento "]);
+        push_many(&de, "personal_self_intro", &["ich bin ", "ich fühle mich ", "ich fuhle mich "]);
+
+        // Personal statement emotions (`personal_emotion:<normalized>`).
+        for (lang, norm, words) in [
+            (&en, "tired", &["tired"][..]),
+            (&en, "exhausted", &["exhausted"][..]),
+            (&en, "stressed", &["stressed"][..]),
+            (&en, "overwhelmed", &["overwhelmed"][..]),
+            (&en, "anxious", &["anxious"][..]),
+            (&en, "frustrated", &["frustrated"][..]),
+            (&en, "sleepy", &["sleepy"][..]),
+            (&en, "excited", &["excited"][..]),
+            (&en, "happy", &["happy"][..]),
+            (&en, "busy", &["busy"][..]),
+            (&en, "sad", &["sad"][..]),
+            (&pt, "tired", &["cansado", "cansada"][..]),
+            (&pt, "exhausted", &["exausto", "exausta"][..]),
+            (&pt, "stressed", &["estressado", "estressada"][..]),
+            (&pt, "sad", &["triste"][..]),
+            (&pt, "happy", &["feliz"][..]),
+            (&es, "exhausted", &["agotado", "agotada"][..]),
+            (&es, "stressed", &["estresado", "estresada"][..]),
+            (&es, "tired", &["cansado", "cansada"][..]),
+            (&es, "sad", &["triste"][..]),
+            (&es, "happy", &["feliz"][..]),
+            (&de, "tired", &["müde", "mude"][..]),
+            (&de, "exhausted", &["erschöpft"][..]),
+            (&de, "stressed", &["gestresst"][..]),
+            (&de, "sad", &["traurig"][..]),
+            (&de, "happy", &["glücklich"][..]),
+        ] {
+            push_many(lang, &format!("personal_emotion:{norm}"), words);
+        }
+
+        // Personal statement topic cues (`personal_topic`).
+        push_many(&en, "personal_topic", &["project", "work", "study", "day"]);
+        push_many(&pt, "personal_topic", &["projeto", "trabalho", "estudo", "dia"]);
+        push_many(&es, "personal_topic", &["proyecto", "trabajo", "día", "dia"]);
+        push_many(&de, "personal_topic", &["projekt", "arbeit", "tag"]);
+
+        // Compare patterns (`compare_pattern`, encoded as `"<prefix>|<sep>"`).
+        push_many(&en, "compare_pattern", &["compare | and ", "difference between | and "]);
+        push_many(&pt, "compare_pattern", &["compare | e ", "comparar | e ", "diferença entre | e "]);
+        push_many(&es, "compare_pattern", &["compara | y ", "comparar | y ", "diferencia entre | y "]);
+        push_many(&de, "compare_pattern", &["vergleiche | und ", "vergleich | und ", "unterschied zwischen | und "]);
     }
 
     fn add_seeded_rule(&mut self, lang: LanguageTag, kind: GrammarRuleKind) {
@@ -2588,6 +2710,48 @@ impl GrammarRuleStore {
                 false
             }
         })
+    }
+
+    /// Returns all active `PragmaticCueRule` phrases for `(lang, intent)` (zero hardcoded fallback).
+    pub fn pragmatic_phrases_for(&self, lang: &LanguageTag, intent: &str) -> Vec<&str> {
+        self.rules
+            .iter()
+            .filter_map(|r| {
+                if r.retracted || r.lang != *lang {
+                    return None;
+                }
+                match &r.kind {
+                    GrammarRuleKind::PragmaticCueRule {
+                        phrase,
+                        intent: r_intent,
+                    } if r_intent == intent => Some(phrase.as_str()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Returns `(phrase, intent_suffix)` for active `PragmaticCueRule`s in `lang` whose `intent`
+    /// begins with `intent_prefix` (e.g. `"personal_emotion:"`).
+    pub fn pragmatic_entries_with_prefix<'a>(
+        &'a self,
+        lang: &LanguageTag,
+        intent_prefix: &str,
+    ) -> Vec<(&'a str, &'a str)> {
+        self.rules
+            .iter()
+            .filter_map(|r| {
+                if r.retracted || r.lang != *lang {
+                    return None;
+                }
+                match &r.kind {
+                    GrammarRuleKind::PragmaticCueRule { phrase, intent } => intent
+                        .strip_prefix(intent_prefix)
+                        .map(|suffix| (phrase.as_str(), suffix)),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// Loads a saved [`GrammarRuleStore`] JSON checkpoint if present, or returns an empty store.

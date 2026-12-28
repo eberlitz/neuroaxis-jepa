@@ -123,8 +123,12 @@ fn truncate_trailing_conjunction(s: &str, lang: &str) -> String {
         .to_string()
 }
 
-/// Extracts first-person speaker self-facts (name + location) across EN/PT/ES/DE (`M138`).
-pub fn extract_speaker_self_facts(lang: &LanguageTag, text: &str) -> SpeakerSelfFacts {
+/// Extracts first-person speaker self-facts (name + location) using `GrammarRuleStore` (Invariant 1).
+pub fn extract_speaker_self_facts(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> SpeakerSelfFacts {
     let mut out = SpeakerSelfFacts::default();
     let lc = text.trim().to_lowercase();
     let lcode = lang.as_str();
@@ -149,117 +153,61 @@ pub fn extract_speaker_self_facts(lang: &LanguageTag, text: &str) -> SpeakerSelf
         None
     };
 
-    out.name = extract_after(&[
-        "my name is ",
-        "i am called ",
-        "i'm called ",
-        "meu nome é ",
-        "meu nome e ",
-        "me chamo ",
-        "mi nombre es ",
-        "me llamo ",
-        "mein name ist ",
-        "ich heiße ",
-        "ich heisse ",
-    ]);
-    out.location = extract_after(&[
-        "i live in ",
-        "i'm living in ",
-        "i am living in ",
-        "eu moro em ",
-        "eu moro no ",
-        "eu moro na ",
-        "moro em ",
-        "moro no ",
-        "moro na ",
-        "yo vivo en ",
-        "vivo en ",
-        "ich wohne in ",
-        "ich lebe in ",
-    ]);
+    let name_pats = grammar.pragmatic_phrases_for(lang, "speaker_self_name_intro");
+    let loc_pats = grammar.pragmatic_phrases_for(lang, "speaker_self_loc_intro");
+    out.name = extract_after(&name_pats);
+    out.location = extract_after(&loc_pats);
     out
 }
 
-/// Detects first-person speaker self-fact questions (`"Where do I live?"`, `"What is my name?"`).
-pub fn detect_speaker_self_query(lang: &LanguageTag, text: &str) -> Option<SpeakerSelfQuery> {
-    let _ = lang;
+/// Detects first-person speaker self-fact questions using `GrammarRuleStore` (Invariant 1).
+pub fn detect_speaker_self_query(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> Option<SpeakerSelfQuery> {
     let lc = text.trim().to_lowercase();
     let clean: String = lc
         .chars()
         .filter(|c| c.is_alphanumeric() || c.is_whitespace() || *c == '\'')
         .collect();
     let norm = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    if matches!(
-        norm.as_str(),
-        "where do i live"
-            | "where am i living"
-            | "onde eu moro"
-            | "onde moro"
-            | "donde vivo"
-            | "donde vivo yo"
-            | "dónde vivo"
-            | "wo wohne ich"
-            | "wo lebe ich"
-    ) || norm.contains("where do i live")
-        || norm.contains("onde eu moro")
-        || norm.contains("donde vivo")
-        || norm.contains("dónde vivo")
-        || norm.contains("wo wohne ich")
+    if grammar
+        .pragmatic_phrases_for(lang, "speaker_self_loc_query")
+        .iter()
+        .any(|p| norm == *p || norm.contains(p))
     {
         return Some(SpeakerSelfQuery::Location);
     }
-    if norm.contains("what is my name")
-        || norm.contains("what's my name")
-        || norm.contains("who am i")
-        || norm.contains("qual é meu nome")
-        || norm.contains("qual é o meu nome")
-        || norm.contains("qual e meu nome")
-        || norm.contains("qual o meu nome")
-        || norm.contains("como eu me chamo")
-        || norm.contains("cuál es mi nombre")
-        || norm.contains("cual es mi nombre")
-        || norm.contains("cómo me llamo")
-        || norm.contains("wie heiße ich")
-        || norm.contains("wie heisse ich")
-        || norm.contains("was ist mein name")
+    if grammar
+        .pragmatic_phrases_for(lang, "speaker_self_name_query")
+        .iter()
+        .any(|p| norm == *p || norm.contains(p))
     {
         return Some(SpeakerSelfQuery::Name);
     }
     None
 }
 
-/// Detects meta-dialogue recap queries (`"What did we just talk about?"`, `"Sobre o que acabamos de falar?"`).
-pub fn detect_meta_dialogue_recap(_lang: &LanguageTag, text: &str) -> bool {
+/// Detects meta-dialogue recap queries using `GrammarRuleStore` (Invariant 1).
+pub fn detect_meta_dialogue_recap(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> bool {
     let lc = text.trim().to_lowercase();
-    [
-        "what did we just talk about",
-        "what did we talk about",
-        "what were we talking about",
-        "what did we discuss",
-        "what were we discussing",
-        "recap our conversation",
-        "what did we just say",
-        "sobre o que acabamos de falar",
-        "do que acabamos de falar",
-        "sobre o que falamos",
-        "do que estávamos falando",
-        "do que estavamos falando",
-        "o que conversamos",
-        "de qué acabamos de hablar",
-        "de que acabamos de hablar",
-        "de qué estábamos hablando",
-        "sobre qué hablamos",
-        "worüber haben wir gerade gesprochen",
-        "woruber haben wir gerade gesprochen",
-        "worüber haben wir gesprochen",
-        "was haben wir gerade besprochen",
-    ]
-    .iter()
-    .any(|p| lc.contains(p))
+    grammar
+        .pragmatic_phrases_for(lang, "meta_dialogue_recap")
+        .iter()
+        .any(|p| lc.contains(p))
 }
 
-/// Detects a greeting clause (`"Hi!"`, `"Oi!"`, `"¡Hola!"`, `"Hallo!"`).
-pub fn detect_greeting_clause(_lang: &LanguageTag, text: &str) -> bool {
+/// Detects a greeting clause using `GrammarRuleStore` (Invariant 1).
+pub fn detect_greeting_clause(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> bool {
     let lc = text.trim().to_lowercase();
     let norm: String = lc
         .chars()
@@ -270,150 +218,78 @@ pub fn detect_greeting_clause(_lang: &LanguageTag, text: &str) -> bool {
         return false;
     }
     let joined = toks.join(" ");
-    matches!(
-        joined.as_str(),
-        "hi" | "hello"
-            | "hey"
-            | "greetings"
-            | "good morning"
-            | "good afternoon"
-            | "good evening"
-            | "oi"
-            | "olá"
-            | "ola"
-            | "bom dia"
-            | "boa tarde"
-            | "boa noite"
-            | "hola"
-            | "buenos días"
-            | "buenos dias"
-            | "buenas tardes"
-            | "buenas noches"
-            | "hallo"
-            | "guten tag"
-            | "guten morgen"
-            | "guten abend"
-            | "moin"
-    )
+    grammar
+        .pragmatic_phrases_for(lang, "social_greeting")
+        .iter()
+        .any(|p| joined == *p)
 }
 
-/// Detects an affect/wellbeing query (`"How are you doing today?"`, `"Como você está hoje?"`).
-pub fn detect_affect_query(_lang: &LanguageTag, text: &str) -> bool {
+/// Detects an affect/wellbeing query using `GrammarRuleStore` (Invariant 1).
+pub fn detect_affect_query(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> bool {
     let lc = text.trim().to_lowercase();
-    [
-        "how are you",
-        "how are u",
-        "how do you feel",
-        "how are you doing",
-        "como você está",
-        "como voce esta",
-        "como vc está",
-        "como vai",
-        "como você se sente",
-        "tudo bem",
-        "cómo estás",
-        "como estas",
-        "cómo te sientes",
-        "como te sientes",
-        "qué tal",
-        "que tal",
-        "wie geht es dir",
-        "wie geht's",
-        "wie gehts",
-        "wie fühlst du dich",
-        "wie fuhlst du dich",
-    ]
-    .iter()
-    .any(|p| lc.contains(p))
+    grammar
+        .pragmatic_phrases_for(lang, "wellbeing_query")
+        .iter()
+        .any(|p| lc.contains(p))
 }
 
-/// Detects a first-person personal/emotional statement (`"I am tired after working all day..."`)
+/// Detects a first-person personal/emotional statement using `GrammarRuleStore` (Invariant 1)
 /// and returns `(feeling_cue, optional_topic_cue)` so the engine emits `Speak(Empathize)` /
 /// `Speak(AcknowledgeStatement)` instead of falling back to WordNet hypernym lookup (`M138`).
-pub fn detect_personal_statement(lang: &LanguageTag, text: &str) -> Option<(String, Option<String>)> {
+pub fn detect_personal_statement(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> Option<(String, Option<String>)> {
     let lc = text.trim().to_lowercase();
     if lc.ends_with('?') {
         return None;
     }
     let lcode = lang.as_str();
-    let self_intro = [
-        "i am ", "i'm ", "i feel ", "i felt ", "eu estou ", "estou ", "eu me sinto ", "me sinto ",
-        "yo estoy ", "estoy ", "me siento ", "ich bin ", "ich fühle mich ", "ich fuhle mich ",
-    ]
-    .iter()
-    .find_map(|p| lc.find(p).map(|idx| &lc[idx + p.len()..]));
+    let self_intro = grammar
+        .pragmatic_phrases_for(lang, "personal_self_intro")
+        .into_iter()
+        .find_map(|p| lc.find(p).map(|idx| &lc[idx + p.len()..]));
     let tail = self_intro?;
-    let emotion_words = [
-        ("cansado", "tired"),
-        ("cansada", "tired"),
-        ("exausto", "exhausted"),
-        ("exausta", "exhausted"),
-        ("estressado", "stressed"),
-        ("estressada", "stressed"),
-        ("agotado", "exhausted"),
-        ("agotada", "exhausted"),
-        ("estresado", "stressed"),
-        ("estresada", "stressed"),
-        ("müde", "tired"),
-        ("mude", "tired"),
-        ("erschöpft", "exhausted"),
-        ("gestresst", "stressed"),
-        ("traurig", "sad"),
-        ("glücklich", "happy"),
-        ("triste", "sad"),
-        ("feliz", "happy"),
-        ("tired", "tired"),
-        ("exhausted", "exhausted"),
-        ("stressed", "stressed"),
-        ("overwhelmed", "overwhelmed"),
-        ("anxious", "anxious"),
-        ("frustrated", "frustrated"),
-        ("sleepy", "sleepy"),
-        ("excited", "excited"),
-        ("happy", "happy"),
-        ("busy", "busy"),
-        ("sad", "sad"),
-    ];
     let tail_tokens: Vec<&str> = tail
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    let feeling = emotion_words
-        .iter()
+    let feeling = grammar
+        .pragmatic_entries_with_prefix(lang, "personal_emotion:")
+        .into_iter()
         .find(|(pat, _)| tail_tokens.iter().any(|tok| tok == pat))
         .map(|(_, norm)| norm.to_string())?;
 
-    // Optional clean activity/topic cue from the clause (e.g. "project", "projeto", "proyecto").
+    // Optional clean activity/topic cue matched on whole-word token boundaries.
     let all_tokens: Vec<&str> = lc
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty())
         .collect();
-    let topic_candidates = ["project", "projeto", "proyecto", "projekt", "work", "trabalho", "trabajo", "arbeit", "study", "estudo", "day", "dia", "día", "tag"];
-    let topic = topic_candidates
-        .iter()
-        .find(|w| all_tokens.iter().any(|tok| tok == *w))
+    let topic = grammar
+        .pragmatic_phrases_for(lang, "personal_topic")
+        .into_iter()
+        .find(|w| all_tokens.iter().any(|tok| tok == w))
         .map(|w| strip_leading_article(w, lcode));
     Some((feeling, topic))
 }
 
-/// Detects compare queries across EN/PT/ES/DE (`"Compare a cat and a dog."`, `"Vergleiche eine Katze und einen Hund."`).
-pub fn detect_compare_query(lang: &LanguageTag, text: &str) -> Option<(String, String)> {
+/// Detects compare queries using `GrammarRuleStore` (Invariant 1).
+pub fn detect_compare_query(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> Option<(String, String)> {
     let lc = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let lcode = lang.as_str();
-    let prefixes: &[(&str, &str)] = &[
-        ("compare ", " and "),
-        ("compare ", " e "),
-        ("compara ", " y "),
-        ("comparar ", " e "),
-        ("comparar ", " y "),
-        ("vergleiche ", " und "),
-        ("vergleich ", " und "),
-        ("difference between ", " and "),
-        ("diferença entre ", " e "),
-        ("diferencia entre ", " y "),
-        ("unterschied zwischen ", " und "),
-    ];
-    for &(pref, sep) in prefixes {
+    for entry in grammar.pragmatic_phrases_for(lang, "compare_pattern") {
+        let Some((pref, sep)) = entry.split_once('|') else {
+            continue;
+        };
         if let Some(rest) = lc.strip_prefix(pref) {
             if let Some((a_raw, b_raw)) = rest.split_once(sep) {
                 let a = strip_leading_article(a_raw, lcode);
@@ -427,30 +303,17 @@ pub fn detect_compare_query(lang: &LanguageTag, text: &str) -> Option<(String, S
     None
 }
 
-/// Detects follow-up elaboration requests (`"Tell me more about it."`, `"Me conte mais..."`, etc.).
-pub fn detect_followup_request(_lang: &LanguageTag, text: &str) -> bool {
+/// Detects follow-up elaboration requests using `GrammarRuleStore` (Invariant 1).
+pub fn detect_followup_request(
+    lang: &LanguageTag,
+    text: &str,
+    grammar: &crate::grammar_rules::GrammarRuleStore,
+) -> bool {
     let lc = text.trim().to_lowercase();
-    [
-        "tell me more",
-        "more about it",
-        "elaborate",
-        "go on",
-        "anything else",
-        "me conte mais",
-        "fale mais",
-        "conte mais",
-        "mais sobre isso",
-        "cuéntame más",
-        "cuentame mas",
-        "dime más",
-        "más sobre eso",
-        "erzähl mir mehr",
-        "erzahl mir mehr",
-        "mehr darüber",
-        "mehr daruber",
-    ]
-    .iter()
-    .any(|p| lc.contains(p))
+    grammar
+        .pragmatic_phrases_for(lang, "followup_elaborate")
+        .iter()
+        .any(|p| lc.contains(p))
 }
 
 /// Extracts a clean single entity/nonce token from a possibly sentence-shaped `:gap` string
@@ -1291,22 +1154,62 @@ mod tests {
 
     #[test]
     fn m138b_audit_unicode_self_facts_and_word_boundary_topic() {
+        let g = crate::grammar_rules::GrammarRuleStore::with_seeded_en_pt_defaults();
         // Turkish dotted İ expands in UTF-8 when lowercased; slicing lc must still extract cleanly.
         let facts = extract_speaker_self_facts(
             &LanguageTag::en(),
             "İstanbul is nice and my name is Eduardo and I live in Germany.",
+            &g,
         );
         assert_eq!(facts.name.as_deref(), Some("Eduardo"));
         assert_eq!(facts.location.as_deref(), Some("Germany"));
 
         // Substring false-positives ("vintage" contains "tag", "estudiar" contains "dia") must not match.
         let (_, topic_en) =
-            detect_personal_statement(&LanguageTag::en(), "I feel tired from vintage.")
+            detect_personal_statement(&LanguageTag::en(), "I feel tired from vintage.", &g)
                 .expect("personal statement");
         assert_eq!(topic_en, None);
-        let (_, topic_es) =
-            detect_personal_statement(&LanguageTag::new("es"), "Estoy agotado de estudiar.")
-                .expect("personal statement");
+        let mut g_es = crate::grammar_rules::GrammarRuleStore::with_seeded_en_pt_defaults();
+        g_es.seed_multilingual_dialogue_rules();
+        let (_, topic_es) = detect_personal_statement(
+            &LanguageTag::new("es"),
+            "Estoy agotado de estudiar.",
+            &g_es,
+        )
+        .expect("personal statement");
         assert_eq!(topic_es, None);
+    }
+
+    #[test]
+    fn m138b_speak_planner_learns_fifth_language_online_via_grammar_store() {
+        use crate::grammar_rules::{GrammarRuleKind, GrammarRuleStore};
+        let mut g = GrammarRuleStore::new_empty();
+        let fr = LanguageTag::new("fr");
+        for (intent, phrase) in [
+            ("social_greeting", "salut"),
+            ("speaker_self_name_intro", "je m'appelle "),
+            ("speaker_self_loc_intro", "j'habite à "),
+            ("personal_self_intro", "je suis "),
+            ("personal_emotion:tired", "fatigué"),
+            ("personal_topic", "projet"),
+        ] {
+            g.add_rule(
+                fr.clone(),
+                GrammarRuleKind::PragmaticCueRule {
+                    phrase: phrase.to_string(),
+                    intent: intent.to_string(),
+                },
+                1,
+            );
+        }
+        assert!(detect_greeting_clause(&fr, "Salut!", &g));
+        let facts = extract_speaker_self_facts(&fr, "Je m'appelle Claire.", &g);
+        assert_eq!(facts.name.as_deref(), Some("Claire"));
+        let facts_loc = extract_speaker_self_facts(&fr, "J'habite à Lyon.", &g);
+        assert_eq!(facts_loc.location.as_deref(), Some("Lyon"));
+        let (feel, topic) = detect_personal_statement(&fr, "Je suis fatigué par mon projet.", &g)
+            .expect("fr personal statement");
+        assert_eq!(feel, "tired");
+        assert_eq!(topic.as_deref(), Some("projet"));
     }
 }

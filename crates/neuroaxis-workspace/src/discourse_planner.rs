@@ -1532,13 +1532,13 @@ pub fn plan_thought_ir_trajectory_for_thought(
     }
 
     // 2. Meta-dialogue recap ("What did we just talk about?", PT/ES/DE equivalents).
-    if detect_meta_dialogue_recap(&lang, user_trim) {
+    if detect_meta_dialogue_recap(&lang, user_trim, engine.grammar_rules()) {
         let it = build_meta_dialogue_recap_intent(mem, engine.discourse_memory(), &lang, affect, user_trim, epoch);
         return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
     }
 
     // 3. First-person speaker self-fact questions ("Where do I live?", "What is my name?").
-    if let Some(sq) = detect_speaker_self_query(&lang, user_trim) {
+    if let Some(sq) = detect_speaker_self_query(&lang, user_trim, engine.grammar_rules()) {
         let speaker_cid = engine.discourse_memory().current_speaker().map(|(c, _)| mem.canonical_id(*c));
         let intent = match (sq, speaker_cid) {
             (SpeakerSelfQuery::Name, Some(scid)) => {
@@ -1642,21 +1642,23 @@ pub fn plan_thought_ir_trajectory_for_thought(
     }
 
     // 4. First-person personal/emotional statements -> Empathize (zero WordNet hypernym fallback!).
-    if let Some((feeling, topic)) = detect_personal_statement(&lang, user_trim) {
+    if let Some((feeling, topic)) =
+        detect_personal_statement(&lang, user_trim, engine.grammar_rules())
+    {
         let it = build_empathize_intent(&lang, &feeling, topic.as_deref(), affect, user_trim, epoch);
         return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
     }
 
     // 5. Explicit compare queries across EN/PT/ES/DE (even if QA didn't match German phrasing).
-    if let Some((a_surf, b_surf)) = detect_compare_query(&lang, user_trim) {
+    if let Some((a_surf, b_surf)) = detect_compare_query(&lang, user_trim, engine.grammar_rules()) {
         let intents = build_compare_intents(mem, &lang, &a_surf, None, &b_surf, None, affect, user_trim, epoch);
         return finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None);
     }
 
     // 6. Compound greeting + affect check inside single utterance/paragraph.
-    let has_greet = detect_greeting_clause(&lang, user_trim)
+    let has_greet = detect_greeting_clause(&lang, user_trim, engine.grammar_rules())
         || engine.grammar_rules().is_social_or_greeting(&lang, user_trim);
-    let has_affect_q = detect_affect_query(&lang, user_trim);
+    let has_affect_q = detect_affect_query(&lang, user_trim, engine.grammar_rules());
     if has_greet && has_affect_q {
         let intents = vec![
             build_greet_intent(&lang, affect, user_trim, epoch),
@@ -1674,7 +1676,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
     }
 
     // 7. Follow-up elaboration ("Tell me more about it.") with HARD spoken-triple exclusion!
-    if detect_followup_request(&lang, user_trim) {
+    if detect_followup_request(&lang, user_trim, engine.grammar_rules()) {
         let topic_cid = engine
             .discourse_memory()
             .last_topic()

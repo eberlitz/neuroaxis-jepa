@@ -7021,7 +7021,8 @@ impl CognitiveEngine {
 
         // 1. Bind first-person speaker self-facts cleanly before clause ingestion so unknown
         //    proper names (e.g. "Eduardo") never abort the turn with an AskClarification sentence.
-        let self_facts = crate::speak_planner::extract_speaker_self_facts(lang, trimmed);
+        let self_facts =
+            crate::speak_planner::extract_speaker_self_facts(lang, trimmed, &self.grammar_rules);
         if !self_facts.is_empty() {
             self.ensure_dialogue_agents();
             if let Some((speaker_cid, _)) = self.discourse_memory.current_speaker().cloned() {
@@ -7108,12 +7109,12 @@ impl CognitiveEngine {
         // 3. Aggregate compound triggers (e.g. Greet + ShareAffect) and contrast corrections across clauses.
         let any_greet = clauses
             .iter()
-            .any(|c| crate::speak_planner::detect_greeting_clause(lang, c))
-            || crate::speak_planner::detect_greeting_clause(lang, trimmed);
+            .any(|c| crate::speak_planner::detect_greeting_clause(lang, c, &self.grammar_rules))
+            || crate::speak_planner::detect_greeting_clause(lang, trimmed, &self.grammar_rules);
         let any_affect_q = clauses
             .iter()
-            .any(|c| crate::speak_planner::detect_affect_query(lang, c))
-            || crate::speak_planner::detect_affect_query(lang, trimmed);
+            .any(|c| crate::speak_planner::detect_affect_query(lang, c, &self.grammar_rules))
+            || crate::speak_planner::detect_affect_query(lang, trimmed, &self.grammar_rules);
         let corr_from_turn = last_tel
             .contrast_correction
             .clone()

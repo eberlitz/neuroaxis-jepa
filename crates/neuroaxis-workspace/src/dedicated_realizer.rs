@@ -731,6 +731,52 @@ struct VerbatimCopyTarget {
     seqs: Vec<Vec<u16>>,
 }
 
+fn ban_word_bpe_variants(
+    bpe: &RealizerBpeTokenizer,
+    word: &str,
+    protected: &HashSet<u16>,
+    banned: &mut HashSet<u16>,
+) {
+    let w = word.trim();
+    if w.is_empty() {
+        return;
+    }
+    let lc = w.to_lowercase();
+    let mut chars = lc.chars();
+    let title = match chars.next() {
+        Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
+        None => lc.clone(),
+    };
+    let variants = [
+        w.to_string(),
+        format!(" {w}"),
+        lc.clone(),
+        format!(" {lc}"),
+        title.clone(),
+        format!(" {title}"),
+        format!("\"{w}"),
+        format!("\"{lc}"),
+        format!(" \"{w}"),
+        format!(" \"{lc}"),
+    ];
+    for v in &variants {
+        let toks = bpe.encode(v);
+        // Never ban whitespace- or punctuation-only tokens (e.g. byte-level BPE space `" "` or `"`).
+        let first_word_tok = toks.iter().copied().find(|&id| {
+            id >= 16
+                && !bpe
+                    .decode(&[id])
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .is_empty()
+        });
+        if let Some(tok_id) = first_word_tok {
+            if !protected.contains(&tok_id) {
+                banned.insert(tok_id);
+            }
+        }
+    }
+}
+
 fn build_verbatim_copy_targets<'a>(
     bpe: &RealizerBpeTokenizer,
     spans: impl IntoIterator<Item = &'a str>,
@@ -1099,7 +1145,14 @@ impl DedicatedNeuralRealizer {
         let (best_text, best_faith) = if issues0 == 0 {
             (text0, faith0)
         } else {
-            let max_retries = if !faith0.extra_entities.is_empty() { 2 } else { 1 };
+            let max_retries = if !faith0.extra_entities.is_empty()
+                || !faith0.missing_spans.is_empty()
+                || issues0 > 0
+            {
+                2
+            } else {
+                1
+            };
             let mut best_t = text0.clone();
             let mut best_f = faith0.clone();
             let mut last_t = text0;
@@ -1121,18 +1174,10 @@ impl DedicatedNeuralRealizer {
                     None,
                 );
                 for word in &gib_prev {
-                    if let Some(&first_id) = self.bpe.encode(word).first() {
-                        if first_id >= 16 && !protected.contains(&first_id) {
-                            banned.insert(first_id);
-                        }
-                    }
+                    ban_word_bpe_variants(&self.bpe, word, &protected, &mut banned);
                 }
                 for ent in &last_f.extra_entities {
-                    if let Some(&first_id) = self.bpe.encode(ent).first() {
-                        if first_id >= 16 && !protected.contains(&first_id) {
-                            banned.insert(first_id);
-                        }
-                    }
+                    ban_word_bpe_variants(&self.bpe, ent, &protected, &mut banned);
                 }
                 if !last_f.missing_spans.is_empty() {
                     let emitted_words: Vec<&str> = last_t
@@ -1343,11 +1388,7 @@ impl DedicatedNeuralRealizer {
                         None,
                     );
                     for word in &gib_prev {
-                        if let Some(&first_id) = self.bpe.encode(word).first() {
-                            if first_id >= 16 && !protected.contains(&first_id) {
-                                banned.insert(first_id);
-                            }
-                        }
+                        ban_word_bpe_variants(&self.bpe, word, &protected, &mut banned);
                     }
                 } else if !last_f.missing_spans.is_empty() {
                     let emitted_idents: Vec<&str> = last_t
@@ -1566,5 +1607,33 @@ mod tests {
         );
         assert_eq!(pick, 40, "rep_penalty must apply once per unique token");
         assert!((logits[40] - 1.6).abs() < 1e-5);
+    }
+
+    #[test]
+    fn m138b_ban_word_bpe_variants_covers_leading_space_and_quote_and_respects_protected() {
+        let bpe = RealizerBpeTokenizer::train_from_texts(&["sobre \"abbar\" abbar Abbar agua"], 512);
+        let mut protected = HashSet::new();
+        if let Some(&agua_id) = bpe.encode("agua").first() {
+            protected.insert(agua_id);
+        }
+        let mut banned = HashSet::new();
+        ban_word_bpe_variants(&bpe, "abbar", &protected, &mut banned);
+        if let Some(&bare_id) = bpe.encode("abbar").first() {
+            if bare_id >= 16 {
+                assert!(banned.contains(&bare_id));
+            }
+        }
+        if let Some(sp_id) = bpe.encode(" abbar").into_iter().find(|&id| {
+            id >= 16
+                && !bpe
+                    .decode(&[id])
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .is_empty()
+        }) {
+            assert!(banned.contains(&sp_id));
+        }
+        for p in &protected {
+            assert!(!banned.contains(p), "protected token {p} must never be banned");
+        }
     }
 }
