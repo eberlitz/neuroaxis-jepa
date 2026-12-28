@@ -5940,9 +5940,11 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     let out_dir = parse_optional_path_flag(args, "--out-dir")?
         .unwrap_or_else(|| PathBuf::from(DORSAL_3D_STAGING_DIR));
     let epochs = parse_usize_flag(args, "--epochs", 6)?;
-    let batch_size = parse_usize_flag(args, "--batch-size", 8)?.clamp(2, 32);
+    let batch_size = parse_usize_flag(args, "--batch-size", 8)?.clamp(2, 96);
     let max_batches = parse_usize_flag(args, "--max-batches", usize::MAX)?;
+    let warmup_steps = parse_usize_flag(args, "--warmup-steps", 100)?;
     let resume_ckpt = parse_optional_path_flag(args, "--resume")?;
+    let mirror_dir = parse_optional_path_flag(args, "--checkpoint-mirror-dir")?;
     let lr = args
         .windows(2)
         .find(|w| w[0] == "--lr")
@@ -5955,6 +5957,10 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     }
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+    if let Some(ref md) = mirror_dir {
+        fs::create_dir_all(md)
+            .map_err(|e| format!("mkdir mirror {}: {e}", md.display()))?;
+    }
 
     let data_root = default_data_root();
     let dim = DEFAULT_CONCEPT_DIM;
@@ -6015,6 +6021,8 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     let dpx = DORSAL_DEPTH_HW * DORSAL_DEPTH_HW;
     let img_floats = 3 * 256 * 256;
     let eye3_template: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut global_step = 0usize;
+    let total_steps_est = ((order.len() / batch_size).min(max_batches) * epochs).max(1);
 
     for ep in 0..epochs {
         for i in (1..order.len()).rev() {
@@ -6325,6 +6333,13 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
             let mut e8_pl_saved: Option<Tensor<4>> = None;
             let mut pm8_saved: Option<Tensor<4>> = None;
             let mut vm8_saved: Option<Tensor<4>> = None;
+            let mut ps8_saved: Option<Tensor<3>> = None;
+            let mut px8_saved: Option<Tensor<3>> = None;
+            let mut pp8_saved: Option<Tensor<3>> = None;
+            let mut contact_present_saved: Option<Tensor<4>> = None;
+            let mut e9_pl_saved: Option<Tensor<4>> = None;
+            let mut pm9_saved: Option<Tensor<4>> = None;
+            let mut vm9_saved: Option<Tensor<4>> = None;
             for step_k in 0..4usize {
                 let t_tgt = 8 + step_k;
                 let sw = Tensor::cat(slot_hist.clone(), 1);
@@ -6356,7 +6371,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     + (px.clone() - states[t_tgt].obs_xyz.clone().detach()).abs().mean_dim(2) * 0.65)
                     * unocc_w)
                     .mean();
-                let pres_l = (pp - states[t_tgt].presence.clone().detach()).abs().mean();
+                let pres_l = (pp.clone() - states[t_tgt].presence.clone().detach()).abs().mean();
                 let step_w = if step_k == 0 { 1.0_f32 } else { 0.65_f32 };
                 l_roll_acc = l_roll_acc + (e_pl.clone().mean() + slot_l * 0.70 + pres_l * 0.25).reshape([1]) * step_w;
 
@@ -6373,11 +6388,19 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     let d_pred = (px.clone() - gt_x.clone()).abs().mean_dim(2);
                     let d_lin = (lin_x - gt_x).abs().mean_dim(2);
                     let rebound_m = (activation::relu((d_pred - d_lin).add_scalar(0.08)) * contact_mask.clone()).sum()
-                        / contact_mask.sum().clamp_min(1.0);
+                        / contact_mask.clone().sum().clamp_min(1.0);
                     l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * 0.85;
+                    contact_present_saved = Some(contact_mask.max_dim(1).reshape([b, 1, 1, 1]));
                     e8_pl_saved = Some(e_pl);
                     pm8_saved = Some(pm.clone());
                     vm8_saved = Some(vm);
+                    ps8_saved = Some(ps.clone());
+                    px8_saved = Some(px.clone());
+                    pp8_saved = Some(pp.clone());
+                } else if step_k == 1 {
+                    e9_pl_saved = Some(e_pl);
+                    pm9_saved = Some(pm.clone());
+                    vm9_saved = Some(vm);
                 }
 
                 // Shift rolling window autoregressively using predicted state!
@@ -6398,11 +6421,20 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
             let l_roll = (l_roll_acc / 2.95).mean();
             total_loss = total_loss + l_roll.clone() * 1.40;
 
-            // 5. Foreground-isolated object-centric counterfactual margin loss (`M139-1`):
+            // 5. Foreground-isolated object-centric counterfactual margin loss (`M139-1` Pass 7):
             //    keeps background 100% unchanged while perturbing moving foreground for
             //    Permanence (vanish), Immutability (cross-batch swap), Continuity (teleport),
-            //    and temporal splice.
-            let (Some(e8_pl), Some(pm8), Some(vm8)) = (e8_pl_saved, pm8_saved, vm8_saved) else {
+            //    Solidity (illegal linear pass-through on contact clips), and temporal splice,
+            //    plus matching 3D slot-level counterfactuals and 2-step rollout sharpness.
+            let (Some(e8_pl), Some(pm8), Some(vm8), Some(ps8), Some(px8), Some(pp8), Some(contact_present)) = (
+                e8_pl_saved,
+                pm8_saved,
+                vm8_saved,
+                ps8_saved,
+                px8_saved,
+                pp8_saved,
+                contact_present_saved,
+            ) else {
                 continue;
             };
             let mot8 = (taps[8].spatial_16.clone() - taps[7].spatial_16.clone()).abs().mean_dim(1).detach();
@@ -6419,24 +6451,84 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 TensorData::new(shuf_idx, [b]),
                 &train_dev,
             );
-            let cf_swap_raw = taps[8].spatial_16.clone().select(0, idx_t);
+            let cf_swap_raw = taps[8].spatial_16.clone().select(0, idx_t.clone());
             let cf_swap_fg = cf_swap_raw * fg_mask.clone() + taps[8].spatial_16.clone() * bg_mask.clone();
             let e8_cf_swap = patch_err_map(&pm8, &cf_swap_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
             // Foreground vanish (Permanence): replace only moving foreground with static t=0 background.
             let cf_vanish_fg = taps[0].spatial_16.clone() * fg_mask.clone() + taps[8].spatial_16.clone() * bg_mask.clone();
             let e8_cf_vanish = patch_err_map(&pm8, &cf_vanish_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
             // Foreground teleport (Continuity): shift moving foreground laterally onto background.
-            let fg_mask_sh = fg_mask.roll(&[4], &[3]);
+            let fg_mask_sh = fg_mask.clone().roll(&[4], &[3]);
             let bg_mask_sh = fg_mask_sh.clone().neg() + 1.0;
             let cf_tele_fg = taps[8].spatial_16.clone().roll(&[4], &[3]) * fg_mask_sh
                 + taps[8].spatial_16.clone() * bg_mask_sh;
             let e8_cf_shift = patch_err_map(&pm8, &cf_tele_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
-            let l_cf = (activation::relu((e8_pl.clone() - e8_cf_time).add_scalar(0.35)).mean()
+            // Foreground illegal linear pass-through (Solidity): extrapolate t=7 velocity on contact clips.
+            let cf_coast_fg = (taps[7].spatial_16.clone() * 2.0 - taps[6].spatial_16.clone()) * fg_mask
+                + taps[8].spatial_16.clone() * bg_mask;
+            let e8_cf_coast = patch_err_map(&pm8, &cf_coast_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
+            let l_cf_coast = (activation::relu((e8_pl.clone() - e8_cf_coast).add_scalar(0.25))
+                * contact_present.clone())
+            .sum()
+                / contact_present.sum().clamp_min(1.0);
+
+            let l_cf_1 = (activation::relu((e8_pl.clone() - e8_cf_time).add_scalar(0.35)).mean()
                 + activation::relu((e8_pl.clone() - e8_cf_swap).add_scalar(0.30)).mean()
                 + activation::relu((e8_pl.clone() - e8_cf_vanish).add_scalar(0.25)).mean()
                 + activation::relu((e8_pl - e8_cf_shift).add_scalar(0.25)).mean())
-                / 4.0;
-            total_loss = total_loss + l_cf.clone() * 1.50;
+                / 4.0
+                + l_cf_coast * 0.30;
+
+            // Matching 3D slot-level counterfactual margins (`Immutability`, `Permanence`, `Continuity`).
+            let obs_slots8 = states[8].obs_slots.clone().detach();
+            let obs_xyz8 = states[8].obs_xyz.clone().detach();
+            let obs_pres8 = (states[8].obs_mass.clone().detach() * 25.0).clamp(0.0, 1.0);
+            let unocc8 = (states[8].occ_score.clone().detach().neg() + 1.0)
+                * states[8].in_frustum.clone().detach();
+            let slot_err_pl = (ps8.clone() - obs_slots8.clone()).abs().mean_dim(2);
+            let pres_drop_pl = (pp8.clone() - obs_pres8).clamp(0.0, 1.0);
+            let s_pl = ((slot_err_pl + pres_drop_pl * 0.35) * unocc8.clone()).mean_dim(1);
+            let obs_slots8_swap = obs_slots8.clone().select(0, idx_t.clone());
+            let slot_err_swap = (ps8.clone() - obs_slots8_swap).abs().mean_dim(2);
+            let s_cf_swap = (slot_err_swap * unocc8.clone()).mean_dim(1);
+            let slot_err_vanish = (ps8 - obs_slots8).abs().mean_dim(2);
+            let s_cf_vanish = ((slot_err_vanish + pp8.clamp(0.0, 1.0) * 0.35) * unocc8.clone()).mean_dim(1);
+            let x_pl = ((px8.clone() - obs_xyz8.clone()).abs().mean_dim(2) * unocc8.clone()).mean_dim(1);
+            let obs_xyz8_shift = obs_xyz8.select(0, idx_t.clone());
+            let x_cf_shift = ((px8 - obs_xyz8_shift).abs().mean_dim(2) * unocc8).mean_dim(1);
+            let l_slot_cf = (activation::relu((s_pl.clone() - s_cf_swap).add_scalar(0.15)).mean()
+                + activation::relu((s_pl - s_cf_vanish).add_scalar(0.15)).mean()
+                + activation::relu((x_pl - x_cf_shift).add_scalar(0.12)).mean())
+                * 0.65;
+
+            // 2-step rollout (`step_k == 1`, t=9) foreground counterfactual margin so longer rollouts stay sharp.
+            let l_cf_2 = if let (Some(e9_pl), Some(pm9), Some(vm9)) = (e9_pl_saved, pm9_saved, vm9_saved) {
+                let mot9 = (taps[9].spatial_16.clone() - taps[8].spatial_16.clone()).abs().mean_dim(1).detach();
+                let mot9_thr = mot9.clone().mean_dims(&[2, 3]).add_scalar(0.02);
+                let fg9 = mot9.greater(mot9_thr).float();
+                let bg9 = fg9.clone().neg() + 1.0;
+                let cf9_swap = taps[9].spatial_16.clone().select(0, idx_t) * fg9.clone()
+                    + taps[9].spatial_16.clone() * bg9.clone();
+                let cf9_vanish = taps[0].spatial_16.clone() * fg9.clone()
+                    + taps[9].spatial_16.clone() * bg9.clone();
+                let fg9_sh = fg9.roll(&[4], &[3]);
+                let bg9_sh = fg9_sh.clone().neg() + 1.0;
+                let cf9_shift = taps[9].spatial_16.clone().roll(&[4], &[3]) * fg9_sh
+                    + taps[9].spatial_16.clone() * bg9_sh;
+                let e9_swap = patch_err_map(&pm9, &cf9_swap, &taps[8].spatial_16, &vm9, &states[9].sigma_16);
+                let e9_vanish = patch_err_map(&pm9, &cf9_vanish, &taps[8].spatial_16, &vm9, &states[9].sigma_16);
+                let e9_shift = patch_err_map(&pm9, &cf9_shift, &taps[8].spatial_16, &vm9, &states[9].sigma_16);
+                ((activation::relu((e9_pl.clone() - e9_swap).add_scalar(0.25)).mean()
+                    + activation::relu((e9_pl.clone() - e9_vanish).add_scalar(0.25)).mean()
+                    + activation::relu((e9_pl - e9_shift).add_scalar(0.25)).mean())
+                    / 3.0)
+                    * 0.50
+            } else {
+                Tensor::<1>::zeros([1], &train_dev)
+            };
+
+            let l_cf = l_cf_1 + l_cf_2;
+            total_loss = total_loss + l_cf.clone() * 1.50 + l_slot_cf.clone();
 
             // Only stall the GPU pipeline for scalar diagnostics on step 1 or every 25 steps!
             let log_now = ep_steps == 0 || (ep_steps + 1).is_multiple_of(25);
@@ -6444,9 +6536,15 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
             let t_bwd0 = Instant::now();
             let grads = total_loss.clone().backward();
             let grads_p = GradientsParams::from_grads(grads, &model);
-            let frac = (ep as f64 + (bi as f64 / n_batches.max(1) as f64)) / epochs.max(1) as f64;
-            let lr_cur = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()));
+            let lr_cur = if warmup_steps > 0 && global_step < warmup_steps {
+                lr * (0.1 + 0.9 * (global_step as f64 / warmup_steps as f64))
+            } else {
+                let decay_denom = (total_steps_est.saturating_sub(warmup_steps)).max(1) as f64;
+                let frac = (global_step.saturating_sub(warmup_steps) as f64 / decay_denom).clamp(0.0, 1.0);
+                lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()))
+            };
             model = optim.step(lr_cur, model, grads_p);
+            global_step += 1;
             let bwd_opt_ms = t_bwd0.elapsed().as_secs_f32() * 1000.0;
 
             ep_steps += 1;
@@ -6498,6 +6596,20 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
             model
                 .save_checkpoint(&out_ckpt)
                 .map_err(|e| format!("save checkpoint: {e}"))?;
+            let ep_ckpt = out_dir.join(format!("dorsal_3d_ep{}.bpk", ep + 1));
+            model
+                .save_checkpoint(&ep_ckpt)
+                .map_err(|e| format!("save epoch checkpoint: {e}"))?;
+            if let Some(ref md) = mirror_dir {
+                let m_ep = md.join(format!("dorsal_3d_ep{}.bpk", ep + 1));
+                let m_latest = md.join(DORSAL_3D_CKPT_NAME);
+                let _ = fs::copy(&ep_ckpt, &m_ep);
+                let _ = fs::copy(&out_ckpt, &m_latest);
+                let meta_src = out_ckpt.with_extension("meta.json");
+                let _ = fs::copy(&meta_src, m_latest.with_extension("meta.json"));
+                let _ = fs::copy(&meta_src, m_ep.with_extension("meta.json"));
+                println!("  -> mirrored epoch {} checkpoint to {}", ep + 1, md.display());
+            }
         }
     }
 
