@@ -475,14 +475,14 @@ fn print_chat_help() {
     println!("  /good | /bad                   Reinforce (+) or penalize (-) last policy choice for next sleep");
     println!("  /prefer <ruminate|focus|store|respond>  Teach preferred action on the previous context");
     println!("  /stats                         Show memory graph, Core v3, StasisGate, SelfModel & plasticity stats");
-    println!("  /vocoder                       Show native TextVocoder, CodeVocoder & Core v3 status/stats");
+    println!("  /vocoder                       Show unified 136.5M DedicatedNeuralRealizer & Core v3 status/stats");
     println!("  /thought-ir [on|off]           Toggle live ThoughtIR S-expr readout (default: ON)");
-    println!("  /broca [off | <URL> [MODEL]]   Toggle local OpenAI-compatible ThoughtIR->text realizer");
-    println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize AST hole");
+    println!("  /broca [off | ckpt <PATH> | <URL> [MODEL]]  Toggle ThoughtIR->text/code realizer");
+    println!("  /code <rust|python> <goal> | <sym1,sym2> | <template> [| <tests>]  Synthesize code");
     println!("  /repair <rust|python> <goal> | <sym1,sym2> | <code_or_path> [| <tests>]  Auto-repair code");
     println!("  /save                          Persist live session (memory.cbor, WAL, neural state, learners)");
     println!("  /help                          Show this help");
-    println!("  Flags: [--lang TAG] [--no-thought-ir] [--thought-ir-json] [--broca-url LOCAL_URL] [--broca-model NAME] [--no-broca] [--vocoder] [--exec-mode deliberative|realtime] [--no-code-vocoder] [--voice] [--concepts M]");
+    println!("  Flags: [--lang TAG] [--no-thought-ir] [--thought-ir-json] [--realizer-ckpt PATH] [--realizer-bpe PATH] [--realizer-lora-dir DIR] [--realizer-gpu] [--no-realizer] [--broca-url LOCAL_URL] [--broca-model NAME] [--no-broca] [--exec-mode deliberative|realtime] [--voice] [--concepts M]");
     println!("  What is <word>? / O que é <palavra>?           Ask relational graph Q&A");
     println!("  What did you see/hear earlier?                 Ask episodic memory recall Q&A");
     println!("  /quit                          Save local session (or detach if --attach) and exit");
@@ -744,8 +744,10 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let enable_mic = args.iter().any(|a| a == "--mic");
     let enable_voice = args.iter().any(|a| a == "--voice");
     let disable_voice = args.iter().any(|a| a == "--no-voice");
-    let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
-    let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
+    let disable_realizer = args.iter().any(|a| a == "--no-realizer");
+    let realizer_ckpt = parse_string_flag(args, "--realizer-ckpt")?.map(PathBuf::from);
+    let realizer_bpe = parse_string_flag(args, "--realizer-bpe")?.map(PathBuf::from);
+    let realizer_lora_dir = parse_string_flag(args, "--realizer-lora-dir")?.map(PathBuf::from);
     let disable_imagination = args.iter().any(|a| a == "--no-imagination");
     let enable_affect_meta = args.iter().any(|a| a == "--affect-meta");
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::EmbodiedRealtime)?;
@@ -851,9 +853,6 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     let dim = engine.workspace_config().dim;
     let has_vis_enc = ckpt_dir.join(ckpt_name("vision_encoder", dim)).is_file();
     let has_aud_enc = ckpt_dir.join(ckpt_name("audio_encoder", dim)).is_file();
-    let enable_vocoder = !disable_vocoder && ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
-    let enable_code_vocoder =
-        !disable_code_vocoder && ckpt_dir.join(ckpt_name("code_vocoder", dim)).is_file();
     let has_voice_ckpt = ckpt_dir.join("voice_speaker_cfm_16k.bpk").is_file()
         || ckpt_dir.join("voice_expressive_cfm_16k.bpk").is_file()
         || ckpt_dir.join("voice_cfm_16k.bpk").is_file();
@@ -876,8 +875,10 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.enable_mic = enable_mic;
     cfg.enable_voice_output = !disable_voice && (enable_voice || has_voice_ckpt);
     cfg.enable_voice_playback = enable_voice && !disable_voice;
-    cfg.enable_text_vocoder = enable_vocoder;
-    cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.enable_realizer = !disable_realizer;
+    cfg.realizer_ckpt_path = realizer_ckpt;
+    cfg.realizer_bpe_path = realizer_bpe;
+    cfg.realizer_lora_dir = realizer_lora_dir;
     cfg.execution_mode = exec_mode;
     cfg.enable_camera = enable_camera;
     cfg.camera_device = camera_device;
@@ -885,7 +886,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
     cfg.prefetch_workers = prefetch_workers;
 
     println!(
-        "Starting `neuroaxis daemon` (resumed={resumed}, core={:?}[{}s,{:?}], concepts={}, dim={dim}, tick_hz={:.1}, stasis_gate={}, plausibility={}, encoders=[vis:{has_vis_enc}, aud:{has_aud_enc}], vocoders=[text:{}, code:{}], voice={}, cam={}, mic={}, interleave={}, dropout={:.2}, fast_path={}, inner_voice={}, talker={})",
+        "Starting `neuroaxis daemon` (resumed={resumed}, core={:?}[{}s,{:?}], concepts={}, dim={dim}, tick_hz={:.1}, stasis_gate={}, plausibility={}, encoders=[vis:{has_vis_enc}, aud:{has_aud_enc}], realizer={}, voice={}, cam={}, mic={}, interleave={}, dropout={:.2}, fast_path={}, inner_voice={}, talker={})",
         engine.workspace_config().profile,
         engine.workspace_config().num_slots,
         engine.execution_mode(),
@@ -893,8 +894,7 @@ pub(crate) fn run_daemon(args: &[String]) -> Result<(), String> {
         cfg.tick_hz,
         engine.has_stasis_gate(),
         engine.plausibility_scorer().is_some(),
-        cfg.enable_text_vocoder,
-        cfg.enable_code_vocoder,
+        cfg.enable_realizer,
         cfg.enable_voice_output,
         cfg.enable_camera,
         cfg.enable_mic,
@@ -998,7 +998,7 @@ pub(crate) fn run_mcp(args: &[String]) -> Result<(), String> {
 fn parse_chat_code_command(
     rest: &str,
     allow_file_path: bool,
-) -> Result<(neuroaxis_grounding::CodeLang, String, Vec<String>, String, String), String> {
+) -> Result<(neuroaxis_workspace::CodeLang, String, Vec<String>, String, String), String> {
     let mut parts = rest.splitn(4, '|').map(str::trim);
     let head = parts
         .next()
@@ -1011,8 +1011,8 @@ fn parse_chat_code_command(
         return Err("missing goal after language (`rust` or `python`)".to_string());
     }
     let lang = match lang_tok.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => neuroaxis_grounding::CodeLang::Rust,
-        "python" | "py" => neuroaxis_grounding::CodeLang::Python,
+        "rust" | "rs" => neuroaxis_workspace::CodeLang::Rust,
+        "python" | "py" => neuroaxis_workspace::CodeLang::Python,
         other => return Err(format!("unsupported language '{other}' (use rust|python)")),
     };
     let syms_raw = parts.next().unwrap_or("");
@@ -1039,13 +1039,12 @@ fn parse_chat_code_command(
 
 fn print_code_outcome(out: &neuroaxis_workspace::CodeSynthesisOutcome) {
     println!(
-        "  [CodeVocoder/{:?}] pass={} (r1={}) | syntax={} | copy_fid={:.2} | locked={} | rounds={} | {:.1} ms/blk",
+        "  [CodeRealizer/{:?}] pass={} (r1={}) | syntax={} | copy_fid={:.2} | rounds={} | {:.1} ms",
         out.lang,
         out.compiled_and_passed,
         out.round1_passed,
         out.syntax_valid,
         out.exact_symbol_copy_fidelity,
-        out.locked_surrounding_preserved,
         out.repair_rounds,
         out.mean_block_ms,
     );
@@ -1063,14 +1062,11 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let realizer_ckpt = parse_string_flag(args, "--realizer-ckpt")?.map(PathBuf::from);
     let realizer_bpe = parse_string_flag(args, "--realizer-bpe")?.map(PathBuf::from);
     let realizer_lora_dir = parse_string_flag(args, "--realizer-lora-dir")?.map(PathBuf::from);
-    let realizer_cpu_q8 = args.iter().any(|a| a == "--realizer-cpu-q8");
+    let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
+    let disable_realizer = args.iter().any(|a| a == "--no-realizer");
     let mut show_thought_ir = !args.iter().any(|a| a == "--no-thought-ir");
     let show_thought_ir_json = args.iter().any(|a| a == "--thought-ir-json");
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
-    let disable_vocoder = args.iter().any(|a| a == "--no-vocoder");
-    let disable_code_vocoder = args.iter().any(|a| a == "--no-code-vocoder");
-    let explicit_vocoder = args.iter().any(|a| a == "--vocoder");
-    let explicit_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
     let enable_voice = args.iter().any(|a| a == "--voice");
     let disable_voice = args.iter().any(|a| a == "--no-voice");
     let exec_mode = parse_execution_mode_flag(args, ExecutionMode::Deliberative)?;
@@ -1118,37 +1114,58 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
     });
-    let (mut broca_realizer, mut broca_desc): (
-        Option<Box<dyn neuroaxis_workspace::ThoughtIrRealizer>>,
-        Option<String>,
-    ) = if let Some(ckpt_path) = realizer_ckpt.clone() {
+    let mut code_realizer: Option<neuroaxis_workspace::CodeRealizerPipeline> = None;
+    let resolved_realizer = if disable_realizer {
+        None
+    } else if let Some(ckpt_path) = realizer_ckpt.clone() {
         let bpe_path = realizer_bpe
             .clone()
             .unwrap_or_else(|| data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"));
+        Some((ckpt_path, bpe_path, realizer_lora_dir.clone()))
+    } else {
+        neuroaxis_workspace::default_realizer_paths(&data_root)
+    };
+    let (mut broca_realizer, mut broca_desc): (
+        Option<Box<dyn neuroaxis_workspace::ThoughtIrRealizer>>,
+        Option<String>,
+    ) = if let Some((ckpt_path, bpe_path, lora_dir)) = resolved_realizer {
         let lex_p = ckpt_dir.join("surface_lexicon.tsv");
         let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
-            ckpt_path: ckpt_path.clone(),
+            ckpt_path,
             bpe_path,
-            lora_dir: realizer_lora_dir.clone(),
+            lora_dir,
             surface_lexicon_path: lex_p.is_file().then_some(lex_p),
-            device_mode: if realizer_cpu_q8 {
-                neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
-            } else {
+            device_mode: if realizer_gpu {
                 neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+            } else {
+                neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
             },
             max_new_tokens: 96,
             retry_temp: 0.35,
             retry_rep_penalty: 1.12,
         };
         let r = neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg)
-            .map_err(|e| format!("failed to load --realizer-ckpt: {e}"))?;
+            .map_err(|e| format!("failed to load DedicatedNeuralRealizer: {e}"))?;
         let desc = format!(
             "{} ({}, {:.1} MiB)",
             r.model_id(),
-            if realizer_cpu_q8 { "cpu-q8" } else { "gpu" },
+            if realizer_gpu { "gpu" } else { "cpu-q8" },
             r.model_size_mib()
         );
-        (Some(Box::new(r)), Some(desc))
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(r));
+        code_realizer = Some(neuroaxis_workspace::CodeRealizerPipeline::new(std::sync::Arc::clone(&shared)));
+        if let Some(ep) = broca_endpoint.clone() {
+            let d = ep.describe();
+            let br = neuroaxis_workspace::LocalBrocaRealizer::new(
+                neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+            );
+            (Some(Box::new(br)), Some(d))
+        } else {
+            (
+                Some(Box::new(neuroaxis_workspace::SharedDedicatedRealizer(shared))),
+                Some(desc),
+            )
+        }
     } else {
         match broca_endpoint.clone() {
             Some(ep) => {
@@ -1161,32 +1178,6 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             None => (None, None),
         }
     };
-    let text_voc_exists = ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
-    let mut native_vocoder = if !disable_vocoder && explicit_vocoder && text_voc_exists {
-        match neuroaxis_workspace::TextVocoderPipeline::load_from_dir(
-            neuroaxis_workspace::TextVocoderPipelineConfig::default(),
-            &ckpt_dir,
-            dim,
-            engine.device().clone(),
-        ) {
-            Ok(mut p) => {
-                let session_paths = neuroaxis_workspace::SessionPaths::in_dir(&session_dir);
-                p.set_session_style_dir(&session_paths.style_adapters_dir);
-                p.set_halting_prefs(engine.halting_prefs().clone());
-                p.warmup();
-                Some(p)
-            }
-            Err(e) => {
-                println!("Warning: TextVocoder failed to load ({e}); using Broca v2 failover.");
-                Some(neuroaxis_workspace::TextVocoderPipeline::disconnected(
-                    neuroaxis_workspace::TextVocoderPipelineConfig::default(),
-                    engine.device().clone(),
-                ))
-            }
-        }
-    } else {
-        None
-    };
     let mut inner_voice_loop = if enable_inner_voice {
         Some(neuroaxis_workspace::InnerVoiceLoop::from_ckpt_dir(
             neuroaxis_workspace::InnerVoiceConfig::default(),
@@ -1194,23 +1185,6 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             dim,
             engine.device().clone(),
         ))
-    } else {
-        None
-    };
-    let code_voc_exists = ckpt_dir.join(ckpt_name("code_vocoder", dim)).is_file();
-    let mut native_code_vocoder = if !disable_code_vocoder && (code_voc_exists || explicit_code_vocoder) {
-        match neuroaxis_workspace::CodeVocoderPipeline::load_from_dir(
-            neuroaxis_workspace::CodeVocoderPipelineConfig::default(),
-            &ckpt_dir,
-            dim,
-            engine.device().clone(),
-        ) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                println!("Warning: CodeVocoder failed to load ({e}); /code and /repair unavailable.");
-                None
-            }
-        }
     } else {
         None
     };
@@ -1231,7 +1205,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         None
     };
     println!(
-        "Active language: '{}' | Core={:?}({}s,{:?}) | Wernicke={} | Bank={}({} learned, {} q) | Vocoders(text={}, code={}) | Voice={} | StasisGate={} | Plausibility={} | SpeechDecoder={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | Talker={} | Session dir: {}",
+        "Active language: '{}' | Core={:?}({}s,{:?}) | Wernicke={} | Bank={}({} learned, {} q) | Realizer={} | Voice={} | StasisGate={} | Plausibility={} | SpeechDecoder={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | Talker={} | Session dir: {}",
         engine.preferred_lang(),
         engine.workspace_config().profile,
         engine.workspace_config().num_slots,
@@ -1240,8 +1214,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         engine.construction_bank().entries.len(),
         engine.construction_bank().learned_entry_count(),
         engine.construction_bank().quarantine_len(),
-        native_vocoder.as_ref().is_some_and(|v| v.is_loaded()),
-        native_code_vocoder.is_some(),
+        broca_realizer.is_some(),
         voice_synth.as_ref().map_or("off", NeuralVoiceSynthesizer::active_backend_label),
         engine.has_stasis_gate(),
         engine.plausibility_scorer().is_some(),
@@ -1323,10 +1296,10 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     bpe_path: bpe_p,
                     lora_dir: realizer_lora_dir.clone(),
                     surface_lexicon_path: lex_p.is_file().then_some(lex_p),
-                    device_mode: if realizer_cpu_q8 {
-                        neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
-                    } else {
+                    device_mode: if realizer_gpu {
                         neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+                    } else {
+                        neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
                     },
                     max_new_tokens: 96,
                     retry_temp: 0.35,
@@ -1337,12 +1310,18 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                         let d = format!(
                             "{} ({}, {:.1} MiB)",
                             r.model_id(),
-                            if realizer_cpu_q8 { "cpu-q8" } else { "gpu" },
+                            if realizer_gpu { "gpu" } else { "cpu-q8" },
                             r.model_size_mib()
                         );
                         println!("Broca realizer: ON ({d})");
                         broca_desc = Some(d);
-                        broca_realizer = Some(Box::new(r));
+                        let shared = std::sync::Arc::new(std::sync::Mutex::new(r));
+                        code_realizer = Some(neuroaxis_workspace::CodeRealizerPipeline::new(
+                            std::sync::Arc::clone(&shared),
+                        ));
+                        broca_realizer = Some(Box::new(
+                            neuroaxis_workspace::SharedDedicatedRealizer(shared),
+                        ));
                     }
                     Err(err) => println!("Broca realizer ckpt error: {err}"),
                 }
@@ -1382,15 +1361,19 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             continue;
         }
         if trimmed == "/vocoder" {
-            let tv_loaded = native_vocoder.as_ref().is_some_and(|v| v.is_loaded());
             println!(
-                "TextVocoder: {} | CodeVocoder: {} | Core: {:?} ({} slots, {:?}, T={})",
-                if tv_loaded { "loaded (BD3-LM)" } else { "off (--no-vocoder or missing ckpt)" },
-                if let Some(ref cv) = native_code_vocoder {
-                    let s = cv.stats();
-                    format!("loaded (pass={}/{}, repairs={})", s.syntheses_passed, s.syntheses_attempted, s.total_repair_rounds)
+                "Realizer: {} | CodeRealizer: {} | Core: {:?} ({} slots, {:?}, T={})",
+                broca_desc.as_deref().unwrap_or("off"),
+                if let Some(ref cr) = code_realizer {
+                    let s = cr.stats();
+                    format!(
+                        "loaded (pass={}/{}, mean={:.1}ms)",
+                        s.passed_count,
+                        s.syntheses_run + s.repairs_run,
+                        s.mean_ms
+                    )
                 } else {
-                    "off (--no-code-vocoder or missing ckpt)".to_string()
+                    "off".to_string()
                 },
                 engine.workspace_config().profile,
                 engine.workspace_config().num_slots,
@@ -1400,27 +1383,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/code ") {
-            let Some(ref mut cv) = native_code_vocoder else {
-                println!("CodeVocoder is disabled or missing checkpoint (remove --no-code-vocoder).");
-                continue;
-            };
-            let Some(ctx_enc) = engine.contextual_text_encoder() else {
-                println!("ContextualTextEncoder is not loaded on this engine.");
+            let Some(ref mut cr) = code_realizer else {
+                println!("DedicatedNeuralRealizer is disabled or missing checkpoint.");
                 continue;
             };
             match parse_chat_code_command(rest, false) {
                 Ok((lang, goal, syms, tmpl, tests)) => {
-                    match cv.synthesize_and_repair(
-                        "chat_code",
-                        lang,
-                        &goal,
-                        &tmpl,
-                        &syms,
-                        &tests,
-                        engine.memory(),
-                        ctx_enc,
-                        engine.model(),
-                    ) {
+                    match cr.synthesize_code("chat_code", lang, &goal, &tmpl, &syms, &tests) {
                         Ok(out) => print_code_outcome(&out),
                         Err(e) => println!("Code synthesis failed: {e}"),
                     }
@@ -1430,27 +1399,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("/repair ") {
-            let Some(ref mut cv) = native_code_vocoder else {
-                println!("CodeVocoder is disabled or missing checkpoint (remove --no-code-vocoder).");
-                continue;
-            };
-            let Some(ctx_enc) = engine.contextual_text_encoder() else {
-                println!("ContextualTextEncoder is not loaded on this engine.");
+            let Some(ref mut cr) = code_realizer else {
+                println!("DedicatedNeuralRealizer is disabled or missing checkpoint.");
                 continue;
             };
             match parse_chat_code_command(rest, true) {
                 Ok((lang, goal, syms, broken, tests)) => {
-                    match cv.repair_broken_code(
-                        "chat_repair",
-                        lang,
-                        &goal,
-                        &broken,
-                        &syms,
-                        &tests,
-                        engine.memory(),
-                        ctx_enc,
-                        engine.model(),
-                    ) {
+                    match cr.repair_code("chat_repair", lang, &goal, &broken, &syms, &tests) {
                         Ok(out) => print_code_outcome(&out),
                         Err(e) => println!("Code repair failed: {e}"),
                     }
@@ -1948,56 +1903,6 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 context_state: engine.context_state().to_vec(),
                 memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
             };
-            if let Some(ref mut voc) = native_vocoder {
-                if let Some(out) = voc.synthesize_thought_with_engine(&thought, &engine) {
-                    if let Some(meta) = voc.take_last_verified_reply() {
-                        let _ = engine.record_verified_dialogue_turn(
-                            true,
-                            meta.epoch,
-                            &meta.lang,
-                            meta.act,
-                            meta.affect,
-                            meta.confidence,
-                            &meta.raw_user_text,
-                            &meta.rendered_reply,
-                            &meta.copy_spans,
-                            meta.round_trip_cosine,
-                            meta.plane3_fidelity,
-                            "chat_human",
-                        );
-                    }
-                    let fb = out
-                        .fallback_reason
-                        .as_deref()
-                        .map(|r| format!(" [fallback: {r}]"))
-                        .unwrap_or_default();
-                    let tag = match out.source {
-                        neuroaxis_core::TalkerSource::NativeVocoder => "vocoder",
-                        _ => "broca",
-                    };
-                    println!(
-                        "  [{tag} {:.0}ms]{fb}: {}",
-                        out.latency_ms, out.text
-                    );
-                    if !out.text.trim().is_empty() {
-                        spoken_reply = Some(out.text.clone());
-                        let clauses = voc.last_clauses().to_vec();
-                        if clauses.len() > 1 {
-                            for cl in &clauses {
-                                speak_chat_reply(
-                                    voice_synth.as_ref(),
-                                    &engine,
-                                    &session_dir,
-                                    &thought,
-                                    cl,
-                                    enable_voice && !disable_voice,
-                                );
-                            }
-                            spoken_reply = None;
-                        }
-                    }
-                }
-            }
             if let Some(ref mut tb) = talker_bridge {
                 if let Some(out) =
                     tb.verbalize_thought_with_latent(&thought, engine.workspace_summary())
@@ -2094,13 +1999,12 @@ fn run_chat_attached(
     });
 
     println!(
-        "Attached to `neuroaxis daemon` at {} | Core={:?}({}s,{:?}) | Vocoders(text={}, code={}) | Voice={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | rss={:.1}MiB | vram={:.2}MiB",
+        "Attached to `neuroaxis daemon` at {} | Core={:?}({}s,{:?}) | Realizer={} | Voice={} | Encoders(vision={}, audio={}, cam_bind={}, speech_stream={}) | session={} | epoch={} | concepts={} | sleep_cycles={} | pending_jobs={} | talker={} | rss={:.1}MiB | vram={:.2}MiB",
         socket_path.display(),
         status.engine.workspace_profile,
         status.engine.num_slots,
         status.engine.execution_mode,
-        status.enable_text_vocoder,
-        status.enable_code_vocoder || status.engine.has_code_vocoder,
+        status.enable_realizer || status.engine.has_code_realizer,
         if status.voice_backend.is_empty() { "off" } else { status.voice_backend.as_str() },
         perceptual_encoders.has_vision(),
         perceptual_encoders.has_audio(),
@@ -2206,14 +2110,14 @@ fn run_chat_attached(
             match client.status() {
                 Ok(st) => {
                     let e = &st.engine;
-                    let cs = e.code_vocoder_stats;
+                    let cs = e.code_realizer_stats;
                     println!(
-                        "Daemon Vocoders: text={} | code={} (pass={}/{}, repairs={}) | Core={}({}s,{:?},T={}) | JEPA-1={} (ticks={})",
-                        st.enable_text_vocoder,
-                        st.enable_code_vocoder || e.has_code_vocoder,
-                        cs.syntheses_passed,
-                        cs.syntheses_attempted,
-                        cs.total_repair_rounds,
+                        "Daemon Realizer: {} | code={} (pass={}/{}, mean={:.1}ms) | Core={}({}s,{:?},T={}) | JEPA-1={} (ticks={})",
+                        st.enable_realizer,
+                        e.has_code_realizer,
+                        cs.passed_count,
+                        cs.syntheses_run + cs.repairs_run,
+                        cs.mean_ms,
                         e.workspace_profile,
                         e.num_slots,
                         e.execution_mode,
@@ -3053,8 +2957,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
     let ring_cap = parse_usize_flag(args, "--ring-cap", 2048)?.max(64);
     let starter = args.iter().any(|a| a == "--starter");
-    let enable_vocoder = args.iter().any(|a| a == "--vocoder");
-    let enable_code_vocoder = args.iter().any(|a| a == "--code-vocoder");
+    let disable_realizer = args.iter().any(|a| a == "--no-realizer");
     let unthrottled = args.iter().any(|a| a == "--unthrottled") || target_epochs >= 10_000;
 
     let data_root = default_data_root();
@@ -3080,7 +2983,8 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&session_dir).map_err(|e| format!("mkdir session: {e}"))?;
 
     println!(
-        "=== Milestone 46/61: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}, vocoder={enable_vocoder}, code_vocoder={enable_code_vocoder}, unthrottled={unthrottled}) ==="
+        "=== Milestone 46/61: End-to-End Autonomous Live Soak Certification (target_epochs={target_epochs}, items/src={items_per_source}, realizer={}, unthrottled={unthrottled}) ===",
+        !disable_realizer
     );
     let (device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
@@ -3122,8 +3026,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     cfg.activate_jepa1_immediately = true;
     cfg.enable_mic = true;
     cfg.enable_voice_output = true;
-    cfg.enable_text_vocoder = enable_vocoder;
-    cfg.enable_code_vocoder = enable_code_vocoder;
+    cfg.enable_realizer = !disable_realizer;
     cfg.enable_agent_commands = true;
     cfg.max_epochs = Some(target_epochs);
     cfg.exit_when_queue_empty = false;
@@ -3251,7 +3154,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
     let mut audio_3p_injected = 0usize;
     let mut cmd_allow_ok = false;
     let mut cmd_block_ok = false;
-    let mut code_probe_ok = !enable_code_vocoder;
+    let mut code_probe_ok = disable_realizer;
     let ear_pipe = AudioSpectrogramPipeline::default();
 
     let deadline_secs = 300u64.max((target_epochs / 20).min(3600));
@@ -3382,7 +3285,7 @@ pub(crate) fn run_soak_live(args: &[String]) -> Result<(), String> {
                     cmd_block_ok = !res_bad.allowed;
                 }
             }
-            if next_probe_idx == 2 && enable_code_vocoder {
+            if next_probe_idx == 2 && !disable_realizer {
                 let code_body = r#"{"mode":"synthesize","lang":"rust","goal":"return the sum of a and b","code":"fn add_pair(a: i64, b: i64) -> i64 {\n    /*HOLE:expr_body:16*/\n}","symbols":["a","b"],"tests":"fn main() { assert_eq!(add_pair(2, 3), 5); }"}"#;
                 let code_req = format!(
                     "POST /api/code HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",

@@ -1,6 +1,6 @@
 //! Pure-Rust Invertible Byte-Level BPE Tokenizer (`M57` / `M58`, `D-044`).
 //!
-//! Shared across `TextVocoder` (`M57`) and `CodeVocoder` (`M58`):
+//! Shared byte-level BPE tokenizer utilities (`M57` / `M58` legacy lineage).
 //! - IDs `0..16`: reserved special tokens (`[PAD]`, `[MASK]`, `[BOS]`, `[EOS]`, `[EOB]`,
 //!   `[LANG_EN]`, `[LANG_PT]`, `[LANG_CODE]`, and `[COPY_0]..[COPY_7]` for Plane-3 pointer-copy).
 //! - IDs `16..272`: all `256` raw UTF-8 bytes (`0x00..=0xFF`), guaranteeing 100% lossless

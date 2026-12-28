@@ -18,7 +18,55 @@ use neuroaxis_memory::{AssociativeMemory, RelationSource};
 use crate::construction_bank::ClauseRole;
 use crate::discourse::DialogueAct;
 use crate::engine::CognitiveEngine;
-use crate::vocoder_pipeline::is_closed_class_or_modal_span;
+
+/// Returns true when `span` is a closed-class function word, modal, auxiliary, interrogative,
+/// or conversational filler that must never be promoted to `copy_spans[0]` (`M101`).
+pub(crate) fn is_closed_class_or_modal_span(span: &str) -> bool {
+    let trimmed = span.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    let toks: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '\'')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.is_empty() {
+        return true;
+    }
+    toks.iter().all(|t| {
+        matches!(
+            *t,
+            "a" | "an" | "the" | "of" | "in" | "on" | "at" | "to" | "for" | "from" | "by"
+                | "with" | "about" | "into" | "and" | "or" | "but" | "not" | "no"
+                | "can" | "could" | "would" | "should" | "will" | "shall" | "may" | "might"
+                | "must" | "do" | "does" | "did" | "is" | "are" | "was" | "were" | "be"
+                | "been" | "being" | "have" | "has" | "had" | "am"
+                | "what" | "who" | "whom" | "whose" | "which" | "where" | "when" | "why"
+                | "how" | "please" | "tell" | "describe" | "explain"
+                | "i" | "me" | "my" | "mine" | "you" | "your" | "yours" | "he" | "him"
+                | "his" | "she" | "her" | "hers" | "it" | "its" | "we" | "us" | "our"
+                | "they" | "them" | "their" | "this" | "that" | "these" | "those"
+                | "o" | "os" | "as" | "um" | "uma" | "uns" | "umas" | "de" | "da"
+                | "dos" | "das" | "em" | "na" | "nos" | "nas" | "por" | "para"
+                | "com" | "sem" | "e" | "ou" | "mas" | "não" | "nao"
+                | "quem" | "que" | "qual" | "quais" | "onde" | "quando" | "como" | "porque"
+                | "oque" | "pode" | "poderia" | "deve" | "sou" | "é" | "são" | "sao"
+                | "foi" | "era" | "ser" | "estar" | "está" | "esta" | "nesta" | "neste"
+                | "eu" | "tu" | "você" | "voce" | "ele" | "ela" | "eles" | "elas"
+                | "isso" | "isto" | "aquilo" | "meu" | "minha" | "seu" | "sua"
+                | "el" | "la" | "los" | "las" | "un" | "una" | "unos" | "unas" | "del"
+                | "en" | "con" | "sin" | "y" | "pero" | "quien" | "quién" | "qué" | "cual"
+                | "cuál" | "dónde" | "donde" | "cuando" | "cuándo" | "puede" | "debe"
+                | "es" | "son" | "soy" | "yo" | "tú" | "él" | "ella" | "eso" | "esto"
+                | "der" | "die" | "ein" | "eine" | "einen" | "einem" | "einer"
+                | "von" | "mit" | "für" | "fur" | "und" | "oder" | "aber" | "nicht"
+                | "wer" | "wie" | "wo" | "wann" | "warum" | "welche" | "welcher"
+                | "kann" | "könnte" | "soll" | "muss" | "ist" | "sind" | "bin" | "war"
+                | "ich" | "du" | "er" | "sie" | "wir" | "ihr" | "bitte"
+        )
+    })
+}
 
 fn l2_normalize(v: &[f32]) -> Vec<f32> {
     let n = l2_norm(v);

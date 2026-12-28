@@ -18,11 +18,10 @@ use neuroaxis_core::{
 };
 
 use crate::audio_spatial::AcousticDetailEntry;
-use crate::code_vocoder_pipeline::{
-    CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineStats,
+use crate::code_sandbox::{
+    CodeLang, CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome,
 };
 use crate::encoder_alignment::AnchorPair;
-use neuroaxis_grounding::CodeLang;
 use crate::engine::{CognitiveEngine, ThoughtLearningReport};
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{
@@ -151,9 +150,9 @@ pub struct RuntimeEngineSnapshot {
     #[serde(default)]
     pub last_think_steps: usize,
     #[serde(default)]
-    pub has_code_vocoder: bool,
+    pub has_code_realizer: bool,
     #[serde(default)]
-    pub code_vocoder_stats: CodeVocoderPipelineStats,
+    pub code_realizer_stats: CodeRealizerStats,
     #[serde(default)]
     pub episodic_chapters: usize,
     #[serde(default)]
@@ -310,8 +309,8 @@ pub enum RuntimeCommand {
         reply: mpsc::Sender<RuntimeEngineSnapshot>,
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
-    AttachCodeVocoder(Box<CodeVocoderPipeline>),
-    RecordVerifiedDialogueTurn(Box<crate::vocoder_pipeline::VerifiedReplyMeta>),
+    AttachCodeRealizer(Box<CodeRealizerPipeline>),
+    RecordVerifiedDialogueTurn(Box<crate::thought_realizer::VerifiedReplyMeta>),
     SynthesizeCode {
         task_name: String,
         lang: CodeLang,
@@ -822,21 +821,21 @@ impl RuntimeHandle {
         rx.recv().map_err(|_| stopped_err())?
     }
 
-    /// Attaches an optional native `BD3-LM` [`CodeVocoderPipeline`] (`M58b`) onto the runtime.
-    pub fn attach_code_vocoder(&self, pipe: CodeVocoderPipeline) -> Result<(), WorkspaceError> {
-        self.send_cmd(RuntimeCommand::AttachCodeVocoder(Box::new(pipe)))
+    /// Attaches an optional unified `136.5M` [`CodeRealizerPipeline`] onto the runtime.
+    pub fn attach_code_realizer(&self, pipe: CodeRealizerPipeline) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::AttachCodeRealizer(Box::new(pipe)))
     }
 
     /// Forwards a verified live dialogue reply for `M100` quarantine (`D-096`).
     pub fn record_verified_dialogue_turn(
         &self,
-        meta: crate::vocoder_pipeline::VerifiedReplyMeta,
+        meta: crate::thought_realizer::VerifiedReplyMeta,
     ) -> Result<(), WorkspaceError> {
         self.send_cmd(RuntimeCommand::RecordVerifiedDialogueTurn(Box::new(meta)))
     }
 
-    /// Runs scoped Rust/Python AST-hole synthesis & compiler-guided repair on the attached
-    /// [`CodeVocoderPipeline`] (`M58b`, returns a clean error if `--code-vocoder` is disabled).
+    /// Runs scoped Rust/Python code synthesis & compiler-guided repair on the attached
+    /// [`CodeRealizerPipeline`].
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_code(
         &self,
@@ -860,7 +859,7 @@ impl RuntimeHandle {
         rx.recv().map_err(|_| stopped_err())?
     }
 
-    /// Runs zero-hint raw broken-code repair on the attached [`CodeVocoderPipeline`] (`M58b`).
+    /// Runs zero-hint raw broken-code repair on the attached [`CodeRealizerPipeline`].
     #[allow(clippy::too_many_arguments)]
     pub fn repair_code(
         &self,
@@ -914,7 +913,7 @@ struct RuntimeWorkerState {
     cached_synapses: usize,
     cached_max_deg: usize,
     subscribers: Vec<Box<dyn OutputSubscriber>>,
-    code_vocoder: Option<CodeVocoderPipeline>,
+    code_realizer: Option<CodeRealizerPipeline>,
     queued_inputs: VecDeque<QueuedInput>,
     queued_frames: VecDeque<SensoryFrame>,
     last_epistemic_dispersion: f32,
@@ -1469,11 +1468,11 @@ impl RuntimeWorkerState {
                     num_slots: engine.workspace_config().num_slots,
                     execution_mode: engine.execution_mode(),
                     last_think_steps: engine.last_think_steps(),
-                    has_code_vocoder: self.code_vocoder.is_some(),
-                    code_vocoder_stats: self
-                        .code_vocoder
+                    has_code_realizer: self.code_realizer.is_some(),
+                    code_realizer_stats: self
+                        .code_realizer
                         .as_ref()
-                        .map(CodeVocoderPipeline::stats)
+                        .map(CodeRealizerPipeline::stats)
                         .unwrap_or_default(),
                     episodic_chapters: m.episodic_chapter_count(),
                     total_evicted_episodes: m.total_evicted_episodes(),
@@ -1484,8 +1483,8 @@ impl RuntimeWorkerState {
             RuntimeCommand::AttachSubscriber(sub) => {
                 self.subscribers.push(sub);
             }
-            RuntimeCommand::AttachCodeVocoder(pipe) => {
-                self.code_vocoder = Some(*pipe);
+            RuntimeCommand::AttachCodeRealizer(pipe) => {
+                self.code_realizer = Some(*pipe);
             }
             RuntimeCommand::RecordVerifiedDialogueTurn(meta) => {
                 let _ = engine.record_verified_dialogue_turn(
@@ -1512,23 +1511,18 @@ impl RuntimeWorkerState {
                 test_harness,
                 reply,
             } => {
-                let res = match self.code_vocoder.as_mut() {
+                let res = match self.code_realizer.as_mut() {
                     None => Err(WorkspaceError::InvalidConfig(
-                        "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
-                            .to_string(),
+                        "DedicatedNeuralRealizer is not mounted on this daemon".to_string(),
                     )),
-                    Some(pipe) => crate::code_deliberation::deliberative_synthesize_code(
-                        pipe,
-                        engine,
+                    Some(pipe) => pipe.synthesize_code(
                         &task_name,
-                        lang.id(),
+                        lang,
                         &goal,
                         &template_src,
                         &symbol_table,
                         &test_harness,
-                        96,
-                    )
-                    .map(|o| o.synthesis),
+                    ),
                 };
                 let _ = reply.send(res);
             }
@@ -1541,24 +1535,18 @@ impl RuntimeWorkerState {
                 test_harness,
                 reply,
             } => {
-                let res = match self.code_vocoder.as_mut() {
+                let res = match self.code_realizer.as_mut() {
                     None => Err(WorkspaceError::InvalidConfig(
-                        "CodeVocoder is not enabled on this daemon (start with --code-vocoder)"
-                            .to_string(),
+                        "DedicatedNeuralRealizer is not mounted on this daemon".to_string(),
                     )),
-                    Some(pipe) => crate::code_deliberation::deliberative_repair_code(
-                        pipe,
-                        engine,
-                        None,
+                    Some(pipe) => pipe.repair_code(
                         &task_name,
-                        lang.id(),
+                        lang,
                         &goal,
                         &broken_code,
                         &symbol_table,
                         &test_harness,
-                        96,
-                    )
-                    .map(|o| o.synthesis),
+                    ),
                 };
                 let _ = reply.send(res);
             }
@@ -1608,8 +1596,8 @@ impl RuntimeWorkerState {
                 let _ = reply.send(engine.rehearse_in_imagination(max_rollouts));
             }
             RuntimeCommand::ConsolidateStyleAdaptersInSleep {
-                ckpt_dir,
-                data_root,
+                ckpt_dir: _,
+                data_root: _,
                 session_dir,
                 cfg,
                 reply,
@@ -1620,14 +1608,10 @@ impl RuntimeWorkerState {
                     let _ = reply.send(Ok(None));
                 } else {
                     let mut next_state = engine.style_recast_state().clone();
-                    let res = crate::style_consolidation::consolidate_vocoder_style_adapters_in_sleep(
+                    let res = crate::style_consolidation::consolidate_style_in_sleep(
                         &mut next_state,
-                        engine.memory(),
-                        &ckpt_dir,
-                        &data_root,
                         &session_dir,
                         &cfg,
-                        engine.device(),
                     );
                     match res {
                         Ok(rep) => {
@@ -1851,7 +1835,7 @@ impl CognitiveRuntime {
                     cached_synapses: engine.memory().total_synapse_count(),
                     cached_max_deg: engine.memory().max_synapse_degree(),
                     subscribers,
-                    code_vocoder: None,
+                    code_realizer: None,
                     queued_inputs: VecDeque::new(),
                     queued_frames: VecDeque::new(),
                     last_epistemic_dispersion: 0.0,

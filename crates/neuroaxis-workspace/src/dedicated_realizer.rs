@@ -41,6 +41,62 @@ pub enum DedicatedRealizerDeviceMode {
     CpuQ8,
 }
 
+/// Resolves default `M134`/`M126` `DedicatedNeuralRealizer` artifact paths under `data_root`.
+///
+/// Priority order:
+/// 1. `<data_root>/checkpoints_m134_realizer/thought_realizer_136m_m134.bpk`
+/// 2. `<data_root>/checkpoints/thought_realizer_136m_m134.bpk`
+/// 3. `<data_root>/checkpoints/thought_realizer_136m.bpk`
+/// 4. `<data_root>/checkpoints_m126_realizer/thought_realizer_136m.bpk`
+///
+/// Returns `(ckpt_path, bpe_path, optional_lora_dir)`.
+pub fn default_realizer_paths(data_root: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
+    let ckpt_candidates = [
+        data_root.join("checkpoints_m134_realizer/thought_realizer_136m_m134.bpk"),
+        data_root.join("checkpoints/thought_realizer_136m_m134.bpk"),
+        data_root.join("checkpoints/thought_realizer_136m.bpk"),
+        data_root.join("checkpoints_m126_realizer/thought_realizer_136m.bpk"),
+    ];
+    let ckpt_path = ckpt_candidates.into_iter().find(|p| p.is_file())?;
+    let ckpt_dir = ckpt_path.parent().unwrap_or_else(|| Path::new("."));
+    let bpe_candidates = [
+        ckpt_dir.join("thought_realizer_bpe.json"),
+        data_root.join("checkpoints/thought_realizer_bpe.json"),
+        data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"),
+        data_root.join("checkpoints_m134_realizer/thought_realizer_bpe.json"),
+    ];
+    let bpe_path = bpe_candidates.into_iter().find(|p| p.is_file())?;
+    let lora_candidates = [
+        ckpt_dir.join("loras"),
+        data_root.join("checkpoints_m134_realizer/loras"),
+    ];
+    let lora_dir = lora_candidates.into_iter().find(|p| p.is_dir());
+    Some((ckpt_path, bpe_path, lora_dir))
+}
+
+/// Thread-safe handle allowing one loaded `DedicatedNeuralRealizer` (`CpuQ8`, `0.0 MiB` VRAM)
+/// to be shared between `ThoughtIrRoutedDecoder` (prose) and `CodeRealizerPipeline` (code).
+#[derive(Clone)]
+pub struct SharedDedicatedRealizer(pub Arc<std::sync::Mutex<DedicatedNeuralRealizer>>);
+
+impl ThoughtIrRealizer for SharedDedicatedRealizer {
+    fn name(&self) -> &str {
+        "dedicated_neural_realizer_m134"
+    }
+
+    fn backend_kind(&self) -> ThoughtRealizerBackend {
+        ThoughtRealizerBackend::DedicatedNeuralRealizer
+    }
+
+    fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|_| WorkspaceError::Store("realizer mutex poisoned".to_string()))?;
+        guard.realize(ir)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DedicatedRealizerConfig {
     pub ckpt_path: PathBuf,

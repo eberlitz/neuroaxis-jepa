@@ -186,6 +186,18 @@ fn collect_thought_node_surfaces(node: &ThoughtNode, out: &mut Vec<String>) {
                 push_clean(g, out);
             }
         }
+        ThoughtNode::CodeEdit {
+            lang,
+            symbol,
+            verbatim_identifiers,
+            ..
+        } => {
+            push_clean(lang, out);
+            push_clean(symbol, out);
+            for ident in verbatim_identifiers {
+                push_clean(ident, out);
+            }
+        }
     }
 }
 

@@ -6,8 +6,8 @@ pub mod audio_spatial;
 pub mod brain_code_bench;
 pub mod camera;
 pub mod code_brain;
-pub mod code_deliberation;
 pub mod code_eye;
+pub mod code_sandbox;
 pub mod concept_arc_bench;
 pub mod concept_runtime;
 pub mod list_string_bench;
@@ -23,9 +23,6 @@ pub mod pillar3_bench;
 pub mod self_healing_bench;
 pub mod temporal_span_qa;
 pub mod workspace_agent_bench;
-pub mod code_vocoder_pipeline;
-pub mod code_vocoder_polyglot;
-pub mod code_vocoder_train;
 pub mod construction_bank;
 pub mod curriculum_pt;
 pub mod daemon;
@@ -105,8 +102,6 @@ pub mod tom_bench;
 pub mod trimodal_pretrain;
 pub mod vision_bind;
 pub mod vision_dual_tower;
-pub mod vocoder_pipeline;
-pub mod vocoder_train;
 pub mod vram_memory;
 pub mod voice_synth;
 pub mod web_cockpit;
@@ -444,35 +439,13 @@ pub use text_train::{
     synthesize_negclip_5way_m41, train_contextual_text_encoder,
     train_contextual_text_long_context,
 };
-pub use vocoder_pipeline::{
-    TextVocoderPipeline, TextVocoderPipelineConfig, TextVocoderPipelineStats,
-    build_vocoder_slots_batch, build_vocoder_slots_for_text,
+pub use code_sandbox::{
+    CodeLang, CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome, SandboxedCodeVerifier,
+    SandboxedVerifyResult, validate_scoped_syntax_with_spec,
 };
-pub use vocoder_train::{
-    TextVocoderTrainConfig, TextVocoderTrainReport, train_text_vocoder,
-    train_text_vocoder_m111_frame_calibrate,
-};
-pub use code_deliberation::{
-    CodeDesignTrajectory, CodeFailureKind, DeliberativeCodeOutcome, M116AdversarialTask,
-    M116ArmSummary, M116BenchMode, M116BenchReport, M116DebugTask, M116DesignTask,
-    M116ProbeSuite, ParsedCodeDiagnostic, alpha_normalize_code, build_code_family_signature,
-    build_m116_heldout_probe, build_whole_body_ast_canvas, deliberative_repair_code,
-    deliberative_synthesize_code, instantiate_alpha_template, parse_code_diagnostic,
-    run_code_design_trajectory, run_m116_bench,
-};
-pub use code_vocoder_pipeline::{
-    CodeSynthesisOutcome, CodeVocoderPipeline, CodeVocoderPipelineConfig,
-    CodeVocoderPipelineStats, PendingCodeTask, SandboxedCodeVerifier, SandboxedVerifyResult,
-};
+pub use dedicated_realizer::{SharedDedicatedRealizer, default_realizer_paths};
 pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
-pub use code_vocoder_polyglot::{
-    EvalDedupIndex, FreeCodeEvalTask, M85_LANGUAGES, PolyglotEvalTask, RosettaLoadStats,
-    build_m115_heldout_eval_tasks, build_m85_heldout_eval_tasks, build_polyglot_procedural_docs,
-    is_humaneval_or_multiple_name, load_rosetta_code_docs,
-};
-pub use code_vocoder_train::{
-    CodeVocoderTrainConfig, CodeVocoderTrainReport, train_code_vocoder,
-};
+pub use thought_realizer::VerifiedReplyMeta;
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,
     RuntimeHandle, RuntimeLoopStats,

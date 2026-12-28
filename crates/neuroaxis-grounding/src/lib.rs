@@ -6,7 +6,6 @@
 
 pub mod atomic2020_hydrate;
 pub mod bpe;
-pub mod code_grammar;
 pub mod code_lang_spec;
 pub mod contextual_text;
 pub mod eval;
@@ -19,7 +18,6 @@ pub mod plausibility;
 pub mod prefix_realizer;
 pub mod proposal_validator;
 pub mod sense_head;
-pub mod text_vocoder;
 pub mod train;
 pub mod visual_genome_hydrate;
 
@@ -36,15 +34,6 @@ pub use bpe::{
     BPE_BOS_ID, BPE_BYTE_BASE_ID, BPE_COPY_BASE_ID, BPE_DEFAULT_VOCAB_SIZE, BPE_EOB_ID, BPE_EOS_ID,
     BPE_LANG_CODE_ID, BPE_LANG_EN_ID, BPE_LANG_PT_ID, BPE_MASK_ID, BPE_MAX_COPY_SLOTS,
     BPE_MERGES_BASE_ID, BPE_PAD_ID, ByteBpeTokenizer,
-};
-pub use code_grammar::{
-    AstHoleKind, AutoLocalizedHole, CodeLang, CompiledAstTemplate,
-    allowed_token_ids_for_expr_body, allowed_token_ids_for_expr_body_with_spec,
-    allowed_token_ids_for_hole, allowed_token_ids_for_hole_with_spec, auto_mask_failing_line,
-    auto_mask_failing_line_with_spec, canonicalize_code_goal, canonicalize_code_goal_for_lang, compile_ast_template,
-    compile_ast_template_with_spec, is_valid_expr_body_surface_with_spec,
-    locate_failing_line_span, locate_failing_line_span_with_spec, materialize_full_code,
-    validate_scoped_syntax, validate_scoped_syntax_with_spec,
 };
 pub use code_lang_spec::{
     CodeLangRegistry, CodeLangSpec, DiagMatch, ToolchainSpec, extract_diag_line, match_diag_regex,
@@ -95,17 +84,6 @@ pub use proposal_validator::{
     set_default_proposal_validator,
 };
 pub use sense_head::{SENSE_DIM, SENSE_LOGIT_SCALE, SenseHead, maxsim, maxsim_matrix};
-pub use text_vocoder::{
-    LangAdapterLayer, LazyLangAdapterCache, TextVocoder, TextVocoderConfig,
-    TextVocoderLangAdapter, TextVocoderLangAdapterConfig, TextVocoderProfile, VOCODER_BLOCK_SIZE,
-    VOCODER_COND_DIM, VOCODER_INTENT_ANSWER, VOCODER_INTENT_ASK_CLARIFICATION, VOCODER_INTENT_CODE,
-    VOCODER_INTENT_EXPRESS_JOY, VOCODER_INTENT_EXPRESS_PAIN, VOCODER_INTENT_FOLLOWUP,
-    VOCODER_INTENT_NARRATIVE, VOCODER_INTENT_REFUSAL, VOCODER_INTENT_REPAIR,
-    VOCODER_INTENT_REPORT_FACT, VOCODER_INTENT_STATEMENT, VOCODER_LANG_CODE, VOCODER_LANG_DE,
-    VOCODER_LANG_EN, VOCODER_LANG_ES, VOCODER_LANG_OTHER, VOCODER_LANG_PT, VOCODER_MAX_COPY_SLOTS,
-    VOCODER_MAX_PREFIX_BLOCKS, VOCODER_MAX_SEQ_LEN, VOCODER_MAX_SLOTS, VocoderBucketMasks,
-    VocoderDecodeConfig, VocoderDecodeResult, build_vocoder_cond_vec,
-};
 pub use train::{
     GroundingEpochReport, GroundingTrainConfig, VISUAL_GROUNDING_IMAGE_BYTES, VisualGroundingSplit,
     train_grounding,

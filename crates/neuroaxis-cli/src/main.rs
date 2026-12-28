@@ -97,9 +97,6 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "vision-bind" => train::run_train_vision_bind_cli(rest),
         "robotics" => train::run_train_robotics(rest),
         "text-encoder" => train::run_train_text_encoder(rest),
-        "text-vocoder" => train::run_train_text_vocoder(rest),
-        "vocoder-adapters" => train::run_train_vocoder_adapters(rest),
-        "code-vocoder" => train::run_train_code_vocoder(rest),
         "speech-stream" => train::run_train_speech_stream_cli(rest),
         "speaker" => train::run_train_speaker_cli(rest),
         "wernicke" => train::run_train_wernicke_cli(rest),
@@ -138,10 +135,6 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "l3" => bench::run_l3_immersion_bench_cli(rest),
         "m64" => bench::run_m64_bench_cli(rest),
         "m66" => bench::run_m66_bench_cli(rest),
-        "m85" => bench::run_m85_bench_cli(rest),
-        "m86" => bench::run_m86_bench_cli(rest),
-        "m115" => bench::run_m115_bench_cli(rest),
-        "m116" => bench::run_m116_bench_cli(rest),
         "m117" => bench::run_m117_bench_cli(rest),
         "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
@@ -217,8 +210,6 @@ fn dispatch_demo(args: &[String]) -> Result<(), String> {
     };
     let rest = &args[1..];
     match name {
-        "vocoder" => demos::run_vocoder_demo(rest),
-        "code-synth" => demos::run_code_synth_demo(rest),
         "curriculum" => demos::run_curriculum_demo(rest),
         "discourse" => demos::run_discourse_demo(rest),
         "grammar-sleep" => demos::run_grammar_sleep_demo(),
@@ -242,7 +233,7 @@ fn print_usage() {
     println!("  neuroaxis-cli <command> [args...]");
     println!();
     println!("RUNTIME & EVALUATION:");
-    println!("  chat         Interactive Core v3 REPL (--lang, --no-thought-ir, --broca-url, --broca-model, --no-broca, --vocoder, --exec-mode, --voice, --attach SOCK)");
+    println!("  chat         Interactive Core v3 REPL (--lang, --no-thought-ir, --realizer-ckpt, --realizer-bpe, --realizer-lora-dir, --no-realizer, --broca-url, --broca-model, --no-broca, --exec-mode, --voice, --attach SOCK)");
     println!("  daemon       Always-on Core v3 multimodal service (--curriculum, --broca-url, --broca-model, --socket, --cam, --mic, --voice)");
     println!("  ui           Zero-GPU web thinking-flow cockpit (--bind, --socket)");
     println!("  mcp          Zero-GPU JSON-RPC 2.0 MCP proxy over stdio (--broca-url, --broca-model / NEUROAXIS_BROCA_URL)");
@@ -262,7 +253,7 @@ fn print_usage() {
 
 fn print_soak_usage() {
     println!("USAGE: neuroaxis-cli soak [live|wal] [flags...]");
-    println!("  live  Full autonomous daemon + cockpit + S1 + JEPA-1 + vocoders + WAL soak (default)");
+    println!("  live  Full autonomous daemon + cockpit + S1 + JEPA-1 + 136.5M realizer + WAL soak (default)");
     println!("  wal   Unattended multi-sleep stability, WAL crash-recovery & quarantine soak");
 }
 
@@ -282,9 +273,6 @@ fn print_train_usage() {
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");
-    println!("  text-vocoder      M57/M64/M99 non-AR BD3-LM TextVocoder (--block-size 16|32, --out-ckpt, --batch-size; auto BF16/F16 + NorMuon)");
-    println!("  vocoder-adapters  M99 per-language tiny residual adapters (en/pt/es/de, <=20MB/lang) on frozen TextVocoder");
-    println!("  code-vocoder   M58 non-AR grammar-masked CodeVocoder");
     println!("  speech-stream  M64 FastConformer-CTC StreamingSpeechEncoder");
     println!("  speaker        M79 <=1.5M Plane-3 SpeakerEncoder (192d, AAM-Softmax)");
     println!("  wernicke       M98 detached Neural Wernicke multi-turn dialogue-act & span tagger (<10MB)");
@@ -303,12 +291,8 @@ fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
     println!("  dialogue      M97/M98 60-dialogue EN/PT/ES/DE bench [--noisy] [--wernicke PATH] [--baseline] [--suite PATH] [--session PATH] [--compare PATH] [--json PATH]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
-    println!("  m64           M64 4-probe natural interface (TextVocoder, SpeechStream, NeuralVoice, Cam)");
+    println!("  m64           M64 4-probe natural interface (DedicatedNeuralRealizer, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");
-    println!("  m85           M85 210-task (30/lang x 7) held-out polyglot CodeVocoder benchmark");
-    println!("  m86           M86 CDC-style localized proposal-validation remask benchmark");
-    println!("  m115          M115 35-task (5/lang x 7) from-scratch multi-block CodeVocoder benchmark [--baseline] [--ckpt-dir PATH] [--dump-dedup PATH] [--json PATH]");
-    println!("  m116          M116 deliberative JEPA-2 + InnerVoice code design, test-trace debug & skill graduation [--baseline-only|--deliberative-only|--compare] [--ckpt-dir PATH] [--json PATH]");
     println!("  m117          M117 dual-stream audio (ESC-50 Fold-5, SpeechCmd, 0dB overlap probe, FSD50K val) [--baseline] [--env-ckpt PATH] [--overlap-n N] [--calibrate-gate] [--json PATH]");
     println!("  m88           M88 speaker-conditioned SECS (indep+M79), persona stability & consent-gate bench [--baseline|--speaker] [--ckpt-dir PATH] [--json PATH]");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
@@ -357,8 +341,6 @@ fn print_memory_usage() {
 
 fn print_demo_usage() {
     println!("USAGE: neuroaxis-cli demo <name> [flags...]");
-    println!("  vocoder        BD3-LM TextVocoder 5-act generation & Plane-3 copy");
-    println!("  code-synth     Grammar-masked CodeVocoder synthesis & compile/test");
     println!("  curriculum     Interleaved multilingual + multimodal curriculum");
     println!("  discourse      Continuous discourse, coreference & multi-hop reasoning");
     println!("  grammar-sleep  System-2 grammar induction & deep-sleep distillation");

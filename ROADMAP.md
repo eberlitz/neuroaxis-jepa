@@ -81,9 +81,9 @@
 | `M123` | Post-reboot remediation, architecture closure & legacy `vision_encoder_512d` retirement *(done, `D-128`)* | `REBOOT-2` | Full Stack |
 | `M124` | Honest fluency gate, 10-ch `OutputRouter`, live `SpatialTemporalPredictor` & Invariant 1 cleanup *(M124-1..7 done, `D-129`–`D-131`; custom 60M LM track aborted)* | `CLOSURE` | Full Stack |
 | `M125` | **`ThoughtIR`-first output + Option 2 local dumb-mouth debugger → Recursive Concept & Abstraction Invention Loop** *(Active North-Star)* | `BRAIN-9` | Brain / Output |
-| `M126` | **Option 1: Dedicated `136.5M` serial `ThoughtIR → Text` neural realizer** *(Active Stage A — feeds `M134` unified Broca)* | `IO-2` | Output |
+| `M126` | **Option 1: Dedicated `136.5M` serial `ThoughtIR → Text` neural realizer** *(Completed — 12/12 Gates PASS, `D-159`)* | `IO-2` | Output |
 | `M129j` | **Pure-CPU `ConceptARC` closure: execution-guided `JEPA-2` search, multi-step subgoal factoring & 4 universal micro-atoms** *(Completed — Honest Charter Partial, `D-156`)* | `BRAIN-10` | Brain / Visual |
-| `M134` | **Brain-like code perception (Language-Zero Structural Eye), `CodeEditIR` via `136.5M` realizer & full legacy `TextVocoder`/`CodeVocoder` deletion** *(Active Stage B)* | `CODE-6` | Code / Output |
+| `M134` | **Brain-like code perception (Language-Zero Structural Eye), `CodeEditIR` via `136.5M` realizer & full legacy `TextVocoder`/`CodeVocoder` deletion** *(Completed — ALL Gates PASS, `D-160`)* | `CODE-6` | Code / Output |
 | `M136` | **Two-Stream Modular Dorsal-3D Vision: hybrid monocular depth (`1/Z`), learned 6-DoF ego-motion, 3D `(x,y,z)` object-file physics & redundant 2D `temporal_vision` sunset (Ventral/Fovea/Imagination untouched)** *(Planned)* | `VISION-7` | Vision / Physics |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.

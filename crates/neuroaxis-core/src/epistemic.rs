@@ -279,8 +279,7 @@ impl Default for SelfModel {
             ("mic_audio", false, "live microphone stream offline"),
             ("tactile", false, "tactile force-torque sensor offline"),
             ("mujoco_3d", false, "3D MuJoCo embodiment offline"),
-            ("text_vocoder", false, "native BD3-LM TextVocoder not mounted"),
-            ("code_vocoder", false, "native BD3-LM CodeVocoder not mounted"),
+            ("thought_realizer", false, "DedicatedNeuralRealizer not mounted"),
             ("voice_synth", false, "native formant voice synth not mounted"),
         ] {
             capabilities.insert(

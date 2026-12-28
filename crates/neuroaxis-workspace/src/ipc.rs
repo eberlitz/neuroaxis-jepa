@@ -30,9 +30,8 @@ use crate::output_pipeline::{
     build_eeg_packet,
 };
 use crate::camera::CameraTelemetrySnapshot;
-use crate::code_vocoder_pipeline::CodeSynthesisOutcome;
+use crate::code_sandbox::{CodeLang, CodeSynthesisOutcome};
 use crate::runtime::{ConceptInspection, RuntimeHandle, RuntimeLoopStats};
-use neuroaxis_grounding::CodeLang;
 
 /// Single request frame serialized as one JSON line over a Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]

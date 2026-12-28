@@ -35,7 +35,7 @@ use crate::camera::{
     CAMERA_THUMB_SIZE, CameraPose, CameraTelemetrySnapshot, LiveCameraSource,
     PoseQueriedCanvas, encode_rgb_frame_png_base64,
 };
-use crate::code_vocoder_pipeline::{CodeVocoderPipeline, CodeVocoderPipelineConfig};
+use crate::code_sandbox::CodeRealizerPipeline;
 use crate::decoders::LlmTalkerEndpoint;
 use crate::discourse::{normalize_discourse_text_with_grammar, segment_clauses_with_grammar};
 use crate::grammar_rules::{GrammarRuleStore, default_grammar_rule_store};
@@ -64,7 +64,6 @@ use crate::system1::{
     S1SkillBank, S2Demonstration, S2ToS1Compiler, SafetyConfig, System1Handle, System1Runtime,
 };
 use crate::voice_synth::{AudioSpeechDecoder, VoiceProsodyConfig};
-use crate::vocoder_pipeline::{TextVocoderPipeline, TextVocoderPipelineConfig};
 
 /// Input specification for one queued autonomous study source in `NeuroaxisDaemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,9 +266,7 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub active_goals: Vec<CognitiveGoal>,
     #[serde(default)]
-    pub enable_text_vocoder: bool,
-    #[serde(default)]
-    pub enable_code_vocoder: bool,
+    pub enable_realizer: bool,
     #[serde(default)]
     pub enable_camera: bool,
     #[serde(default)]
@@ -359,11 +356,13 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_voice_playback: bool,
     #[serde(default)]
-    pub enable_text_vocoder: bool,
-    #[serde(default)]
-    pub enable_code_vocoder: bool,
+    pub enable_realizer: bool,
     #[serde(default)]
     pub realizer_ckpt_path: Option<PathBuf>,
+    #[serde(default)]
+    pub realizer_bpe_path: Option<PathBuf>,
+    #[serde(default)]
+    pub realizer_lora_dir: Option<PathBuf>,
     #[serde(default)]
     pub enable_camera: bool,
     #[serde(default = "default_true")]
@@ -410,9 +409,10 @@ impl DaemonConfig {
             enable_agent_commands: false,
             enable_voice_output: false,
             enable_voice_playback: false,
-            enable_text_vocoder: false,
-            enable_code_vocoder: false,
+            enable_realizer: false,
             realizer_ckpt_path: None,
+            realizer_bpe_path: None,
+            realizer_lora_dir: None,
             enable_camera: false,
             enable_imagination: true,
             enable_affect_meta_params: false,
@@ -454,12 +454,11 @@ pub struct DaemonSharedState {
     pub jepa1_snapshot: Jepa1TelemetrySnapshot,
     pub audio_spatial: AudioSpatialTelemetry,
     pub goal_stack: S2GoalStack,
-    pub text_vocoder_loaded: bool,
-    pub code_vocoder_loaded: bool,
+    pub realizer_loaded: bool,
     pub camera_telemetry: CameraTelemetrySnapshot,
     pub latest_camera_png_b64: Option<String>,
     pub latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>>,
-    pub latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>>,
+    pub latest_verified_slot: Arc<Mutex<Option<crate::thought_realizer::VerifiedReplyMeta>>>,
     pub voice_backend: String,
     pub style_reload_generation: Arc<AtomicU64>,
     pub discourse_ruminations_total: u64,
@@ -574,8 +573,7 @@ pub fn build_daemon_status(
         jepa1_snapshot,
         audio_spatial: guard.audio_spatial.clone(),
         active_goals: guard.goal_stack.active_goals().to_vec(),
-        enable_text_vocoder: guard.text_vocoder_loaded,
-        enable_code_vocoder: guard.code_vocoder_loaded,
+        enable_realizer: guard.realizer_loaded,
         enable_camera: guard.cfg.enable_camera,
         camera_telemetry: guard.camera_telemetry.clone(),
         latest_vocoder_output: guard
@@ -1411,10 +1409,10 @@ impl NeuroaxisDaemon {
         reg.register(Box::new(AgentBridgeCommandDecoder::new(
             cfg.enable_agent_commands,
         )));
-        let concept_dim_pre = engine.workspace_config().dim.max(1);
+        let _concept_dim_pre = engine.workspace_config().dim.max(1);
         let latest_vocoder_slot: Arc<Mutex<Option<neuroaxis_core::TalkerOutput>>> =
             Arc::new(Mutex::new(None));
-        let latest_verified_slot: Arc<Mutex<Option<crate::vocoder_pipeline::VerifiedReplyMeta>>> =
+        let latest_verified_slot: Arc<Mutex<Option<crate::thought_realizer::VerifiedReplyMeta>>> =
             Arc::new(Mutex::new(None));
         let style_reload_generation = Arc::new(AtomicU64::new(0));
         let mut shared_visual_imagination: Option<
@@ -1647,22 +1645,45 @@ impl NeuroaxisDaemon {
         {
             engine.set_think_more_sketch_renderer(Some(renderer));
         }
-        let mut text_vocoder_loaded = false;
-        if let Some(realizer_ckpt) = cfg.realizer_ckpt_path.clone() {
-            let bpe_path = {
-                let side = realizer_ckpt.with_file_name("thought_realizer_bpe.json");
+        let mut realizer_loaded = false;
+        let mut shared_code_realizer: Option<Arc<Mutex<crate::dedicated_realizer::DedicatedNeuralRealizer>>> =
+            None;
+        let resolved_realizer = if let Some(ckpt) = cfg.realizer_ckpt_path.clone() {
+            let bpe = cfg.realizer_bpe_path.clone().unwrap_or_else(|| {
+                let side = ckpt.with_file_name("thought_realizer_bpe.json");
                 if side.is_file() {
                     side
                 } else {
                     PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_bpe.json")
                 }
-            };
-            let lex_path = PathBuf::from("data/checkpoints/surface_lexicon.tsv");
+            });
+            Some((ckpt, bpe, cfg.realizer_lora_dir.clone()))
+        } else if cfg.enable_realizer {
+            let data_root = cfg
+                .checkpoint_dir
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("data"));
+            crate::dedicated_realizer::default_realizer_paths(&data_root)
+        } else {
+            None
+        };
+        if let Some((realizer_ckpt, bpe_path, lora_dir)) = resolved_realizer {
+            let lex_path = cfg
+                .checkpoint_dir
+                .as_deref()
+                .map(|d| d.join("surface_lexicon.tsv"))
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    let p = PathBuf::from("data/checkpoints/surface_lexicon.tsv");
+                    p.is_file().then_some(p)
+                });
             let dcfg = crate::dedicated_realizer::DedicatedRealizerConfig {
                 ckpt_path: realizer_ckpt.clone(),
                 bpe_path,
-                lora_dir: None,
-                surface_lexicon_path: lex_path.is_file().then_some(lex_path),
+                lora_dir,
+                surface_lexicon_path: lex_path,
                 device_mode: crate::dedicated_realizer::DedicatedRealizerDeviceMode::CpuQ8,
                 max_new_tokens: 96,
                 retry_temp: 0.35,
@@ -1671,16 +1692,25 @@ impl NeuroaxisDaemon {
             match crate::dedicated_realizer::DedicatedNeuralRealizer::load(&dcfg) {
                 Ok(realizer) => {
                     let mib = realizer.model_size_mib();
-                    reg.register(Box::new(
-                        crate::thought_realizer::ThoughtIrRoutedDecoder::new(
-                            "thought_ir_dedicated_realizer_m126",
-                            Box::new(realizer),
+                    let arc = Arc::new(Mutex::new(realizer));
+                    shared_code_realizer = Some(Arc::clone(&arc));
+                    if cfg.broca_realizer_endpoint.is_none() {
+                        let mut dec = crate::thought_realizer::ThoughtIrRoutedDecoder::new(
+                            "thought_ir_dedicated_realizer_m134",
+                            Box::new(crate::dedicated_realizer::SharedDedicatedRealizer(arc)),
                         )
-                        .with_vocoder_slot(Arc::clone(&latest_vocoder_slot)),
-                    ));
-                    text_vocoder_loaded = true;
+                        .with_vocoder_slot(Arc::clone(&latest_vocoder_slot));
+                        if let Some(renderer) = build_shared_sketch_renderer(
+                            &shared_visual_imagination,
+                            &shared_sound_imagination,
+                        ) {
+                            dec = dec.with_sketch_renderer(renderer);
+                        }
+                        reg.register(Box::new(dec));
+                    }
+                    realizer_loaded = true;
                     eprintln!(
-                        "[daemon] M126 DedicatedNeuralRealizer (CpuQ8, {mib:.1} MiB, 0 VRAM) active from {}",
+                        "[daemon] M134 DedicatedNeuralRealizer (CpuQ8, {mib:.1} MiB, 0 VRAM) active from {}",
                         realizer_ckpt.display()
                     );
                 }
@@ -1691,7 +1721,8 @@ impl NeuroaxisDaemon {
                     );
                 }
             }
-        } else if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
+        }
+        if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
             let realizer = crate::thought_realizer::LocalBrocaRealizer::new(
                 crate::thought_realizer::LocalBrocaConfig::for_endpoint(broca_ep.clone()),
             );
@@ -1706,47 +1737,11 @@ impl NeuroaxisDaemon {
                 dec = dec.with_sketch_renderer(renderer);
             }
             reg.register(Box::new(dec));
-            text_vocoder_loaded = true;
+            realizer_loaded = true;
             eprintln!(
                 "[daemon] Option 2 LocalBrocaRealizer active on {}",
                 broca_ep.describe()
             );
-        } else if cfg.enable_text_vocoder {
-            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
-                match TextVocoderPipeline::load_from_dir(
-                    TextVocoderPipelineConfig::default(),
-                    dir,
-                    concept_dim_pre,
-                    engine_device.clone(),
-                ) {
-                    Ok(mut pipe) => {
-                        let session_paths = crate::session::SessionPaths::in_dir(&cfg.session_dir);
-                        pipe.set_session_style_dir(&session_paths.style_adapters_dir);
-                        pipe.set_halting_prefs(engine.halting_prefs().clone());
-                        pipe = pipe
-                            .with_style_reload_generation(Arc::clone(&style_reload_generation));
-                        if let Some(renderer) = build_shared_sketch_renderer(
-                            &shared_visual_imagination,
-                            &shared_sound_imagination,
-                        ) {
-                            pipe = pipe.with_sketch_renderer(renderer);
-                        }
-                        pipe.warmup();
-                        reg.register(Box::new(
-                            pipe.with_latest_slot(Arc::clone(&latest_vocoder_slot))
-                                .with_verified_slot(Arc::clone(&latest_verified_slot)),
-                        ));
-                        text_vocoder_loaded = true;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[daemon] --vocoder requested but TextVocoder load failed ({e}); continuing with Broca v2"
-                        );
-                    }
-                }
-            } else {
-                eprintln!("[daemon] --vocoder requested but checkpoint_dir is None; skipping");
-            }
         }
         // Register AudioSpeechDecoder AFTER TextVocoderPipeline so voice speaks the M99 Broca reply (`M100`).
         let mut voice_backend = "off".to_string();
@@ -1790,35 +1785,21 @@ impl NeuroaxisDaemon {
         engine
             .self_model_mut()
             .set_capability("tactile", true, ep, "tactile perceptual pipeline");
+        engine.self_model_mut().set_capability(
+            "thought_realizer",
+            realizer_loaded,
+            ep,
+            "DedicatedNeuralRealizer (136.5M CpuQ8)",
+        );
         let gap_ids: Vec<ConceptId> = queue.epistemic_gaps.iter().map(|(c, _)| *c).collect();
         let closed_on_start = engine.prime_epistemic_gaps(&gap_ids);
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
-        let mut code_vocoder_loaded = false;
-        if cfg.enable_code_vocoder {
-            if let Some(dir) = cfg.checkpoint_dir.as_deref() {
-                match CodeVocoderPipeline::load_from_dir(
-                    CodeVocoderPipelineConfig::default(),
-                    dir,
-                    concept_dim,
-                    engine_device.clone(),
-                ) {
-                    Ok(pipe) => {
-                        if let Err(e) = handle.attach_code_vocoder(pipe) {
-                            eprintln!("[daemon] failed attaching CodeVocoder to runtime: {e}");
-                        } else {
-                            code_vocoder_loaded = true;
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "[daemon] --code-vocoder requested but CodeVocoder load failed ({e}); continuing without CodeVocoder"
-                        );
-                    }
-                }
-            } else {
-                eprintln!("[daemon] --code-vocoder requested but checkpoint_dir is None; skipping");
+        if let Some(realizer_arc) = shared_code_realizer {
+            let pipe = CodeRealizerPipeline::new(realizer_arc);
+            if let Err(e) = handle.attach_code_realizer(pipe) {
+                eprintln!("[daemon] failed attaching CodeRealizerPipeline to runtime: {e}");
             }
         }
         let neural_encoders = match cfg.checkpoint_dir.as_deref() {
@@ -1871,8 +1852,7 @@ impl NeuroaxisDaemon {
             jepa1_snapshot: Jepa1TelemetrySnapshot::default(),
             audio_spatial: AudioSpatialTelemetry::default(),
             goal_stack,
-            text_vocoder_loaded,
-            code_vocoder_loaded,
+            realizer_loaded,
             camera_telemetry: CameraTelemetrySnapshot {
                 active: false,
                 device: cfg.camera_device.clone(),

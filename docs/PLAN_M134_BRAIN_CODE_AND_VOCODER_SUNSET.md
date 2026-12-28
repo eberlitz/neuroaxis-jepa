@@ -1,6 +1,8 @@
 # `M134`: Brain-Like Code Perception ("Language-Zero Structural Eye"), `CodeEditIR` Serialization via `136.5M` Realizer & Full Legacy Vocoder Sunset
 
-> **Status (`2026-12-27`, `D-151`):** **Planned — Continual Progressive Track (`M134-0` .. `M134-4`), Paired with [`docs/PLAN_M126_SERIAL_REALIZER.md`](PLAN_M126_SERIAL_REALIZER.md) (`136.5M` `ThoughtRealizerPrefixLM`).**
+> **Status (`2026-12-28`, `D-160`):** **COMPLETE (`M134-0` .. `M134-4` — ALL GATES PASS & LEGACY `BD3-LM` `TextVocoder`/`CodeVocoder` DELETED).**
+>
+> **Final Verified Scorecard (`D-160`):** `bench realizer` **12/12 PASS** (`faithful=97.5%`, `fluent_faithful=97.5%`, `pol_inv=0`, `CF-Parity=100%/100% 0.00pp`, `Jabber-Parity=100%/100%`, `mean=76.0 ms/sent`, `147.0 MiB / 0.0 MiB VRAM`); `bench brain-code --strict-gates` **EXIT 0 (`ALL_PASS=true`, `M134-3 Gates PASS: true`)** (`Eye Rust/Python=100%/100%`, `zig/go=100% day1, 0%->100% cross`, `Localization=100.0% (+66.7 pp vs RAG)`, `MDL -41.7%`, `mean_hunk_ms=149.1 ms`, `Multi-file 13/13 (100.0%)`, `Code-Jabber-Parity 16/16 (100.0%)`, `Polyglot 23/24 (95.8%)`); `clippy -D warnings` `0`; `audit-licenses` `0`; `nextest` `100%` PASS; `eval --session data/sessions/live` **`Composite 100.0 / 100.0`**; `soak live` `chat_ok=4/4`, `code_ok=true`, `0` rollbacks, `0` NaN/Inf, `0.0 MiB` extra VRAM. Legacy `.bpk` files (`~522.8 MiB`) ready for post-merge `rm` in `data/checkpoints/`.
 >
 > **Core Thesis (`R-238`, `R-239`, `R-344`–`R-346`):**
 > Human programmers do **not** code with Broca's language area (`R-344`, `R-345`), nor do they hold 50,000-line repositories or hardcoded BNF parser tables in working memory. Instead:

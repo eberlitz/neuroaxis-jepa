@@ -117,6 +117,7 @@ pub(crate) fn read_drm_sysfs_gib(attr: &str) -> Option<f64> {
 
 /// Queries the active GPU's reported memory budget in GiB (via Burn 0.23 `device.description()`
 /// across ROCm, Vulkan, and macOS WGPU/Metal, with Linux DRM sysfs fallback).
+#[allow(dead_code)]
 pub(crate) fn device_memory_gib(device: &Device) -> Option<f64> {
     if let Some(bytes) = device.description().and_then(|d| d.max_memory) {
         if bytes > 0 {
@@ -124,18 +125,6 @@ pub(crate) fn device_memory_gib(device: &Device) -> Option<f64> {
         }
     }
     read_drm_sysfs_gib("mem_info_vram_total")
-}
-
-/// Hardware-adaptive default batch size for `TextVocoder` / `CodeVocoder` training:
-/// - `>= 20 GiB` GPU memory (e.g. AMD Strix Halo `32 GiB` VRAM + GTT, or `32 GiB+` Apple Silicon):
-///   `128` (`+22.3%` samples/s on `Desktop60M`, `+9.6%` on `Compact19M`, `~9.5 GiB` peak VRAM).
-/// - Smaller GPUs (e.g. `16 GiB` MacBook M1 Pro `~10.7 GiB` working set):
-///   `64` (`~5.1 GiB` peak VRAM on `Desktop60M`, avoiding paging/OOM).
-pub(crate) fn recommended_vocoder_batch_size(device: &Device) -> usize {
-    match device_memory_gib(device) {
-        Some(gib) if gib >= 20.0 => 128,
-        _ => 64,
-    }
 }
 
 fn describe_device(device: &Device, backend_tag: &str) -> String {

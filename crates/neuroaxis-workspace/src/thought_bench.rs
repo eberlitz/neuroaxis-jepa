@@ -10,11 +10,10 @@ use neuroaxis_core::{
     PartOfSpeech, SelfModel, SemanticCategory, SemanticRelationKind, SensoryFrame, SensoryInput,
     deterministic_unit_vec, stable_hash,
 };
-use neuroaxis_grounding::CodeLang;
 use neuroaxis_memory::{AssociativeMemory, RelationSource, RelationTriple, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
 
-use crate::code_vocoder_pipeline::SandboxedCodeVerifier;
+use crate::code_sandbox::{CodeLang, SandboxedCodeVerifier};
 use crate::daemon::StudyQueueState;
 use crate::engine::CognitiveEngine;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};

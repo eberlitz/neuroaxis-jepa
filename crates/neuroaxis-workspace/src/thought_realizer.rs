@@ -35,6 +35,21 @@ use crate::inner_voice::LeveltSelfMonitor;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::RoutedDecoder;
 
+/// Metadata for a verified live dialogue reply eligible for `M100` quarantine (`D-096`).
+#[derive(Debug, Clone)]
+pub struct VerifiedReplyMeta {
+    pub epoch: u64,
+    pub raw_user_text: String,
+    pub rendered_reply: String,
+    pub copy_spans: Vec<String>,
+    pub act: crate::discourse::DialogueAct,
+    pub affect: crate::construction_bank::AffectBucket,
+    pub confidence: crate::construction_bank::ConfidenceBucket,
+    pub lang: String,
+    pub round_trip_cosine: f32,
+    pub plane3_fidelity: f32,
+}
+
 /// Which realizer backend produced a [`RealizedUtterance`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThoughtRealizerBackend {

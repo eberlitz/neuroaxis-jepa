@@ -7138,7 +7138,7 @@ impl CognitiveEngine {
     pub fn verify_thought_with_code(
         &mut self,
         (subject, relation, target): RelationTriple,
-        result: &crate::code_vocoder_pipeline::SandboxedVerifyResult,
+        result: &crate::code_sandbox::SandboxedVerifyResult,
     ) -> Option<bool> {
         if !result.compiled {
             return None;

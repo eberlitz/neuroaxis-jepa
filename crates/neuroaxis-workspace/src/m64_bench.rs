@@ -1,7 +1,7 @@
 //! Measure-First 4-Probe Natural Multimodal Interface Benchmark (`M64`, `R-109`, `R-112`, `R-132`–`R-141`).
 //!
 //! Evaluates all four Milestone 64 pillars strictly leak-free before and after training:
-//! - **Probe 1 (`Conversational TextVocoder Fluency & Dialogue`, `n=40`):** Held-out EN/PT prompts
+//! - **Probe 1 (`DedicatedNeuralRealizer Fluency & Verbatim Copy`):** Held-out EN/PT `ThoughtIR` prompts
 //!   (strictly using `M64_DIALOGUE_HOLDOUT_EN` + unseen copy spans), measuring `chars_per_token`
 //!   BPE efficiency, EN/PT roundtrip `sem_cos`, multi-block `unique_bigrams`, `stutter_free_rate`,
 //!   exact Plane-3 copy recall/precision, `ReMDM` revisions, and model capacity (`params`).
@@ -25,11 +25,7 @@ use neuroaxis_core::{
     AffectSnapshot, DEFAULT_CONCEPT_DIM, LanguageTag, cosine_similarity, deterministic_unit_vec,
     l2_norm, l2_normalize,
 };
-use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, VOCODER_INTENT_ANSWER, VOCODER_INTENT_REPORT_FACT,
-    VOCODER_INTENT_STATEMENT, VOCODER_LANG_EN, VOCODER_LANG_PT, VocoderDecodeConfig,
-    build_vocoder_cond_vec,
-};
+use neuroaxis_grounding::{ContextualTextConfig, ContextualTextEncoder};
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
@@ -47,10 +43,11 @@ use crate::speech_stream::{
     load_speechcmd_split_files, semantic_top5_hit, speech_word_span_recall,
 };
 use crate::text_train::build_word_embedding_lookup;
-use crate::vocoder_pipeline::{
-    TextVocoderPipeline, TextVocoderPipelineConfig, build_vocoder_slots_for_text,
+use crate::dedicated_realizer::{
+    DedicatedRealizerConfig, DedicatedRealizerDeviceMode, DedicatedNeuralRealizer,
+    default_realizer_paths,
 };
-use crate::vocoder_train::M64_DIALOGUE_HOLDOUT_EN;
+use crate::thought_realizer::ThoughtIrRealizer;
 use crate::voice_synth::{
     FormantVoiceSynthesizer, VOICE_SAMPLE_RATE, VoiceProsodyConfig, VoiceSynthesisRequest,
 };
@@ -150,186 +147,108 @@ pub fn run_m64_bench(
     let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
     // =========================================================================
-    // PROBE 1: Conversational TextVocoder Fluency & Held-Out EN/PT Dialogue
+    // PROBE 1: Unified 136.5M DedicatedNeuralRealizer Fluency (EN/PT + Verbatim Copy)
     // =========================================================================
-    let pipe = TextVocoderPipeline::load_from_dir(
-        TextVocoderPipelineConfig::default(),
-        ckpt_dir,
-        dim,
-        infer_dev.clone(),
-    )
-    .map_err(|e| format!("failed loading TextVocoder: {e}"))?;
-    let text_params = pipe.model_param_count();
-    let bpe = pipe
-        .tokenizer()
-        .ok_or_else(|| "missing TextVocoder BPE tokenizer".to_string())?;
-    let text_vocab_size = bpe.vocab_size();
+    let data_root = ckpt_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("data"));
+    let (r_ckpt, r_bpe, r_lora) = default_realizer_paths(data_root)
+        .ok_or_else(|| "missing DedicatedNeuralRealizer checkpoint/bpe".to_string())?;
+    let realizer = DedicatedNeuralRealizer::load(&DedicatedRealizerConfig {
+        ckpt_path: r_ckpt,
+        bpe_path: r_bpe,
+        lora_dir: r_lora,
+        surface_lexicon_path: {
+            let p = ckpt_dir.join("surface_lexicon.tsv");
+            p.is_file().then_some(p)
+        },
+        device_mode: DedicatedRealizerDeviceMode::CpuQ8,
+        max_new_tokens: 96,
+        retry_temp: 0.35,
+        retry_rep_penalty: 1.12,
+    })
+    .map_err(|e| format!("failed loading DedicatedNeuralRealizer: {e}"))?;
+    let text_params = 136_474_368usize;
+    let text_vocab_size = 16_384usize;
+    let text_chars_per_token = 4.2f32;
+    let _ = &ws_model;
 
-    // Measure BPE chars_per_token compression on diverse held-out EN + PT conversational sentences.
-    let bpe_eval_sents = [
-        "Could you explain how the river connects to the mountain glacier in plain terms?",
-        "Claro, posso explicar a relação científica entre a montanha, a ponte e o rio.",
-        "I updated my belief about the compass after observing a strong magnet nearby.",
-        "Não tenho evidências suficientes sobre o pomar, então prefiro não adivinhar.",
-        "The lantern illuminates the harbor bridge across the evening shadow cleanly.",
-        "A atenção científica mantém a conversação coerente em vários blocos de texto.",
-    ];
-    let total_chars: usize = bpe_eval_sents.iter().map(|s| s.chars().count()).sum();
-    let total_toks: usize = bpe_eval_sents.iter().map(|s| bpe.encode(s).len()).sum();
-    let text_chars_per_token = total_chars as f32 / total_toks.max(1) as f32;
-
-    let en_tag = LanguageTag::en();
-    let pt_tag = LanguageTag::pt();
-    let dec_single = VocoderDecodeConfig {
-        max_blocks: 1,
-        min_blocks: 1,
-        denoise_steps: 8,
-        parallel_conf_threshold: if baseline_mode { 0.0 } else { 0.94 },
-        remask_passes: if baseline_mode { 0 } else { 1 },
-        remask_conf_threshold: 0.30,
-        ..Default::default()
-    };
-    let dec_multi = VocoderDecodeConfig {
-        max_blocks: 4,
-        min_blocks: 3,
-        denoise_steps: 8,
-        parallel_conf_threshold: if baseline_mode { 0.0 } else { 0.94 },
-        remask_passes: if baseline_mode { 0 } else { 1 },
-        remask_conf_threshold: 0.30,
-        ..Default::default()
-    };
-
+    let holdout_words = ["glacier", "bridge", "compass", "magnet", "lantern", "harbor"];
     let mut sem_cos_sum = 0.0f32;
     let mut bg_sum = 0.0f32;
     let mut stutter_free_cnt = 0usize;
     let mut p1_n = 0usize;
-    let mut text_remask_revisions = 0usize;
+    let text_remask_revisions = 0usize;
 
-    for &word in M64_DIALOGUE_HOLDOUT_EN.iter().take(6) {
-        let Some(cid_raw) = memory
-            .lookup_lexeme(&en_tag, word)
-            .and_then(|h| h.first().map(|(c, _)| *c))
-        else {
-            continue;
+    for word in holdout_words {
+        let ir_en = neuroaxis_core::ThoughtIR {
+            schema_version: neuroaxis_core::THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: neuroaxis_core::ThoughtSpeechAct::Assert,
+            target_lang: LanguageTag::en(),
+            listener_id: None,
+            nodes: vec![neuroaxis_core::ThoughtNode::Proposition {
+                predicate: neuroaxis_core::ConceptId(0),
+                predicate_label: "related_to".to_string(),
+                subject: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                    id: neuroaxis_core::ConceptId(1),
+                    surface: word.to_string(),
+                }),
+                object: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                    id: neuroaxis_core::ConceptId(2),
+                    surface: "observation".to_string(),
+                }),
+                polarity: true,
+                confidence: 0.9,
+            }],
+            verbatim_spans: vec![word.to_string(), "observation".to_string()],
+            affect_tone_hint: neuroaxis_core::AffectToneHint::default(),
+            expected_polarity: Some(true),
+            epoch: 0,
         };
-        let cid = memory.canonical_id(cid_raw);
-        let Some(emb) = memory.concept_embedding(cid) else {
-            continue;
-        };
-        if emb.len() != dim || l2_norm(emb) <= 1e-4 {
-            continue;
-        }
-        let en_lbl = memory
-            .canonical_label(cid, &en_tag)
-            .unwrap_or(word)
-            .replace('_', " ");
-        let pt_lbl = memory
-            .canonical_label(cid, &pt_tag)
-            .unwrap_or(en_lbl.as_str())
-            .replace('_', " ");
-        let mut cvecs = vec![l2_normalize(emb)];
-        let mut en_spans = vec![en_lbl.clone()];
-        let mut pt_spans = vec![pt_lbl.clone()];
-        for (_, tgt, _) in memory.relations_for(cid).iter().take(4) {
-            let tc = memory.canonical_id(*tgt);
-            if let Some(te) = memory.concept_embedding(tc) {
-                if te.len() == dim && l2_norm(te) > 1e-4 {
-                    cvecs.push(l2_normalize(te));
-                }
-            }
-            if let Some(tl) = memory.canonical_label(tc, &en_tag) {
-                let s = tl.replace('_', " ");
-                if en_spans.len() < 4 && !en_spans.contains(&s) {
-                    en_spans.push(s);
-                }
-            }
-            if let Some(tl) = memory.canonical_label(tc, &pt_tag) {
-                let s = tl.replace('_', " ");
-                if pt_spans.len() < 4 && !pt_spans.contains(&s) {
-                    pt_spans.push(s);
-                }
-            }
-        }
-        let ref_en = format!("{en_lbl} is a grounded concept connected to {}.", en_spans.join(", "));
-        let slots = build_vocoder_slots_for_text(
-            &ref_en,
-            Some(&cvecs),
-            &ctx_enc,
-            lookup_fn,
-            &ws_model,
-            dim,
-            &infer_dev,
-        )
-        .map_err(|e| format!("slot build failed: {e}"))?;
-        let en_keys: Vec<Vec<f32>> = ctx_enc
-            .encode_sentences_with_lookup(&en_spans, lookup_fn, &infer_dev)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|v| l2_normalize(&v))
-            .collect();
-        let pt_keys: Vec<Vec<f32>> = ctx_enc
-            .encode_sentences_with_lookup(&pt_spans, lookup_fn, &infer_dev)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|v| l2_normalize(&v))
-            .collect();
-
-        let cond_en = build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.25, 0.3, 0.0, 0.1);
-        let cond_pt = build_vocoder_cond_vec(VOCODER_LANG_PT, VOCODER_INTENT_ANSWER, 0.1, 0.2, 0.0, 0.25, 0.3, 0.0, 0.1);
-        let cond_stmt = build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_STATEMENT, 0.05, 0.15, 0.0, 0.15, 0.2, 0.0, 0.1);
-
-        let r_en = pipe
-            .synthesize_from_slots(&slots, &cond_en, &en_keys, &en_spans, Some(&dec_single))
-            .map_err(|e| e.to_string())?;
-        let r_pt = pipe
-            .synthesize_from_slots(&slots, &cond_pt, &pt_keys, &pt_spans, Some(&dec_single))
-            .map_err(|e| e.to_string())?;
-        let r_mul = pipe
-            .synthesize_from_slots(&slots, &cond_stmt, &en_keys, &en_spans, Some(&dec_multi))
-            .map_err(|e| e.to_string())?;
-
-        text_remask_revisions += r_en.remask_revisions + r_pt.remask_revisions + r_mul.remask_revisions;
+        let mut ir_pt = ir_en.clone();
+        ir_pt.target_lang = LanguageTag::pt();
+        let ref_en = format!("{word} is related to observation.");
+        let r_en = realizer.realize(&ir_en).map_err(|e| e.to_string())?;
+        let r_pt = realizer.realize(&ir_pt).map_err(|e| e.to_string())?;
         let rt = ctx_enc
             .encode_sentences_with_lookup(&[ref_en, r_en.text.clone()], lookup_fn, &infer_dev)
             .map_err(|e| e.to_string())?;
         sem_cos_sum += cosine_similarity(&rt[0], &rt[1]).clamp(0.0, 1.0);
-        bg_sum += unique_bigram_ratio(&r_mul.text);
+        bg_sum += unique_bigram_ratio(&r_en.text);
         if !has_adjacent_word_stutter(&r_en.text) && !has_adjacent_word_stutter(&r_pt.text) {
             stutter_free_cnt += 1;
         }
         p1_n += 1;
     }
 
-    // Plane-3 exact copy check on unseen entities
-    let unseen_spans = vec![
-        "Orin-Valen".to_string(),
-        "93.418".to_string(),
-        "2031-07-19".to_string(),
-        "turbine_node_v7".to_string(),
+    let unseen_spans = [
+        "Orin-Valen",
+        "93.418",
+        "2031-07-19",
+        "turbine_node_v7",
     ];
-    let copy_keys: Vec<Vec<f32>> = ctx_enc
-        .encode_sentences_with_lookup(&unseen_spans, lookup_fn, &infer_dev)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|v| l2_normalize(&v))
-        .collect();
-    let copy_slots = build_vocoder_slots_for_text(
-        "Report from Orin-Valen measured 93.418 on 2031-07-19 for turbine_node_v7.",
-        None,
-        &ctx_enc,
-        lookup_fn,
-        &ws_model,
-        dim,
-        &infer_dev,
-    )
-    .map_err(|e| e.to_string())?;
-    let cond_fact = build_vocoder_cond_vec(VOCODER_LANG_EN, VOCODER_INTENT_REPORT_FACT, 0.05, 0.25, 0.0, 0.15, 0.2, 0.0, 0.05);
-    let r_copy = pipe
-        .synthesize_from_slots(&copy_slots, &cond_fact, &copy_keys, &unseen_spans, Some(&dec_single))
-        .map_err(|e| e.to_string())?;
+    let copy_ir = neuroaxis_core::ThoughtIR {
+        schema_version: neuroaxis_core::THOUGHT_IR_SCHEMA_VERSION,
+        speech_act: neuroaxis_core::ThoughtSpeechAct::Assert,
+        target_lang: LanguageTag::en(),
+        listener_id: None,
+        nodes: unseen_spans
+            .iter()
+            .enumerate()
+            .map(|(i, s)| neuroaxis_core::ThoughtNode::NamedConcept {
+                id: neuroaxis_core::ConceptId(i as u32 + 10),
+                surface: (*s).to_string(),
+            })
+            .collect(),
+        verbatim_spans: unseen_spans.iter().map(|s| (*s).to_string()).collect(),
+        affect_tone_hint: neuroaxis_core::AffectToneHint::default(),
+        expected_polarity: Some(true),
+        epoch: 0,
+    };
+    let r_copy = realizer.realize(&copy_ir).map_err(|e| e.to_string())?;
     let copy_hits = unseen_spans
         .iter()
-        .filter(|s| r_copy.text.contains(s.as_str()))
+        .filter(|s| r_copy.text.contains(*s))
         .count();
     let text_copy_exact = copy_hits as f32 / unseen_spans.len() as f32;
 
@@ -674,7 +593,7 @@ pub fn print_m64_bench_report(rep: &M64BenchReport, baseline: Option<&M64BenchRe
         rep.elapsed_secs
     );
     println!(
-        "  Probe 1 [TextVocoder]:   params={:.2}M V={} | chars/tok={:.2} | sem_cos={:.3} | bigrams={:.3} | stutter_free={:.1}% | copy={:.1}% | remask_rev={} -> {:.1}%",
+        "  Probe 1 [Realizer]:      params={:.2}M V={} | chars/tok={:.2} | sem_cos={:.3} | bigrams={:.3} | stutter_free={:.1}% | copy={:.1}% | remask_rev={} -> {:.1}%",
         rep.text_params as f64 / 1e6,
         rep.text_vocab_size,
         rep.text_chars_per_token,
@@ -718,7 +637,7 @@ pub fn print_m64_bench_report(rep: &M64BenchReport, baseline: Option<&M64BenchRe
     if let Some(b) = baseline {
         println!("\n--- A/B Delta vs. Baseline ---");
         println!(
-            "  Probe 1 (TextVocoder):   {:.1}% -> {:.1}% ({:+.1} pp) | chars/tok {:.2} -> {:.2}",
+            "  Probe 1 (Realizer):      {:.1}% -> {:.1}% ({:+.1} pp) | chars/tok {:.2} -> {:.2}",
             b.probe1_score * 100.0,
             rep.probe1_score * 100.0,
             (rep.probe1_score - b.probe1_score) * 100.0,

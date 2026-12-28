@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use neuroaxis_core::{
     CognitiveAction, LanguageTag, PolicyActionKind, SensoryInput, ThoughtState,
 };
-use neuroaxis_grounding::CodeLang;
 use neuroaxis_memory::IngestionCursorStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::code_sandbox::CodeLang;
 
 use crate::daemon::{
     DaemonMetricSample, DaemonStatus, StudyJobKind, StudyJobSpec, StudyQueueState,
@@ -312,7 +313,7 @@ fn tool_definitions() -> Vec<Value> {
         },
         ToolDef {
             name: "synthesize_code",
-            description: "Synthesize a scoped Rust or Python AST-hole template using Neuroaxis's native BD3-LM CodeVocoder + sandboxed rustc/python3 verification (requires daemon started with --code-vocoder).",
+            description: "Synthesize a scoped Rust or Python function using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed rustc/python3 verification.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -329,7 +330,7 @@ fn tool_definitions() -> Vec<Value> {
         },
         ToolDef {
             name: "repair_code",
-            description: "Auto-localize and repair a failing scoped Rust or Python function using Neuroaxis's native BD3-LM CodeVocoder + sandboxed compiler diagnostics (requires daemon started with --code-vocoder).",
+            description: "Auto-localize and repair a failing scoped Rust or Python function using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed compiler diagnostics.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1196,14 +1197,13 @@ fn format_status_line(st: &DaemonStatus) -> String {
     } else {
         "active"
     };
-    let tv_state = if st.enable_text_vocoder { "on" } else { "off" };
-    let cv_state = if st.enable_code_vocoder || e.has_code_vocoder {
+    let r_state = if st.enable_realizer || e.has_code_realizer {
         "on"
     } else {
         "off"
     };
     format!(
-        "epoch={} | sleeps={} | core={}({}s,{:?},T={}) | jepa1={}(ticks={}) | vocoders=text:{},code:{} | concepts={} (nameless={}, merged={}, quar={}) | rb={} worst_dom={:?}:{} | active={:?} | pending={} done={} items={} | step={:.2}ms | rss={:.1}MiB vram={:.2}MiB",
+        "epoch={} | sleeps={} | core={}({}s,{:?},T={}) | jepa1={}(ticks={}) | realizer={} | concepts={} (nameless={}, merged={}, quar={}) | rb={} worst_dom={:?}:{} | active={:?} | pending={} done={} items={} | step={:.2}ms | rss={:.1}MiB vram={:.2}MiB",
         e.epoch,
         e.sleep_cycles,
         e.workspace_profile,
@@ -1212,8 +1212,7 @@ fn format_status_line(st: &DaemonStatus) -> String {
         e.last_think_steps,
         j1_state,
         st.jepa1_snapshot.ticks,
-        tv_state,
-        cv_state,
+        r_state,
         e.concepts,
         e.nameless,
         e.merged,
@@ -1848,7 +1847,7 @@ mod tests {
         let res_json: Value = serde_json::from_str(res_text).expect("valid resource JSON");
         assert_eq!(res_json["daemon_running"], true);
 
-        // Calling synthesize_code without --code-vocoder returns a clean tool error without panicking.
+        // Calling synthesize_code without a mounted DedicatedNeuralRealizer returns a clean tool error without panicking.
         let code_err = parse_reply(
             &mut proxy,
             &json!({
@@ -1870,7 +1869,7 @@ mod tests {
         assert!(
             code_err["result"]["content"][0]["text"]
                 .as_str()
-                .is_some_and(|m| m.contains("CodeVocoder"))
+                .is_some_and(|m| m.contains("DedicatedNeuralRealizer"))
         );
 
         // Clean shutdown via MCP control tool, wait for daemon thread exit, verify offline fallback.

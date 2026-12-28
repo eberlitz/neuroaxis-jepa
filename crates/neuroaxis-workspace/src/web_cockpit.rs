@@ -22,9 +22,10 @@ use neuroaxis_core::{
     AffectSnapshot, CognitiveAction, EegPacket, LanguageTag, RuntimeMemoryStats,
     S1TelemetrySnapshot, SensoryInput,
 };
-use neuroaxis_grounding::CodeLang;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+use crate::code_sandbox::CodeLang;
 
 use crate::daemon::{DaemonMetricSample, DaemonStatus, read_metrics_history};
 use crate::ipc::IpcClient;
@@ -1659,27 +1660,27 @@ pub const COCKPIT_HTML: &str = r##"<!DOCTYPE html>
   </section>
 
   <section>
-    <h2><span>Phase 10 Native Vocoders (BD3-LM)</span><span id="voc-badge" class="badge">text:off · code:off</span></h2>
+    <h2><span>Unified 136.5M Realizer (ThoughtIR / CodeEditIR)</span><span id="voc-badge" class="badge">off</span></h2>
     <div class="grid2">
-      <div class="kv"><span>TextVocoder</span><b id="voc-text">off</b></div>
-      <div class="kv"><span>CodeVocoder</span><b id="voc-code">off</b></div>
-      <div class="kv"><span>Code Pass / Attempt</span><b id="voc-stats">0 / 0</b></div>
-      <div class="kv"><span>Repair Rounds</span><b id="voc-repairs">0</b></div>
+      <div class="kv"><span>Prose Realizer</span><b id="voc-text">off</b></div>
+      <div class="kv"><span>Code Realizer</span><b id="voc-code">off</b></div>
+      <div class="kv"><span>Code Pass / Runs</span><b id="voc-stats">0 / 0</b></div>
+      <div class="kv"><span>Mean Latency</span><b id="voc-repairs">0.0 ms</b></div>
     </div>
     <div class="chat-row" style="margin-top:8px;">
       <select id="code-mode"><option value="synthesize">Synthesize</option><option value="repair">Repair</option></select>
       <select id="code-lang"><option value="rust">Rust</option><option value="python">Python</option></select>
       <input id="code-goal" type="text" placeholder="Goal (e.g. Rust function returning sum of a and b)..." />
-      <button onclick="runCodeVocoder()">Run</button>
+      <button onclick="runCodeRealizer()">Run</button>
     </div>
     <div class="chat-row">
       <input id="code-syms" type="text" placeholder="Symbols CSV (e.g. a,b)" />
-      <input id="code-src" type="text" placeholder="Template with /*HOLE:expr_body:16*/ or broken code..." />
+      <input id="code-src" type="text" placeholder="Template or broken code..." />
     </div>
     <div class="chat-row">
       <input id="code-tests" type="text" placeholder="Optional test harness..." />
     </div>
-    <div id="code-out" class="log" style="margin-top:6px;max-height:110px;">Start daemon with --code-vocoder to run scoped Rust/Python synthesis or repair.</div>
+    <div id="code-out" class="log" style="margin-top:6px;max-height:110px;">Uses DedicatedNeuralRealizer (CpuQ8, 0.0 MiB VRAM) for Rust/Python synthesis or repair.</div>
   </section>
 
   <section>
@@ -2016,14 +2017,14 @@ async function refreshStatus() {
       document.getElementById('jepa1-expert').textContent = j1.active_expert || 0;
       document.getElementById('jepa1-nmi').textContent = j1.nmi_escalations || 0;
       document.getElementById('jepa1-imm').textContent = String(j1.weights_immutable_awake !== false);
-      const tv = !!ds.enable_text_vocoder;
-      const cv = !!ds.enable_code_vocoder || !!eng.has_code_vocoder;
-      document.getElementById('voc-badge').textContent = `text:${tv ? 'on' : 'off'} · code:${cv ? 'on' : 'off'}`;
-      document.getElementById('voc-text').textContent = tv ? 'loaded (BD3-LM)' : 'off';
-      document.getElementById('voc-code').textContent = cv ? 'loaded (BD3-LM)' : 'off';
-      const cs = eng.code_vocoder_stats || {};
-      document.getElementById('voc-stats').textContent = `${cs.syntheses_passed || 0} / ${cs.syntheses_attempted || 0}`;
-      document.getElementById('voc-repairs').textContent = cs.total_repair_rounds || 0;
+      const realizerOn = !!ds.enable_realizer || !!eng.has_code_realizer;
+      document.getElementById('voc-badge').textContent = realizerOn ? 'on (CpuQ8)' : 'off';
+      document.getElementById('voc-text').textContent = realizerOn ? 'loaded (136.5M)' : 'off';
+      document.getElementById('voc-code').textContent = eng.has_code_realizer ? 'loaded (136.5M)' : 'off';
+      const cs = eng.code_realizer_stats || {};
+      const totalRuns = (cs.syntheses_run || 0) + (cs.repairs_run || 0);
+      document.getElementById('voc-stats').textContent = `${cs.passed_count || 0} / ${totalRuns}`;
+      document.getElementById('voc-repairs').textContent = `${(cs.mean_ms || 0).toFixed(1)} ms`;
     }
     if (st.latest_event) renderEvent(st.latest_event);
   } catch (e) {}
@@ -2067,7 +2068,7 @@ async function inspectWord() {
   }
 }
 
-async function runCodeVocoder() {
+async function runCodeRealizer() {
   const mode = document.getElementById('code-mode').value;
   const lang = document.getElementById('code-lang').value;
   const goal = document.getElementById('code-goal').value.trim();
@@ -2430,7 +2431,7 @@ mod tests {
             "cockpit HTML must expose JEPA-1 MOSAIC telemetry and /api/code panel"
         );
 
-        // POST /api/code when daemon was started without --code-vocoder returns clean JSON error
+        // POST /api/code when daemon was started without a DedicatedNeuralRealizer returns clean JSON error
         // with 0.0 MiB extra GPU VRAM.
         let code_payload = r#"{"mode":"synthesize","lang":"rust","goal":"return sum","code":"fn f(a: i32, b: i32) -> i32 { /*HOLE:expr_body:16*/ }","symbols":["a","b"],"tests":""}"#;
         let code_req = format!(
@@ -2446,7 +2447,7 @@ mod tests {
         assert!(
             code_val["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("CodeVocoder")),
+                .is_some_and(|e| e.contains("DedicatedNeuralRealizer")),
             "unexpected /api/code error: {code_val}"
         );
         if let Ok(c) = IpcClient::connect(&sock_path) {
