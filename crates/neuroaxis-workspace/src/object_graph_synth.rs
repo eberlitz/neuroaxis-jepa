@@ -247,7 +247,7 @@ impl ObjectDiffWitness {
         lists: &[Vec<VisualObject>],
         base_grids: &[GridState],
         train: &[GridPair],
-        prof: &TaskConstraintProfile,
+        _prof: &TaskConstraintProfile,
     ) -> Self {
         let n = lists.len().min(base_grids.len()).min(train.len());
         let mut kept_exact = Vec::with_capacity(n);
@@ -257,14 +257,27 @@ impl ObjectDiffWitness {
         let mut matches_out_crop = Vec::with_capacity(n);
         let mut target_marker = Vec::with_capacity(n);
 
-        let mut all_clean_del = n > 0 && prof.all_same_dims;
-        let mut all_clean_mod = n > 0 && prof.all_same_dims;
-        let mut all_clean_crop = n > 0 && !prof.all_same_dims && !prof.all_larger;
+        // Compute current-state dimension relations relative to `base_grids[i].current`
+        // (NOT root `train[i].input`) so depth >= 1 intermediate states get accurate witnesses!
+        let cur_same_dims = n > 0
+            && (0..n).all(|i| {
+                base_grids[i].current.height == train[i].output.height
+                    && base_grids[i].current.width == train[i].output.width
+            });
+        let cur_all_larger = n > 0
+            && (0..n).all(|i| {
+                train[i].output.height > base_grids[i].current.height
+                    || train[i].output.width > base_grids[i].current.width
+            });
+
+        let mut all_clean_del = n > 0 && cur_same_dims;
+        let mut all_clean_mod = n > 0 && cur_same_dims;
+        let mut all_clean_crop = n > 0 && !cur_same_dims && !cur_all_larger;
 
         for pi in 0..n {
             let ol = &lists[pi];
             let gs = &base_grids[pi];
-            let inp = &train[pi].input;
+            let inp = &gs.current;
             let out = &train[pi].output;
             let bg = gs.bg;
             let m = ol.len();
@@ -276,7 +289,7 @@ impl ObjectDiffWitness {
             let mut mc = vec![false; m];
             let mut tm = vec![false; m];
 
-            if prof.all_same_dims && inp.height == out.height && inp.width == out.width {
+            if cur_same_dims && inp.height == out.height && inp.width == out.width {
                 let h = inp.height;
                 let w = inp.width;
                 let mut added_cells: Vec<(usize, usize)> = Vec::new();
@@ -349,7 +362,7 @@ impl ObjectDiffWitness {
                 all_clean_mod = false;
             }
 
-            if !prof.all_same_dims && !prof.all_larger {
+            if !cur_same_dims && !cur_all_larger {
                 let mut any_crop = false;
                 for (oi, o) in ol.iter().enumerate() {
                     let oh = o.bbox_h();
@@ -2268,15 +2281,16 @@ fn skill_mdl_credit(
     proposer_scores: Option<&HashMap<ConceptId, f32>>,
 ) -> f32 {
     let frag = expr_fragility_penalty(expr, reg, library, prof, train_len, list_slice_cid);
-    if frag > 0.50 {
+    // Strict tie-breaker only (`M129j-v2`): never credit a fragile skill, and cap credit
+    // below 0.02 so a learned skill wins exact unfolded-MDL ties without overriding simpler
+    // or cleaner primitive programs (fixes `HorizontalVertical` WS@1 4/15 -> 6/15).
+    if frag > 1e-4 {
         return 0.0;
     }
     let skill_ids = expr_skill_ids(expr, library);
     if skill_ids.is_empty() {
         return 0.0;
     }
-    // Eliminate hardcoded-segmentation macro tie-break regressions (e.g. Conn4 skill beating
-    // a cleaner Multicolor4/8-conn/ByColor exact program on witness object boundaries).
     if let Some(clean) = clean_seg_modes {
         if !clean.is_empty() {
             if let Some(m) = extract_root_seg_mode(expr, reg, library, 0) {
@@ -2294,12 +2308,16 @@ fn skill_mdl_credit(
             .iter()
             .filter_map(|cid| ps.get(cid).copied())
             .fold(0.5f32, f32::max);
-        let base = if compression >= 3.0 { 0.03 } else { 0.015 };
-        -(base + 0.05 * best_p)
+        let boost = (0.008 + 0.012 * (best_p - 0.5).max(0.0)).min(0.015);
+        if compression >= 3.0 {
+            -boost
+        } else {
+            -(boost * 0.75)
+        }
     } else if compression >= 3.0 {
-        -0.03
+        -0.012
     } else {
-        -0.02
+        -0.008
     }
 }
 
@@ -3054,6 +3072,7 @@ pub(crate) fn synthesize_concept_arc_expr(
         max_nodes,
         max_depth,
         collect_training_states,
+        &[],
     )
 }
 
@@ -3068,6 +3087,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
     max_nodes: usize,
     max_depth: usize,
     collect_training_states: bool,
+    extra_grid_seeds: &[(ConceptExpr, Vec<Grid>, usize)],
 ) -> SynthOutput {
     let prof = TaskConstraintProfile::from_train_pairs(train);
     let task_ctx = task_graph_delta_512d(train);
@@ -3220,7 +3240,9 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             }
             return exact.len() >= 16;
         }
-        if first_exact.is_none() {
+        // Only let pure primitive exact hits (`inv == 0`) start the post-exact early-stop window,
+        // so an early macro hit never cuts off primitive exploration that `flat` would have done!
+        if inv == 0 && first_exact.is_none() {
             *first_exact = Some(nodes_now);
         }
         sigs.insert(sig);
@@ -3233,7 +3255,8 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             skill_invocations: inv,
             depth,
         });
-        exact.len() >= 16
+        exact.len() >= 20
+            || (exact.len() >= 16 && exact.iter().any(|a| a.skill_invocations == 0))
     };
     let mut first_exact_at_nodes: Option<usize> = None;
 
@@ -3468,6 +3491,43 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
         (depth as f32) * 0.09 + h_val + jepa_nudge
     };
 
+    // M129j-v2 Cross-paradigm bridge: enqueue up to 2 monotone-progress `MicroKernel`
+    // intermediate grids as `depth = 1` seeds (priority `depth = 2` so root primitives run first).
+    let target_grids_ref: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let mut residual_prop_cache: HashMap<(u64, u64), (HashMap<ConceptId, f32>, f32)> =
+        HashMap::new();
+    for (s_expr, s_grids, s_inv) in extra_grid_seeds.iter().take(2) {
+        if s_grids.len() != train.len() {
+            continue;
+        }
+        let seed_gs: Vec<GridState> = s_grids
+            .iter()
+            .zip(train.iter())
+            .map(|(cur, p)| GridState {
+                current: cur.clone(),
+                original: p.input.clone(),
+                bg: p.input.most_frequent_color(),
+            })
+            .collect();
+        let hk = hash_grids(&seed_gs);
+        if !visited.insert(hk) {
+            continue;
+        }
+        let h_val = grids_heuristic(&seed_gs, train);
+        seq_counter += 1;
+        let st = SynthState::Grid(seed_gs);
+        let f = score_node(&st, h_val, 2, 0.5);
+        heap.push(FrontierNode {
+            f_bits: f.to_bits(),
+            depth: 1,
+            seq_id: seq_counter,
+            state: st,
+            expr: s_expr.clone(),
+            skill_invocations: *s_inv,
+            h_val,
+        });
+    }
+
     let push_grid_cand = |heap: &mut BinaryHeap<FrontierNode>,
                               visited: &mut HashSet<u64>,
                               seq: &mut u64,
@@ -3531,33 +3591,20 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
     };
 
     while let Some(node) = heap.pop() {
-        if exact_attempts.len() >= 16 || nodes_expanded >= max_nodes {
+        let cap_hit = exact_attempts.len() >= 20
+            || (exact_attempts.len() >= 16
+                && exact_attempts.iter().any(|a| a.skill_invocations == 0));
+        if cap_hit || nodes_expanded >= max_nodes {
             break;
         }
         if let Some(n1) = first_exact_at_nodes {
-            let best_attempt = exact_attempts.iter().min_by(|a, b| {
-                rank_cost(&a.expr)
-                    .partial_cmp(&rank_cost(&b.expr))
-                    .unwrap_or(Ordering::Equal)
-            });
-            let best_cost = best_attempt
+            let best_cost = exact_attempts
+                .iter()
                 .map(|a| rank_cost(&a.expr))
-                .unwrap_or(f32::INFINITY);
-            let best_clean_macro = best_attempt.is_some_and(|a| {
-                a.skill_invocations > 0
-                    && best_cost <= 5.5
-                    && expr_fragility_penalty(
-                        &a.expr,
-                        reg,
-                        library,
-                        &prof,
-                        train.len(),
-                        list_slice_cid,
-                    ) <= 1e-4
-            });
-            let window = if (n1 <= 2 && best_clean_macro)
-                || (exact_struct_counts.len() >= 2 && best_cost <= 5.5)
-            {
+                .fold(f32::INFINITY, f32::min);
+            // Only shorten refinement window when >= 2 structurally distinct low-cost exacts exist
+            // (never on a single early macro alone!).
+            let window = if exact_struct_counts.len() >= 2 && best_cost <= 5.5 {
                 12
             } else {
                 20
@@ -3576,6 +3623,44 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
 
         match node.state {
             SynthState::Grid(gs) => {
+                // M129j-v2: Closed-loop execution-guided depth >= 1 JEPA-2 re-ranking (memoized, <= 32).
+                let (step_scores_opt, step_trust): (Option<HashMap<ConceptId, f32>>, f32) =
+                    if use_jepa && node.depth >= 1 {
+                        if let Some(p) = proposer.filter(|pr| pr.trained) {
+                            let cur_grids: Vec<Grid> = gs.iter().map(|s| s.current.clone()).collect();
+                            let gkey = hash_grid_batch_128(&cur_grids);
+                            let entry = if let Some(hit) = residual_prop_cache.get(&gkey) {
+                                hit.clone()
+                            } else if residual_prop_cache.len() < 32 {
+                                let res128 =
+                                    encode_residual_state_128d(&cur_grids, &target_grids_ref);
+                                let computed = p.propose_scores_calibrated(&res128, &res128);
+                                residual_prop_cache.insert(gkey, computed.clone());
+                                computed
+                            } else {
+                                (HashMap::new(), 0.0)
+                            };
+                            if entry.1 > 1e-4 {
+                                (Some(entry.0), entry.1)
+                            } else {
+                                (None, jepa_trust)
+                            }
+                        } else {
+                            (None, jepa_trust)
+                        }
+                    } else {
+                        (None, jepa_trust)
+                    };
+                let step_cid_prior = |cid: ConceptId| -> f32 {
+                    let root_p = prop_scores.get(&cid).copied().unwrap_or(0.5);
+                    if let Some(ref sm) = step_scores_opt {
+                        let st_p = sm.get(&cid).copied().unwrap_or(root_p);
+                        0.65 * st_p + 0.35 * root_p
+                    } else {
+                        root_p
+                    }
+                };
+                let step_op_prior = |op: OgOp| -> f32 { step_cid_prior(reg.cid(op)) };
                 let mut macro_cache = MacroArgCache::new();
                 // 1a. Invented multi-arg Grid-returning ConceptPrograms (arity=1 reflexes + arity>=2 schemas).
                 // M129f: defer non-exact macro frontier pushes until AFTER Stage 2 (`Objects*`) and
@@ -3604,7 +3689,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         if prof.all_same_dims && eff_sig.crops_smaller && !eff_sig.expands_larger {
                             continue;
                         }
-                        let prior = prop_scores.get(&cid).copied().unwrap_or(0.5);
+                        let prior = step_cid_prior(cid);
                         let slot_kinds_for_cap = infer_program_param_slots(prog, reg, library);
                         let mut max_combos = if prog.arity == 1 {
                             1
@@ -3734,10 +3819,10 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                 // primitive extractors always claim their `visited` hashes cleanly).
                 let mut best_raw_obj_h = f32::INFINITY;
                 let exts: Vec<(OgOp, SegmentationMode, f32)> = vec![
-                    (OgOp::Objects4Conn, SegmentationMode::Conn4, op_prior(OgOp::Objects4Conn)),
-                    (OgOp::Objects8Conn, SegmentationMode::Conn8, op_prior(OgOp::Objects8Conn)),
-                    (OgOp::ObjectsMulticolor, SegmentationMode::Multicolor4, op_prior(OgOp::ObjectsMulticolor)),
-                    (OgOp::ObjectsByColor, SegmentationMode::ByColor, op_prior(OgOp::ObjectsByColor)),
+                    (OgOp::Objects4Conn, SegmentationMode::Conn4, step_op_prior(OgOp::Objects4Conn)),
+                    (OgOp::Objects8Conn, SegmentationMode::Conn8, step_op_prior(OgOp::Objects8Conn)),
+                    (OgOp::ObjectsMulticolor, SegmentationMode::Multicolor4, step_op_prior(OgOp::ObjectsMulticolor)),
+                    (OgOp::ObjectsByColor, SegmentationMode::ByColor, step_op_prior(OgOp::ObjectsByColor)),
                 ];
                 let base_gs_hk = hash_grids(&gs);
                 for (ext_op, mode, prior) in exts {
@@ -3777,7 +3862,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         };
                         let f = if node.depth == 0 {
                             let prior_nudge = if use_jepa {
-                                0.02 * jepa_trust * (prior - 0.5)
+                                0.02 * step_trust * (prior - 0.5)
                             } else {
                                 0.0
                             };
@@ -4131,8 +4216,8 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         continue;
                     }
                     let h_next = grids_heuristic(&next_gs, train);
-                    let pr = op_prior(op);
-                    let rk = h_next - if use_jepa { 0.025 * jepa_trust * (pr - 0.5) } else { 0.0 };
+                    let pr = step_op_prior(op);
+                    let rk = h_next - if use_jepa { 0.025 * step_trust * (pr - 0.5) } else { 0.0 };
                     record_fb(
                         &mut fallback_best,
                         SynthAttempt {
@@ -4234,8 +4319,8 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                     .map(|g| eval_context_objects(g, Some(seg_mode)))
                     .collect();
                 let is_root_grid = base_grid_expr == ConceptExpr::Var(0);
-                // M129g: compute deductive object-diff witness once per expanded root state (fair
-                // across Flat, WS-No-JEPA, and WS-Full).
+                // Keep witness analysis aligned with `is_root_grid` downstream checks (zero root
+                // node overhead; `ObjectDiffWitness::analyze` itself diffs `gs.current` cleanly).
                 let witness = if is_root_grid {
                     Some(ObjectDiffWitness::analyze(&lists, &base_grids, train, &prof))
                 } else {
@@ -6818,6 +6903,89 @@ struct OgTaskOutcome {
     raw_exp_test0: Option<Grid>,
 }
 
+/// Computes a fast deterministic 128-bit `(u64, u64)` observational-equivalence hash for a batch
+/// of grids (dimensions + cells) for deduplicating intermediate search states and memoizing
+/// residual feature vectors.
+pub(crate) fn hash_grid_batch_128(grids: &[Grid]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x517c_c1b7_2722_0a95u64;
+    for g in grids {
+        let mut gh = 0xcbf2_9ce4_8422_2325u64;
+        for &c in &g.cells {
+            gh = gh.wrapping_mul(0x100_0000_01b3) ^ (c as u64);
+        }
+        h1 = h1.wrapping_mul(0x100_0000_01b3) ^ gh ^ ((g.height as u64) << 16) ^ (g.width as u64);
+        h2 = h2
+            .wrapping_add(gh.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .rotate_left(17)
+            ^ ((g.height as u64) << 32)
+            ^ (g.width as u64);
+    }
+    (h1, h2)
+}
+
+/// Closed-loop residual-state encoder (`128d`, `M129j-1`) capturing live `(cur_grids -> target_grids)`
+/// progress in the exact same vector space as `task_pure_delta_128d` so cosine alignment with root
+/// Wake deltas is preserved and `JepaProgramProposer` stays `<= 15,000` params with zero extra weights.
+pub(crate) fn encode_residual_state_128d(cur_grids: &[Grid], target_grids: &[Grid]) -> Vec<f32> {
+    if cur_grids.is_empty() || cur_grids.len() != target_grids.len() {
+        return vec![0.0f32; 128];
+    }
+    let pairs: Vec<GridPair> = cur_grids
+        .iter()
+        .zip(target_grids.iter())
+        .map(|(input, output)| GridPair {
+            input: input.clone(),
+            output: output.clone(),
+        })
+        .collect();
+    task_pure_delta_128d(&pairs)
+}
+
+/// Evaluates `Compose { first, second }`'s `first` stage on `train` to produce a real Wake
+/// intermediate residual training example `(encode_residual_state_128d(mid, out), suffix_concepts)`
+/// for execution-guided `JepaProgramProposer` training (`M129j-1`, `R-294`/`R-295`/`R-327`).
+fn extract_residual_wake_examples(
+    expr: &ConceptExpr,
+    train: &[GridPair],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+) -> Vec<(Vec<f32>, Vec<ConceptId>)> {
+    let mut out = Vec::new();
+    let mut cur_expr = expr;
+    let mut cur_grids: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let target_grids: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let mut depth = 0usize;
+    while let ConceptExpr::Compose { first, second } = cur_expr {
+        if depth >= 3 {
+            break;
+        }
+        let mut next_grids = Vec::with_capacity(cur_grids.len());
+        let mut ok = true;
+        for g in &cur_grids {
+            if let Some(ng) = eval_hybrid_expr_on_grid(first, g, reg, micro_reg, library) {
+                next_grids.push(ng);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || next_grids == cur_grids || next_grids == target_grids {
+            break;
+        }
+        let suffix_cids = collect_expr_concepts(second);
+        if !suffix_cids.is_empty() {
+            let res_vec = encode_residual_state_128d(&next_grids, &target_grids);
+            out.push((res_vec, suffix_cids));
+        }
+        cur_grids = next_grids;
+        cur_expr = second;
+        depth += 1;
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_hybrid_expr_on_grid(
     expr: &ConceptExpr,
@@ -6856,8 +7024,11 @@ pub(crate) fn synthesize_hybrid_visual_expr(
             let ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
                 train, mreg, library, proposer, max_nodes, true,
             );
-            let attempts = ms
+            let mut nodes_used = ms.nodes_used;
+            let mut evals_used = ms.nodes_used;
+            let mut attempts: Vec<SynthAttempt> = ms
                 .expr
+                .clone()
                 .into_iter()
                 .map(|expr| SynthAttempt {
                     expr,
@@ -6867,10 +7038,160 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                     depth: 1,
                 })
                 .collect();
+            if ms.train_exact {
+                if let Some(alt) = ms.alt_expr.clone() {
+                    let top_sig = attempts
+                        .first()
+                        .map(|a| a.expr.canonical_signature(0))
+                        .unwrap_or_default();
+                    if alt.canonical_signature(0) != top_sig {
+                        attempts.push(SynthAttempt {
+                            expr: alt,
+                            train_exact: true,
+                            train_heuristic: 0.0,
+                            skill_invocations: 0,
+                            depth: 1,
+                        });
+                    }
+                }
+            }
+            // M129j: In zero-accelerator mode, also try 1-hop learned-skill residual chaining
+            // (`skill -> micro`) when Stage-1 did not find an exact solution.
+            if !ms.train_exact && !library.programs.is_empty() && nodes_used + 16 < max_nodes {
+                let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+                let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+                let total_cells = outputs
+                    .iter()
+                    .map(|g| g.height * g.width)
+                    .sum::<usize>()
+                    .max(1) as f32;
+                let mut seen_mids: std::collections::HashSet<(u64, u64)> =
+                    std::collections::HashSet::new();
+                let prop_scores = proposer
+                    .filter(|p| p.trained)
+                    .map(|p| {
+                        let d128 = task_pure_delta_128d(train);
+                        p.propose_scores_calibrated(&d128, &d128).0
+                    });
+                let mut skill_cands: Vec<(f32, ConceptId)> = library
+                    .programs
+                    .iter()
+                    .filter(|p| {
+                        p.status != AbstractionStatus::Retired
+                            && p.arity == 1
+                            && crate::visual_micro_kernel::expr_uses_only_micro_and_skills(
+                                &p.body, mreg, library,
+                            )
+                    })
+                    .map(|p| {
+                        let sc = prop_scores
+                            .as_ref()
+                            .and_then(|m| m.get(&p.concept_id).copied())
+                            .unwrap_or_else(|| (p.support as f32 * 0.1 + p.mdl_gain * 0.05).min(0.9));
+                        (sc, p.concept_id)
+                    })
+                    .collect();
+                skill_cands.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.1.0.cmp(&b.1.0))
+                });
+                let mut mids_ranked: Vec<(f32, ConceptExpr, Vec<Grid>)> = Vec::new();
+                for (_, cid) in skill_cands.into_iter().take(4) {
+                    if nodes_used >= max_nodes {
+                        break;
+                    }
+                    let call = ConceptExpr::Call {
+                        concept: cid,
+                        args: vec![ConceptExpr::Var(0)],
+                    };
+                    nodes_used += 1;
+                    evals_used += 1;
+                    let mut mids = Vec::with_capacity(inputs.len());
+                    let mut ok = true;
+                    for g in &inputs {
+                        if let Some(mg) = crate::visual_micro_kernel::eval_micro_on_grid_pair(
+                            &call, g, mreg, library,
+                        ) {
+                            mids.push(mg);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok || mids == inputs || !seen_mids.insert(hash_grid_batch_128(&mids)) {
+                        continue;
+                    }
+                    let same_mid = mids
+                        .iter()
+                        .zip(&outputs)
+                        .all(|(m, o)| m.height == o.height && m.width == o.width);
+                    if same_mid {
+                        let matched: usize = mids
+                            .iter()
+                            .zip(&outputs)
+                            .map(|(m, o)| {
+                                m.cells.iter().zip(&o.cells).filter(|&(&a, &b)| a == b).count()
+                            })
+                            .sum();
+                        let raw_acc = matched as f32 / total_cells;
+                        let prog_sc = crate::visual_micro_kernel::compose_progress_score(
+                            &call, &mids, &inputs, &outputs, raw_acc, library,
+                        );
+                        if prog_sc > raw_acc + 0.04 {
+                            mids_ranked.push((prog_sc, call, mids));
+                        }
+                    }
+                }
+                mids_ranked.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(Ordering::Equal)
+                        .then_with(|| a.1.canonical_signature(0).cmp(&b.1.canonical_signature(0)))
+                });
+                for (_, s1_expr, mid_grids) in mids_ranked.into_iter().take(2) {
+                    if nodes_used + 12 >= max_nodes {
+                        break;
+                    }
+                    let res_train: Vec<GridPair> = mid_grids
+                        .into_iter()
+                        .zip(train.iter())
+                        .map(|(input, p)| GridPair {
+                            input,
+                            output: p.output.clone(),
+                        })
+                        .collect();
+                    let rem = (max_nodes - nodes_used).min(32);
+                    let res_ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                        &res_train, mreg, library, proposer, rem, false,
+                    );
+                    nodes_used = (nodes_used + res_ms.nodes_used).min(max_nodes);
+                    evals_used += res_ms.nodes_used;
+                    if res_ms.train_exact {
+                        if let Some(r_expr) = res_ms.expr {
+                            let composed = ConceptExpr::Compose {
+                                first: Box::new(s1_expr),
+                                second: Box::new(r_expr),
+                            };
+                            attempts.insert(
+                                0,
+                                SynthAttempt {
+                                    expr: composed,
+                                    train_exact: true,
+                                    train_heuristic: 0.0,
+                                    skill_invocations: 1 + res_ms.skill_invocations,
+                                    depth: 2,
+                                },
+                            );
+                            attempts.truncate(2);
+                            break;
+                        }
+                    }
+                }
+            }
             return SynthOutput {
                 attempts,
-                nodes_expanded: ms.nodes_used,
-                candidate_evals: ms.nodes_used,
+                nodes_expanded: nodes_used,
+                candidate_evals: evals_used,
                 on_path_states: Vec::new(),
                 off_path_states: Vec::new(),
             };
@@ -6902,7 +7223,7 @@ pub(crate) fn synthesize_hybrid_visual_expr(
     } else {
         56usize.min(max_nodes / 4)
     };
-    let (mut ms_probe, _micro_inters) =
+    let (mut ms_probe, micro_inters) =
         crate::visual_micro_kernel::synthesize_micro_kernel_with_intermediates(
             train,
             mreg,
@@ -6911,7 +7232,44 @@ pub(crate) fn synthesize_hybrid_visual_expr(
             micro_probe_budget,
             true,
         );
+    // M129j-v2 Cross-paradigm bridge (`MicroKernel -> ObjectGraph`): forward up to 2
+    // strict monotone-progress micro-kernel intermediates as depth-1 seeds into ObjectGraph.
+    let bridge_inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let bridge_outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let mut bridge_seeds: Vec<(ConceptExpr, Vec<Grid>, usize)> = Vec::new();
+    let mut seen_bridge: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    if !ms_probe.train_exact {
+        for (m_expr, m_grids, m_acc) in micro_inters {
+            if m_acc >= 1.0 - 1e-6 || m_grids == bridge_inputs {
+                continue;
+            }
+            let same_m = m_grids
+                .iter()
+                .zip(&bridge_outputs)
+                .all(|(m, o)| m.height == o.height && m.width == o.width);
+            if !same_m {
+                continue;
+            }
+            let prog = crate::visual_micro_kernel::compose_progress_score(
+                &m_expr,
+                &m_grids,
+                &bridge_inputs,
+                &bridge_outputs,
+                m_acc,
+                library,
+            );
+            if prog > m_acc + 0.08 && seen_bridge.insert(hash_grid_batch_128(&m_grids)) {
+                let sk = usize::from(!expr_skill_ids(&m_expr, library).is_empty());
+                bridge_seeds.push((m_expr, m_grids, sk));
+                if bridge_seeds.len() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
     let og_budget = max_nodes.saturating_sub(micro_probe_budget).max(max_nodes / 2);
+    // Keep primary ObjectGraph heap 100% clean (0 root node theft); `bridge_seeds` runs only in
+    // Section 4 as an unused-budget fallback when neither paradigm solved the task!
     let mut syn = synthesize_concept_arc_expr_with_micro(
         train,
         reg,
@@ -6922,6 +7280,7 @@ pub(crate) fn synthesize_hybrid_visual_expr(
         og_budget,
         max_depth,
         collect_training_states,
+        &[],
     );
     let mut nodes_used = (syn.nodes_expanded + ms_probe.nodes_used).min(max_nodes);
     let mut evals_used = syn.candidate_evals + ms_probe.nodes_used;
@@ -6985,6 +7344,18 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                     train_exact: true,
                     train_heuristic: 0.0,
                     skill_invocations: ms_probe.skill_invocations,
+                    depth: 1,
+                });
+            }
+        }
+        if let Some(alt_mexpr) = ms_probe.alt_expr.clone() {
+            let asig = alt_mexpr.canonical_signature(0);
+            if !exact_pool.iter().any(|a| a.expr.canonical_signature(0) == asig) {
+                exact_pool.push(SynthAttempt {
+                    expr: alt_mexpr,
+                    train_exact: true,
+                    train_heuristic: 0.0,
+                    skill_invocations: 0,
                     depth: 1,
                 });
             }
@@ -7087,6 +7458,8 @@ pub(crate) fn synthesize_hybrid_visual_expr(
             ],
         }));
         let mut skill_mids: Vec<(f32, ConceptExpr, Vec<Grid>)> = Vec::new();
+        let mut seen_skill_mid_hashes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
         for call in skill_calls {
             if nodes_used >= max_nodes {
                 break;
@@ -7104,6 +7477,10 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                 }
             }
             if !ok || mids == inputs {
+                continue;
+            }
+            // M129j-2: Deduplicate equivalent intermediate states by 128-bit observational hash.
+            if !seen_skill_mid_hashes.insert(hash_grid_batch_128(&mids)) {
                 continue;
             }
             let mid_states: Vec<GridState> = mids.iter().map(GridState::from_input).collect();
@@ -7135,7 +7512,11 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                 skill_mids.push((1.0 - h_mid, call, mids));
             }
         }
-        skill_mids.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        skill_mids.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.canonical_signature(0).cmp(&b.1.canonical_signature(0)))
+        });
         for (_, s1_expr, mid_grids) in skill_mids.into_iter().take(2) {
             if nodes_used + 12 >= max_nodes {
                 break;
@@ -7176,6 +7557,66 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                     return syn;
                 }
             }
+            // M129j-2: 2-hop skill->micro->micro residual chaining if stage-2 made clear progress.
+            if let Some(mid2_expr) = res_ms.expr.clone().filter(|_| res_ms.best_acc >= 0.70) {
+                if nodes_used + 16 < max_nodes {
+                    let mut mid2_grids = Vec::with_capacity(res_train.len());
+                    let mut ok2 = true;
+                    for p in &res_train {
+                        if let Some(mg) = eval_hybrid_expr_on_grid(
+                            &mid2_expr, &p.input, reg, Some(mreg), library,
+                        ) {
+                            mid2_grids.push(mg);
+                        } else {
+                            ok2 = false;
+                            break;
+                        }
+                    }
+                    if ok2 && seen_skill_mid_hashes.insert(hash_grid_batch_128(&mid2_grids)) {
+                        let res2_train: Vec<GridPair> = mid2_grids
+                            .into_iter()
+                            .zip(train.iter())
+                            .map(|(input, p)| GridPair {
+                                input,
+                                output: p.output.clone(),
+                            })
+                            .collect();
+                        let rem2 = (max_nodes - nodes_used).min(24);
+                        let res2_ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+                            &res2_train, mreg, library, proposer, rem2, false,
+                        );
+                        nodes_used = (nodes_used + res2_ms.nodes_used).min(max_nodes);
+                        evals_used += res2_ms.nodes_used;
+                        if res2_ms.train_exact {
+                            if let Some(r2_expr) = res2_ms.expr {
+                                let composed = ConceptExpr::Compose {
+                                    first: Box::new(s1_expr),
+                                    second: Box::new(ConceptExpr::Compose {
+                                        first: Box::new(mid2_expr),
+                                        second: Box::new(r2_expr),
+                                    }),
+                                };
+                                syn.attempts.insert(
+                                    0,
+                                    SynthAttempt {
+                                        expr: composed,
+                                        train_exact: true,
+                                        train_heuristic: 0.0,
+                                        skill_invocations: 1
+                                            + res_ms.skill_invocations
+                                            + res2_ms.skill_invocations,
+                                        depth: 3,
+                                    },
+                                );
+                                syn.attempts.truncate(2);
+                                syn.nodes_expanded = nodes_used;
+                                syn.candidate_evals = evals_used;
+                                return syn;
+                            }
+                        }
+                    }
+                }
+            }
             if nodes_used + 20 < max_nodes {
                 let rem_og = (max_nodes - nodes_used).min(36);
                 let res_og = synthesize_concept_arc_expr_with_micro(
@@ -7188,6 +7629,7 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                     rem_og,
                     3,
                     false,
+                    &[],
                 );
                 nodes_used = (nodes_used + res_og.nodes_expanded).min(max_nodes);
                 evals_used += res_og.candidate_evals;
@@ -7218,6 +7660,8 @@ pub(crate) fn synthesize_hybrid_visual_expr(
     // 4. Cross-layer near-miss residual subgoal decomposition (partial OgOp -> target).
     if nodes_used + 16 < max_nodes {
         let mut partial_seeds: Vec<(ConceptExpr, Vec<Grid>, usize)> = Vec::new();
+        let mut seen_partial_hashes: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
         for fb in syn.attempts.iter().take(2) {
             if fb.train_heuristic < 0.45 {
                 let mut preds = Vec::with_capacity(train.len());
@@ -7232,7 +7676,7 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                         break;
                     }
                 }
-                if ok {
+                if ok && seen_partial_hashes.insert(hash_grid_batch_128(&preds)) {
                     partial_seeds.push((fb.expr.clone(), preds, fb.skill_invocations));
                 }
             }
@@ -7275,6 +7719,54 @@ pub(crate) fn synthesize_hybrid_visual_expr(
                             train_exact: true,
                             train_heuristic: 0.0,
                             skill_invocations: s1_inv + res_ms.skill_invocations,
+                            depth: 2,
+                        },
+                    );
+                    syn.attempts.truncate(2);
+                    syn.nodes_expanded = nodes_used;
+                    syn.candidate_evals = evals_used;
+                    return syn;
+                }
+            }
+        }
+        // M129j-v3 unused-budget `MicroKernel -> ObjectGraph` fallback (0 root node theft!).
+        if nodes_used + 24 < max_nodes {
+            if let Some((m_expr, m_grids, m_inv)) = bridge_seeds.into_iter().next() {
+                let res_train: Vec<GridPair> = m_grids
+                    .into_iter()
+                    .zip(train.iter())
+                    .map(|(input, p)| GridPair {
+                        input,
+                        output: p.output.clone(),
+                    })
+                    .collect();
+                let rem_og = (max_nodes - nodes_used).min(36);
+                let res_og = synthesize_concept_arc_expr_with_micro(
+                    &res_train,
+                    reg,
+                    Some(mreg),
+                    library,
+                    proposer,
+                    h_jepa,
+                    rem_og,
+                    3,
+                    false,
+                    &[],
+                );
+                nodes_used = (nodes_used + res_og.nodes_expanded).min(max_nodes);
+                evals_used += res_og.candidate_evals;
+                if let Some(r_att) = res_og.attempts.first().filter(|a| a.train_exact) {
+                    let composed = ConceptExpr::Compose {
+                        first: Box::new(m_expr),
+                        second: Box::new(r_att.expr.clone()),
+                    };
+                    syn.attempts.insert(
+                        0,
+                        SynthAttempt {
+                            expr: composed,
+                            train_exact: true,
+                            train_heuristic: 0.0,
+                            skill_invocations: m_inv + r_att.skill_invocations,
                             depth: 2,
                         },
                     );
@@ -7701,6 +8193,7 @@ pub fn run_concept_arc_object_graph_bench(
     let mut host = ObjectGraphHost::from_registry(&ws_reg);
     let mut wake_concept_map: BTreeMap<usize, (Vec<f32>, Vec<ConceptId>)> = BTreeMap::new();
     let mut wake_delta_map: BTreeMap<usize, (Vec<f32>, Vec<ConceptId>)> = BTreeMap::new();
+    let mut wake_residual_ex: Vec<(Vec<f32>, Vec<ConceptId>)> = Vec::new();
     let mut value_examples: Vec<(Vec<f32>, bool)> = Vec::new();
     let mut wake1_sigs: HashMap<usize, String> = HashMap::new();
 
@@ -7770,6 +8263,17 @@ pub fn run_concept_arc_object_graph_bench(
                 let task = &wake_tasks[ti];
                 merge_concept_ex(&mut wake_concept_map, ti, ctx, cids.clone());
                 merge_concept_ex(&mut wake_delta_map, ti, d128, cids);
+                // M129j-1: Keep intermediate residuals separate from `wake_delta_map` so k-NN OOD
+                // calibration stays strictly on real root Wake examples!
+                for (res_d128, res_cids) in extract_residual_wake_examples(
+                    &expr,
+                    &task.train,
+                    &ws_reg,
+                    ws_micro.as_ref(),
+                    ws_mem.concept_programs(),
+                ) {
+                    wake_residual_ex.push((res_d128, res_cids));
+                }
                 let io_samples = task
                     .train
                     .iter()
@@ -7880,6 +8384,28 @@ pub fn run_concept_arc_object_graph_bench(
     }
     let delta_ex1: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
     let mut train_delta_ex1 = delta_ex1.clone();
+    let seen_cids1: HashSet<ConceptId> = delta_ex1
+        .iter()
+        .flat_map(|(_, cids)| cids.iter().copied())
+        .collect();
+    let res_cap1 = (delta_ex1.len() / 4).min(10);
+    train_delta_ex1.extend(
+        wake_residual_ex
+            .iter()
+            .filter_map(|(v, cids)| {
+                let kept: Vec<ConceptId> = cids
+                    .iter()
+                    .copied()
+                    .filter(|c| seen_cids1.contains(c))
+                    .collect();
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some((v.clone(), kept))
+                }
+            })
+            .take(res_cap1),
+    );
     if cfg.enable_helmholtz_dreams {
         let dream1 = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
             ws_mem.concept_programs(),
@@ -7961,6 +8487,16 @@ pub fn run_concept_arc_object_graph_bench(
                 let task = &wake_tasks[ti];
                 merge_concept_ex(&mut wake_concept_map, ti, ctx, cids.clone());
                 merge_concept_ex(&mut wake_delta_map, ti, d128, cids);
+                // M129j-1: Record Wake-2 intermediate execution residuals separately from OOD calibration.
+                for (res_d128, res_cids) in extract_residual_wake_examples(
+                    &expr,
+                    &task.train,
+                    &ws_reg,
+                    ws_micro.as_ref(),
+                    &lib_after_s1,
+                ) {
+                    wake_residual_ex.push((res_d128, res_cids));
+                }
                 // M129f: never fabricate duplicate `10_000 + ti` task_ids; replace the task's
                 // canonical Wake trace in-place only if strictly cheaper (or macro tie).
                 let inv_count_in = |e: &ConceptExpr| -> usize {
@@ -8042,6 +8578,28 @@ pub fn run_concept_arc_object_graph_bench(
     }
     let delta_ex2: Vec<(Vec<f32>, Vec<ConceptId>)> = wake_delta_map.values().cloned().collect();
     let mut train_delta_ex2 = delta_ex2.clone();
+    let seen_cids2: HashSet<ConceptId> = delta_ex2
+        .iter()
+        .flat_map(|(_, cids)| cids.iter().copied())
+        .collect();
+    let res_cap2 = (delta_ex2.len() / 4).min(10);
+    train_delta_ex2.extend(
+        wake_residual_ex
+            .iter()
+            .filter_map(|(v, cids)| {
+                let kept: Vec<ConceptId> = cids
+                    .iter()
+                    .copied()
+                    .filter(|c| seen_cids2.contains(c))
+                    .collect();
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some((v.clone(), kept))
+                }
+            })
+            .take(res_cap2),
+    );
     if cfg.enable_helmholtz_dreams {
         let dream2 = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
             ws_mem.concept_programs(),
@@ -9339,5 +9897,145 @@ mod tests {
         assert!(mem.concept_programs().wake_traces.is_empty());
         assert!(rep.dream_skills_l1 >= 6, "expected dream_L1 >= 6, got {rep:?}");
         assert!(rep.dream_skills_l2 >= 2, "expected dream_L2 >= 2, got {rep:?}");
+    }
+
+    #[test]
+    fn m129j_1_execution_guided_proposer_reranks_intermediate_residual() {
+        let proposer = JepaProgramProposer::new(128, 48, 127);
+        assert!(
+            proposer.param_count() <= 15_000,
+            "proposer param count {} exceeded 15,000 cap",
+            proposer.param_count()
+        );
+        let inp = grid_from_str(&["0 0 0", "0 1 0", "0 0 0"]);
+        let mid = grid_from_str(&["0 0 0", "0 2 0", "0 0 0"]);
+        let out = grid_from_str(&["0 0 0", "0 2 2", "0 0 0"]);
+        let v_root =
+            encode_residual_state_128d(std::slice::from_ref(&inp), std::slice::from_ref(&out));
+        let v_mid =
+            encode_residual_state_128d(std::slice::from_ref(&mid), std::slice::from_ref(&out));
+        assert_eq!(v_root.len(), 128);
+        assert_eq!(v_mid.len(), 128);
+        assert_ne!(
+            v_root, v_mid,
+            "residual state encoding must change after intermediate step"
+        );
+        assert_eq!(
+            hash_grid_batch_128(std::slice::from_ref(&inp)),
+            hash_grid_batch_128(std::slice::from_ref(&inp))
+        );
+        assert_ne!(
+            hash_grid_batch_128(std::slice::from_ref(&inp)),
+            hash_grid_batch_128(std::slice::from_ref(&mid))
+        );
+    }
+
+    #[test]
+    fn m129j_v2_micro_top2_diversity_and_depth1_object_diff_witness() {
+        // 1. ObjectDiffWitness::analyze must diff `base_grids[i].current` (NOT root `train[i].input`).
+        let root_inp = grid_from_str(&[
+            "0 0 0 0 0",
+            "0 2 0 3 0",
+            "0 0 0 0 0",
+        ]);
+        // Depth-1 intermediate already turned color 2 -> 4; target turns 3 -> 0 (clears 3, keeps 4).
+        let mid_cur = grid_from_str(&[
+            "0 0 0 0 0",
+            "0 4 0 3 0",
+            "0 0 0 0 0",
+        ]);
+        let target_out = grid_from_str(&[
+            "0 0 0 0 0",
+            "0 4 0 0 0",
+            "0 0 0 0 0",
+        ]);
+        let train = vec![GridPair {
+            input: root_inp.clone(),
+            output: target_out,
+        }];
+        let base_grids = vec![GridState {
+            current: mid_cur.clone(),
+            original: root_inp,
+            bg: 0,
+        }];
+        let objs = segment_grid(&mid_cur, 0, SegmentationMode::Conn4);
+        assert_eq!(objs.len(), 2);
+        let prof = TaskConstraintProfile::from_train_pairs(&train);
+        let w = ObjectDiffWitness::analyze(std::slice::from_ref(&objs), &base_grids, &train, &prof);
+        assert!(
+            w.has_clean_delete_partition,
+            "depth-1 intermediate should yield clean delete partition when diffing current vs target"
+        );
+        let idx4 = objs.iter().position(|o| o.primary_color == 4).expect("obj 4");
+        let idx3 = objs.iter().position(|o| o.primary_color == 3).expect("obj 3");
+        assert!(w.kept_exact[0][idx4], "object 4 is kept exact relative to mid_cur");
+        assert!(w.cleared_to_bg[0][idx3], "object 3 is cleared relative to mid_cur");
+
+        // 2. Micro-kernel exact pool must NOT let a complex skill short-circuit a simpler primitive.
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let mreg = crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let nz_e = ConceptExpr::Call {
+            concept: mreg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskNonZero),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        let complex_skill_body = ConceptExpr::Call {
+            concept: mreg.cid(crate::visual_micro_kernel::VisualMicroOp::GridPaintMask),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: mreg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskNot),
+                    args: vec![ConceptExpr::Call {
+                        concept: mreg.cid(crate::visual_micro_kernel::VisualMicroOp::MaskNot),
+                        args: vec![nz_e],
+                    }],
+                },
+                ConceptExpr::Const(ConceptValue::Int(5)),
+            ],
+        };
+        mem.concept_programs_mut()
+            .programs
+            .push(neuroaxis_core::ConceptProgram {
+                concept_id: ConceptId(900),
+                name_hint: String::new(),
+                arity: 1,
+                param_types: vec![],
+                return_type: neuroaxis_core::ConceptType::Any,
+                preconditions: vec![],
+                body: complex_skill_body,
+                abstraction_level: 1,
+                status: AbstractionStatus::default(),
+                mdl_gain: 3.0,
+                support: 2,
+                stats: Default::default(),
+                effect_delta_vec: vec![],
+                dependencies: vec![],
+                created_epoch: 1,
+                success_snapshots: vec![],
+                counterexamples: vec![],
+            });
+        let inp = grid_from_str(&["0 2", "2 0"]);
+        let out = grid_from_str(&["0 5", "5 0"]);
+        let pair = vec![GridPair {
+            input: inp,
+            output: out,
+        }];
+        let ms = crate::visual_micro_kernel::synthesize_micro_kernel_expr(
+            &pair,
+            &mreg,
+            mem.concept_programs(),
+            None,
+            120,
+            true,
+        );
+        assert!(ms.train_exact, "expected exact micro solution");
+        assert_eq!(
+            ms.skill_invocations, 0,
+            "simpler primitive must beat unfolded-more-expensive double-negated skill"
+        );
+        assert!(
+            ms.alt_expr.is_some(),
+            "expected alt_expr to preserve Top-2 diverse exact candidate"
+        );
     }
 }

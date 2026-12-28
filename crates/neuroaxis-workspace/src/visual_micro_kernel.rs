@@ -104,7 +104,8 @@ impl GridMask {
 // 2. Irreducible 16-Atom Universal Visual Micro-Kernel
 // ---------------------------------------------------------------------------
 
-/// 16 universal, non-ARC-specific 2D-grid / boolean-mask / stencil / ray / flood / compose atoms.
+/// 25 universal, non-ARC-specific 2D-grid / boolean-mask / stencil / ray / flood / compose /
+/// symmetry / periodic-tile / spatial-relation atoms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VisualMicroOp {
     /// `(grid) -> mask`: cells != 0
@@ -157,10 +158,27 @@ pub enum VisualMicroOp {
     /// `(grid, mask, dir_and_mode) -> grid`:
     /// `0..4=slide/gravity`, `4..8=ray-extend`, `8..12=pack flush to edge`
     GridSlideMask,
+    /// `(seed_mask, obstacle_mask, dir_mode) -> mask`:
+    /// extend seed cells along rays (`0..=7` single dir, `8` all 4 cardinal, `9` all 8 dirs)
+    /// stopping before hitting an obstacle cell or grid border.
+    MaskRayCast,
+    /// `(mask, axis_mode) -> mask`:
+    /// return symmetric-completion cells needed to make `mask` symmetric around
+    /// `0=auto-best H/V/D1/D2`, `1=H`, `2=V`, `3=main-diag`, `4=anti-diag`.
+    MaskSymmetryAxis,
+    /// `(grid, mode) -> grid`:
+    /// infer minimal non-trivial repeat period `(pr, pc)` from foreground/non-empty rows/cols:
+    /// `0=complete-missing-in-place`, `1=tile-repeat`, `2=mirror-periodic-complete`.
+    GridPeriodicTile,
+    /// `(mask_a, mask_b, rel_mode) -> mask`:
+    /// decompose `mask_a` into 4-connected components and select those satisfying relation
+    /// relative to `mask_b`: `0=above`, `1=below`, `2=left`, `3=right`, `4=adjacent-4`,
+    /// `5=adjacent-8`, `6=enclosed-by/inside-bbox-of`, `7=aligned-row-or-col`.
+    MaskSpatialRelation,
 }
 
 impl VisualMicroOp {
-    pub const ALL: [VisualMicroOp; 21] = [
+    pub const ALL: [VisualMicroOp; 25] = [
         Self::MaskNonZero,
         Self::MaskColorEq,
         Self::MaskCoordMod,
@@ -182,6 +200,10 @@ impl VisualMicroOp {
         Self::GridSubgrid,
         Self::GridResample,
         Self::GridSlideMask,
+        Self::MaskRayCast,
+        Self::MaskSymmetryAxis,
+        Self::GridPeriodicTile,
+        Self::MaskSpatialRelation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -207,6 +229,10 @@ impl VisualMicroOp {
             Self::GridSubgrid => "transform subgrid panels",
             Self::GridResample => "resample or summarize grid",
             Self::GridSlideMask => "slide or extend masked cells",
+            Self::MaskRayCast => "cast rays until obstacle",
+            Self::MaskSymmetryAxis => "complete mask symmetry",
+            Self::GridPeriodicTile => "complete or tile periodic grid",
+            Self::MaskSpatialRelation => "select components by spatial relation",
         }
     }
 
@@ -219,7 +245,9 @@ impl VisualMicroOp {
             | Self::MaskOr
             | Self::MaskXor
             | Self::MaskReflect
-            | Self::GridCropMask => 2,
+            | Self::GridCropMask
+            | Self::MaskSymmetryAxis
+            | Self::GridPeriodicTile => 2,
             Self::MaskN4Count
             | Self::MaskN8Count
             | Self::MaskShift
@@ -230,7 +258,9 @@ impl VisualMicroOp {
             | Self::MaskComponentSelect
             | Self::GridSubgrid
             | Self::GridResample
-            | Self::GridSlideMask => 3,
+            | Self::GridSlideMask
+            | Self::MaskRayCast
+            | Self::MaskSpatialRelation => 3,
             Self::MaskCoordMod => 4,
         }
     }
@@ -245,6 +275,7 @@ impl VisualMicroOp {
                 | Self::GridSubgrid
                 | Self::GridResample
                 | Self::GridSlideMask
+                | Self::GridPeriodicTile
         )
     }
 }
@@ -956,6 +987,67 @@ pub fn eval_micro_op(
                     bg: g.bg,
                 },
             ))
+        }
+        VisualMicroOp::MaskRayCast => {
+            let [sv, ov, dv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let seed = get_m(masks, sv).ok_or_else(|| err("MaskRayCast expected seed mask"))?;
+            let obs = get_m(masks, ov).ok_or_else(|| err("MaskRayCast expected obstacle mask"))?;
+            let dir_mode = get_i(dv).ok_or_else(|| err("MaskRayCast expected dir_mode"))?;
+            let out = eval_mask_ray_cast(&seed, &obs, dir_mode)
+                .ok_or_else(|| err("MaskRayCast invalid"))?;
+            Ok(ins_m(masks, out))
+        }
+        VisualMicroOp::MaskSymmetryAxis => {
+            let [mv, av] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 2,
+                    got: args.len(),
+                });
+            };
+            let m = get_m(masks, mv).ok_or_else(|| err("MaskSymmetryAxis expected mask"))?;
+            let axis_mode = get_i(av).ok_or_else(|| err("MaskSymmetryAxis expected axis_mode"))?;
+            let out = eval_mask_symmetry_axis(&m, axis_mode)
+                .ok_or_else(|| err("MaskSymmetryAxis invalid"))?;
+            Ok(ins_m(masks, out))
+        }
+        VisualMicroOp::GridPeriodicTile => {
+            let [gv, mv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 2,
+                    got: args.len(),
+                });
+            };
+            let g = get_g(grids, gv).ok_or_else(|| err("GridPeriodicTile expected grid"))?;
+            let mode = get_i(mv).ok_or_else(|| err("GridPeriodicTile expected mode"))?;
+            let out = eval_grid_periodic_tile(&g.current, g.bg, mode)
+                .ok_or_else(|| err("GridPeriodicTile invalid"))?;
+            Ok(ins_g(
+                grids,
+                GridState {
+                    current: out,
+                    original: g.original,
+                    bg: g.bg,
+                },
+            ))
+        }
+        VisualMicroOp::MaskSpatialRelation => {
+            let [av, bv, rv] = args else {
+                return Err(EvalFailure::ArityMismatch {
+                    expected: 3,
+                    got: args.len(),
+                });
+            };
+            let ma = get_m(masks, av).ok_or_else(|| err("MaskSpatialRelation expected mask_a"))?;
+            let mb = get_m(masks, bv).ok_or_else(|| err("MaskSpatialRelation expected mask_b"))?;
+            let rel_mode = get_i(rv).ok_or_else(|| err("MaskSpatialRelation expected rel_mode"))?;
+            let out = eval_mask_spatial_relation(&ma, &mb, rel_mode)
+                .ok_or_else(|| err("MaskSpatialRelation invalid"))?;
+            Ok(ins_m(masks, out))
         }
     }
 }
@@ -2282,6 +2374,392 @@ fn eval_grid_slide_mask(g: &Grid, m: &GridMask, bg: u8, dir_and_mode: i64) -> Op
     })
 }
 
+/// Extends seed cells along cardinal/diagonal rays until hitting an obstacle cell or border.
+/// `dir_mode`: `0..=7` single direction (`DIRS_8`), `8` all 4 cardinal, `9` all 8 directions.
+fn eval_mask_ray_cast(seed: &GridMask, obstacle: &GridMask, dir_mode: i64) -> Option<GridMask> {
+    if seed.h != obstacle.h || seed.w != obstacle.w || seed.h == 0 || seed.w == 0 {
+        return None;
+    }
+    let (h, w) = (seed.h, seed.w);
+    let mut out = vec![false; h * w];
+    let dir_indices: &[usize] = match dir_mode {
+        0 => &[0],
+        1 => &[1],
+        2 => &[2],
+        3 => &[3],
+        4 => &[4],
+        5 => &[5],
+        6 => &[6],
+        7 => &[7],
+        8 => &[0, 1, 2, 3],
+        9 => &[0, 1, 2, 3, 4, 5, 6, 7],
+        _ => return None,
+    };
+    for r in 0..h {
+        for c in 0..w {
+            if !seed.bits[r * w + c] {
+                continue;
+            }
+            for &di in dir_indices {
+                let (dr, dc) = DIRS_8[di];
+                let mut nr = r as isize + dr;
+                let mut nc = c as isize + dc;
+                while nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                    let idx = nr as usize * w + nc as usize;
+                    if obstacle.bits[idx] {
+                        break;
+                    }
+                    out[idx] = true;
+                    nr += dr;
+                    nc += dc;
+                }
+            }
+        }
+    }
+    Some(GridMask { h, w, bits: out })
+}
+
+/// Returns the symmetric-completion cells needed to make `m` symmetric around an axis.
+/// `axis_mode`: `0=auto-best (H/V/D1/D2)`, `1=H` (mirror top/bottom), `2=V` (mirror left/right),
+/// `3=main-diag` (`r,c <-> c,r`), `4=anti-diag` (`r,c <-> h-1-c, w-1-r`).
+fn eval_mask_symmetry_axis(m: &GridMask, axis_mode: i64) -> Option<GridMask> {
+    let (h, w) = (m.h, m.w);
+    if h == 0 || w == 0 {
+        return None;
+    }
+    let build_delta = |ax: i64| -> Option<(GridMask, usize, usize)> {
+        let mut bits = vec![false; h * w];
+        let mut added = 0usize;
+        let mut matched = 0usize;
+        for r in 0..h {
+            for c in 0..w {
+                if !m.bits[r * w + c] {
+                    continue;
+                }
+                let target = match ax {
+                    1 => Some((h - 1 - r, c)),
+                    2 => Some((r, w - 1 - c)),
+                    3 if h == w => Some((c, r)),
+                    4 if h == w => Some((w - 1 - c, h - 1 - r)),
+                    _ => None,
+                };
+                let Some((tr, tc)) = target else {
+                    continue;
+                };
+                if tr < h && tc < w {
+                    let idx = tr * w + tc;
+                    if m.bits[idx] {
+                        matched += 1;
+                    } else if !bits[idx] {
+                        bits[idx] = true;
+                        added += 1;
+                    }
+                }
+            }
+        }
+        Some((GridMask { h, w, bits }, matched, added))
+    };
+
+    match axis_mode {
+        1 | 2 => build_delta(axis_mode).map(|(dm, _, _)| dm),
+        3 | 4 if h == w => build_delta(axis_mode).map(|(dm, _, _)| dm),
+        3 | 4 => GridMask::empty(h, w),
+        0 => {
+            let candidates: &[i64] = if h == w { &[1, 2, 3, 4] } else { &[1, 2] };
+            let mut best: Option<(GridMask, f32)> = None;
+            for &ax in candidates {
+                if let Some((dm, matched, added)) = build_delta(ax) {
+                    let denom = (matched + added).max(1) as f32;
+                    let score = matched as f32 / denom;
+                    // Prefer axis with highest existing symmetry ratio that still has completions to add.
+                    let adj = if added == 0 { -1.0 } else { score };
+                    if best.as_ref().is_none_or(|(_, bs)| adj > *bs + 1e-6) {
+                        best = Some((dm, adj));
+                    }
+                }
+            }
+            best.map(|(dm, _)| dm)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if `g` has a non-trivial row or column repeat period (`pr < h || pc < w`).
+fn grid_has_nontrivial_period(g: &Grid, bg: u8) -> bool {
+    let (h, w) = (g.height, g.width);
+    if h == 0 || w == 0 || g.cells.len() != h * w {
+        return false;
+    }
+    let has_period = |is_row: bool| -> bool {
+        let len = if is_row { h } else { w };
+        let other = if is_row { w } else { h };
+        if len < 2 {
+            return false;
+        }
+        let max_p = len / 2;
+        for p in 1..=max_p {
+            let mut matches = 0usize;
+            let mut conflicts = 0usize;
+            for i in p..len {
+                for j in 0..other {
+                    let (r1, c1) = if is_row { (i, j) } else { (j, i) };
+                    let (r2, c2) = if is_row { (i % p, j) } else { (j, i % p) };
+                    let a = g.cells[r1 * w + c1];
+                    let b = g.cells[r2 * w + c2];
+                    if a == bg || b == bg {
+                        continue;
+                    }
+                    if a == b {
+                        matches += 1;
+                    } else {
+                        conflicts += 1;
+                    }
+                }
+            }
+            if matches > 0 && conflicts == 0 {
+                return true;
+            }
+        }
+        false
+    };
+    has_period(true) || has_period(false)
+}
+
+/// Infers minimal non-trivial repeat period `(pr, pc)` from foreground/non-empty rows/cols.
+/// `mode`: `0=complete-missing-in-place`, `1=tile-repeat` (fill grid from minimal tile),
+/// `2=mirror-periodic-complete`.
+fn eval_grid_periodic_tile(g: &Grid, bg: u8, mode: i64) -> Option<Grid> {
+    let (h, w) = (g.height, g.width);
+    if h == 0 || w == 0 || g.cells.len() != h * w {
+        return None;
+    }
+    let find_period = |is_row: bool| -> usize {
+        let len = if is_row { h } else { w };
+        let other = if is_row { w } else { h };
+        let max_p = (len / 2).max(1);
+        for p in 1..=max_p {
+            let mut matches = 0usize;
+            let mut conflicts = 0usize;
+            for i in 0..len {
+                for j in 0..other {
+                    let (r1, c1) = if is_row { (i, j) } else { (j, i) };
+                    let (r2, c2) = if is_row { (i % p, j) } else { (j, i % p) };
+                    if i < p {
+                        continue;
+                    }
+                    let a = g.cells[r1 * w + c1];
+                    let b = g.cells[r2 * w + c2];
+                    if a == bg || b == bg {
+                        continue;
+                    }
+                    if a == b {
+                        matches += 1;
+                    } else {
+                        conflicts += 1;
+                    }
+                }
+            }
+            if matches > 0 && conflicts == 0 {
+                return p;
+            }
+        }
+        len
+    };
+    let pr = find_period(true);
+    let pc = find_period(false);
+    if pr == h && pc == w {
+        return Some(g.clone());
+    }
+    let mut out = g.cells.clone();
+    match mode {
+        0 => {
+            // Complete missing `bg` cells from agreeing non-`bg` cells in the same residue class.
+            for rr in 0..pr {
+                for cc in 0..pc {
+                    let mut agreed: Option<u8> = None;
+                    let mut conflict = false;
+                    let mut r = rr;
+                    while r < h {
+                        let mut c = cc;
+                        while c < w {
+                            let v = g.cells[r * w + c];
+                            if v != bg {
+                                if let Some(prev) = agreed {
+                                    if prev != v {
+                                        conflict = true;
+                                    }
+                                } else {
+                                    agreed = Some(v);
+                                }
+                            }
+                            c += pc;
+                        }
+                        r += pr;
+                    }
+                    if !conflict {
+                        if let Some(fill) = agreed {
+                            let mut r = rr;
+                            while r < h {
+                                let mut c = cc;
+                                while c < w {
+                                    if out[r * w + c] == bg {
+                                        out[r * w + c] = fill;
+                                    }
+                                    c += pc;
+                                }
+                                r += pr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        1 => {
+            // Strictly tile the inferred `(pr, pc)` top-left patch across the full frame.
+            for r in 0..h {
+                for c in 0..w {
+                    out[r * w + c] = g.cells[(r % pr) * w + (c % pc)];
+                }
+            }
+        }
+        2 => {
+            // Mirror-periodic fill from non-`bg` values across mirrored residues.
+            for r in 0..h {
+                for c in 0..w {
+                    if out[r * w + c] != bg {
+                        continue;
+                    }
+                    let mr = if (r / pr) % 2 == 0 {
+                        r % pr
+                    } else {
+                        pr - 1 - (r % pr)
+                    };
+                    let mc = if (c / pc) % 2 == 0 {
+                        c % pc
+                    } else {
+                        pc - 1 - (c % pc)
+                    };
+                    let cand = g.cells[mr * w + mc];
+                    if cand != bg {
+                        out[r * w + c] = cand;
+                    } else {
+                        let alt = g.cells[(r % pr) * w + (c % pc)];
+                        if alt != bg {
+                            out[r * w + c] = alt;
+                        }
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(Grid {
+        height: h,
+        width: w,
+        cells: out,
+    })
+}
+
+/// Decomposes `mask_a` into 4-connected components and selects those satisfying `rel_mode`
+/// relative to `mask_b`: `0=above`, `1=below`, `2=left`, `3=right`, `4=adjacent-4`,
+/// `5=adjacent-8`, `6=enclosed-by/inside-bbox-of`, `7=aligned-row-or-col`.
+fn eval_mask_spatial_relation(ma: &GridMask, mb: &GridMask, rel_mode: i64) -> Option<GridMask> {
+    if ma.h != mb.h || ma.w != mb.w || ma.h == 0 || ma.w == 0 {
+        return None;
+    }
+    let (h, w) = (ma.h, ma.w);
+    if mb.is_empty_mask() || ma.is_empty_mask() {
+        return GridMask::empty(h, w);
+    }
+    // Compute bbox of `mb`.
+    let mut b_min_r = h;
+    let mut b_max_r = 0usize;
+    let mut b_min_c = w;
+    let mut b_max_c = 0usize;
+    for r in 0..h {
+        for c in 0..w {
+            if mb.bits[r * w + c] {
+                b_min_r = b_min_r.min(r);
+                b_max_r = b_max_r.max(r);
+                b_min_c = b_min_c.min(c);
+                b_max_c = b_max_c.max(c);
+            }
+        }
+    }
+    let mut visited = vec![false; h * w];
+    let mut out = vec![false; h * w];
+    for sr in 0..h {
+        for sc in 0..w {
+            let sidx = sr * w + sc;
+            if !ma.bits[sidx] || visited[sidx] {
+                continue;
+            }
+            let mut stack = vec![(sr, sc)];
+            visited[sidx] = true;
+            let mut cells = Vec::new();
+            let (mut min_r, mut max_r, mut min_c, mut max_c) = (sr, sr, sc, sc);
+            while let Some((r, c)) = stack.pop() {
+                cells.push((r, c));
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+                for (dr, dc) in DIRS_4 {
+                    let nr = r as isize + dr;
+                    let nc = c as isize + dc;
+                    if nr >= 0 && nr < h as isize && nc >= 0 && nc < w as isize {
+                        let nidx = nr as usize * w + nc as usize;
+                        if ma.bits[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            stack.push((nr as usize, nc as usize));
+                        }
+                    }
+                }
+            }
+            let keep = match rel_mode {
+                0 => max_r < b_min_r,
+                1 => min_r > b_max_r,
+                2 => max_c < b_min_c,
+                3 => min_c > b_max_c,
+                4 => cells.iter().any(|&(r, c)| {
+                    DIRS_4.iter().any(|&(dr, dc)| {
+                        let nr = r as isize + dr;
+                        let nc = c as isize + dc;
+                        nr >= 0
+                            && nr < h as isize
+                            && nc >= 0
+                            && nc < w as isize
+                            && mb.bits[nr as usize * w + nc as usize]
+                    })
+                }),
+                5 => cells.iter().any(|&(r, c)| {
+                    DIRS_8.iter().any(|&(dr, dc)| {
+                        let nr = r as isize + dr;
+                        let nc = c as isize + dc;
+                        nr >= 0
+                            && nr < h as isize
+                            && nc >= 0
+                            && nc < w as isize
+                            && mb.bits[nr as usize * w + nc as usize]
+                    })
+                }),
+                6 => min_r >= b_min_r && max_r <= b_max_r && min_c >= b_min_c && max_c <= b_max_c,
+                7 => {
+                    (min_r <= b_max_r && max_r >= b_min_r)
+                        || (min_c <= b_max_c && max_c >= b_min_c)
+                }
+                _ => return None,
+            };
+            if keep {
+                for (r, c) in cells {
+                    out[r * w + c] = true;
+                }
+            }
+        }
+    }
+    Some(GridMask { h, w, bits: out })
+}
+
 fn shared_value_equal(
     grids: &[GridState],
     masks: &[GridMask],
@@ -2660,6 +3138,50 @@ fn expr_count_skills(expr: &ConceptExpr, library: &ConceptProgramLibrary) -> usi
         .count()
 }
 
+/// Returns `true` iff `expr` (recursing into `Call`/`Compose`/skill bodies, bounded `depth <= 4`)
+/// contains a dimension-changing micro-op (`GridCropMask`, `GridSubgrid`, `GridResample`).
+fn expr_can_change_dims(
+    expr: &ConceptExpr,
+    reg: &MicroKernelRegistry,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match expr {
+        ConceptExpr::Call { concept, args } => {
+            if let Some(op) = reg.cid_to_op.get(concept) {
+                if matches!(
+                    op,
+                    VisualMicroOp::GridCropMask
+                        | VisualMicroOp::GridSubgrid
+                        | VisualMicroOp::GridResample
+                ) {
+                    return true;
+                }
+            } else if let Some(prog) = library.get(*concept) {
+                if expr_can_change_dims(&prog.body, reg, library, depth + 1) {
+                    return true;
+                }
+            }
+            args.iter()
+                .any(|a| expr_can_change_dims(a, reg, library, depth))
+        }
+        ConceptExpr::Compose { first, second } => {
+            expr_can_change_dims(first, reg, library, depth)
+                || expr_can_change_dims(second, reg, library, depth)
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            expr_can_change_dims(body, reg, library, depth)
+        }
+        ConceptExpr::Seq(xs) | ConceptExpr::Fallback(xs) | ConceptExpr::And(xs) => xs
+            .iter()
+            .any(|x| expr_can_change_dims(x, reg, library, depth)),
+        _ => false,
+    }
+}
+
 pub(crate) fn expr_uses_only_micro_and_skills(
     expr: &ConceptExpr,
     reg: &MicroKernelRegistry,
@@ -2807,10 +3329,112 @@ fn grids_semantic_key(grids: &[Grid]) -> String {
 #[derive(Debug, Clone)]
 pub struct MicroSynthResult {
     pub expr: Option<ConceptExpr>,
+    /// Optional structurally distinct second-best exact candidate for Top-2 diversity (`Grid@2`).
+    pub alt_expr: Option<ConceptExpr>,
     pub train_exact: bool,
     pub best_acc: f32,
     pub nodes_used: usize,
     pub skill_invocations: usize,
+}
+
+/// Counts unfolded primitive AST nodes across `Stitch` skill bodies (bounded `depth <= 6`) so a
+/// complex multi-op skill is never treated as `cost = 1` when competing against simple primitives.
+fn unfolded_micro_cost(
+    expr: &ConceptExpr,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+) -> usize {
+    if depth > 6 {
+        return 16;
+    }
+    match expr {
+        ConceptExpr::Var(_) | ConceptExpr::Const(_) => 1,
+        ConceptExpr::Call { concept, args } => {
+            let head = if let Some(prog) = library.get(*concept) {
+                unfolded_micro_cost(&prog.body, library, depth + 1)
+            } else {
+                1
+            };
+            head + args
+                .iter()
+                .map(|a| unfolded_micro_cost(a, library, depth))
+                .sum::<usize>()
+        }
+        ConceptExpr::Compose { first, second } => {
+            unfolded_micro_cost(first, library, depth)
+                + unfolded_micro_cost(second, library, depth)
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            1 + unfolded_micro_cost(body, library, depth)
+        }
+        ConceptExpr::Seq(xs) | ConceptExpr::Fallback(xs) | ConceptExpr::And(xs) => {
+            1 + xs
+                .iter()
+                .map(|x| unfolded_micro_cost(x, library, depth))
+                .sum::<usize>()
+        }
+        ConceptExpr::RelMatch { args, .. } => {
+            1 + args
+                .iter()
+                .map(|a| unfolded_micro_cost(a, library, depth))
+                .sum::<usize>()
+        }
+        _ => 1,
+    }
+}
+
+/// Counts unfolded non-negative integer literals (hardcoded colors/indices/ranks; dynamic `-1`,
+/// `-2`, `-3`, `-6` modes count as `0`) so tie-breaking strictly prefers more general programs.
+fn expr_literal_const_count(
+    expr: &ConceptExpr,
+    library: &ConceptProgramLibrary,
+    depth: usize,
+) -> usize {
+    if depth > 6 {
+        return 0;
+    }
+    match expr {
+        ConceptExpr::Const(ConceptValue::Int(v)) => usize::from(*v >= 0),
+        ConceptExpr::Call { concept, args } => {
+            let head = if let Some(prog) = library.get(*concept) {
+                expr_literal_const_count(&prog.body, library, depth + 1)
+            } else {
+                0
+            };
+            head + args
+                .iter()
+                .map(|a| expr_literal_const_count(a, library, depth))
+                .sum::<usize>()
+        }
+        ConceptExpr::Compose { first, second } => {
+            expr_literal_const_count(first, library, depth)
+                + expr_literal_const_count(second, library, depth)
+        }
+        ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
+            expr_literal_const_count(body, library, depth)
+        }
+        ConceptExpr::Seq(xs) | ConceptExpr::Fallback(xs) | ConceptExpr::And(xs) => xs
+            .iter()
+            .map(|x| expr_literal_const_count(x, library, depth))
+            .sum(),
+        ConceptExpr::RelMatch { args, .. } => args
+            .iter()
+            .map(|a| expr_literal_const_count(a, library, depth))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Returns the head concept's calibrated proposer score (if any) for a micro-kernel expression.
+fn expr_head_proposer_score(
+    expr: &ConceptExpr,
+    proposer_scores: &HashMap<ConceptId, f32>,
+) -> f32 {
+    match expr {
+        ConceptExpr::Call { concept, .. } => proposer_scores.get(concept).copied().unwrap_or(0.5),
+        ConceptExpr::Compose { first, .. } => expr_head_proposer_score(first, proposer_scores),
+        _ => 0.5,
+    }
 }
 
 #[derive(Clone)]
@@ -3050,39 +3674,58 @@ fn synthesize_micro_single_stage(
     let total_cells = grid_total_cells(&outputs).max(1) as f32;
     let targets = compute_witness_mask_sets(train);
     let color_modes = infer_witness_color_modes(train);
-    let proposer_scores: HashMap<ConceptId, f32> = if let Some(p) = proposer.filter(|pr| pr.trained)
-    {
-        let d128 = task_pure_delta_128d(train);
-        p.propose_scores_calibrated(&d128, &d128).0
-    } else {
-        HashMap::new()
-    };
+    let (proposer_scores, jepa_trust): (HashMap<ConceptId, f32>, f32) =
+        if let Some(p) = proposer.filter(|pr| pr.trained) {
+            // M129j-1: Use closed-loop residual encoder so Stage-2/Stage-3 calls re-rank dynamically.
+            let inputs_ref: Vec<Grid> = train.iter().map(|pt| pt.input.clone()).collect();
+            let outputs_ref: Vec<Grid> = train.iter().map(|pt| pt.output.clone()).collect();
+            let res128 =
+                crate::object_graph_synth::encode_residual_state_128d(&inputs_ref, &outputs_ref);
+            p.propose_scores_calibrated(&res128, &res128)
+        } else {
+            (HashMap::new(), 0.0)
+        };
 
     let mut nodes_used = 0usize;
     let mut best_expr: Option<ConceptExpr> = None;
     let mut best_acc = 0.0f32;
     let mut best_cost = usize::MAX;
     let mut best_skills = 0usize;
+    let mut exact_pool: Vec<(ConceptExpr, usize, usize, usize, String)> = Vec::new();
+    let mut first_exact_at: Option<usize> = None;
     let mut seen_masks: HashSet<(u64, u64)> = HashSet::new();
     let mut seen_grids: HashSet<(u64, u64)> = HashSet::new();
     let mut pool: Vec<MaskCand> = Vec::new();
     let mut intermediates: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::new();
 
-    let mut consider_grid = |expr: ConceptExpr, preds: &[Grid], cost: usize| {
+    let mut consider_grid = |expr: ConceptExpr, preds: &[Grid], cost: usize, nodes_now: usize| {
         let matched = grid_matches_count(preds, &outputs) as f32;
         let acc = matched / total_cells;
         let exact = preds == outputs.as_slice();
         let skills = expr_count_skills(&expr, library);
-        let better = if exact {
-            best_acc < 1.0 - 1e-6
-                || (cost < best_cost)
-                || (cost == best_cost && skills > best_skills)
-        } else {
-            best_acc < 1.0 - 1e-6
-                && (acc > best_acc + 1e-5 || ((acc - best_acc).abs() <= 1e-5 && cost < best_cost))
-        };
-        if better {
-            best_acc = if exact { 1.0 } else { acc };
+        if exact {
+            let ucost = unfolded_micro_cost(&expr, library, 0);
+            let lits = expr_literal_const_count(&expr, library, 0);
+            let sig = expr.canonical_signature(0);
+            if first_exact_at.is_none() {
+                first_exact_at = Some(nodes_now);
+            }
+            if !exact_pool.iter().any(|(_, _, _, _, s)| s == &sig) {
+                exact_pool.push((expr.clone(), ucost, lits, skills, sig));
+            }
+            if best_acc < 1.0 - 1e-6
+                || ucost < best_cost
+                || (ucost == best_cost && skills > best_skills)
+            {
+                best_acc = 1.0;
+                best_expr = Some(expr.clone());
+                best_cost = ucost;
+                best_skills = skills;
+            }
+        } else if best_acc < 1.0 - 1e-6
+            && (acc > best_acc + 1e-5 || ((acc - best_acc).abs() <= 1e-5 && cost < best_cost))
+        {
+            best_acc = acc;
             best_expr = Some(expr.clone());
             best_cost = cost;
             best_skills = skills;
@@ -3091,15 +3734,68 @@ fn synthesize_micro_single_stage(
         if seen_grids.insert(gkey) {
             intermediates.push((expr, preds.to_vec(), acc));
         }
-        exact
+        // Zero-overhead primitive short-circuit (`skills == 0`) returns immediately while
+        // preserving any earlier Priority-0 skill hit in `exact_pool` ranked by unfolded MDL.
+        // Only continue refining (+16 nodes) when we have seen a skill match and no primitive yet.
+        if exact {
+            if skills == 0 {
+                return true;
+            }
+            if let Some(n0) = first_exact_at {
+                if nodes_now >= n0.saturating_add(16) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(n0) = first_exact_at {
+            if nodes_now >= n0.saturating_add(16) {
+                return true;
+            }
+        }
+        false
+    };
+
+    let finalize_single = |exact_pool: &mut Vec<(ConceptExpr, usize, usize, usize, String)>,
+                           best_expr: Option<ConceptExpr>,
+                           best_acc: f32,
+                           nodes_used: usize,
+                           best_skills: usize|
+     -> MicroSynthResult {
+        if !exact_pool.is_empty() {
+            exact_pool.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.4.cmp(&b.4))
+            });
+            let (top1, _, _, sk1, _) = exact_pool[0].clone();
+            let alt = exact_pool.get(1).map(|x| x.0.clone());
+            return MicroSynthResult {
+                expr: Some(top1),
+                alt_expr: alt,
+                train_exact: true,
+                best_acc: 1.0,
+                nodes_used,
+                skill_invocations: sk1,
+            };
+        }
+        MicroSynthResult {
+            expr: best_expr,
+            alt_expr: None,
+            train_exact: best_acc >= 1.0 - 1e-6,
+            best_acc,
+            nodes_used,
+            skill_invocations: best_skills,
+        }
     };
 
     // Priority 0: Try top-ranked unary AND arity-2 Stitch skills directly, tightly bounded
     // so learned skills never starve Stage-1a/2 primitives (and never push low-progress noise!).
     let skill_cap = if budget <= 6 {
         0
-    } else if budget <= 24 {
-        (budget / 3).clamp(3, 6)
+    } else if budget <= 56 {
+        3
     } else {
         (budget / 8).clamp(4, 6)
     };
@@ -3125,6 +3821,14 @@ fn synthesize_micro_single_stage(
     for (_, cid, arity) in &skill_order {
         if nodes_used >= skill_cap {
             break;
+        }
+        // Skip dimension-changing skills on same-dim tasks (`M129j` Pass 3); never hard-drop
+        // low-prior skills since `skill_order` is already proposer-sorted.
+        if library
+            .get(*cid)
+            .is_some_and(|p| expr_can_change_dims(&p.body, reg, library, 0))
+        {
+            continue;
         }
         let body_is_mask = library.get(*cid).is_some_and(|p| {
             let mut cur = &p.body;
@@ -3163,15 +3867,9 @@ fn synthesize_micro_single_stage(
             }
             nodes_used += 1;
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                if consider_grid(expr.clone(), &preds, 1) {
+                if consider_grid(expr.clone(), &preds, 1, nodes_used) {
                     return (
-                        MicroSynthResult {
-                            expr: best_expr,
-                            train_exact: true,
-                            best_acc: 1.0,
-                            nodes_used,
-                            skill_invocations: best_skills,
-                        },
+                        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                         intermediates,
                     );
                 }
@@ -3202,15 +3900,9 @@ fn synthesize_micro_single_stage(
                     ],
                 };
                 if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                    if consider_grid(expr, &preds, 1) {
+                    if consider_grid(expr, &preds, 1, nodes_used) {
                         return (
-                            MicroSynthResult {
-                                expr: best_expr,
-                                train_exact: true,
-                                best_acc: 1.0,
-                                nodes_used,
-                                skill_invocations: best_skills,
-                            },
+                            finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                             intermediates,
                         );
                     }
@@ -3238,15 +3930,9 @@ fn synthesize_micro_single_stage(
                     ],
                 };
                 if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                    if consider_grid(expr, &preds, mc.cost + 1) {
+                    if consider_grid(expr, &preds, mc.cost + 1, nodes_used) {
                         return (
-                            MicroSynthResult {
-                                expr: best_expr,
-                                train_exact: true,
-                                best_acc: 1.0,
-                                nodes_used,
-                                skill_invocations: best_skills,
-                            },
+                            finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                             intermediates,
                         );
                     }
@@ -3468,6 +4154,92 @@ fn synthesize_micro_single_stage(
             fg_bg,
         );
     }
+    // M129j-3: Symmetry-completion masks (`MaskSymmetryAxis`: auto-best, H, V, D1, D2).
+    for ax in [0i64, 1, 2, 3, 4] {
+        add_mask_opt(
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSymmetryAxis),
+                args: vec![base_nz.clone(), ConceptExpr::Const(ConceptValue::Int(ax))],
+            },
+            2,
+            fg_bg,
+        );
+    }
+    // M129j-3: Obstacle-stopped ray casts from rarest/dominant fg seeds against remaining fg.
+    let seed_rarest = ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskColorEq),
+        args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-2))],
+    };
+    let obs_dom = ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskColorEq),
+        args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-1))],
+    };
+    for dm in [8i64, 0, 1, 2, 3] {
+        add_mask_opt(
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskRayCast),
+                args: vec![
+                    seed_rarest.clone(),
+                    obs_dom.clone(),
+                    ConceptExpr::Const(ConceptValue::Int(dm)),
+                ],
+            },
+            3,
+            fg_bg,
+        );
+    }
+    // M129j-3: Pairwise spatial-relation selection (rarest/dom fg components relative to dom/rarest).
+    for rel in [0i64, 1, 2, 3, 4, 5, 6, 7] {
+        add_mask_opt(
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSpatialRelation),
+                args: vec![
+                    obs_dom.clone(),
+                    seed_rarest.clone(),
+                    ConceptExpr::Const(ConceptValue::Int(rel)),
+                ],
+            },
+            3,
+            None,
+        );
+    }
+    for rel in [4i64, 5, 6] {
+        add_mask_opt(
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSpatialRelation),
+                args: vec![
+                    seed_rarest.clone(),
+                    obs_dom.clone(),
+                    ConceptExpr::Const(ConceptValue::Int(rel)),
+                ],
+            },
+            3,
+            None,
+        );
+    }
+    // M129j Pass 2: Largest-component reference for universal multi-object spatial relations.
+    let largest_comp = ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskComponentSelect),
+        args: vec![
+            ConceptExpr::Var(0),
+            ConceptExpr::Const(ConceptValue::Int(0)),
+            ConceptExpr::Const(ConceptValue::Int(0)),
+        ],
+    };
+    for rel in [0i64, 1, 2, 3, 6] {
+        add_mask_opt(
+            ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSpatialRelation),
+                args: vec![
+                    base_nz.clone(),
+                    largest_comp.clone(),
+                    ConceptExpr::Const(ConceptValue::Int(rel)),
+                ],
+            },
+            3,
+            None,
+        );
+    }
     // Single-step shifts (drop shadows / directional halos).
     for &(dr, dc) in &[(1i64, 1i64), (1, 0), (0, 1), (-1, 0), (0, -1), (-1, -1)] {
         add_mask_opt(
@@ -3527,8 +4299,13 @@ fn synthesize_micro_single_stage(
     }
 
     // Stage 1b: Boolean pair intersections/unions/xors among top-scored masks.
-    // Always retain core structural primitives (base_nz, base_bg, N4/N8 counts, flood, rays)
-    // alongside top-scoring component selectors so Stage 1b never gets crowded out!
+    // Apply calibrated proposer nudge (`jepa_trust == 0.0` on OOD) before sorting `pool`.
+    if jepa_trust > 1e-4 {
+        for mc in &mut pool {
+            let op_p = expr_head_proposer_score(&mc.expr, &proposer_scores);
+            mc.score += 0.04 * jepa_trust * (op_p - 0.5);
+        }
+    }
     pool.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
@@ -3661,15 +4438,9 @@ fn synthesize_micro_single_stage(
                 ],
             };
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                if consider_grid(expr, &preds, mc.cost + 1) {
+                if consider_grid(expr, &preds, mc.cost + 1, nodes_used) {
                     return (
-                        MicroSynthResult {
-                            expr: best_expr,
-                            train_exact: true,
-                            best_acc: 1.0,
-                            nodes_used,
-                            skill_invocations: best_skills,
-                        },
+                        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                         intermediates,
                     );
                 }
@@ -3697,17 +4468,40 @@ fn synthesize_micro_single_stage(
                 ],
             };
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                if consider_grid(expr, &preds, 1) {
+                if consider_grid(expr, &preds, 1, nodes_used) {
                     return (
-                        MicroSynthResult {
-                            expr: best_expr,
-                            train_exact: true,
-                            best_acc: 1.0,
-                            nodes_used,
-                            skill_invocations: best_skills,
-                        },
+                        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                         intermediates,
                     );
+                }
+            }
+        }
+        // M129j-3: Periodic completion/tiling gated strictly on inputs with a non-trivial period
+        // (0 wasted nodes on non-periodic tasks!).
+        let any_periodic = inputs.iter().any(|g| {
+            let bg = GridState::from_input(g).bg;
+            grid_has_nontrivial_period(g, bg)
+        });
+        if any_periodic {
+            for pmode in [0i64, 1, 2] {
+                if nodes_used >= budget {
+                    break;
+                }
+                nodes_used += 1;
+                let expr = ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::GridPeriodicTile),
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(pmode)),
+                    ],
+                };
+                if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
+                    if consider_grid(expr, &preds, 2, nodes_used) {
+                        return (
+                            finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
+                            intermediates,
+                        );
+                    }
                 }
             }
         }
@@ -3723,15 +4517,9 @@ fn synthesize_micro_single_stage(
                 ],
             };
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                if consider_grid(expr, &preds, 1) {
+                if consider_grid(expr, &preds, 1, nodes_used) {
                     return (
-                        MicroSynthResult {
-                            expr: best_expr,
-                            train_exact: true,
-                            best_acc: 1.0,
-                            nodes_used,
-                            skill_invocations: best_skills,
-                        },
+                        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                         intermediates,
                     );
                 }
@@ -3768,15 +4556,9 @@ fn synthesize_micro_single_stage(
                     ],
                 };
                 if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                    if consider_grid(expr, &preds, 2) {
+                    if consider_grid(expr, &preds, 2, nodes_used) {
                         return (
-                            MicroSynthResult {
-                                expr: best_expr,
-                                train_exact: true,
-                                best_acc: 1.0,
-                                nodes_used,
-                                skill_invocations: best_skills,
-                            },
+                            finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                             intermediates,
                         );
                     }
@@ -3804,15 +4586,9 @@ fn synthesize_micro_single_stage(
                 ],
             };
             if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
-                if consider_grid(expr, &preds, mc.cost + 1) {
+                if consider_grid(expr, &preds, mc.cost + 1, nodes_used) {
                     return (
-                        MicroSynthResult {
-                            expr: best_expr,
-                            train_exact: true,
-                            best_acc: 1.0,
-                            nodes_used,
-                            skill_invocations: best_skills,
-                        },
+                        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
                         intermediates,
                     );
                 }
@@ -3826,8 +4602,18 @@ fn synthesize_micro_single_stage(
     // Keep top intermediates sorted by monotone subset progress + learned skill bonus,
     // deduplicating by mask structure so Stage-3 Compose explores diverse topological steps!
     intermediates.sort_by(|a, b| {
-        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library);
-        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
+        let ja = if jepa_trust > 1e-4 {
+            0.06 * jepa_trust * (expr_head_proposer_score(&a.0, &proposer_scores) - 0.5)
+        } else {
+            0.0
+        };
+        let jb = if jepa_trust > 1e-4 {
+            0.06 * jepa_trust * (expr_head_proposer_score(&b.0, &proposer_scores) - 0.5)
+        } else {
+            0.0
+        };
+        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library) + ja;
+        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library) + jb;
         sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
     });
     let mut diverse_inter: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::with_capacity(12);
@@ -3847,13 +4633,7 @@ fn synthesize_micro_single_stage(
     let intermediates = diverse_inter;
 
     (
-        MicroSynthResult {
-            expr: best_expr,
-            train_exact: best_acc >= 1.0 - 1e-6,
-            best_acc,
-            nodes_used,
-            skill_invocations: best_skills,
-        },
+        finalize_single(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills),
         intermediates,
     )
 }
@@ -3924,28 +4704,78 @@ pub(crate) fn synthesize_micro_vardim_expr(
     let mut best_expr: Option<ConceptExpr> = None;
     let mut best_acc = 0.0f32;
     let mut best_skills = 0usize;
+    let mut exact_pool: Vec<(ConceptExpr, usize, usize, usize, String)> = Vec::new();
+    let mut first_exact_at: Option<usize> = None;
     let mut crop_matches: Vec<(ConceptExpr, Vec<Grid>)> = Vec::new();
 
-    let eval_cand = |expr: ConceptExpr,
-                     preds: &[Grid],
-                     nodes_now: usize,
-                     best_expr: &mut Option<ConceptExpr>,
-                     best_acc: &mut f32,
-                     best_skills: &mut usize|
+    let finalize_vd = |exact_pool: &mut Vec<(ConceptExpr, usize, usize, usize, String)>,
+                       best_expr: Option<ConceptExpr>,
+                       best_acc: f32,
+                       nodes_used: usize,
+                       best_skills: usize|
+     -> MicroSynthResult {
+        if !exact_pool.is_empty() {
+            exact_pool.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| b.3.cmp(&a.3))
+                    .then_with(|| a.4.cmp(&b.4))
+            });
+            let (top1, _, _, sk1, _) = exact_pool[0].clone();
+            let alt = exact_pool.get(1).map(|x| x.0.clone());
+            return MicroSynthResult {
+                expr: Some(top1),
+                alt_expr: alt,
+                train_exact: true,
+                best_acc: 1.0,
+                nodes_used,
+                skill_invocations: sk1,
+            };
+        }
+        MicroSynthResult {
+            expr: best_expr,
+            alt_expr: None,
+            train_exact: best_acc >= 1.0 - 1e-6,
+            best_acc,
+            nodes_used,
+            skill_invocations: best_skills,
+        }
+    };
+
+    let mut eval_cand = |expr: ConceptExpr,
+                         preds: &[Grid],
+                         nodes_now: usize,
+                         best_expr: &mut Option<ConceptExpr>,
+                         best_acc: &mut f32,
+                         best_skills: &mut usize|
      -> Option<MicroSynthResult> {
         let exact = preds == outputs.as_slice();
         let skills = expr_count_skills(&expr, library);
         if exact {
+            let ucost = unfolded_micro_cost(&expr, library, 0);
+            let lits = expr_literal_const_count(&expr, library, 0);
+            let sig = expr.canonical_signature(0);
+            if first_exact_at.is_none() {
+                first_exact_at = Some(nodes_now);
+            }
+            if !exact_pool.iter().any(|(_, _, _, _, s)| s == &sig) {
+                exact_pool.push((expr.clone(), ucost, lits, skills, sig));
+            }
             *best_expr = Some(expr);
             *best_acc = 1.0;
             *best_skills = skills;
-            return Some(MicroSynthResult {
-                expr: best_expr.clone(),
-                train_exact: true,
-                best_acc: 1.0,
-                nodes_used: nodes_now,
-                skill_invocations: skills,
-            });
+            if skills == 0
+                || first_exact_at.is_some_and(|n0| nodes_now >= n0.saturating_add(14))
+            {
+                return Some(finalize_vd(
+                    &mut exact_pool,
+                    best_expr.clone(),
+                    *best_acc,
+                    nodes_now,
+                    *best_skills,
+                ));
+            }
+            return None;
         }
         let dims_ok = preds
             .iter()
@@ -3954,29 +4784,62 @@ pub(crate) fn synthesize_micro_vardim_expr(
         if dims_ok {
             let total = grid_total_cells(&outputs).max(1) as f32;
             let acc = grid_matches_count(preds, &outputs) as f32 / total;
-            if acc > *best_acc + 1e-5 {
+            if *best_acc < 1.0 - 1e-6 && acc > *best_acc + 1e-5 {
                 *best_acc = acc;
                 *best_expr = Some(expr);
                 *best_skills = skills;
             }
         }
+        if first_exact_at.is_some_and(|n0| nodes_now >= n0.saturating_add(14)) {
+            return Some(finalize_vd(
+                &mut exact_pool,
+                best_expr.clone(),
+                *best_acc,
+                nodes_now,
+                *best_skills,
+            ));
+        }
         None
     };
 
-    // 1. Active unary Stitch skills whose output dims match target dims.
-    for prog in &library.programs {
+    // 1. Active unary dimension-changing Stitch skills (capped at 4 ranked by proposer/support
+    //    so same-dim skills never burn variable-dim budget in `TopBottom2D`/`AboveBelow`!).
+    let vd_prop_scores = proposer
+        .filter(|p| p.trained)
+        .map(|p| {
+            let d128 = task_pure_delta_128d(train);
+            p.propose_scores_calibrated(&d128, &d128).0
+        });
+    let mut vd_skills: Vec<(f32, usize, ConceptId)> = library
+        .programs
+        .iter()
+        .filter(|prog| {
+            prog.status != AbstractionStatus::Retired
+                && prog.arity == 1
+                && expr_uses_only_micro_and_skills(&prog.body, reg, library)
+                && expr_can_change_dims(&prog.body, reg, library, 0)
+        })
+        .map(|prog| {
+            let pr = vd_prop_scores
+                .as_ref()
+                .and_then(|m| m.get(&prog.concept_id).copied())
+                .unwrap_or(0.5);
+            (pr, prog.support, prog.concept_id)
+        })
+        .collect();
+    vd_skills.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.0.cmp(&b.2.0))
+    });
+    for (_, _, cid) in vd_skills.into_iter().take(4) {
         if nodes_used >= max_nodes {
             break;
         }
-        if prog.status == AbstractionStatus::Retired
-            || prog.arity != 1
-            || !expr_uses_only_micro_and_skills(&prog.body, reg, library)
-        {
-            continue;
-        }
         nodes_used += 1;
         let expr = ConceptExpr::Call {
-            concept: prog.concept_id,
+            concept: cid,
             args: vec![ConceptExpr::Var(0)],
         };
         if let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) {
@@ -3993,14 +4856,42 @@ pub(crate) fn synthesize_micro_vardim_expr(
         }
     }
 
-    // 2. GridSubgrid (divider panel selection, parity center subgrid, half-panel boolean/overlay, tiling/mirror/kronecker).
-    let subgrid_specs: Vec<(i64, i64)> = vec![
-        (0, 4), (0, -1), (0, -2), (0, 0), (0, 1), (0, 2), (0, 3),
+    // 2. GridSubgrid (dimension-aware pruning: skip divider panel select when no divider exists,
+    //    and skip tiling when output is strictly smaller than input).
+    let any_smaller = train
+        .iter()
+        .any(|p| p.output.height < p.input.height || p.output.width < p.input.width);
+    let all_smaller_both = train
+        .iter()
+        .all(|p| p.output.height < p.input.height && p.output.width < p.input.width);
+    let any_larger = train
+        .iter()
+        .any(|p| p.output.height > p.input.height || p.output.width > p.input.width);
+    let has_divider = train.iter().any(|p| {
+        let g = &p.input;
+        let (h, w) = (g.height, g.width);
+        let row_div = (1..h.saturating_sub(1)).any(|r| {
+            let first = g.cells[r * w];
+            (0..w).all(|c| g.cells[r * w + c] == first)
+        });
+        let col_div = (1..w.saturating_sub(1)).any(|c| {
+            let first = g.cells[c];
+            (0..h).all(|r| g.cells[r * w + c] == first)
+        });
+        row_div || col_div
+    });
+    let mut subgrid_specs: Vec<(i64, i64)> = Vec::new();
+    if has_divider {
+        subgrid_specs.extend([(0, 4), (0, -1), (0, -2), (0, 0), (0, 1), (0, 2), (0, 3)]);
+    }
+    subgrid_specs.extend([
         (1, 0), (1, 1), (1, 2), (1, 3),
         (1, 4), (1, 5), (1, 6), (1, 7),
         (1, 8), (1, 9), (1, 10), (1, 11),
-        (2, 0), (2, 1), (2, 2), (2, 3), (2, 4),
-    ];
+    ]);
+    if !all_smaller_both {
+        subgrid_specs.extend([(2, 0), (2, 1), (2, 2), (2, 3), (2, 4)]);
+    }
     for (mode, param) in subgrid_specs {
         if nodes_used >= max_nodes {
             break;
@@ -4035,16 +4926,26 @@ pub(crate) fn synthesize_micro_vardim_expr(
         }
     }
 
-    // 3. GridResample (upscale, auto/integer block downsample, 1D/swatch/fixed-span count/color/projection strip).
-    let mut resample_specs: Vec<(i64, i64)> = vec![
-        (0, 2), (0, 3), (0, 4), (0, 5),
-        (1, 0), (1, 2), (1, 3),
-        (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (2, 6), (2, 7),
-        (2, 41), (2, 42), (2, 43), (2, 44), (2, 45),
-    ];
+    // 3. GridResample (dimension-aware pruning: skip upscale when shrinking, downsample when growing,
+    //    and 1D strip bars when output is neither 1xW nor Hx1 nor 1x1).
     let all_1x1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(eh, ew)| eh == 1 && ew == 1);
     let all_h1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(eh, _)| eh == 1);
     let all_w1 = !expected_dims.is_empty() && expected_dims.iter().all(|&(_, ew)| ew == 1);
+    let mut resample_specs: Vec<(i64, i64)> = Vec::new();
+    if !any_smaller {
+        resample_specs.extend([(0, 2), (0, 3), (0, 4), (0, 5)]);
+    }
+    if !any_larger {
+        resample_specs.extend([(1, 0), (1, 2), (1, 3)]);
+    }
+    if all_h1 || all_w1 || all_1x1 {
+        resample_specs.extend([
+            (2, 0), (2, 1), (2, 2), (2, 3), (2, 4), (2, 5), (2, 6), (2, 7),
+            (2, 41), (2, 42), (2, 43), (2, 44), (2, 45),
+        ]);
+    } else {
+        resample_specs.push((2, 7));
+    }
     let const_1xw = expected_dims
         .first()
         .copied()
@@ -4328,6 +5229,25 @@ pub(crate) fn synthesize_micro_vardim_expr(
             args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(cm))],
         });
     }
+    // M129j Pass 2: Spatial-relation crop masks (dom components relative to rarest marker).
+    let crop_dom = ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskColorEq),
+        args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-1))],
+    };
+    let crop_rarest = ConceptExpr::Call {
+        concept: reg.cid(VisualMicroOp::MaskColorEq),
+        args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(-2))],
+    };
+    for rel in 0..=7i64 {
+        crop_masks.push(ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::MaskSpatialRelation),
+            args: vec![
+                crop_dom.clone(),
+                crop_rarest.clone(),
+                ConceptExpr::Const(ConceptValue::Int(rel)),
+            ],
+        });
+    }
     for conn in [0i64, 1, 2, 3] {
         for rkey in 0..=22i64 {
             crop_masks.push(ConceptExpr::Call {
@@ -4386,6 +5306,7 @@ pub(crate) fn synthesize_micro_vardim_expr(
             let (sub, _) = synthesize_micro_single_stage(&mid_train, reg, library, proposer, rem);
             nodes_used = (nodes_used + sub.nodes_used).min(max_nodes);
             if let Some(second_expr) = sub.expr {
+                let second_sig = second_expr.canonical_signature(0);
                 let composed = ConceptExpr::Compose {
                     first: Box::new(first_expr),
                     second: Box::new(second_expr),
@@ -4394,6 +5315,7 @@ pub(crate) fn synthesize_micro_vardim_expr(
                 if sub.train_exact {
                     return MicroSynthResult {
                         expr: Some(composed),
+                        alt_expr: best_expr.filter(|e| e.canonical_signature(0) != second_sig),
                         train_exact: true,
                         best_acc: 1.0,
                         nodes_used,
@@ -4408,13 +5330,7 @@ pub(crate) fn synthesize_micro_vardim_expr(
         }
     }
 
-    MicroSynthResult {
-        expr: best_expr,
-        train_exact: best_acc >= 1.0 - 1e-6,
-        best_acc,
-        nodes_used,
-        skill_invocations: best_skills,
-    }
+    finalize_vd(&mut exact_pool, best_expr, best_acc, nodes_used, best_skills)
 }
 
 /// Deductive witness-mask micro-kernel synthesizer with `Stitch` skill expansion, variable output
@@ -4452,6 +5368,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates(
         return (
             MicroSynthResult {
                 expr: None,
+                alt_expr: None,
                 train_exact: false,
                 best_acc: 0.0,
                 nodes_used: 0,
@@ -4548,12 +5465,22 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates(
         let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
         sb.partial_cmp(&sa).unwrap_or(Ordering::Equal)
     });
+    // Deduplicate Stage-1 intermediates by 128-bit observational batch hash (`M129j-2`).
+    let mut seen_inter_hashes: HashSet<(u64, u64)> = HashSet::new();
+    let mut dedup_inter: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::with_capacity(intermediates.len());
+    for item in intermediates {
+        if seen_inter_hashes.insert(grids_semantic_hash(&item.1)) {
+            dedup_inter.push(item);
+        }
+    }
+    let intermediates = dedup_inter;
     let saved_inter = intermediates.iter().take(4).cloned().collect::<Vec<_>>();
     // Never shrink primitive Stage-3 budget when learned skills are present (prevents starving `Order`!).
     let prim_max_nodes = max_nodes;
     let branch_cnt = intermediates.len().clamp(1, 6);
     let per_branch = ((prim_max_nodes.saturating_sub(best.nodes_used)) / branch_cnt).max(16);
-    for (first_expr, mid_grids, _) in intermediates.into_iter().take(6) {
+    let mut stage2_progress: Vec<(f32, ConceptExpr, Vec<Grid>, usize)> = Vec::new();
+    for (first_expr, mid_grids, first_acc) in intermediates.into_iter().take(6) {
         if best.nodes_used >= prim_max_nodes {
             break;
         }
@@ -4567,8 +5494,8 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates(
         best.nodes_used = (best.nodes_used + sub.nodes_used).min(max_nodes);
         if let Some(second_expr) = sub.expr {
             let composed = ConceptExpr::Compose {
-                first: Box::new(first_expr),
-                second: Box::new(second_expr),
+                first: Box::new(first_expr.clone()),
+                second: Box::new(second_expr.clone()),
             };
             let skills = expr_count_skills(&composed, library);
             if sub.train_exact {
@@ -4578,9 +5505,56 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates(
                 best.skill_invocations = skills;
                 return (best, saved_inter);
             } else if sub.best_acc > best.best_acc + 1e-5 {
-                best.expr = Some(composed);
+                best.expr = Some(composed.clone());
                 best.best_acc = sub.best_acc;
                 best.skill_invocations = skills;
+            }
+            // Capture strong Stage-2 intermediates for bounded Stage-3 witness-guided factoring.
+            if sub.best_acc > first_acc + 0.05 && sub.best_acc < 1.0 - 1e-5 {
+                if let Some(mid2_grids) = eval_grid_expr_batch(&composed, &inputs, reg, library) {
+                    if seen_inter_hashes.insert(grids_semantic_hash(&mid2_grids)) {
+                        stage2_progress.push((sub.best_acc, composed, mid2_grids, skills));
+                    }
+                }
+            }
+        }
+    }
+    // M129j-2: Bounded Stage-3 witness-guided factoring (`(first o second) o third`) inside `max_nodes`.
+    if !stage2_progress.is_empty() && best.nodes_used + 16 < max_nodes {
+        stage2_progress.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.canonical_signature(0).cmp(&b.1.canonical_signature(0)))
+        });
+        for (_, s12_expr, mid2_grids, _) in stage2_progress.into_iter().take(2) {
+            if best.nodes_used + 12 >= max_nodes {
+                break;
+            }
+            let mid2_train: Vec<GridPair> = mid2_grids
+                .into_iter()
+                .zip(outputs.iter().cloned())
+                .map(|(input, output)| GridPair { input, output })
+                .collect();
+            let rem3 = (max_nodes - best.nodes_used).min(20);
+            let (sub3, _) = synthesize_micro_single_stage(&mid2_train, reg, library, proposer, rem3);
+            best.nodes_used = (best.nodes_used + sub3.nodes_used).min(max_nodes);
+            if let Some(third_expr) = sub3.expr {
+                let composed3 = ConceptExpr::Compose {
+                    first: Box::new(s12_expr),
+                    second: Box::new(third_expr),
+                };
+                let skills3 = expr_count_skills(&composed3, library);
+                if sub3.train_exact {
+                    best.expr = Some(composed3);
+                    best.train_exact = true;
+                    best.best_acc = 1.0;
+                    best.skill_invocations = skills3;
+                    return (best, saved_inter);
+                } else if sub3.best_acc > best.best_acc + 1e-5 {
+                    best.expr = Some(composed3);
+                    best.best_acc = sub3.best_acc;
+                    best.skill_invocations = skills3;
+                }
             }
         }
     }
@@ -4993,6 +5967,7 @@ fn sample_procedural_micro_dreams(
         }
     };
     let sample_derived = |r: &mut u64| -> ConceptExpr {
+        // Exact M129i `SplitMix64` stream preserved verbatim so all M129i L1/L2 skills stay intact.
         match splitmix64(r) % 5 {
             0 | 1 => {
                 let (op, lo, hi) = ranges[splitmix64(r) as usize % ranges.len()];
@@ -5049,7 +6024,7 @@ fn sample_procedural_micro_dreams(
         }
     };
 
-    let mut out = Vec::with_capacity(n_samples);
+    let mut out = Vec::with_capacity(n_samples + n_samples / 4);
     for _ in 0..n_samples {
         let m1 = sample_base(&mut rng);
         let m2 = sample_derived(&mut rng);
@@ -5091,6 +6066,120 @@ fn sample_procedural_micro_dreams(
                     ConceptExpr::Const(ConceptValue::Int(cm)),
                 ],
             }
+        };
+        out.push(expr);
+    }
+
+    // M129j-4 (independent RNG stream so M129i skills are 100% preserved!): append dreams over
+    // the 4 new universal micro-atoms + variable-dim crop + slide + 2-step Compose.
+    let mut rng2 = seed ^ 0xA11C_E551_2904_0001;
+    let extra_n = n_samples / 4;
+    for _ in 0..extra_n {
+        let cm = color_modes[splitmix64(&mut rng2) as usize % color_modes.len()];
+        let mask_new = match splitmix64(&mut rng2) % 3 {
+            0 => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskRayCast),
+                args: vec![
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskColorEq),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(-2)),
+                        ],
+                    },
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskColorEq),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(-1)),
+                        ],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int(
+                        if splitmix64(&mut rng2).is_multiple_of(2) {
+                            8
+                        } else {
+                            (splitmix64(&mut rng2) % 4) as i64
+                        },
+                    )),
+                ],
+            },
+            1 => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSymmetryAxis),
+                args: vec![
+                    nz.clone(),
+                    ConceptExpr::Const(ConceptValue::Int((splitmix64(&mut rng2) % 3) as i64)),
+                ],
+            },
+            _ => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::MaskSpatialRelation),
+                args: vec![
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskColorEq),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(-1)),
+                        ],
+                    },
+                    ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::MaskColorEq),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(-2)),
+                        ],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int((splitmix64(&mut rng2) % 6) as i64)),
+                ],
+            },
+        };
+        let expr = match splitmix64(&mut rng2) % 5 {
+            0 => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridPeriodicTile),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Const(ConceptValue::Int((splitmix64(&mut rng2) % 3) as i64)),
+                ],
+            },
+            1 => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridCropMask),
+                args: vec![ConceptExpr::Var(0), nz.clone()],
+            },
+            2 => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridSlideMask),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    mask_new,
+                    ConceptExpr::Const(ConceptValue::Int((splitmix64(&mut rng2) % 4) as i64)),
+                ],
+            },
+            3 => {
+                let (dr, dc) = shifts[splitmix64(&mut rng2) as usize % shifts.len()];
+                ConceptExpr::Compose {
+                    first: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::GridPaintMask),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            mask_new,
+                            ConceptExpr::Const(ConceptValue::Int(cm)),
+                        ],
+                    }),
+                    second: Box::new(ConceptExpr::Call {
+                        concept: reg.cid(VisualMicroOp::GridShift),
+                        args: vec![
+                            ConceptExpr::Var(0),
+                            ConceptExpr::Const(ConceptValue::Int(dr)),
+                            ConceptExpr::Const(ConceptValue::Int(dc)),
+                        ],
+                    }),
+                }
+            }
+            _ => ConceptExpr::Call {
+                concept: reg.cid(VisualMicroOp::GridPaintMask),
+                args: vec![
+                    ConceptExpr::Var(0),
+                    mask_new,
+                    ConceptExpr::Const(ConceptValue::Int(cm)),
+                ],
+            },
         };
         out.push(expr);
     }
@@ -5674,5 +6763,185 @@ mod tests {
         let open_m = eval_component_select_mask(&g_op, 0, 0, 23).expect("opening");
         assert_eq!(open_m.count_true(), 4);
         assert!(!open_m.get(1, 3));
+    }
+
+    #[test]
+    fn m129j_3_four_new_micro_atoms_cbor_and_thought_ir() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let reg = MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let mut host = MicroKernelHost::from_registry(&reg);
+        assert_eq!(VisualMicroOp::ALL.len(), 25);
+
+        // 1. MaskRayCast stops before obstacle.
+        let seed = GridMask::from_bits(
+            1,
+            5,
+            vec![true, false, false, false, false],
+        )
+        .expect("seed");
+        let obs = GridMask::from_bits(
+            1,
+            5,
+            vec![false, false, false, true, false],
+        )
+        .expect("obs");
+        let ray = eval_mask_ray_cast(&seed, &obs, 3).expect("ray right");
+        assert_eq!(ray.bits, vec![false, true, true, false, false]);
+
+        // 2. MaskSymmetryAxis completes missing V-mirror cell.
+        let asym = GridMask::from_bits(
+            2,
+            4,
+            vec![
+                true, false, false, false,
+                false, true, true, false,
+            ],
+        )
+        .expect("asym");
+        let comp = eval_mask_symmetry_axis(&asym, 2).expect("sym V");
+        assert!(comp.get(0, 3));
+        assert!(!comp.get(0, 0));
+        assert_eq!(comp.count_true(), 1);
+        let auto_comp = eval_mask_symmetry_axis(&asym, 0).expect("sym auto");
+        assert!(auto_comp.get(0, 3));
+
+        // 3. GridPeriodicTile completes missing periodic cell in-place & tiles.
+        let pgrid = g_from(&[
+            "1212",
+            "0434",
+            "1212",
+            "3434",
+        ]);
+        let completed = eval_grid_periodic_tile(&pgrid, 0, 0).expect("periodic complete");
+        assert_eq!(completed.cells[4], 3);
+        let tiled = eval_grid_periodic_tile(&pgrid, 0, 1).expect("periodic tile");
+        assert_eq!(tiled.cells[0], 1);
+        assert_eq!(tiled.cells[1], 2);
+        assert_eq!(tiled.cells[2], 1);
+
+        // 4. MaskSpatialRelation selects component above mask_b.
+        let ma = GridMask::from_bits(
+            5,
+            3,
+            vec![
+                false, true, false,
+                false, false, false,
+                false, false, false,
+                false, false, false,
+                false, true, false,
+            ],
+        )
+        .expect("ma");
+        let mb = GridMask::from_bits(
+            5,
+            3,
+            vec![
+                false, false, false,
+                false, false, false,
+                false, true, false,
+                false, false, false,
+                false, false, false,
+            ],
+        )
+        .expect("mb");
+        let above = eval_mask_spatial_relation(&ma, &mb, 0).expect("above");
+        assert!(above.get(0, 1));
+        assert!(!above.get(4, 1));
+        let below = eval_mask_spatial_relation(&ma, &mb, 1).expect("below");
+        assert!(below.get(4, 1));
+        assert!(!below.get(0, 1));
+
+        // 5. Host eval, CBOR round-trip & unfolded ThoughtIR rendering (0 raw #id leaks).
+        let gh = host.insert_grid(GridState {
+            current: pgrid.clone(),
+            original: pgrid,
+            bg: 0,
+        });
+        let p_expr = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridPeriodicTile),
+            args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(0))],
+        };
+        let p_out = evaluate_expr(
+            &p_expr,
+            std::slice::from_ref(&gh),
+            mem.concept_programs(),
+            &mut host,
+            EvalBudget::default(),
+        )
+        .expect("eval GridPeriodicTile");
+        assert_eq!(host.get_grid(&p_out).expect("grid").current.cells[4], 3);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_m129j_cbor_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let cbor_path = tmp_dir.join("mem.cbor");
+        mem.save_cbor(&cbor_path).expect("save_cbor");
+        let reloaded = AssociativeMemory::load_cbor(&cbor_path).expect("load_cbor");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let reg2 = MicroKernelRegistry::from_existing(&reloaded, &lang).expect("from_existing");
+        assert_eq!(reg2.cid(VisualMicroOp::MaskRayCast), reg.cid(VisualMicroOp::MaskRayCast));
+        assert_eq!(reg2.cid(VisualMicroOp::MaskSymmetryAxis), reg.cid(VisualMicroOp::MaskSymmetryAxis));
+        assert_eq!(reg2.cid(VisualMicroOp::GridPeriodicTile), reg.cid(VisualMicroOp::GridPeriodicTile));
+        assert_eq!(reg2.cid(VisualMicroOp::MaskSpatialRelation), reg.cid(VisualMicroOp::MaskSpatialRelation));
+
+        for op in [
+            VisualMicroOp::MaskRayCast,
+            VisualMicroOp::MaskSymmetryAxis,
+            VisualMicroOp::GridPeriodicTile,
+            VisualMicroOp::MaskSpatialRelation,
+        ] {
+            let lbl = op.label();
+            assert!(!lbl.contains('#'), "label leaked raw id: {lbl}");
+            assert!(!lbl.is_empty());
+        }
+    }
+
+    #[test]
+    fn m129j_2_and_4_multistep_witness_factoring_and_dreams_m67_zero() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::en();
+        let reg = MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let lib = mem.concept_programs().clone();
+
+        // Multi-step deterministic synthesis: fill periodic missing cell, then recolor rarest.
+        let inp = g_from(&[
+            "1212",
+            "0434",
+            "1212",
+            "3434",
+        ]);
+        let out = g_from(&[
+            "1212",
+            "3434",
+            "1212",
+            "3434",
+        ]);
+        let pair = vec![GridPair {
+            input: inp,
+            output: out,
+        }];
+        let (res1, _) = synthesize_micro_kernel_with_intermediates(&pair, &reg, &lib, None, 120, true);
+        let (res2, _) = synthesize_micro_kernel_with_intermediates(&pair, &reg, &lib, None, 120, true);
+        assert!(res1.train_exact, "expected exact periodic completion");
+        assert_eq!(
+            res1.expr.as_ref().map(|e| e.canonical_signature(0)),
+            res2.expr.as_ref().map(|e| e.canonical_signature(0)),
+            "synthesis must be bit-for-bit deterministic"
+        );
+
+        // Helmholtz Dream/Play discovers skills with strict M67 quarantine (0 wake imagination traces).
+        let (_dp, drep) = run_helmholtz_play_dream_phase(&mut mem, &reg, 127, 24);
+        assert_eq!(drep.wake_traces_imagination, 0, "M67 quarantine violated");
+        assert!(drep.dreams_accepted > 0, "expected accepted procedural dreams");
+        assert!(
+            mem.concept_programs()
+                .wake_traces
+                .iter()
+                .all(|t| !t.is_imagination),
+            "wake_traces must never contain imagination"
+        );
     }
 }

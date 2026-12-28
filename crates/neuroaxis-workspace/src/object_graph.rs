@@ -4413,30 +4413,39 @@ pub fn task_pure_delta_128d(train: &[GridPair]) -> Vec<f32> {
         v[d] = z_diff_acc[d] * inv;
     }
     let prof = TaskConstraintProfile::from_train_pairs(train);
-    v[120] = (prof.all_smaller as i32 - prof.all_larger as i32) as f32 * 0.25;
-    v[121] = if prof.all_1x1 { 0.25 } else { 0.0 };
-    v[122] = if prof.all_height_1 { 0.25 } else { 0.0 };
-    v[123] = if prof.all_width_1 { 0.25 } else { 0.0 };
+    let mut fg_ratio_delta = 0.0f32;
+    for p in train {
+        let ibg = p.input.most_frequent_color();
+        let obg = p.output.most_frequent_color();
+        let in_fg = p.input.cells.iter().filter(|&&c| c != ibg).count() as f32;
+        let out_fg = p.output.cells.iter().filter(|&&c| c != obg).count() as f32;
+        fg_ratio_delta += (out_fg - in_fg) / in_fg.max(out_fg).max(1.0);
+    }
+    fg_ratio_delta *= inv;
+    v[120] = (prof.all_smaller as i32 - prof.all_larger as i32) as f32 * 0.35;
+    v[121] = if prof.all_1x1 { 0.35 } else { 0.0 };
+    v[122] = if prof.all_height_1 { 0.35 } else { 0.0 };
+    v[123] = if prof.all_width_1 { 0.35 } else { 0.0 };
     v[124] = if !prof.universal_new_colors.is_empty() {
-        0.25
+        0.35
     } else {
         0.0
     };
     v[125] = if prof.same_palette_count_drop {
-        0.25
+        0.35
     } else {
         0.0
     };
     v[126] = if prof.inferred_tile_h2 || prof.inferred_tile_v2 || prof.inferred_tile_2x2 {
-        0.25
+        0.35
     } else {
         0.0
     };
-    v[127] = if prof.has_divider_all_train || prof.has_hollow_all_train {
-        0.15
+    v[127] = (if prof.has_divider_all_train || prof.has_hollow_all_train {
+        0.20
     } else {
         0.0
-    };
+    }) + fg_ratio_delta * 0.35;
     l2_normalize(&v)
 }
 

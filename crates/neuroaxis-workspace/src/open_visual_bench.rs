@@ -930,6 +930,7 @@ pub fn run_open_visual_bench(
                     rem,
                     5,
                     false,
+                    &[],
                 );
                 let tot_n = (micro_syn.nodes_used + og_syn.nodes_expanded).min(eval_max_nodes);
                 if let Some(a) = og_syn.attempts.first().filter(|a| a.train_exact) {

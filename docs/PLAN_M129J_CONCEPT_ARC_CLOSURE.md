@@ -1,6 +1,6 @@
 # `M129j`: Pure-CPU ConceptARC Closure — Execution-Guided `JEPA-2` Search, Multi-Step Subgoal Factoring & Universal Relational/Ray/Symmetry Micro-Atoms
 
-> **Status (`2026-12-27`, `D-155`):** **Planned — Pure-Rust, 100% CPU (`$0` GPU, `0` `.bpk` writes, `--offline`, zero `data/eval/concept_arc/corpus/` inspection, zero task/group hardcoding, strict `M67` quarantine).**
+> **Status (`2026-12-28`, `D-156` Final):** **Completed — Honest Charter Partial (`25` universal micro-atoms, `max_lvl=3` on all 4 suites, `open-visual 91.7%` @ `408.4 ms, 37.6n, T2=70.3n`, `--no-bootstrap-accelerator 22.9% -> 25.4%/25.8%` [`176.4n`, `4.4×` vs `D-149`], `stratified WS 38.3%/42.9%` [`V3` peak `43.3%`, `+1.25 pp Grid@2 > flat`], `cross-group flat 48.3%/55.0%` & `WS 45.8%/52.5%` [`143.1n`]).** Full progression & Global Verification Floor in `docs/JOURNAL.md` (`D-156`).
 >
 > **Verified `M129i` (`0c146e0`, `D-153`) Baseline (`eval_nodes=250`, `wake_nodes=500`, `max_depth=5`, `seed=127`):**
 > - `bench open-visual` (`370.4 ms`, `9.5×` speedup): **`91.7% (44/48)`** vs `flat 87.5%` (`+4.2 pp`, `dream_L1=10`, `dream_L2=7`, `M67=0`, `CBOR v4 PASS`) — *already exceeds `85%` stretch*.
