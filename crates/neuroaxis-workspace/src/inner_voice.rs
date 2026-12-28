@@ -388,17 +388,45 @@ impl InnerVoiceOutputPipeline {
         });
 
         let mut realized: Option<(String, TalkerSource, LanguageTag)> = None;
-        if let (Some(realizer), Some(ir)) = (self.realizer.as_ref(), thought_ir.as_ref()) {
-            if let Ok(ut) = realizer.realize(ir) {
-                if !ut.text.trim().is_empty() {
-                    let src = match ut.backend {
-                        ThoughtRealizerBackend::LocalBrocaLlm => TalkerSource::ExternalLlm,
-                        ThoughtRealizerBackend::DedicatedNeuralRealizer => {
-                            TalkerSource::NativeVocoder
+        if let Some(realizer) = self.realizer.as_ref() {
+            if let Some(ref plan) = thought.telemetry.turn_speech_plan {
+                if plan.speak_intents().next().is_some() {
+                    if let Ok(uts) = realizer.realize_speak_plan_streaming(plan, &mut |_, _, _| {})
+                    {
+                        let joined = uts
+                            .iter()
+                            .map(|u| u.text.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !joined.is_empty() {
+                            let first_ut = &uts[0];
+                            let src = match first_ut.backend {
+                                ThoughtRealizerBackend::LocalBrocaLlm => TalkerSource::ExternalLlm,
+                                ThoughtRealizerBackend::DedicatedNeuralRealizer => {
+                                    TalkerSource::NativeVocoder
+                                }
+                                ThoughtRealizerBackend::DebugSexpr => TalkerSource::BrocaFallback,
+                            };
+                            realized = Some((joined, src, first_ut.language.clone()));
                         }
-                        ThoughtRealizerBackend::DebugSexpr => TalkerSource::BrocaFallback,
-                    };
-                    realized = Some((ut.text, src, ut.language));
+                    }
+                }
+            }
+            if realized.is_none() {
+                if let Some(ir) = thought_ir.as_ref() {
+                    if let Ok(ut) = realizer.realize(ir) {
+                        if !ut.text.trim().is_empty() {
+                            let src = match ut.backend {
+                                ThoughtRealizerBackend::LocalBrocaLlm => TalkerSource::ExternalLlm,
+                                ThoughtRealizerBackend::DedicatedNeuralRealizer => {
+                                    TalkerSource::NativeVocoder
+                                }
+                                ThoughtRealizerBackend::DebugSexpr => TalkerSource::BrocaFallback,
+                            };
+                            realized = Some((ut.text, src, ut.language));
+                        }
+                    }
                 }
             }
         }

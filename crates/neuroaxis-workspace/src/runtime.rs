@@ -1193,6 +1193,11 @@ impl RuntimeWorkerState {
                         }
                     }
                 }
+                if first_err.is_none() {
+                    if let Some(pipe) = self.code_realizer.as_mut() {
+                        pipe.consolidate_sleep_schemas();
+                    }
+                }
                 if let Some(err) = first_err {
                     let _ = reply.send(Err(err));
                 } else if let Some(t) = last_thought {
@@ -1520,7 +1525,8 @@ impl RuntimeWorkerState {
                     None => Err(WorkspaceError::InvalidConfig(
                         "DedicatedNeuralRealizer is not mounted on this daemon".to_string(),
                     )),
-                    Some(pipe) => pipe.synthesize_code(
+                    Some(pipe) => pipe.synthesize_code_with_engine(
+                        Some(engine),
                         &task_name,
                         lang,
                         &goal,
@@ -1544,7 +1550,8 @@ impl RuntimeWorkerState {
                     None => Err(WorkspaceError::InvalidConfig(
                         "DedicatedNeuralRealizer is not mounted on this daemon".to_string(),
                     )),
-                    Some(pipe) => pipe.repair_code(
+                    Some(pipe) => pipe.repair_code_with_engine(
+                        Some(engine),
                         &task_name,
                         lang,
                         &goal,
@@ -1601,7 +1608,7 @@ impl RuntimeWorkerState {
                 let _ = reply.send(engine.rehearse_in_imagination(max_rollouts));
             }
             RuntimeCommand::ConsolidateStyleAdaptersInSleep {
-                ckpt_dir: _,
+                ckpt_dir,
                 data_root: _,
                 session_dir,
                 cfg,
@@ -1613,13 +1620,23 @@ impl RuntimeWorkerState {
                     let _ = reply.send(Ok(None));
                 } else {
                     let mut next_state = engine.style_recast_state().clone();
-                    let res = crate::style_consolidation::consolidate_style_in_sleep(
+                    let res = crate::style_consolidation::consolidate_style_in_sleep_with_ckpt(
                         &mut next_state,
+                        Some(&ckpt_dir),
                         &session_dir,
                         &cfg,
                     );
                     match res {
-                        Ok(rep) => {
+                        Ok((rep, committed_packs)) => {
+                            if !committed_packs.is_empty() {
+                                if let Some(pipe) = self.code_realizer.as_ref() {
+                                    if let Ok(mut realizer) = pipe.shared_realizer().lock() {
+                                        for (lang, pack) in committed_packs {
+                                            let _ = realizer.attach_lora(&lang, pack);
+                                        }
+                                    }
+                                }
+                            }
                             engine.set_style_recast_state(next_state);
                             let _ = reply.send(Ok(Some(rep)));
                         }

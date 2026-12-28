@@ -423,7 +423,7 @@ impl DedicatedNeuralRealizer {
         max_tokens_override: Option<usize>,
         prefilled_burn: Option<&mut Option<RealizerKvCache>>,
         prefilled_q8: Option<&mut Option<Q8KvCache>>,
-    ) -> Result<String, WorkspaceError> {
+    ) -> Result<(String, Vec<u16>), WorkspaceError> {
         const SOFT_SENTENCE_EXTEND: usize = 12;
         let max_ctx = self.model_config.max_seq_len;
         if prefix_ids.len() + 2 >= max_ctx {
@@ -600,7 +600,7 @@ impl DedicatedNeuralRealizer {
             }
         }
 
-        Ok(self.bpe.decode(&generated).trim().to_string())
+        Ok((self.bpe.decode(&generated).trim().to_string(), generated))
     }
 
     fn score_candidate(
@@ -777,6 +777,97 @@ fn ban_word_bpe_variants(
     }
 }
 
+/// Bans exact non-protected alphanumeric BPE token IDs from `emitted_ids` whose decoded text span
+/// overlaps `word` (catching multi-subword or quote-split spellings of a non-word like `"ab"+"bar"`).
+fn ban_emitted_word_tokens(
+    bpe: &RealizerBpeTokenizer,
+    emitted_ids: &[u16],
+    word: &str,
+    protected: &HashSet<u16>,
+    banned: &mut HashSet<u16>,
+) {
+    let target = word.trim().to_lowercase();
+    if target.is_empty() || emitted_ids.is_empty() {
+        return;
+    }
+    let full = bpe.decode(emitted_ids);
+    let full_lc = full.to_lowercase();
+    // Use byte ranges only when lowercase length matches UTF-8 length; otherwise char-scan.
+    if full.len() == full_lc.len() {
+        let mut search_from = 0usize;
+        let mut matched_ranges: Vec<(usize, usize)> = Vec::new();
+        while let Some(rel) = full_lc[search_from..].find(&target) {
+            let start = search_from + rel;
+            let end = start + target.len();
+            let prev_ok = start == 0
+                || full_lc[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            let next_ok = end >= full_lc.len()
+                || full_lc[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+            if prev_ok && next_ok {
+                matched_ranges.push((start, end));
+            }
+            search_from = end.max(search_from + 1);
+            if search_from >= full_lc.len() {
+                break;
+            }
+        }
+        if !matched_ranges.is_empty() {
+            let mut prev_len = 0usize;
+            for idx in 0..emitted_ids.len() {
+                let prefix_dec = bpe.decode(&emitted_ids[..=idx]);
+                let cur_len = prefix_dec.len();
+                let tok_id = emitted_ids[idx];
+                if tok_id >= 16 && !protected.contains(&tok_id) {
+                    let overlaps = matched_ranges
+                        .iter()
+                        .any(|&(s, e)| prev_len < e && cur_len > s);
+                    if overlaps
+                        && !bpe
+                            .decode(&[tok_id])
+                            .trim_matches(|c: char| !c.is_alphanumeric())
+                            .is_empty()
+                    {
+                        banned.insert(tok_id);
+                    }
+                }
+                prev_len = cur_len;
+            }
+        }
+    }
+}
+
+fn push_alnum_opener_bpe_ids(
+    bpe: &RealizerBpeTokenizer,
+    word: &str,
+    protected: &HashSet<u16>,
+    out: &mut Vec<u16>,
+) {
+    let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+    if clean.is_empty() {
+        return;
+    }
+    for form in [clean.to_string(), format!(" {clean}")] {
+        for id in bpe.encode(&form) {
+            if id >= 16
+                && !protected.contains(&id)
+                && !bpe
+                    .decode(&[id])
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .is_empty()
+                && !out.contains(&id)
+            {
+                out.push(id);
+            }
+        }
+    }
+}
+
 fn build_verbatim_copy_targets<'a>(
     bpe: &RealizerBpeTokenizer,
     spans: impl IntoIterator<Item = &'a str>,
@@ -911,10 +1002,10 @@ fn sample_next_token(
         }
     }
     // Conversational opener diversity penalty: discourage repeating the opening 2 words of recent
-    // spoken prose sentences (language-agnostic, disabled on code/legacy v1; shifted by +1 on
-    // VerifyPolarity so Yes/No token at step 0 is never penalized).
+    // spoken prose sentences across Space-Decoupled BPE (where punctuation `,` and space `" "` occupy
+    // their own tokens; shifted by +1 on VerifyPolarity so Yes/No at step 0 is never penalized).
     if generated.len() >= opener_start_step
-        && generated.len() < opener_start_step + 2
+        && generated.len() < opener_start_step + 5
         && !prev_opener_toks.is_empty()
     {
         for &oid in prev_opener_toks {
@@ -1082,18 +1173,13 @@ impl DedicatedNeuralRealizer {
             0
         };
         if use_opener_diversity {
+            let mut tmp_ids = Vec::new();
             for prev in &intent.context.prev_spoken {
                 for word in prev.split_whitespace().take(2) {
-                    let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
-                    if !clean.is_empty() {
-                        for id in self.bpe.encode(clean) {
-                            if id >= 16 && !protected.contains(&id) {
-                                prev_opener_toks.insert(id);
-                            }
-                        }
-                    }
+                    push_alnum_opener_bpe_ids(&self.bpe, word, &protected, &mut tmp_ids);
                 }
             }
+            prev_opener_toks.extend(tmp_ids);
             if let Ok(map) = self.recent_prose_openers.lock() {
                 if let Some(ring) = map.get(&lang_key) {
                     for entry in ring.iter() {
@@ -1123,7 +1209,7 @@ impl DedicatedNeuralRealizer {
             (self.prose_temp, self.prose_top_p, self.prose_rep_penalty)
         };
         let seed = stable_hash(sexpr.as_bytes()) ^ intent.epoch.wrapping_mul(0x9e37_79b9);
-        let text0 = self.decode_once(
+        let (text0, ids0) = self.decode_once(
             &prefix_ids,
             lang,
             t0_temp,
@@ -1156,6 +1242,7 @@ impl DedicatedNeuralRealizer {
             let mut best_t = text0.clone();
             let mut best_f = faith0.clone();
             let mut last_t = text0;
+            let mut last_ids = ids0;
             let mut last_f = faith0;
             let mut best_sc = score0;
             let mut best_iss = issues0;
@@ -1175,9 +1262,11 @@ impl DedicatedNeuralRealizer {
                 );
                 for word in &gib_prev {
                     ban_word_bpe_variants(&self.bpe, word, &protected, &mut banned);
+                    ban_emitted_word_tokens(&self.bpe, &last_ids, word, &protected, &mut banned);
                 }
                 for ent in &last_f.extra_entities {
                     ban_word_bpe_variants(&self.bpe, ent, &protected, &mut banned);
+                    ban_emitted_word_tokens(&self.bpe, &last_ids, ent, &protected, &mut banned);
                 }
                 if !last_f.missing_spans.is_empty() {
                     let emitted_words: Vec<&str> = last_t
@@ -1229,7 +1318,7 @@ impl DedicatedNeuralRealizer {
                         .map(String::as_str),
                 );
                 let first_bias_k = if !last_f.missing_spans.is_empty() { 7.5 } else { 3.2 };
-                let text_k = self.decode_once(
+                let (text_k, ids_k) = self.decode_once(
                     &prefix_ids,
                     lang,
                     t_k,
@@ -1256,6 +1345,7 @@ impl DedicatedNeuralRealizer {
                     best_iss = issues_k;
                 }
                 last_t = text_k;
+                last_ids = ids_k;
                 last_f = faith_k;
             }
             (best_t, best_f)
@@ -1280,11 +1370,7 @@ impl DedicatedNeuralRealizer {
                         continue;
                     }
                 }
-                for id in self.bpe.encode(clean) {
-                    if id >= 16 && !protected.contains(&id) {
-                        opener_ids.push(id);
-                    }
-                }
+                push_alnum_opener_bpe_ids(&self.bpe, clean, &protected, &mut opener_ids);
             }
             if !opener_ids.is_empty() {
                 if let Ok(mut map) = self.recent_prose_openers.lock() {
@@ -1340,7 +1426,7 @@ impl DedicatedNeuralRealizer {
         let mut burn_prefill: Option<RealizerKvCache> = None;
         let mut q8_prefill: Option<Q8KvCache> = None;
         let empty_opener: HashSet<u16> = HashSet::new();
-        let text0 = self.decode_once(
+        let (text0, ids0) = self.decode_once(
             &prefix_ids,
             lang,
             init_temp,
@@ -1367,6 +1453,7 @@ impl DedicatedNeuralRealizer {
             let mut best_t = text0.clone();
             let mut best_f = faith0.clone();
             let mut last_t = text0;
+            let mut last_ids = ids0;
             let mut last_f = faith0;
             let mut best_sc = score0;
             let mut best_iss = issues0;
@@ -1389,6 +1476,7 @@ impl DedicatedNeuralRealizer {
                     );
                     for word in &gib_prev {
                         ban_word_bpe_variants(&self.bpe, word, &protected, &mut banned);
+                        ban_emitted_word_tokens(&self.bpe, &last_ids, word, &protected, &mut banned);
                     }
                 } else if !last_f.missing_spans.is_empty() {
                     let emitted_idents: Vec<&str> = last_t
@@ -1447,7 +1535,7 @@ impl DedicatedNeuralRealizer {
                 } else {
                     (self.retry_temp, self.retry_rep_penalty)
                 };
-                let text_k = self.decode_once(
+                let (text_k, ids_k) = self.decode_once(
                     &prefix_ids,
                     lang,
                     t_k,
@@ -1473,6 +1561,7 @@ impl DedicatedNeuralRealizer {
                     best_iss = issues_k;
                 }
                 last_t = text_k;
+                last_ids = ids_k;
                 last_f = faith_k;
             }
             (best_t, best_f)
@@ -1634,6 +1723,25 @@ mod tests {
         }
         for p in &protected {
             assert!(!banned.contains(p), "protected token {p} must never be banned");
+        }
+    }
+
+    #[test]
+    fn ban_emitted_word_tokens_catches_multi_subword_gibberish_and_skips_protected() {
+        let bpe = RealizerBpeTokenizer::byte_only(384);
+        let text = "No tengo información sobre \"abbar\".";
+        let emitted = bpe.encode(text);
+        let mut protected = HashSet::new();
+        for id in bpe.encode("información") {
+            if id >= 16 {
+                protected.insert(id);
+            }
+        }
+        let mut banned = HashSet::new();
+        ban_emitted_word_tokens(&bpe, &emitted, "abbar", &protected, &mut banned);
+        assert!(!banned.is_empty(), "must ban emitted byte/subword tokens of abbar");
+        for id in bpe.encode("\" ") {
+            assert!(!banned.contains(&id), "must never ban space or quote token {id}");
         }
     }
 }

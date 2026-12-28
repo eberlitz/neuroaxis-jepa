@@ -17,7 +17,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
+use burn::optim::GradientsParams;
+use burn::prelude::*;
+use burn::tensor::{FloatDType, Int, TensorData};
+use neuroaxis_grounding::{
+    init_fp32_master_adamw, sparse_cross_entropy_nll, RealizerBpeTokenizer, RealizerLoraConfig,
+    RealizerLoraMeta, RealizerLoraPack, ThoughtRealizerMeta, ThoughtRealizerPrefixLM,
+    REALIZER_PAD_ID,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::discourse_director::DirectorAction;
@@ -598,14 +607,14 @@ impl Default for SleepStyleConsolidationConfig {
             min_anchor_replay_ratio: MIN_ANCHOR_REPLAY_RATIO,
             max_anchor_ppl_ratio: DEFAULT_MAX_ANCHOR_PPL_RATIO,
             max_adapter_bytes: MAX_STYLE_ADAPTER_BYTES,
-            adapter_rank: 32,
-            adapter_lm_rank: 32,
+            adapter_rank: 8,
+            adapter_lm_rank: 8,
             epochs: 2,
-            batch_size: 8,
-            lr: 3e-5,
+            batch_size: 4,
+            lr: 1.5e-4,
             seed: 112,
-            max_train_anchors_per_lang: 36,
-            val_anchors_per_lang: 24,
+            max_train_anchors_per_lang: 8,
+            val_anchors_per_lang: 4,
             inject_ppl_regression_once: false,
             engine_retention_rolled_back: false,
         }
@@ -644,32 +653,558 @@ pub struct SleepStyleConsolidationReport {
     pub max_adapter_bytes: usize,
 }
 
-/// Runs `M112` sleep-time style consolidation (`M134-4`: halting preferences + quarantine
-/// persistence, decoupled from legacy `BD3-LM` `TextVocoderLangAdapter` weights).
-pub fn consolidate_style_in_sleep(
+fn resolve_style_realizer_trunk(ckpt_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let bpe = ckpt_dir.join("thought_realizer_bpe.json");
+    if !bpe.is_file() {
+        return None;
+    }
+    for cand in [
+        "thought_realizer_136m_m138.bpk",
+        "thought_realizer_136m.bpk",
+        "thought_realizer_tiny.bpk",
+    ] {
+        let p = ckpt_dir.join(cand);
+        if p.is_file() && p.with_extension("meta.json").is_file() {
+            return Some((p, bpe));
+        }
+    }
+    None
+}
+
+fn build_style_external_anchors(lang: &str) -> Vec<(String, String)> {
+    match lang {
+        "pt" => vec![
+            (
+                "(speak :v 2 :act answer :link start :lang \"pt\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"is-a\" :subj \"cobre\" :obj \"metal\" :pol true :conf 0.92))".to_string(),
+                "O cobre é um metal.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"pt\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"has\" :subj \"granito\" :obj \"dureza\" :pol true :conf 0.90))".to_string(),
+                "O granito apresenta alta dureza.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act explain-cause :link start :lang \"pt\" :reg \"conversational\" :tone \"neutral\" (causal :cause \"evaporacao\" :effect \"nuvem\"))".to_string(),
+                "A evaporação forma nuvens.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act verify-polarity :link start :lang \"pt\" :reg \"conversational\" :tone \"certain\" :pol false (prop :pred \"is\" :subj \"vidro\" :obj \"liquido\" :pol false :conf 0.95))".to_string(),
+                "Não, o vidro não é um líquido.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"pt\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"located-in\" :subj \"coral\" :obj \"oceano\" :pol true :conf 0.91))".to_string(),
+                "O coral fica no oceano.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"pt\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"used-for\" :subj \"bussola\" :obj \"orientacao\" :pol true :conf 0.93))".to_string(),
+                "A bússola serve para orientação.".to_string(),
+            ),
+        ],
+        "es" => vec![
+            (
+                "(speak :v 2 :act answer :link start :lang \"es\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"is-a\" :subj \"cobre\" :obj \"metal\" :pol true :conf 0.92))".to_string(),
+                "El cobre es un metal.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"es\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"located-in\" :subj \"coral\" :obj \"oceano\" :pol true :conf 0.91))".to_string(),
+                "El coral se encuentra en el océano.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act explain-cause :link start :lang \"es\" :reg \"conversational\" :tone \"neutral\" (causal :cause \"evaporacion\" :effect \"nube\"))".to_string(),
+                "La evaporación produce nubes.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act verify-polarity :link start :lang \"es\" :reg \"conversational\" :tone \"certain\" :pol false (prop :pred \"is\" :subj \"vidrio\" :obj \"liquido\" :pol false :conf 0.95))".to_string(),
+                "No, el vidrio no es un líquido.".to_string(),
+            ),
+        ],
+        "de" => vec![
+            (
+                "(speak :v 2 :act answer :link start :lang \"de\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"is-a\" :subj \"kupfer\" :obj \"metall\" :pol true :conf 0.92))".to_string(),
+                "Kupfer ist ein Metall.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"de\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"located-in\" :subj \"koralle\" :obj \"ozean\" :pol true :conf 0.91))".to_string(),
+                "Die Koralle lebt im Ozean.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act explain-cause :link start :lang \"de\" :reg \"conversational\" :tone \"neutral\" (causal :cause \"verdunstung\" :effect \"wolke\"))".to_string(),
+                "Verdunstung bildet Wolken.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act verify-polarity :link start :lang \"de\" :reg \"conversational\" :tone \"certain\" :pol false (prop :pred \"is\" :subj \"glas\" :obj \"flussigkeit\" :pol false :conf 0.95))".to_string(),
+                "Nein, Glas ist keine Flüssigkeit.".to_string(),
+            ),
+        ],
+        _ => vec![
+            (
+                "(speak :v 2 :act answer :link start :lang \"en\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"is-a\" :subj \"copper\" :obj \"metal\" :pol true :conf 0.92))".to_string(),
+                "Copper is a metal.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"en\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"has\" :subj \"granite\" :obj \"hardness\" :pol true :conf 0.90))".to_string(),
+                "Granite has high hardness.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act explain-cause :link start :lang \"en\" :reg \"conversational\" :tone \"neutral\" (causal :cause \"evaporation\" :effect \"cloud\"))".to_string(),
+                "Evaporation forms clouds.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act verify-polarity :link start :lang \"en\" :reg \"conversational\" :tone \"certain\" :pol false (prop :pred \"is\" :subj \"glass\" :obj \"liquid\" :pol false :conf 0.95))".to_string(),
+                "No, glass is not a liquid.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"en\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"located-in\" :subj \"coral\" :obj \"ocean\" :pol true :conf 0.91))".to_string(),
+                "Coral lives in the ocean.".to_string(),
+            ),
+            (
+                "(speak :v 2 :act answer :link start :lang \"en\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"used-for\" :subj \"compass\" :obj \"navigation\" :pol true :conf 0.93))".to_string(),
+                "A compass is used for navigation.".to_string(),
+            ),
+        ],
+    }
+}
+
+fn recast_entry_to_ir_pair(entry: &StyleRecastEntry) -> (String, String) {
+    let trimmed_ctx = entry.prompt_context.trim();
+    let ir_sexpr = if trimmed_ctx.starts_with("(speak") || trimmed_ctx.starts_with("(thought") {
+        trimmed_ctx.to_string()
+    } else {
+        let subj = entry
+            .required_spans
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "topic".to_string());
+        let obj = entry
+            .required_spans
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| "property".to_string());
+        format!(
+            "(speak :v 2 :act answer :link start :lang \"{}\" :reg \"conversational\" :tone \"neutral\" (prop :pred \"is-a\" :subj \"{}\" :obj \"{}\" :pol true :conf 0.90))",
+            entry.lang,
+            subj.replace('"', ""),
+            obj.replace('"', "")
+        )
+    };
+    (ir_sexpr, entry.preferred_phrasing.trim().to_string())
+}
+
+fn eval_pairs_ppl_direct(
+    trunk: &ThoughtRealizerPrefixLM,
+    lora: Option<&RealizerLoraPack>,
+    pairs: &[(Vec<u16>, usize)],
+    vocab_size: usize,
+    device: &Device,
+) -> Result<f32, WorkspaceError> {
+    if pairs.is_empty() {
+        return Ok(1.0);
+    }
+    let mut sum_nll = 0.0f32;
+    let mut count = 0usize;
+    for (toks, p_len) in pairs {
+        let l = toks.len();
+        if l < 2 || *p_len + 1 >= l {
+            continue;
+        }
+        let in_ids: Vec<i32> = toks[..l - 1].iter().map(|&t| t as i32).collect();
+        let mut valid_pos = Vec::new();
+        let mut valid_tgt = Vec::new();
+        for (idx, &t) in toks[1..].iter().enumerate() {
+            if idx >= *p_len && t != REALIZER_PAD_ID {
+                valid_pos.push(idx as i32);
+                valid_tgt.push(t as i32);
+            }
+        }
+        if valid_pos.is_empty() {
+            continue;
+        }
+        let inp_t = Tensor::<2, Int>::from_data(TensorData::new(in_ids, [1, l - 1]), device);
+        let logits = trunk.forward_logits(inp_t, &[*p_len], None, lora);
+        let flat_logits = logits.reshape([l - 1, vocab_size]).cast(FloatDType::F32);
+        let idx_t =
+            Tensor::<1, Int>::from_data(TensorData::new(valid_pos.clone(), [valid_pos.len()]), device);
+        let tgt_t = Tensor::<2, Int>::from_data(
+            TensorData::new(valid_tgt, [valid_pos.len(), 1]),
+            device,
+        );
+        let n_tok = valid_pos.len();
+        let nll_sum: f32 = sparse_cross_entropy_nll(flat_logits.select(0, idx_t), tgt_t)
+            .sum()
+            .try_into_data()
+            .map_err(|e| WorkspaceError::Store(format!("eval nll: {e:?}")))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(format!("eval nll vec: {e:?}")))?
+            .first()
+            .copied()
+            .unwrap_or(0.0);
+        if !nll_sum.is_finite() {
+            return Ok(f32::INFINITY);
+        }
+        sum_nll += nll_sum;
+        count += n_tok;
+    }
+    if count == 0 {
+        return Ok(1.0);
+    }
+    Ok((sum_nll / count as f32).clamp(-20.0, 20.0).exp())
+}
+
+/// Runs `M112` sleep-time style consolidation: updates `DiscourseDirectorHaltingPrefs` and,
+/// when a `ThoughtRealizerPrefixLM` trunk checkpoint is available in `ckpt_dir`, replays
+/// quarantined phrasing recasts mixed with `>= 50%` external anchors (`R-075`) into per-session
+/// `RealizerLoraPack` adapters (`session_dir/style_adapters/realizer_lora_<lang>.bpk`) under
+/// `SleepRetentionGate` atomic rollback (`max_anchor_ppl_ratio`).
+pub fn consolidate_style_in_sleep_with_ckpt(
     style_state: &mut StyleRecastState,
+    ckpt_dir: Option<&Path>,
     session_dir: &Path,
     cfg: &SleepStyleConsolidationConfig,
-) -> Result<SleepStyleConsolidationReport, WorkspaceError> {
+) -> Result<(SleepStyleConsolidationReport, Vec<(String, RealizerLoraPack)>), WorkspaceError> {
     let prev_state = style_state.clone();
     let halting_langs_updated = style_state.consolidate_halting_in_sleep();
+    let min_ratio_floor = cfg.min_anchor_replay_ratio.max(MIN_ANCHOR_REPLAY_RATIO);
     let mut report = SleepStyleConsolidationReport {
+        per_lang: Vec::new(),
         halting_langs_updated,
+        any_rolled_back: false,
         min_anchor_replay_ratio: 1.0,
         max_anchor_ppl_ratio: 1.0,
-        ..Default::default()
+        max_adapter_bytes: 0,
     };
     if cfg.engine_retention_rolled_back {
         *style_state = prev_state;
         style_state.rollback_count = style_state.rollback_count.saturating_add(1);
         report.any_rolled_back = true;
-        return Ok(report);
+        return Ok((report, Vec::new()));
     }
+
+    let mut committed_packs: Vec<(String, RealizerLoraPack)> = Vec::new();
+    let pending_langs = style_state.pending_recast_langs();
+    if !pending_langs.is_empty() {
+        if let Some((trunk_path, bpe_path)) = ckpt_dir.and_then(resolve_style_realizer_trunk) {
+            let base_dev = Device::flex();
+            let ad_dev = base_dev.clone().autodiff();
+            let meta = ThoughtRealizerMeta::load_for_ckpt(&trunk_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            let bpe = RealizerBpeTokenizer::load_json(&bpe_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?;
+            let trunk = ThoughtRealizerPrefixLM::new(&meta.config, &base_dev)
+                .load_checkpoint(&trunk_path)
+                .map_err(|e| WorkspaceError::Store(e.to_string()))?
+                .no_grad()
+                .to_device(&ad_dev);
+            let rank = cfg.adapter_rank.clamp(2, 32);
+            let alpha = (rank * 2) as f32;
+            let lora_cfg = RealizerLoraConfig::for_model(&meta.config, rank, alpha);
+            let adapters_dir = style_adapters_dir_for_session(session_dir);
+            fs::create_dir_all(&adapters_dir)
+                .map_err(|e| WorkspaceError::Store(format!("mkdir style_adapters: {e}")))?;
+
+            let mut completed_langs: HashSet<String> = HashSet::new();
+            for lang in pending_langs {
+                let t0 = Instant::now();
+                let recasts: Vec<StyleRecastEntry> = style_state
+                    .recast_quarantine
+                    .iter()
+                    .filter(|e| e.lang == lang)
+                    .cloned()
+                    .collect();
+                if recasts.is_empty() {
+                    continue;
+                }
+                let raw_anchors = build_style_external_anchors(&lang);
+                let val_take = cfg.val_anchors_per_lang.min(raw_anchors.len()).max(1);
+                let val_raw = &raw_anchors[..val_take];
+
+                // Enforce >= 50% (`min_ratio_floor`) external anchor share in training mixture (`R-075`).
+                let min_needed_anchors = ((recasts.len() as f32 * min_ratio_floor)
+                    / (1.0 - min_ratio_floor).max(0.05))
+                .ceil() as usize;
+                let target_anchor_count = min_needed_anchors
+                    .max(recasts.len())
+                    .min(cfg.max_train_anchors_per_lang.max(recasts.len()));
+
+                let encode_checked = |ir_s: &str, tgt_s: &str| -> Option<(Vec<u16>, usize)> {
+                    let (toks, p_len) = bpe.encode_pair(ir_s, tgt_s);
+                    (toks.len() <= meta.config.max_seq_len.min(512) && p_len + 2 < toks.len())
+                        .then_some((toks, p_len))
+                };
+
+                let recast_pairs: Vec<(Vec<u16>, usize)> = recasts
+                    .iter()
+                    .map(recast_entry_to_ir_pair)
+                    .filter_map(|(ir_s, tgt_s)| encode_checked(&ir_s, &tgt_s))
+                    .collect();
+                let val_pairs: Vec<(Vec<u16>, usize)> = val_raw
+                    .iter()
+                    .filter_map(|(ir_s, tgt_s)| encode_checked(ir_s, tgt_s))
+                    .collect();
+                if recast_pairs.is_empty() || val_pairs.is_empty() {
+                    continue;
+                }
+                let mut train_anchor_pairs: Vec<(Vec<u16>, usize)> = Vec::new();
+                for i in 0..target_anchor_count {
+                    let (ir_s, tgt_s) = &raw_anchors[i % raw_anchors.len()];
+                    if let Some(enc) = encode_checked(ir_s, tgt_s) {
+                        train_anchor_pairs.push(enc);
+                    }
+                }
+                if train_anchor_pairs.is_empty() {
+                    continue;
+                }
+                let replay_ratio = train_anchor_pairs.len() as f32
+                    / (train_anchor_pairs.len() + recast_pairs.len()) as f32;
+                report.min_anchor_replay_ratio = report.min_anchor_replay_ratio.min(replay_ratio);
+
+                let final_path = adapters_dir.join(format!("realizer_lora_{lang}.bpk"));
+                let mut lora = if final_path.is_file() {
+                    RealizerLoraPack::new(&lora_cfg, &base_dev)
+                        .load_checkpoint(&final_path)
+                        .unwrap_or_else(|_| RealizerLoraPack::new(&lora_cfg, &base_dev))
+                        .valid()
+                        .to_device(&ad_dev)
+                        .train()
+                } else {
+                    RealizerLoraPack::new(&lora_cfg, &ad_dev)
+                };
+
+                let v_size = meta.config.vocab_size;
+                let pre_recast_ppl =
+                    eval_pairs_ppl_direct(&trunk, Some(&lora), &recast_pairs, v_size, &ad_dev)?;
+                let pre_anchor_ppl =
+                    eval_pairs_ppl_direct(&trunk, Some(&lora), &val_pairs, v_size, &ad_dev)?;
+
+                // Interleave external anchors & quarantined recasts so gradients stay anchored.
+                let mut schedule: Vec<&(Vec<u16>, usize)> =
+                    Vec::with_capacity(train_anchor_pairs.len() + recast_pairs.len());
+                let max_len = train_anchor_pairs.len().max(recast_pairs.len());
+                for i in 0..max_len {
+                    if let Some(a) = train_anchor_pairs.get(i) {
+                        schedule.push(a);
+                    }
+                    if let Some(r) = recast_pairs.get(i) {
+                        schedule.push(r);
+                    }
+                }
+
+                let mut opt = init_fp32_master_adamw(
+                    0.01,
+                    Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0)),
+                );
+                for _ep in 0..cfg.epochs.max(1) {
+                    for (toks, p_len) in &schedule {
+                        let l = toks.len();
+                        let in_ids: Vec<i32> = toks[..l - 1].iter().map(|&t| t as i32).collect();
+                        let mut valid_pos = Vec::new();
+                        let mut valid_tgt = Vec::new();
+                        for (idx, &t) in toks[1..].iter().enumerate() {
+                            if idx >= *p_len && t != REALIZER_PAD_ID {
+                                valid_pos.push(idx as i32);
+                                valid_tgt.push(t as i32);
+                            }
+                        }
+                        if valid_pos.is_empty() {
+                            continue;
+                        }
+                        let inp_t =
+                            Tensor::<2, Int>::from_data(TensorData::new(in_ids, [1, l - 1]), &ad_dev);
+                        let logits = trunk.forward_logits(inp_t, &[*p_len], None, Some(&lora));
+                        let flat_logits = logits.reshape([l - 1, v_size]).cast(FloatDType::F32);
+                        let idx_t = Tensor::<1, Int>::from_data(
+                            TensorData::new(valid_pos.clone(), [valid_pos.len()]),
+                            &ad_dev,
+                        );
+                        let tgt_t = Tensor::<2, Int>::from_data(
+                            TensorData::new(valid_tgt, [valid_pos.len(), 1]),
+                            &ad_dev,
+                        );
+                        let loss =
+                            sparse_cross_entropy_nll(flat_logits.select(0, idx_t), tgt_t).mean();
+                        let grads = loss.backward();
+                        let gp = GradientsParams::from_grads(grads, &lora);
+                        lora = opt.step(cfg.lr, lora, gp);
+                    }
+                }
+
+                if cfg.inject_ppl_regression_once {
+                    // Force a deterministic SwiGLU rectifier shift toward `REALIZER_PAD_ID` (`0`),
+                    // splitting `+v` and `-v` into disjoint `d_ff` halves before `SiLU` so every
+                    // token shifts positively toward `pad_emb` and triggers the PPL rollback gate.
+                    lora.scale = 4.0;
+                    let d_m = meta.config.d_model;
+                    let pad_emb = trunk
+                        .token_embed
+                        .weight
+                        .val()
+                        .slice([0..1, 0..d_m])
+                        .cast(FloatDType::F32);
+                    if let Some(layer) = lora.layers.last_mut() {
+                        let [ga_r0, ga_r1] = layer.gate.a.weight.dims();
+                        let mut ga_data = vec![0.0f32; ga_r0 * ga_r1];
+                        for i in 0..ga_r0 {
+                            let sign = if i % 2 == 0 { 1.0f32 } else { -0.7f32 };
+                            ga_data[i * ga_r1] = sign;
+                            if ga_r1 > 1 {
+                                ga_data[i * ga_r1 + 1] = -sign;
+                            }
+                        }
+                        let ga_t =
+                            Tensor::<2>::from_data(TensorData::new(ga_data, [ga_r0, ga_r1]), &ad_dev);
+                        layer.gate.a.weight = burn::module::Param::from_tensor(ga_t.clone());
+                        layer.up.a.weight = burn::module::Param::from_tensor(ga_t);
+
+                        let [gb_r0, gb_r1] = layer.gate.b.weight.dims();
+                        let mut gb_data = vec![0.0f32; gb_r0 * gb_r1];
+                        let half_ff = (gb_r1 / 2).max(1);
+                        gb_data[..half_ff].fill(4.0);
+                        if gb_r0 > 1 {
+                            gb_data[gb_r1 + half_ff..2 * gb_r1].fill(4.0);
+                        }
+                        let gb_t =
+                            Tensor::<2>::from_data(TensorData::new(gb_data, [gb_r0, gb_r1]), &ad_dev);
+                        layer.gate.b.weight = burn::module::Param::from_tensor(gb_t.clone());
+                        layer.up.b.weight = burn::module::Param::from_tensor(gb_t);
+
+                        let da_dims = layer.down.a.weight.dims();
+                        layer.down.a.weight =
+                            burn::module::Param::from_tensor(Tensor::<2>::full(da_dims, 1.0, &ad_dev));
+                        let [db_r0, db_r1] = layer.down.b.weight.dims();
+                        let db_t = if db_r1 == d_m {
+                            pad_emb.clone().repeat_dim(0, db_r0) * 16.0
+                        } else {
+                            pad_emb.clone().transpose().repeat_dim(1, db_r1) * 16.0
+                        };
+                        layer.down.b.weight = burn::module::Param::from_tensor(db_t);
+                    }
+                }
+
+                let post_recast_ppl =
+                    eval_pairs_ppl_direct(&trunk, Some(&lora), &recast_pairs, v_size, &ad_dev)?;
+                let post_anchor_ppl =
+                    eval_pairs_ppl_direct(&trunk, Some(&lora), &val_pairs, v_size, &ad_dev)?;
+                let anchor_ppl_ratio = if pre_anchor_ppl > 1e-6 {
+                    post_anchor_ppl / pre_anchor_ppl
+                } else {
+                    1.0
+                };
+                report.max_anchor_ppl_ratio = report.max_anchor_ppl_ratio.max(anchor_ppl_ratio);
+
+                let tmp_path = adapters_dir.join(format!("realizer_lora_{lang}.bpk.tmp"));
+                lora.save_checkpoint(&tmp_path)
+                    .map_err(|e| WorkspaceError::Store(format!("save tmp style lora: {e}")))?;
+                let adapter_bytes = fs::metadata(&tmp_path).map(|m| m.len() as usize).unwrap_or(0);
+                report.max_adapter_bytes = report.max_adapter_bytes.max(adapter_bytes);
+
+                let mut rollback_reason: Option<String> = None;
+                if replay_ratio + 1e-5 < min_ratio_floor {
+                    rollback_reason = Some(format!(
+                        "anchor replay ratio {replay_ratio:.3} < floor {min_ratio_floor:.3}"
+                    ));
+                } else if !anchor_ppl_ratio.is_finite() || anchor_ppl_ratio > cfg.max_anchor_ppl_ratio
+                {
+                    rollback_reason = Some(format!(
+                        "anchor PPL ratio {anchor_ppl_ratio:.4} > gate {:.4}",
+                        cfg.max_anchor_ppl_ratio
+                    ));
+                } else if adapter_bytes > cfg.max_adapter_bytes {
+                    rollback_reason = Some(format!(
+                        "adapter size {adapter_bytes} B > cap {} B",
+                        cfg.max_adapter_bytes
+                    ));
+                }
+
+                let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                if let Some(reason) = rollback_reason {
+                    let _ = fs::remove_file(&tmp_path);
+                    style_state.rollback_count = style_state.rollback_count.saturating_add(1);
+                    report.any_rolled_back = true;
+                    report.per_lang.push(LangStyleConsolidationReport {
+                        lang,
+                        recast_count: recast_pairs.len(),
+                        train_anchor_count: train_anchor_pairs.len(),
+                        val_anchor_count: val_pairs.len(),
+                        anchor_replay_ratio: replay_ratio,
+                        pre_recast_ppl,
+                        post_recast_ppl,
+                        pre_anchor_ppl,
+                        post_anchor_ppl,
+                        anchor_ppl_ratio,
+                        adapter_bytes,
+                        adapter_path: None,
+                        committed: false,
+                        rolled_back: true,
+                        rollback_reason: Some(reason),
+                        elapsed_ms,
+                    });
+                } else {
+                    fs::rename(&tmp_path, &final_path)
+                        .map_err(|e| WorkspaceError::Store(format!("commit style lora: {e}")))?;
+                    let lmeta = RealizerLoraMeta {
+                        version: 1,
+                        lang_tag: lang.clone(),
+                        param_count: lora.num_params(),
+                        config: lora_cfg.clone(),
+                        source_note: format!(
+                            "M112 sleep style LoRA for {lang}, recasts={}, anchors={}",
+                            recast_pairs.len(),
+                            train_anchor_pairs.len()
+                        ),
+                    };
+                    let _ = lmeta.save_for_ckpt(&final_path);
+                    let clean_pack = RealizerLoraPack::new(&lora_cfg, &base_dev)
+                        .load_checkpoint(&final_path)
+                        .map_err(|e| WorkspaceError::Store(format!("reload style lora: {e}")))?;
+                    committed_packs.push((lang.clone(), clean_pack));
+                    completed_langs.insert(lang.clone());
+                    style_state.consolidated_recast_count = style_state
+                        .consolidated_recast_count
+                        .saturating_add(recast_pairs.len());
+                    *style_state
+                        .adapter_updates_by_lang
+                        .entry(lang.clone())
+                        .or_insert(0) += 1;
+                    report.per_lang.push(LangStyleConsolidationReport {
+                        lang,
+                        recast_count: recast_pairs.len(),
+                        train_anchor_count: train_anchor_pairs.len(),
+                        val_anchor_count: val_pairs.len(),
+                        anchor_replay_ratio: replay_ratio,
+                        pre_recast_ppl,
+                        post_recast_ppl,
+                        pre_anchor_ppl,
+                        post_anchor_ppl,
+                        anchor_ppl_ratio,
+                        adapter_bytes,
+                        adapter_path: Some(final_path.display().to_string()),
+                        committed: true,
+                        rolled_back: false,
+                        rollback_reason: None,
+                        elapsed_ms,
+                    });
+                }
+            }
+            if !completed_langs.is_empty() {
+                style_state
+                    .recast_quarantine
+                    .retain(|e| !completed_langs.contains(&e.lang));
+            }
+        }
+    }
+
     let _ = style_state
         .halting_prefs
         .save_json(&session_dir.join(HALTING_PREFS_FILENAME));
     let _ = style_state.save_json(&session_dir.join(STYLE_RECAST_STATE_FILENAME));
-    Ok(report)
+    Ok((report, committed_packs))
+}
+
+/// Runs `M112` sleep-time style consolidation without an explicit trunk directory.
+pub fn consolidate_style_in_sleep(
+    style_state: &mut StyleRecastState,
+    session_dir: &Path,
+    cfg: &SleepStyleConsolidationConfig,
+) -> Result<SleepStyleConsolidationReport, WorkspaceError> {
+    consolidate_style_in_sleep_with_ckpt(style_state, None, session_dir, cfg).map(|(rep, _)| rep)
 }
 
 /// Resolves the default `data/` root relative to the workspace.
@@ -792,5 +1327,125 @@ mod tests {
         let _ = fs::remove_file(&tmp);
         assert_eq!(loaded.halting_prefs.mode_for("en"), HaltingStyleMode::Concise);
         assert_eq!(loaded.halting_prefs.mode_for("pt"), HaltingStyleMode::Detailed);
+    }
+
+    #[test]
+    fn m112_sleep_lora_consolidation_commits_with_anchor_floor_and_rolls_back_on_ppl_spike() {
+        use neuroaxis_grounding::ThoughtRealizerConfig;
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "m112_sleep_lora_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let ckpt_dir = base_dir.join("ckpts");
+        let sess_dir = base_dir.join("session");
+        fs::create_dir_all(&ckpt_dir).expect("mkdir ckpts");
+        fs::create_dir_all(&sess_dir).expect("mkdir session");
+
+        let dev = Device::flex();
+        dev.seed(7);
+        let cfg = ThoughtRealizerConfig {
+            vocab_size: 384,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            d_ff: 128,
+            max_seq_len: 512,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-5,
+        };
+        let bpe = RealizerBpeTokenizer::byte_only(cfg.vocab_size);
+        bpe.save_json(&ckpt_dir.join("thought_realizer_bpe.json"))
+            .expect("save tiny bpe");
+        let mut trunk = ThoughtRealizerPrefixLM::new(&cfg, &dev);
+        trunk.final_norm.weight =
+            burn::module::Param::from_tensor(Tensor::full([cfg.d_model], 12.0, &dev));
+        let trunk_path = ckpt_dir.join("thought_realizer_tiny.bpk");
+        trunk.save_checkpoint(&trunk_path).expect("save tiny trunk");
+        let meta = ThoughtRealizerMeta {
+            version: 1,
+            profile: "TinyTest".to_string(),
+            config: cfg,
+            param_count: trunk.num_params(),
+            bpe_vocab_size: 384,
+            stage: "test".to_string(),
+            source_note: "unit test".to_string(),
+            train_tokens_stage1: 0,
+            train_pairs_stage2: 0,
+            final_val_loss: None,
+        };
+        meta.save_for_ckpt(&trunk_path).expect("save tiny meta");
+
+        let mut state = StyleRecastState::default();
+        let blocked = HashSet::new();
+        assert!(state.record_recast(
+            "en",
+            "Explain basalt.",
+            "Basalt is dense volcanic rock.",
+            "",
+            vec!["basalt".into(), "rock".into()],
+            1,
+            &blocked,
+        ));
+        let sleep_cfg = SleepStyleConsolidationConfig {
+            adapter_rank: 4,
+            epochs: 1,
+            lr: 5e-5,
+            max_train_anchors_per_lang: 3,
+            val_anchors_per_lang: 2,
+            max_anchor_ppl_ratio: 1.15,
+            ..SleepStyleConsolidationConfig::default()
+        };
+        let (rep_ok, packs_ok) =
+            consolidate_style_in_sleep_with_ckpt(&mut state, Some(&ckpt_dir), &sess_dir, &sleep_cfg)
+                .expect("sleep style consolidation ok");
+        assert!(!rep_ok.any_rolled_back, "report: {rep_ok:?}");
+        assert_eq!(packs_ok.len(), 1);
+        assert!(rep_ok.min_anchor_replay_ratio >= MIN_ANCHOR_REPLAY_RATIO);
+        assert_eq!(state.recast_quarantine.len(), 0);
+        assert_eq!(state.consolidated_recast_count, 1);
+
+        // Verify hot-attaching the consolidated pack onto DedicatedNeuralRealizer works on CPU/Q8.
+        let mut live_realizer = crate::dedicated_realizer::DedicatedNeuralRealizer::from_burn_model(
+            trunk,
+            bpe,
+            true,
+            None,
+        )
+        .expect("q8 tiny realizer");
+        let (pack_lang, pack_lora) = packs_ok.into_iter().next().expect("en pack");
+        live_realizer
+            .attach_lora(&pack_lang, pack_lora)
+            .expect("attach sleep style lora");
+        assert!(live_realizer.detach_lora("en"));
+
+        // Now verify atomic rollback on injected PPL spike preserves previous adapter & quarantine.
+        assert!(state.record_recast(
+            "en",
+            "Explain pumice.",
+            "Pumice is light porous stone.",
+            "",
+            vec!["pumice".into(), "stone".into()],
+            2,
+            &blocked,
+        ));
+        let bad_cfg = SleepStyleConsolidationConfig {
+            inject_ppl_regression_once: true,
+            ..sleep_cfg
+        };
+        let (rep_bad, packs_bad) =
+            consolidate_style_in_sleep_with_ckpt(&mut state, Some(&ckpt_dir), &sess_dir, &bad_cfg)
+                .expect("sleep style rollback check");
+        assert!(rep_bad.any_rolled_back, "rep_bad: {rep_bad:?}");
+        assert!(packs_bad.is_empty());
+        assert_eq!(state.rollback_count, 1);
+        assert_eq!(state.recast_quarantine.len(), 1);
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

@@ -27,7 +27,7 @@ use crate::speak_planner::{
     clean_exact_lang_label, detect_affect_query, detect_compare_query,
     detect_followup_request, detect_greeting_clause, detect_meta_dialogue_recap,
     detect_personal_statement, detect_speaker_self_query, enforce_non_empty_speak_intent,
-    extract_clean_gap_entity, next_novel_fact_for_subject,
+    extract_abstain_topic, extract_clean_gap_entity, next_novel_fact_for_subject,
 };
 
 /// Returns true when `span` is a closed-class function word, modal, auxiliary, interrogative,
@@ -725,7 +725,7 @@ pub fn build_thought_ir_from_qa(
         let gap = qa
             .target_concept
             .and_then(|c| clean_exact_lang_label(mem, mem.canonical_id(c), lang))
-            .or_else(|| extract_clean_gap_entity(&qa.answer, ""))
+            .or_else(|| extract_abstain_topic(&qa.answer, ""))
             .unwrap_or_else(|| "requested fact".to_string());
         nodes.push(ThoughtNode::EpistemicState {
             known: false,
@@ -1309,6 +1309,11 @@ struct PlannedThoughtClause {
     nodes: Vec<ThoughtNode>,
     copy_spans: Vec<String>,
     anchor_vec: Option<Vec<f32>>,
+    explicit_act: Option<SpeakAct>,
+    explicit_link: Option<DiscourseLink>,
+    explicit_tone: Option<AffectToneHint>,
+    explicit_polarity: Option<bool>,
+    allow_dynamic_elaboration: bool,
 }
 
 fn push_unique_span_ci(spans: &mut Vec<String>, candidate: &str) {
@@ -1394,7 +1399,82 @@ fn build_proposition_clause(
         nodes: vec![node],
         copy_spans,
         anchor_vec,
+        explicit_act: None,
+        explicit_link: None,
+        explicit_tone: None,
+        explicit_polarity: Some(true),
+        allow_dynamic_elaboration: true,
     }
+}
+
+fn find_multihop_causal_consequence_clause(
+    engine: &CognitiveEngine,
+    lang: &LanguageTag,
+    cause_cid: Option<ConceptId>,
+    effect_cid: ConceptId,
+    used_spans: &[String],
+) -> Option<PlannedThoughtClause> {
+    let mem = engine.memory();
+    let eff = mem.canonical_id(effect_cid);
+    let eff_lbl = clean_exact_lang_label(mem, eff, lang)
+        .unwrap_or_else(|| mem.label_for(eff, lang).replace('_', " "));
+    if eff_lbl.trim().is_empty() || is_raw_unnamed_id_surface(&eff_lbl) {
+        return None;
+    }
+    let dim = engine.workspace_config().dim.max(1);
+    // Prefer forward causal consequence (`effect -Causes-> consequence`); fall back to upstream root cause.
+    for r in mem.all_relations_for(eff) {
+        if !r.is_confirmed() || r.relation != SemanticRelationKind::Causes {
+            continue;
+        }
+        let sub = mem.canonical_id(r.subject);
+        let tgt = mem.canonical_id(r.target);
+        if sub == eff && tgt != eff && Some(tgt) != cause_cid.map(|c| mem.canonical_id(c)) {
+            if engine
+                .discourse_memory()
+                .was_triple_spoken(eff, SemanticRelationKind::Causes, tgt)
+            {
+                continue;
+            }
+            let Some(conseq_lbl) = clean_exact_lang_label(mem, tgt, lang) else {
+                continue;
+            };
+            if used_spans
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&conseq_lbl))
+            {
+                continue;
+            }
+            let mut strict = Vec::new();
+            if is_strict_verbatim_candidate(&eff_lbl) {
+                strict.push(eff_lbl.clone());
+            }
+            if is_strict_verbatim_candidate(&conseq_lbl) {
+                strict.push(conseq_lbl.clone());
+            }
+            let anchor_vec = blend_clause_anchor(engine, &[eff, tgt], &strict, dim);
+            return Some(PlannedThoughtClause {
+                nodes: vec![ThoughtNode::Causal {
+                    cause: Box::new(ThoughtNode::NamedConcept {
+                        id: eff,
+                        surface: eff_lbl,
+                    }),
+                    effect: Box::new(ThoughtNode::NamedConcept {
+                        id: tgt,
+                        surface: conseq_lbl,
+                    }),
+                }],
+                copy_spans: strict,
+                anchor_vec,
+                explicit_act: Some(SpeakAct::ExplainCause),
+                explicit_link: Some(DiscourseLink::Cause),
+                explicit_tone: None,
+                explicit_polarity: Some(true),
+                allow_dynamic_elaboration: true,
+            });
+        }
+    }
+    None
 }
 
 
@@ -1773,6 +1853,13 @@ pub fn plan_thought_ir_trajectory_for_thought(
 
     // 9. Grounded / ungrounded QA result -> clean sequential SpeakIntents!
     if let Some(qa) = engine.last_qa_result() {
+        let use_director_loop = !engine.is_corpus_study_mode()
+            && (has_director
+                || engine.halting_prefs().mode_for(lang.as_str())
+                    != crate::style_consolidation::HaltingStyleMode::Balanced
+                || sketch_renderer_opt.is_some()
+                || engine.has_think_more_sketch_renderer());
+
         if let crate::qa::MemoryQueryKind::ConnectConcepts {
             a_surface,
             a,
@@ -1781,8 +1868,66 @@ pub fn plan_thought_ir_trajectory_for_thought(
         } = &qa.kind
         {
             if qa.grounded {
-                let intents = build_compare_intents(mem, &lang, a_surface, *a, b_surface, *b, affect, user_trim, epoch);
-                return finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None);
+                let intents =
+                    build_compare_intents(mem, &lang, a_surface, *a, b_surface, *b, affect, user_trim, epoch);
+                if use_director_loop && !intents.is_empty() {
+                    let cmp_ids: Vec<ConceptId> =
+                        [a.map(|c| mem.canonical_id(c)), b.map(|c| mem.canonical_id(c))]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    let min_req = intents.len();
+                    let tone = intents
+                        .first()
+                        .map(|i| i.affect_tone_hint.clone())
+                        .unwrap_or_else(|| {
+                            AffectToneHint::from_public_affect(
+                                affect,
+                                0.85,
+                                honest_affect_mood_label(affect),
+                            )
+                        });
+                    let clauses: Vec<PlannedThoughtClause> = intents
+                        .into_iter()
+                        .map(|it| {
+                            let anchor_vec =
+                                blend_clause_anchor(engine, &cmp_ids, &it.strict_verbatim, dim);
+                            PlannedThoughtClause {
+                                nodes: it.nodes,
+                                copy_spans: it.strict_verbatim,
+                                anchor_vec,
+                                explicit_act: Some(it.act),
+                                explicit_link: Some(it.link),
+                                explicit_tone: Some(it.affect_tone_hint),
+                                explicit_polarity: it.expected_polarity,
+                                allow_dynamic_elaboration: false,
+                            }
+                        })
+                        .collect();
+                    return run_director_speak_loop_with_min(
+                        engine,
+                        thought,
+                        &lang,
+                        listener_id,
+                        user_trim,
+                        cmp_ids.first().copied(),
+                        clauses,
+                        min_req,
+                        tone,
+                        Some(true),
+                        sketchpad_opt,
+                        sketch_renderer_opt,
+                    );
+                }
+                return finish_trajectory_from_intents(
+                    engine,
+                    listener_id,
+                    user_trim,
+                    intents,
+                    vec![],
+                    has_director,
+                    None,
+                );
             }
         }
         let base_ir = build_thought_ir_from_qa(
@@ -1794,12 +1939,15 @@ pub fn plan_thought_ir_trajectory_for_thought(
             thought.telemetry.epistemic_dispersion,
             epoch,
         );
-        let is_elaborative_qa = qa.grounded
+        let is_deliberative_qa = qa.grounded
             && matches!(
                 qa.kind,
                 crate::qa::MemoryQueryKind::DefineConcept { .. }
+                    | crate::qa::MemoryQueryKind::WhyCauses { .. }
+                    | crate::qa::MemoryQueryKind::ExamplesOfCategory { .. }
+                    | crate::qa::MemoryQueryKind::RecallEpisodic { .. }
             );
-        if !is_elaborative_qa || !has_director || engine.is_corpus_study_mode() {
+        if !is_deliberative_qa || !use_director_loop {
             let mut it = SpeakIntent::from_thought_ir(&base_ir);
             if it.act == SpeakAct::AskClarification {
                 if let Some(ent) = extract_clean_gap_entity(&qa.answer, user_trim) {
@@ -1810,7 +1958,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 let topic = qa
                     .target_concept
                     .and_then(|c| clean_exact_lang_label(mem, mem.canonical_id(c), &lang))
-                    .or_else(|| extract_clean_gap_entity(&qa.answer, user_trim))
+                    .or_else(|| extract_abstain_topic(&qa.answer, user_trim))
                     .unwrap_or_default();
                 it = build_clean_abstain_intent("missing-fact", &topic, &lang, affect, user_trim, epoch);
             }
@@ -1819,12 +1967,22 @@ pub fn plan_thought_ir_trajectory_for_thought(
 
         // Unflattened M109 DiscourseDirector sequential ThinkMore -> SpeakIntent -> Yield loop!
         let primary_subj_cid = qa.target_concept.map(|c| mem.canonical_id(c));
+        let base_intent = SpeakIntent::from_thought_ir(&base_ir);
+        let allow_elab = matches!(
+            qa.kind,
+            crate::qa::MemoryQueryKind::DefineConcept { .. }
+                | crate::qa::MemoryQueryKind::WhyCauses { .. }
+        );
         let mut active_clauses: Vec<PlannedThoughtClause> = Vec::new();
+        let mut used_spans_seed: Vec<String> = Vec::new();
         // Split flat QA propositions into focused 1-prop clauses (avoiding 3-prop flat dumps!).
         if !base_ir.nodes.is_empty() {
-            for node in &base_ir.nodes {
+            for (idx, node) in base_ir.nodes.iter().enumerate() {
                 let mut sp = Vec::new();
                 node.collect_grounding_spans(&mut sp);
+                for s in &sp {
+                    push_unique_span_ci(&mut used_spans_seed, s);
+                }
                 let strict: Vec<String> = sp.into_iter().filter(|s| is_strict_verbatim_candidate(s)).collect();
                 let anchor_vec = blend_clause_anchor(
                     engine,
@@ -1832,14 +1990,48 @@ pub fn plan_thought_ir_trajectory_for_thought(
                     &strict,
                     dim,
                 );
+                let explicit_act = if idx == 0 {
+                    Some(base_intent.act)
+                } else {
+                    Some(SpeakAct::Elaborate)
+                };
+                let explicit_link = if idx == 0 {
+                    Some(DiscourseLink::Start)
+                } else {
+                    Some(DiscourseLink::Elaborate)
+                };
                 active_clauses.push(PlannedThoughtClause {
                     nodes: vec![node.clone()],
                     copy_spans: strict,
                     anchor_vec,
+                    explicit_act,
+                    explicit_link,
+                    explicit_tone: None,
+                    explicit_polarity: base_ir.expected_polarity,
+                    allow_dynamic_elaboration: allow_elab,
                 });
             }
         }
-        return run_director_speak_loop(
+        // Multi-hop causal line of thinking: `cause -> effect` followed by `effect -> consequence`.
+        let mut min_req = 1usize;
+        if let crate::qa::MemoryQueryKind::WhyCauses { target: Some(eff_raw), .. } = &qa.kind {
+            let cause_cid = qa
+                .active_concepts
+                .iter()
+                .map(|(c, _)| mem.canonical_id(*c))
+                .find(|&c| c != mem.canonical_id(*eff_raw));
+            if let Some(conseq_clause) = find_multihop_causal_consequence_clause(
+                engine,
+                &lang,
+                cause_cid,
+                *eff_raw,
+                &used_spans_seed,
+            ) {
+                active_clauses.push(conseq_clause);
+                min_req = 2;
+            }
+        }
+        return run_director_speak_loop_with_min(
             engine,
             thought,
             &lang,
@@ -1847,6 +2039,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
             user_trim,
             primary_subj_cid,
             active_clauses,
+            min_req,
             base_ir.affect_tone_hint,
             base_ir.expected_polarity,
             sketchpad_opt,
@@ -1894,6 +2087,11 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 }],
                 copy_spans: strict,
                 anchor_vec,
+                explicit_act: None,
+                explicit_link: None,
+                explicit_tone: None,
+                explicit_polarity: Some(true),
+                allow_dynamic_elaboration: true,
             });
         }
         if !active_clauses.is_empty() {
@@ -1948,7 +2146,8 @@ pub fn plan_thought_ir_trajectory_for_thought(
         return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
     }
 
-    let it = build_clean_abstain_intent("missing-fact", "", &lang, affect, user_trim, epoch);
+    let fallback_topic = extract_abstain_topic("", user_trim).unwrap_or_default();
+    let it = build_clean_abstain_intent("missing-fact", &fallback_topic, &lang, affect, user_trim, epoch);
     finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None)
 }
 
@@ -1960,7 +2159,38 @@ fn run_director_speak_loop(
     listener_id: Option<ConceptId>,
     user_trim: &str,
     primary_subj_cid: Option<ConceptId>,
+    active_clauses: Vec<PlannedThoughtClause>,
+    affect_tone_hint: AffectToneHint,
+    expected_polarity: Option<bool>,
+    sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
+    sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
+) -> PlannedThoughtTrajectory {
+    run_director_speak_loop_with_min(
+        engine,
+        thought,
+        lang,
+        listener_id,
+        user_trim,
+        primary_subj_cid,
+        active_clauses,
+        1,
+        affect_tone_hint,
+        expected_polarity,
+        sketchpad_opt,
+        sketch_renderer_opt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_director_speak_loop_with_min(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    lang: &LanguageTag,
+    listener_id: Option<ConceptId>,
+    user_trim: &str,
+    primary_subj_cid: Option<ConceptId>,
     mut active_clauses: Vec<PlannedThoughtClause>,
+    min_required_clauses: usize,
     affect_tone_hint: AffectToneHint,
     expected_polarity: Option<bool>,
     mut sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
@@ -1975,6 +2205,10 @@ fn run_director_speak_loop(
     let effective_clause_cap = halting_prefs
         .effective_max_clauses(lang.as_str(), 2.max(active_clauses.len()).min(3))
         .max(1);
+    let min_clauses = min_required_clauses.max(1).min(effective_clause_cap);
+    let allow_elab = active_clauses
+        .first()
+        .is_none_or(|c| c.allow_dynamic_elaboration);
     let slots_flat = engine.cached_slots_flat();
     let mut live_slots: Vec<Vec<f32>> = (0..num_slots)
         .map(|s| {
@@ -2055,7 +2289,10 @@ fn run_director_speak_loop(
         {
             action = crate::discourse_director::DirectorAction::SpeakClause;
         }
-        if action == crate::discourse_director::DirectorAction::Yield && emitted_clauses == 0 {
+        if action == crate::discourse_director::DirectorAction::Yield
+            && emitted_clauses < min_clauses
+            && clause_idx < active_clauses.len()
+        {
             action = crate::discourse_director::DirectorAction::SpeakClause;
         }
 
@@ -2066,22 +2303,24 @@ fn run_director_speak_loop(
                 let mut sketch_accepted = false;
                 let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
                 let focus: Vec<ConceptId> = hits.iter().map(|&(c, _)| mem.canonical_id(c)).collect();
-                if let Some(&(cid, _)) = hits.first() {
-                    if active_clauses.len() < effective_clause_cap
-                        && clause_idx + 1 >= active_clauses.len()
-                    {
-                        if let Some((extra, _)) = try_recall_novel_elaboration_clause(
-                            engine,
-                            lang,
-                            primary_subj_cid,
-                            cid,
-                            &used_spans,
-                        ) {
-                            for sp in &extra.copy_spans {
-                                push_unique_span_ci(&mut used_spans, sp);
+                if allow_elab {
+                    if let Some(&(cid, _)) = hits.first() {
+                        if active_clauses.len() < effective_clause_cap
+                            && clause_idx + 1 >= active_clauses.len()
+                        {
+                            if let Some((extra, _)) = try_recall_novel_elaboration_clause(
+                                engine,
+                                lang,
+                                primary_subj_cid,
+                                cid,
+                                &used_spans,
+                            ) {
+                                for sp in &extra.copy_spans {
+                                    push_unique_span_ci(&mut used_spans, sp);
+                                }
+                                active_clauses.push(extra);
+                                summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
                             }
-                            active_clauses.push(extra);
-                            summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
                         }
                     }
                 }
@@ -2134,7 +2373,10 @@ fn run_director_speak_loop(
             }
             crate::discourse_director::DirectorAction::SpeakClause => {
                 consecutive_think = 0;
-                if clause_idx >= active_clauses.len() && emitted_clauses < effective_clause_cap {
+                if allow_elab
+                    && clause_idx >= active_clauses.len()
+                    && emitted_clauses < effective_clause_cap
+                {
                     let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
                     if let Some(&(cid, _)) = hits.first() {
                         if let Some((extra, _)) = try_recall_novel_elaboration_clause(
@@ -2156,16 +2398,20 @@ fn run_director_speak_loop(
                     break;
                 }
                 let cl = active_clauses[clause_idx].clone();
-                let link = if emitted_clauses == 0 {
+                let link = cl.explicit_link.unwrap_or(if emitted_clauses == 0 {
                     DiscourseLink::Start
                 } else {
                     DiscourseLink::Elaborate
-                };
-                let act = if emitted_clauses == 0 {
+                });
+                let act = cl.explicit_act.unwrap_or(if emitted_clauses == 0 {
                     SpeakAct::Answer
                 } else {
                     SpeakAct::Elaborate
-                };
+                });
+                let tone = cl
+                    .explicit_tone
+                    .unwrap_or_else(|| affect_tone_hint.clone());
+                let pol = cl.explicit_polarity.or(expected_polarity);
                 let mut it = SpeakIntent {
                     act,
                     link,
@@ -2174,8 +2420,8 @@ fn run_director_speak_loop(
                     listener_id,
                     nodes: cl.nodes,
                     strict_verbatim: cl.copy_spans,
-                    affect_tone_hint: affect_tone_hint.clone(),
-                    expected_polarity,
+                    affect_tone_hint: tone,
+                    expected_polarity: pol,
                     epoch,
                     context: SpeakContext {
                         user_cue: (!user_trim.is_empty()).then(|| user_trim.to_string()),
@@ -2634,5 +2880,69 @@ mod tests {
         assert!(concise.summary.halted_by_yield);
         assert_eq!(concise.ir.nodes.len(), 1);
         assert!(!concise.ir.has_raw_unnamed_id_leak());
+    }
+
+    #[test]
+    fn multihop_causal_why_and_compare_route_through_director_speak_loop() {
+        let dev = burn::prelude::Device::flex();
+        let dim = 64;
+        let en = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add = |mem: &mut AssociativeMemory, word: &str, seed: u64| -> ConceptId {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Abstract,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(seed, dim),
+                    None,
+                    0,
+                )
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, en.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, en.clone(), word);
+            cid
+        };
+        let winter = add(&mut mem, "winter", 701);
+        let scarcity = add(&mut mem, "scarcity", 702);
+        let migration = add(&mut mem, "migration", 703);
+        mem.learn_relation_with_source(
+            winter,
+            SemanticRelationKind::Causes,
+            scarcity,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            scarcity,
+            SemanticRelationKind::Causes,
+            migration,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let wcfg = WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
+        let engine = CognitiveEngine::new(model, mem, wcfg, dev);
+
+        let conseq = find_multihop_causal_consequence_clause(
+            &engine,
+            &en,
+            Some(winter),
+            scarcity,
+            &["winter".to_string(), "scarcity".to_string()],
+        );
+        assert!(
+            conseq.is_some(),
+            "expected downstream scarcity -> migration causal consequence"
+        );
+        let cl = conseq.unwrap();
+        assert_eq!(cl.explicit_act, Some(SpeakAct::ExplainCause));
+        assert_eq!(cl.explicit_link, Some(DiscourseLink::Cause));
     }
 }

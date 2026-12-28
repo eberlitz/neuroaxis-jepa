@@ -417,6 +417,101 @@ pub fn extract_clean_gap_entity(raw_gap: &str, raw_user_text: &str) -> Option<St
     None
 }
 
+/// Extracts a clean lowercase/natural topic noun phrase for `SpeakAct::Abstain` when
+/// target-language concept labels and strict proper-noun/nonce extraction both return `None`
+/// (e.g. `"¿Dónde vive mi primo?"` -> `Some("primo")`), preventing empty `:gap` OOD slots.
+pub fn extract_abstain_topic(raw_gap: &str, raw_user_text: &str) -> Option<String> {
+    if let Some(strict_ent) = extract_clean_gap_entity(raw_gap, raw_user_text) {
+        return Some(strict_ent);
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for raw in raw_user_text.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        if tok.chars().count() < 3 || is_closed_class_or_modal_span(tok) {
+            continue;
+        }
+        let lc = tok.to_lowercase();
+        if matches!(
+            lc.as_str(),
+            "where"
+                | "what"
+                | "when"
+                | "which"
+                | "who"
+                | "whom"
+                | "whose"
+                | "why"
+                | "how"
+                | "does"
+                | "did"
+                | "live"
+                | "lives"
+                | "living"
+                | "located"
+                | "donde"
+                | "dónde"
+                | "quien"
+                | "quién"
+                | "cual"
+                | "cuál"
+                | "como"
+                | "cómo"
+                | "cuando"
+                | "cuándo"
+                | "vive"
+                | "viven"
+                | "esta"
+                | "está"
+                | "estan"
+                | "están"
+                | "onde"
+                | "quem"
+                | "qual"
+                | "quando"
+                | "mora"
+                | "moram"
+                | "fica"
+                | "wo"
+                | "wer"
+                | "was"
+                | "wann"
+                | "wie"
+                | "warum"
+                | "wohnt"
+                | "wohnen"
+                | "lebt"
+                | "leben"
+                | "mein"
+                | "meine"
+                | "meinem"
+                | "meinen"
+                | "meiner"
+                | "dein"
+                | "deine"
+                | "meu"
+                | "minha"
+                | "meus"
+                | "minhas"
+                | "teu"
+                | "tua"
+                | "seu"
+                | "sua"
+                | "mis"
+                | "tus"
+                | "sus"
+                | "nuestro"
+                | "nuestra"
+                | "your"
+                | "their"
+                | "our"
+        ) {
+            continue;
+        }
+        candidates.push(tok.to_string());
+    }
+    candidates.pop()
+}
+
 /// Returns a clean target-language label strictly verified in `lang` (zero EN->PT/ES/DE leaks).
 pub fn clean_exact_lang_label(
     mem: &AssociativeMemory,
@@ -1211,5 +1306,21 @@ mod tests {
             .expect("fr personal statement");
         assert_eq!(feel, "tired");
         assert_eq!(topic.as_deref(), Some("projet"));
+    }
+
+    #[test]
+    fn extract_abstain_topic_recovers_ordinary_lowercase_nouns_without_empty_gap() {
+        assert_eq!(
+            extract_abstain_topic("", "¿Dónde vive mi primo?").as_deref(),
+            Some("primo")
+        );
+        assert_eq!(
+            extract_abstain_topic("", "Where does my cousin live?").as_deref(),
+            Some("cousin")
+        );
+        assert_eq!(
+            extract_abstain_topic("", "Wo wohnt mein Onkel?").as_deref(),
+            Some("Onkel")
+        );
     }
 }

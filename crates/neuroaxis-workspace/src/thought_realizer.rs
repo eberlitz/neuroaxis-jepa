@@ -1589,6 +1589,94 @@ pub struct ThoughtIrDecoderStats {
     pub error_count: u64,
     pub multi_step_trajectories: u64,
     pub think_more_sketches_accepted: u64,
+    pub inner_voice_reentries: u64,
+}
+
+/// Realizes a sequential [`TurnSpeechPlan`] sentence-by-sentence (`M111` + `M138`),
+/// threading `prev_spoken` into `<ctx>` AND re-encoding each emitted clause as quarantined
+/// [`InnerVoiceInputPipeline::encode_clause_imagination`] (`is_imagination = true`, `M67`)
+/// to advance a read-only `16`-slot `JEPA-2` working-memory trace (`zero_mem_writes = true`).
+pub fn realize_speak_plan_reentrant_readonly(
+    realizer: &dyn ThoughtIrRealizer,
+    engine: &CognitiveEngine,
+    plan: &TurnSpeechPlan,
+    on_sentence: &mut dyn FnMut(usize, &SpeakIntent, &RealizedUtterance),
+) -> Result<(Vec<RealizedUtterance>, Vec<Vec<f32>>), WorkspaceError> {
+    let dim = engine.workspace_config().dim.max(1);
+    let num_slots = engine.workspace_config().num_slots.max(1);
+    let slots_flat = engine.cached_slots_flat();
+    let mut live_slots: Vec<Vec<f32>> = (0..num_slots)
+        .map(|s| {
+            let start = s * dim;
+            let end = start + dim;
+            if end <= slots_flat.len() {
+                slots_flat[start..end].to_vec()
+            } else {
+                vec![0.0f32; dim]
+            }
+        })
+        .collect();
+    let iv_in = crate::inner_voice::InnerVoiceInputPipeline::new();
+    let mut anchors: Vec<Vec<f32>> = Vec::new();
+    let uts = realizer.realize_speak_plan_streaming(plan, &mut |idx, intent, ut| {
+        let trimmed = ut.text.trim();
+        if !trimmed.is_empty() {
+            let iv_input = iv_in.encode_clause_imagination(
+                ut.language.clone(),
+                trimmed.to_string(),
+                dim,
+            );
+            let is_quarantined = matches!(
+                &iv_input,
+                neuroaxis_core::SensoryInput::PerceptualFrame(f)
+                    if f.is_imagination && f.modality == neuroaxis_core::ModalityId::inner_voice()
+            );
+            if is_quarantined {
+                let mut z_inner: Option<Vec<f32>> = engine
+                    .contextual_text_encoder()
+                    .and_then(|enc| {
+                        enc.encode_sentences(&[trimmed.to_string()], engine.device())
+                            .ok()
+                    })
+                    .and_then(|mut vs| vs.pop())
+                    .filter(|v| v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6)
+                    .map(|v| neuroaxis_core::l2_normalize(&v));
+                if z_inner.is_none() {
+                    let mem = engine.memory();
+                    let mut acc = vec![0.0f32; dim];
+                    let mut hits = 0usize;
+                    for sp in intent.collect_grounding_spans() {
+                        if let Some(&(cid, _)) =
+                            mem.resolve_lexeme(&intent.target_lang, &sp).first()
+                        {
+                            if let Some(emb) = mem.concept_embedding(mem.canonical_id(cid)) {
+                                if emb.len() == dim && neuroaxis_core::l2_norm(emb) > 1e-6 {
+                                    for (a, &e) in acc.iter_mut().zip(emb.iter()) {
+                                        *a += e;
+                                    }
+                                    hits += 1;
+                                }
+                            }
+                        }
+                    }
+                    if hits > 0 && neuroaxis_core::l2_norm(&acc) > 1e-6 {
+                        z_inner = Some(neuroaxis_core::l2_normalize(&acc));
+                    }
+                }
+                if let Some(zen) = z_inner {
+                    crate::discourse_director::advance_clause_slots_quarantined(
+                        &mut live_slots,
+                        &zen,
+                        Some(engine.model()),
+                        engine.device(),
+                    );
+                    anchors.push(zen);
+                }
+            }
+        }
+        on_sentence(idx, intent, ut);
+    })?;
+    Ok((uts, anchors))
 }
 
 /// Adapter registering any [`ThoughtIrRealizer`] behind `DecoderRegistry`
@@ -1602,6 +1690,7 @@ pub struct ThoughtIrRoutedDecoder {
     mental_sketchpad: crate::multimodal_monitor::MentalSketchpad,
     sketch_renderer: Option<crate::discourse_director::ThinkMoreSketchRenderer>,
     last_trajectory: Option<crate::discourse_planner::ThoughtTrajectorySummary>,
+    last_inner_voice_anchors: Vec<Vec<f32>>,
     stats: ThoughtIrDecoderStats,
 }
 
@@ -1616,6 +1705,7 @@ impl ThoughtIrRoutedDecoder {
             mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
             sketch_renderer: None,
             last_trajectory: None,
+            last_inner_voice_anchors: Vec::new(),
             stats: ThoughtIrDecoderStats::default(),
         }
     }
@@ -1647,6 +1737,10 @@ impl ThoughtIrRoutedDecoder {
         &self,
     ) -> Option<crate::discourse_planner::ThoughtTrajectorySummary> {
         self.last_trajectory
+    }
+
+    pub fn last_inner_voice_anchors(&self) -> &[Vec<f32>] {
+        &self.last_inner_voice_anchors
     }
 
     pub fn stats(&self) -> &ThoughtIrDecoderStats {
@@ -1739,9 +1833,20 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
                         .saturating_add(summary.sketches_accepted as u64);
                     self.last_trajectory = Some(summary);
                 }
-                self.realizer
-                    .realize_speak_plan_streaming(plan, &mut |_, _, _| {})
-                    .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+                realize_speak_plan_reentrant_readonly(
+                    self.realizer.as_ref(),
+                    engine,
+                    plan,
+                    &mut |_, _, _| {},
+                )
+                .map(|(uts, anchors)| {
+                    self.stats.inner_voice_reentries = self
+                        .stats
+                        .inner_voice_reentries
+                        .saturating_add(anchors.len() as u64);
+                    self.last_inner_voice_anchors = anchors;
+                    combine_realized_utterances(uts, &packet.thought.preferred_lang)
+                })
             } else if let Some(ref prebuilt) = packet.thought.telemetry.thought_ir {
                 self.realizer.realize(prebuilt)
             } else {
@@ -1763,9 +1868,20 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
                     .saturating_add(planned.summary.sketches_accepted as u64);
                 self.last_trajectory = Some(planned.summary);
                 if planned.plan.speak_intents().next().is_some() {
-                    self.realizer
-                        .realize_speak_plan_streaming(&planned.plan, &mut |_, _, _| {})
-                        .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+                    realize_speak_plan_reentrant_readonly(
+                        self.realizer.as_ref(),
+                        engine,
+                        &planned.plan,
+                        &mut |_, _, _| {},
+                    )
+                    .map(|(uts, anchors)| {
+                        self.stats.inner_voice_reentries = self
+                            .stats
+                            .inner_voice_reentries
+                            .saturating_add(anchors.len() as u64);
+                        self.last_inner_voice_anchors = anchors;
+                        combine_realized_utterances(uts, &packet.thought.preferred_lang)
+                    })
                 } else {
                     self.realizer.realize(&planned.ir)
                 }
@@ -1802,9 +1918,20 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
                 .saturating_add(planned.summary.sketches_accepted as u64);
             self.last_trajectory = Some(planned.summary);
             if planned.plan.speak_intents().next().is_some() {
-                self.realizer
-                    .realize_speak_plan_streaming(&planned.plan, &mut |_, _, _| {})
-                    .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+                realize_speak_plan_reentrant_readonly(
+                    self.realizer.as_ref(),
+                    engine,
+                    &planned.plan,
+                    &mut |_, _, _| {},
+                )
+                .map(|(uts, anchors)| {
+                    self.stats.inner_voice_reentries = self
+                        .stats
+                        .inner_voice_reentries
+                        .saturating_add(anchors.len() as u64);
+                    self.last_inner_voice_anchors = anchors;
+                    combine_realized_utterances(uts, &packet.thought.preferred_lang)
+                })
             } else {
                 self.realizer.realize(&planned.ir)
             }
@@ -2816,5 +2943,194 @@ mod tests {
         let voc = voc_slot.lock().unwrap().clone().expect("vocoder slot");
         assert_eq!(voc.text, "Hello there. I feel calm.");
         assert!((voc.latency_ms - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reentrant_inner_voice_advances_quarantined_slots_with_zero_memory_writes() {
+        use neuroaxis_core::{
+            DiscourseLink, PartOfSpeech, SemanticCategory, SpeakAct, SpeakIntent, SpeechRegister,
+            ThoughtStepAction,
+        };
+
+        struct FixedTwoSentenceRealizer;
+        impl ThoughtIrRealizer for FixedTwoSentenceRealizer {
+            fn name(&self) -> &str {
+                "fixed2"
+            }
+            fn backend_kind(&self) -> ThoughtRealizerBackend {
+                ThoughtRealizerBackend::DebugSexpr
+            }
+            fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
+                Ok(RealizedUtterance {
+                    text: ir.to_sexpr(),
+                    language: ir.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::DebugSexpr,
+                    latency_ms: 1.0,
+                    faithfulness: FaithfulnessReport {
+                        faithful: true,
+                        polarity_ok: true,
+                        missing_spans: Vec::new(),
+                        extra_entities: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    fallback_reason: None,
+                })
+            }
+            fn realize_speak_intent(
+                &self,
+                intent: &SpeakIntent,
+            ) -> Result<RealizedUtterance, WorkspaceError> {
+                let text = if intent.link == DiscourseLink::Start {
+                    "Copper is a metal.".to_string()
+                } else {
+                    "Copper conducts heat.".to_string()
+                };
+                Ok(RealizedUtterance {
+                    text,
+                    language: intent.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::DebugSexpr,
+                    latency_ms: 1.0,
+                    faithfulness: FaithfulnessReport {
+                        faithful: true,
+                        polarity_ok: true,
+                        missing_spans: Vec::new(),
+                        extra_entities: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    fallback_reason: None,
+                })
+            }
+        }
+
+        let dim = 16;
+        let cfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let dev = burn::tensor::Device::flex();
+        let mut mem = AssociativeMemory::new(dim);
+        let mut emb_copper = vec![0.0f32; dim];
+        emb_copper[0] = 1.0;
+        let mut emb_metal = vec![0.0f32; dim];
+        emb_metal[1] = 1.0;
+        let c_copper = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                emb_copper,
+                None,
+                0,
+            )
+            .expect("copper");
+        let c_metal = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                emb_metal,
+                None,
+                0,
+            )
+            .expect("metal");
+        mem.bind_lexeme_hebbian("copper", LanguageTag::en(), c_copper, 1.0);
+        mem.bind_lexeme_hebbian("metal", LanguageTag::en(), c_metal, 1.0);
+
+        let engine = CognitiveEngine::new(WorkspaceModel::new(&cfg, &dev), mem, cfg, dev);
+        let concepts_before = engine.memory().concept_count();
+        let rels_before = engine.memory().relations().len();
+        let eps_before = engine.memory().episodes().len();
+        let skills_before = engine.memory().procedural_skills().len();
+
+        let mk_prop = |link: DiscourseLink| SpeakIntent {
+            act: SpeakAct::Answer,
+            link,
+            target_lang: LanguageTag::en(),
+            register: SpeechRegister::Conversational,
+            nodes: vec![ThoughtNode::Proposition {
+                predicate: c_copper,
+                predicate_label: "is-a".to_string(),
+                subject: Box::new(ThoughtNode::NamedConcept {
+                    id: c_copper,
+                    surface: "copper".to_string(),
+                }),
+                object: Box::new(ThoughtNode::NamedConcept {
+                    id: c_metal,
+                    surface: "metal".to_string(),
+                }),
+                polarity: true,
+                confidence: 0.95,
+            }],
+            ..Default::default()
+        };
+        let plan = TurnSpeechPlan {
+            steps: vec![
+                ThoughtStepAction::Speak(mk_prop(DiscourseLink::Start)),
+                ThoughtStepAction::Speak(mk_prop(DiscourseLink::Elaborate)),
+                ThoughtStepAction::Yield,
+            ],
+        };
+
+        let mut dec =
+            ThoughtIrRoutedDecoder::new("reentrant_test", Box::new(FixedTwoSentenceRealizer));
+        let packet = RoutedOutputPacket {
+            epoch: 3,
+            decoder_id: DecoderId::new("reentrant_test"),
+            channel: DecoderChannelKind::TextVocoder,
+            gate_prob: 0.95,
+            workspace_summary: vec![0.0; dim],
+            context_state: vec![0.0; dim],
+            active_concepts: Vec::new(),
+            recalled_associations: Vec::new(),
+            thought: ThoughtState {
+                epoch: 3,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: LanguageTag::en(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: 0,
+                telemetry: EpochTelemetry {
+                    epoch: 3,
+                    input_summary: "What is copper?".to_string(),
+                    active_concepts: Vec::new(),
+                    recalled_associations: Vec::new(),
+                    workspace_energy: 0.0,
+                    slot_energies: Vec::new(),
+                    prediction_surprise: 0.0,
+                    active_specialists: Vec::new(),
+                    active_dynamic_specialists: Vec::new(),
+                    policy_probs: [
+                        (PolicyActionKind::InternalRuminate, 0.0),
+                        (PolicyActionKind::FocusAssociation, 0.0),
+                        (PolicyActionKind::StoreEpisode, 0.0),
+                        (PolicyActionKind::EmitConceptualResponse, 1.0),
+                    ],
+                    free_energy: 0.0,
+                    epistemic_dispersion: 0.0,
+                    elapsed_dt_secs: 0.1,
+                    subjective_time_density: 1.0,
+                    timestamp_unix_secs: 0,
+                    router_gates: Vec::new(),
+                    is_inner_voice: false,
+                    is_imagination: false,
+                    affect: neuroaxis_core::AffectSnapshot::default(),
+                    thought_ir: None,
+                    turn_speech_plan: Some(plan),
+                    contrast_correction: None,
+                    actions: Vec::new(),
+                },
+                context_state: vec![0.0; dim],
+                memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+            },
+        };
+        dec.on_routed(&packet, &engine);
+        assert_eq!(dec.stats().realized_count, 1);
+        assert_eq!(dec.stats().inner_voice_reentries, 2);
+        assert_eq!(dec.last_inner_voice_anchors().len(), 2);
+        assert_eq!(engine.memory().concept_count(), concepts_before);
+        assert_eq!(engine.memory().relations().len(), rels_before);
+        assert_eq!(engine.memory().episodes().len(), eps_before);
+        assert_eq!(engine.memory().procedural_skills().len(), skills_before);
     }
 }
