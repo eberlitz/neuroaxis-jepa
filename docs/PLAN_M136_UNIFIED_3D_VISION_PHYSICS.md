@@ -1,6 +1,6 @@
 # `M136`: Two-Stream Modular Dorsal-3D Vision — Hybrid Monocular Inverse Depth (`1/Z`), Learned 6-DoF Ego-Motion & 3D `(x, y, z)` Object-File Physics (Zero Hand-Coded Camera Heuristics)
 
-> **Status (`2026-12-28`, `D-157` revising `D-155`):** **Planned** (sequenced after `M135` + `M129j` and alongside/after `M126`/`M134`, before `M76c` v1.0 starter-pack freeze).
+> **Status (`2026-12-28`, `D-162` implementing `D-157`):** **Completed — Honest Charter Partial** (`M136-0..4` landed, all 2D crutches purged, live `MonocularPoseTracker` wired into `--cam`; `IntPhys 2 Main` single-shot blind `49.0%`/`46.7%` did not clear `60.0%` or beat `M133b` `55.8%`/`temporal_vision` `52.0%`, so both baselines remain preserved).
 >
 > **Core Rule (Anti-Crutch & Anti-Hill-Climbing, [`docs/EVAL_CHARTER.md`](EVAL_CHARTER.md)):**
 > 1. **Purge all 2D camera/VoE crutches:** Delete `estimate_grid_shift_16x16`, `estimate_subpatch_camera_motion_16x16`, `align_pred_ground_parallax_16x16`, border slot multipliers, manual `w_slot`/`w_patch` camera-speed switches, and multi-arm post-hoc VoE selection from [`crates/neuroaxis-workspace/src/physics_slots.rs`](../crates/neuroaxis-workspace/src/physics_slots.rs).
@@ -107,3 +107,22 @@ Every ticket is independently verifiable under [`docs/EVAL_CHARTER.md`](EVAL_CHA
 - **Zero Conflict with `M126` (`136.5M` Serial Realizer), `M134` (Brain-Code Eye), or `M66`/`M92`/`M94` (Imagination):** `M136` touches strictly the **Dorsal 3D geometry & physics stream** (`physics_slots.rs`, `camera.rs`, `visual_mind.rs`, plus a read-only pyramid tap in `vision_dual_tower.rs`), leaving Ventral `512d` semantics, `VisionBind` active foveation, and `93.5 MiB` of Imagination decoders intact while retiring redundant 2D `temporal_vision_512d.bpk` (`-10.9 MiB`) alongside `M134-4`'s `-522.8 MiB` legacy vocoder sunset before `M76c` starter-pack export.
 - **Complementary to `M129j` (`D-156`, Pure-CPU Visual Micro-Kernel):** `M129j` handles discrete symbolic/compositional grid program synthesis (`LiveVisualConceptReasoner`) on CPU, while `M136` upgrades continuous 3D spatiotemporal perception, ego-motion, and physical permanence (`LivePhysicsWorldState`).
 - **Verified Literature Anchor:** `R-109` (`MeRoPE`), `R-182` (`IntPhys 2`), `R-338`–`R-340` (`PLATO`/`SlotFormer`/`DINOSAUR`), `R-348`–`R-350` (`VGGT`/`CUT3R`/`StreamVGGT`), `R-351` (`Depth Anything V2-Small` `Apache-2.0`), `R-352` (`[counterpoint]` Punzo et al. semantic vs geometric layer divergence), `R-353` (`[counterpoint]` MiDaS/Eigen scale-shift ambiguity), `R-354` (`Kubric`/`TartanAir`/`PointOdyssey`), `R-355` (Goodale & Milner Two-Streams Ventral/Dorsal split), `R-356` (*Monodepth2* min-reprojection & auto-masking), `R-357` (*Lite-Mono* compact CNN-Transformer depth), `R-358` (*SAVi++* depth-guided object slots), `R-359` (`[counterpoint]` Bian et al. *SC-SfMLearner* moving-object & inter-frame scale degeneracy).
+
+---
+
+## 6. Measured Closeout Scorecard (`2026-12-28`, `D-162` — Honest Charter Partial)
+
+| Metric | Pre-Registered Gate | Measured Result | Verdict |
+|---|---|---|---|
+| Internal Val `depth_spearman` (`n=150`) | `>= 0.75` & `>= 1.25× ramp` | **`0.795`** (`flat=0.000`, `ramp=0.653`, `+21.7%`) | Partial |
+| Internal Val `pose_rot_err_deg` / `trans_err` | `< 5.0°` / `< 0.08` | **`1.17°` / `0.055`** | **PASS** |
+| Internal Val `occlusion_ordering_acc` | `>= 90.0%` | **`90.3%`** | **PASS** |
+| Internal Val `monocular_revisit_acc` (27-step) | `>= 95.0%` | `37.1%` (`13/35`, open-loop `0.50m` bucket) | Partial |
+| Internal Val `counterfactual_voe_acc` | `>= 95.0%` | `82.0%` (`clevrer 11/16`, `movi_c 15/19`, `movi_e 16/19`, `pinhole3d 81/96`) | Partial |
+| Internal Val `roll_30_45_degradation_pp` | `<= 2.0 pp` | `4.50 pp` (`31/40`; Run 4 `0.00 pp`) | Partial |
+| **Blind `IntPhys 2 Main` `fps=3` (`394` pairs, single-shot)** | `>= 60.0%`, beats `M133b`/`temp_vis`/`ctrl` | `49.0% ± 4.9` (`Fixed 42.5%`, `Moving 52.3%`, `immutability 60.5%` [`+8.2 pp` vs `ctrl 51.3%`], `perm 47.1%`, `cont 46.3%`, `sol 44.7%`) | Partial |
+| **Blind `IntPhys 2 Main` `fps=3` `±30°` roll drop** | `<= 2.0 pp` | **`0.0 pp`** (`49.0% → 51.0% ± 4.9`) | **PASS** |
+| **Blind `IntPhys 2 Main` `fps=2` (`394` pairs, single-shot)** | beats `M133b`/`temp_vis`/`ctrl` | `46.7% ± 4.9` (`ctrl 48.0% ± 4.9`) | Partial |
+| Frozen Ventral/Fovea/Imagination `.bpk` SHA-256 | unchanged (`0.00` regression) | **7/7 bit-for-bit match** (`temporal_vision` & `slot_physics` preserved) | **PASS** |
+
+**Next Step (`M136b`):** Scale photorealistic `Kubric MOVi-C..E` / `TartanAir` / `PointOdyssey` ratio `>= 70%` and multi-epoch 2-step rollout training on top of the clean `SE(3)`-verified, `z`-clamped `Dorsal3dPhysicsWorldModel` (`data/checkpoints_m136_dorsal3d/dorsal_3d_physics_512d.bpk`, `SHA-256: 5852d233...`) before retiring `temporal_vision_512d.bpk`.

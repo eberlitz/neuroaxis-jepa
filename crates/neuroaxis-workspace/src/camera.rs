@@ -44,6 +44,172 @@ pub struct CameraPose {
     pub roll: f32,
 }
 
+/// Predicted or measured relative 6-DoF ego-motion delta `(t-1 -> t)` plus normalized focal
+/// length `f / H` emitted by Dorsal `Pose6DHead` (`M136-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Pose6DDelta {
+    /// Relative translation `(tx, ty, tz)` in camera coordinates.
+    pub trans: [f32; 3],
+    /// Relative rotation as axis-angle vector `(rx, ry, rz)` in radians (`SO(3)` Lie algebra).
+    pub rot_axis_angle: [f32; 3],
+    /// Self-calibrated normalized pinhole focal length `f / H`.
+    pub focal_norm: f32,
+}
+
+impl Default for Pose6DDelta {
+    fn default() -> Self {
+        Self {
+            trans: [0.0; 3],
+            rot_axis_angle: [0.0; 3],
+            focal_norm: 0.85,
+        }
+    }
+}
+
+/// Exact `SO(3)` Rodrigues exponential map `omega -> R (3x3)` with small-angle Taylor fallback.
+pub fn rodrigues_so3(omega: [f32; 3]) -> [[f32; 3]; 3] {
+    let [wx, wy, wz] = omega;
+    let theta_sq = wx * wx + wy * wy + wz * wz;
+    let (a, b) = if theta_sq < 1e-8 {
+        (1.0 - theta_sq / 6.0, 0.5 - theta_sq / 24.0)
+    } else {
+        let theta = theta_sq.sqrt();
+        (theta.sin() / theta, (1.0 - theta.cos()) / theta_sq)
+    };
+    let xx = wx * wx;
+    let yy = wy * wy;
+    let zz = wz * wz;
+    let xy = wx * wy;
+    let xz = wx * wz;
+    let yz = wy * wz;
+    [
+        [1.0 - b * (yy + zz), b * xy - a * wz, b * xz + a * wy],
+        [b * xy + a * wz, 1.0 - b * (xx + zz), b * yz - a * wx],
+        [b * xz - a * wy, b * yz + a * wx, 1.0 - b * (xx + yy)],
+    ]
+}
+
+/// Exact `3x3` matrix multiplication `A * B`.
+pub fn mat3_mul(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let mut c = [[0.0_f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            c[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    c
+}
+
+/// Exact `3x3` matrix transpose.
+pub fn mat3_transpose(a: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    [
+        [a[0][0], a[1][0], a[2][0]],
+        [a[0][1], a[1][1], a[2][1]],
+        [a[0][2], a[1][2], a[2][2]],
+    ]
+}
+
+/// Exact `3x3` matrix-vector product `A * v`.
+pub fn mat3_vec(a: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
+        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
+        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
+    ]
+}
+
+/// Exact `SE(3)` inverse `(R, t) -> (R^T, -R^T t)`.
+pub fn se3_inverse(r: &[[f32; 3]; 3], t: [f32; 3]) -> ([[f32; 3]; 3], [f32; 3]) {
+    let rt = mat3_transpose(r);
+    let mt = mat3_vec(&rt, [-t[0], -t[1], -t[2]]);
+    (rt, mt)
+}
+
+/// Exact `SE(3)` composition `(R_ab, t_ab) * (R_bc, t_bc) = (R_ab R_bc, R_ab t_bc + t_ab)`.
+pub fn se3_compose(
+    r_ab: &[[f32; 3]; 3],
+    t_ab: [f32; 3],
+    r_bc: &[[f32; 3]; 3],
+    t_bc: [f32; 3],
+) -> ([[f32; 3]; 3], [f32; 3]) {
+    let r = mat3_mul(r_ab, r_bc);
+    let rt = mat3_vec(r_ab, t_bc);
+    (r, [rt[0] + t_ab[0], rt[1] + t_ab[1], rt[2] + t_ab[2]])
+}
+
+/// Drift-reduced `SE(3)` accumulator turning monocular `Pose6DHead` deltas into world-frame
+/// [`CameraPose`] values for zero-external-sensor [`PoseQueriedCanvas`] (`M136-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CameraPoseAccumulator {
+    rot: [[f32; 3]; 3],
+    pos: [f32; 3],
+    step_count: u64,
+}
+
+impl Default for CameraPoseAccumulator {
+    fn default() -> Self {
+        Self {
+            rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            pos: [0.0; 3],
+            step_count: 0,
+        }
+    }
+}
+
+impl CameraPoseAccumulator {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Integrates a relative `T_{prev <- cur}` camera motion delta (`P_prev = R_d * P_cur + t_d`)
+    /// into world pose (`T_{world <- cur} = T_{world <- prev} * T_{prev <- cur}`) and periodically
+    /// re-orthonormalizes `rot` via Gram-Schmidt so floating-point drift stays bounded.
+    pub fn integrate(&mut self, delta: &Pose6DDelta) -> CameraPose {
+        let r_d = rodrigues_so3(delta.rot_axis_angle);
+        let (mut r_new, t_new) = se3_compose(&self.rot, self.pos, &r_d, delta.trans);
+        self.step_count = self.step_count.saturating_add(1);
+        if self.step_count.is_multiple_of(16) {
+            // Gram-Schmidt re-orthonormalization on rows of R.
+            let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+            let n0 = norm(r_new[0]);
+            r_new[0] = [r_new[0][0] / n0, r_new[0][1] / n0, r_new[0][2] / n0];
+            let dot01 = r_new[0][0] * r_new[1][0] + r_new[0][1] * r_new[1][1] + r_new[0][2] * r_new[1][2];
+            let r1 = [
+                r_new[1][0] - dot01 * r_new[0][0],
+                r_new[1][1] - dot01 * r_new[0][1],
+                r_new[1][2] - dot01 * r_new[0][2],
+            ];
+            let n1 = norm(r1);
+            r_new[1] = [r1[0] / n1, r1[1] / n1, r1[2] / n1];
+            r_new[2] = [
+                r_new[0][1] * r_new[1][2] - r_new[0][2] * r_new[1][1],
+                r_new[0][2] * r_new[1][0] - r_new[0][0] * r_new[1][2],
+                r_new[0][0] * r_new[1][1] - r_new[0][1] * r_new[1][0],
+            ];
+        }
+        self.rot = r_new;
+        self.pos = t_new;
+        self.current_pose()
+    }
+
+    /// Extracts `(tx, ty, tz, yaw, pitch, roll)` from the current optical `SO(3)` rotation matrix
+    /// (`+X` right, `+Y` down, `+Z` forward).
+    pub fn current_pose(&self) -> CameraPose {
+        let r = &self.rot;
+        let yaw = r[0][2].atan2(r[2][2]);
+        let pitch = r[1][2].clamp(-1.0, 1.0).asin();
+        let roll = r[1][0].atan2(r[1][1]);
+        CameraPose {
+            tx: self.pos[0],
+            ty: self.pos[1],
+            tz: self.pos[2],
+            yaw,
+            pitch,
+            roll,
+        }
+    }
+}
+
 /// Applies `MeRoPE` (`R-109`) strictly norm-preserving orthogonal `2×2` rotary blocks encoding
 /// both orientation `(yaw, pitch, roll)` and multi-frequency metric translation `(tx, ty, tz)`.
 ///
@@ -568,5 +734,41 @@ mod tests {
         assert!(b64.len() > 64);
         // PNG magic header `\x89PNG` starts with `iVBOR` in standard base64!
         assert!(b64.starts_with("iVBOR"), "expected PNG base64 prefix, got {}", &b64[..8]);
+    }
+
+    #[test]
+    fn m136_3_se3_accumulator_and_warp_sign_consistency() {
+        let mut acc = CameraPoseAccumulator::default();
+        let fwd = Pose6DDelta {
+            trans: [0.25, -0.05, 0.40],
+            rot_axis_angle: [0.06, -0.14, 0.08],
+            focal_norm: 0.85,
+        };
+        let r_fwd = rodrigues_so3(fwd.rot_axis_angle);
+        let (r_inv, t_inv) = se3_inverse(&r_fwd, fwd.trans);
+        // Inverse delta in the `T_{prev <- cur}` convention maps back to exact origin.
+        let r_back = mat3_transpose(&r_fwd);
+        let trace = r_back[0][0] + r_back[1][1] + r_back[2][2];
+        let theta = ((trace - 1.0) * 0.5).clamp(-1.0, 1.0).acos();
+        let s = theta / (2.0 * theta.sin().max(1e-6));
+        let back = Pose6DDelta {
+            trans: t_inv,
+            rot_axis_angle: [
+                s * (r_inv[2][1] - r_inv[1][2]),
+                s * (r_inv[0][2] - r_inv[2][0]),
+                s * (r_inv[1][0] - r_inv[0][1]),
+            ],
+            focal_norm: 0.85,
+        };
+        let mid = acc.integrate(&fwd);
+        assert!(
+            (mid.tx - 0.25).abs() < 1e-4 && (mid.tz - 0.40).abs() < 1e-4,
+            "forward pose mismatch: {mid:?}"
+        );
+        let end = acc.integrate(&back);
+        let pos_err = (end.tx * end.tx + end.ty * end.ty + end.tz * end.tz).sqrt();
+        let ang_err = (end.yaw * end.yaw + end.pitch * end.pitch + end.roll * end.roll).sqrt();
+        assert!(pos_err < 1e-4, "expected pos_err < 1e-4, got {pos_err}");
+        assert!(ang_err < 1e-4, "expected ang_err < 1e-4, got {ang_err}");
     }
 }

@@ -435,6 +435,8 @@ mod tests {
             reward: 0.5,
             valence: 0.0,
             rgb_frame: None,
+            depth_frame_m: None,
+            camera_extrinsics: None,
         }
     }
 

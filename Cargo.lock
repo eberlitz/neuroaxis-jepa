@@ -5193,6 +5193,7 @@ name = "neuroaxis-xtask"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "image",
  "neuroaxis-ingest",
  "serde",
  "serde_json",

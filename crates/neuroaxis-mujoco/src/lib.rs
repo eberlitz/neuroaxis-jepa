@@ -34,8 +34,9 @@ pub use rewards::{
     reward_reacher_easy, reward_walker_walk, tolerance,
 };
 pub use scenes::{
-    DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoError, MujocoObservation, MujocoTaskKind,
-    build_electrical_config, obs_to_sensor_channels, obs_to_world_state,
+    DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoCameraExtrinsics, MujocoError,
+    MujocoObservation, MujocoTaskKind, build_electrical_config, obs_to_sensor_channels,
+    obs_to_world_state,
 };
 #[cfg(feature = "mujoco")]
 pub use sim::MujocoEnv;

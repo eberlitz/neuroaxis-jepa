@@ -309,6 +309,28 @@ impl ConvNeXtPicoTower {
         }
     }
 
+    /// Read-only multi-scale pyramid forward tap (`M136-2`): returns `(s1 [B, 96, H/4, W/4], s2 [B, 192, H/8, W/8], feat_s3 [B, 320, H/16, W/16])`.
+    /// Zero weight or checkpoint layout mutation.
+    pub fn forward_pyramid(&self, images: Tensor<4>) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let mut x = activation::gelu(self.stem_gn.forward(self.stem_conv.forward(images)));
+        x = self.s1_gn.forward(self.s1_down.forward(x));
+        for blk in &self.s1_blocks {
+            x = blk.forward(x);
+        }
+        let s1 = x.clone();
+        x = self.s2_gn.forward(self.s2_down.forward(x));
+        for blk in &self.s2_blocks {
+            x = blk.forward(x);
+        }
+        let s2 = x.clone();
+        x = self.s3_gn.forward(self.s3_down.forward(x));
+        for blk in &self.s3_blocks {
+            x = blk.forward(x);
+        }
+        let feat = self.se3.forward(x);
+        (s1, s2, feat)
+    }
+
     /// Returns `(z_sem [B, dim], spatial_map [B, 320, 8, 8])`.
     pub fn forward(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
         let mut x = activation::gelu(self.stem_gn.forward(self.stem_conv.forward(images)));
@@ -601,6 +623,14 @@ impl IJepaPredictor {
     }
 }
 
+/// Read-only multi-scale feature pyramid tapped from frozen [`VisionDualTowerEncoder`] (`M136-2`).
+#[derive(Debug, Clone)]
+pub struct DorsalPyramidTap {
+    pub s1_64: Tensor<4>,
+    pub s2_32: Tensor<4>,
+    pub spatial_16: Tensor<4>,
+}
+
 /// Output of a forward pass through [`VisionDualTowerEncoder`].
 pub struct DualTowerForward {
     pub z_shared: Tensor<2>,
@@ -771,6 +801,20 @@ impl VisionDualTowerEncoder {
     pub fn forward_with_spatial_map(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
         let out = self.forward_all(images);
         (out.z_shared, out.spatial_map)
+    }
+
+    /// Read-only multi-scale Dorsal pyramid tap (`M136-2`) for `DepthHead`, `Pose6DHead`, and
+    /// `SlotPhysicsWorldModel` v3 over frozen `vision_dual_tower_512d.bpk` (`0` `.bpk` mutation).
+    /// At `256x256` input: `s1_64 [B, 96, 64, 64]`, `s2_32 [B, 192, 32, 32]`, `spatial_16 [B, 320, 16, 16]`.
+    pub fn forward_dorsal_pyramid(&self, images: Tensor<4>) -> DorsalPyramidTap {
+        let (s1_64, s2_32, map_sem) = self.semantic.forward_pyramid(images.clone());
+        let (_z_spat, map_spat, _tokens) = self.spatial.forward_all(images);
+        let spatial_16 = map_sem + map_spat.mul_scalar(0.25);
+        DorsalPyramidTap {
+            s1_64,
+            s2_32,
+            spatial_16,
+        }
     }
 
     /// Returns `(spatial_tok [B, hh*ww, 320], grid_h, grid_w)` directly on GPU for arbitrary

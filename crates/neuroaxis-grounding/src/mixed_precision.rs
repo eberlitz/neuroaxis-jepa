@@ -980,6 +980,13 @@ impl BatchedHybridOptimizer {
         );
     }
 
+    /// Overrides the parameter-path predicate used to route 2D hidden weights to Polar-Express
+    /// `NorMuon`/`Muon` (default: `"layers"`).
+    pub fn with_muon_prefix(mut self, prefix: &'static str) -> Self {
+        self.muon_group = ParamGroup::from_predicates(vec![prefix, "weight"]);
+        self
+    }
+
     /// Updates all parameters of `module`:
     /// - When `use_muon == true`: runs shape-bucketed 3D batched Polar-Express `NorMuon`/`Muon`
     ///   on matching 2D hidden Transformer matrices (`layers.*.weight`), then delegates all

@@ -20,6 +20,7 @@
 mod downloaders;
 mod realizer_data;
 mod trimodal;
+mod vision3d_shards;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -1988,6 +1989,35 @@ fn main() -> Result<(), XtaskError> {
             downloaders::fetch_robotics(&data_root, libero_eps, tactile_eps)
         }
         "audit-licenses" => run_audit_licenses(&data_root),
+        "build-vision3d-shards" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m136_shards"));
+            let pinhole_clips = parse_flag_value(rest, "--pinhole-clips")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(200);
+            let n_frames = parse_flag_value(rest, "--frames")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(14);
+            let min_parallax = parse_flag_value(rest, "--min-parallax")?
+                .map(|s| s.parse::<f32>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0.02);
+            let seed_offset = parse_flag_value(rest, "--seed-offset")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0);
+            vision3d_shards::run_build_vision3d_shards(
+                &data_root,
+                &out_dir,
+                pinhole_clips,
+                n_frames,
+                min_parallax,
+                seed_offset,
+            )
+        }
         "build-m126-realizer-data" => realizer_data::audit_m126_realizer_staging(&data_root),
         "build-surface-lexicon" => {
             let out_lex = parse_flag_value(rest, "--out")?

@@ -1,7 +1,8 @@
-//! Live `CognitiveEngine` integration for the Unified Non-LLM Visual Mind (`M135`, `D-154`):
-//! - [`LivePhysicsWorldState`]: lazy `Arc`-wrapped `SlotPhysicsWorldModel` (`M133b` `K=16`) with
-//!   persistent camera-compensated object files, occluded coasting tracking, and VoE epistemic
-//!   surprise triggering (`O(1)` snapshot clone inside `EngineEvalSnapshot`).
+//! Live `CognitiveEngine` integration for the Unified Non-LLM Visual Mind (`M135`/`M136`, `D-154`/`D-162`):
+//! - [`LivePhysicsWorldState`]: lazy `Arc`-wrapped [`Dorsal3dPhysicsWorldModel`] (`M136` `K=16`)
+//!   with monocular inverse depth `1/Z`, learned 6-DoF ego-motion (`Pose6DDelta` ->
+//!   `CameraPoseAccumulator`), ray-aligned scale-free ordinal z-buffer occlusion coasting, and
+//!   single knob-free `voe_3d_pred_err` epistemic surprise triggering (`O(1)` snapshot clone).
 //! - [`LiveVisualConceptReasoner`]: strictly lazy (`Default` mints **zero** concepts inside
 //!   `CognitiveEngine::new()`), persistent `HybridVisualHost` arena keeping Wake
 //!   `ProgramTrace.io_samples` handles valid across Sleep `Stitch` & `repair`, strict `M67`
@@ -31,11 +32,15 @@ use crate::object_graph::{
 use crate::object_graph_synth::{
     eval_hybrid_expr_on_grid, synthesize_hybrid_visual_expr,
 };
-use crate::physics_slots::{
-    PHYSICS_CAM_DIM, PHYSICS_GRID_H, PHYSICS_GRID_W, PHYSICS_NUM_PATCHES, PHYSICS_NUM_SLOTS,
-    PHYSICS_PATCH_DIM, PHYSICS_SLOT_DIM, PHYSICS_WINDOW_FRAMES, PersistentSlotState,
-    PhysicsStaticGrids, SlotPhysicsWorldModel,
+use crate::camera::{CameraPoseAccumulator, Pose6DDelta};
+use crate::dorsal_3d::{
+    DORSAL_POSE_DIM, Dorsal3dPhysicsWorldModel, PersistentSlotState3D, compute_voe_3d_pred_err,
 };
+use crate::physics_slots::{
+    PHYSICS_GRID_H, PHYSICS_GRID_W, PHYSICS_NUM_PATCHES, PHYSICS_NUM_SLOTS, PHYSICS_PATCH_DIM,
+    PHYSICS_SLOT_DIM, PHYSICS_WINDOW_FRAMES, PhysicsStaticGrids,
+};
+use crate::vision_dual_tower::DorsalPyramidTap;
 use crate::visual_micro_kernel::{
     HelmholtzDreamReport, HybridVisualHost, MicroKernelRegistry, canonicalize_visual_trace_expr,
     cluster_behavioral_equivalents_in_traces, run_helmholtz_play_dream_phase,
@@ -77,16 +82,20 @@ pub struct PhysicsStepTelemetry {
     pub voe_epistemic_triggered: bool,
 }
 
-/// Persistent `SlotPhysicsWorldModel` runtime state carried inside `CognitiveEngine`.
+/// Persistent [`Dorsal3dPhysicsWorldModel`] runtime state carried inside `CognitiveEngine`.
 /// `loaded_model` uses `Arc` so `EngineEvalSnapshot` clones in `O(1)`.
 #[derive(Clone, Debug)]
 pub struct LivePhysicsWorldState {
-    loaded_model: Option<Arc<(SlotPhysicsWorldModel, PhysicsStaticGrids)>>,
+    loaded_model: Option<Arc<(Dorsal3dPhysicsWorldModel, PhysicsStaticGrids)>>,
     checkpoint_path: Option<String>,
-    prior_state: Option<PersistentSlotState>,
-    slot_history: VecDeque<(Tensor<3>, Tensor<3>, Tensor<3>, [f32; PHYSICS_CAM_DIM])>,
-    patch_history: VecDeque<Tensor<3>>,
-    prev_pred_patches: Option<Vec<f32>>,
+    prior_state: Option<PersistentSlotState3D>,
+    prev_spatial_16: Option<Tensor<4>>,
+    prev_tap: Option<DorsalPyramidTap>,
+    pub pose_accumulator: CameraPoseAccumulator,
+    pub last_pose_delta: Pose6DDelta,
+    slot_history: VecDeque<(Tensor<3>, Tensor<3>, Tensor<3>, [f32; DORSAL_POSE_DIM])>,
+    patch_map_history: VecDeque<Tensor<4>>,
+    prev_pred: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>, // (pred_patches, sigma_16, valid_3d)
     pub step_count: u64,
     pub last_voe_score: f32,
     pub max_voe_score: f32,
@@ -103,9 +112,13 @@ impl Default for LivePhysicsWorldState {
             loaded_model: None,
             checkpoint_path: None,
             prior_state: None,
+            prev_spatial_16: None,
+            prev_tap: None,
+            pose_accumulator: CameraPoseAccumulator::default(),
+            last_pose_delta: Pose6DDelta::default(),
             slot_history: VecDeque::with_capacity(PHYSICS_WINDOW_FRAMES),
-            patch_history: VecDeque::with_capacity(3),
-            prev_pred_patches: None,
+            patch_map_history: VecDeque::with_capacity(3),
+            prev_pred: None,
             step_count: 0,
             last_voe_score: 0.0,
             max_voe_score: 0.0,
@@ -118,46 +131,6 @@ impl Default for LivePhysicsWorldState {
     }
 }
 
-fn camera_shift_compensated_l1(pred: &[f32], obs: &[f32]) -> f32 {
-    let h = PHYSICS_GRID_H as isize;
-    let w = PHYSICS_GRID_W as isize;
-    let d = PHYSICS_PATCH_DIM;
-    let mut best = f32::INFINITY;
-    for dr in -2isize..=2 {
-        for dc in -2isize..=2 {
-            let mut sum = 0.0f32;
-            let mut cnt = 0usize;
-            for r in 0..h {
-                let pr = r - dr;
-                if pr < 0 || pr >= h {
-                    continue;
-                }
-                for c in 0..w {
-                    let pc = c - dc;
-                    if pc < 0 || pc >= w {
-                        continue;
-                    }
-                    let oi = (r * w + c) as usize * d;
-                    let pi = (pr * w + pc) as usize * d;
-                    let mut psum = 0.0f32;
-                    for k in 0..d {
-                        psum += (pred[pi + k] - obs[oi + k]).abs();
-                    }
-                    sum += psum / (d as f32);
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
-                let mean = sum / (cnt as f32);
-                if mean < best {
-                    best = mean;
-                }
-            }
-        }
-    }
-    if best.is_finite() { best } else { 0.0 }
-}
-
 impl LivePhysicsWorldState {
     pub fn is_loaded(&self) -> bool {
         self.loaded_model.is_some()
@@ -168,7 +141,7 @@ impl LivePhysicsWorldState {
     }
 
     pub fn load_checkpoint(&mut self, ckpt_path: &Path, device: &Device) -> Result<(), WorkspaceError> {
-        let model = SlotPhysicsWorldModel::new(device).load_checkpoint(ckpt_path)?;
+        let model = Dorsal3dPhysicsWorldModel::new(device).load_checkpoint(ckpt_path)?;
         let grids = PhysicsStaticGrids::new(device);
         self.loaded_model = Some(Arc::new((model, grids)));
         self.checkpoint_path = Some(ckpt_path.display().to_string());
@@ -178,9 +151,13 @@ impl LivePhysicsWorldState {
 
     pub fn reset_trajectory(&mut self) {
         self.prior_state = None;
+        self.prev_spatial_16 = None;
+        self.prev_tap = None;
+        self.pose_accumulator = CameraPoseAccumulator::default();
+        self.last_pose_delta = Pose6DDelta::default();
         self.slot_history.clear();
-        self.patch_history.clear();
-        self.prev_pred_patches = None;
+        self.patch_map_history.clear();
+        self.prev_pred = None;
         self.step_count = 0;
         self.last_voe_score = 0.0;
         self.max_voe_score = 0.0;
@@ -189,49 +166,61 @@ impl LivePhysicsWorldState {
         self.last_occluded_coasting_slots = 0;
     }
 
-    pub fn step_patch_frame(
+    /// Full multi-scale pyramid step feeding `DepthHead`, `Pose6DHead`, `CameraPoseAccumulator`,
+    /// and 3D z-buffer persistent slots (`M136`).
+    pub fn step_dorsal_pyramid_tap(
         &mut self,
-        patches_16x16x320: &[f32],
-        cam_delta_xy: [f32; 2],
+        tap: &DorsalPyramidTap,
+        has_highres_pyramid: bool,
+        patches_flat_opt: Option<&[f32]>,
         device: &Device,
     ) -> Result<PhysicsStepTelemetry, WorkspaceError> {
-        let expected = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
-        if patches_16x16x320.len() != expected {
-            return Err(WorkspaceError::InvalidConfig(format!(
-                "expected {expected} patch floats (16x16x320), got {}",
-                patches_16x16x320.len()
-            )));
-        }
         let Some(bundle) = self.loaded_model.as_ref().map(Arc::clone) else {
             return Err(WorkspaceError::Store(
-                "SlotPhysicsWorldModel checkpoint is not loaded".to_string(),
+                "Dorsal3dPhysicsWorldModel checkpoint is not loaded".to_string(),
             ));
         };
         let (ref model, ref grids) = *bundle;
+        let expected = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
+        let obs_flat: Vec<f32> = if let Some(p) = patches_flat_opt {
+            if p.len() != expected {
+                return Err(WorkspaceError::InvalidConfig(format!(
+                    "expected {expected} patch floats (16x16x320), got {}",
+                    p.len()
+                )));
+            }
+            p.to_vec()
+        } else {
+            tap.spatial_16
+                .clone()
+                .permute([0, 2, 3, 1])
+                .reshape([expected])
+                .try_into_data()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+                .try_to_vec::<f32>()
+                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+        };
 
         let voe_score = self
-            .prev_pred_patches
-            .as_deref()
-            .map(|pred| camera_shift_compensated_l1(pred, patches_16x16x320))
+            .prev_pred
+            .as_ref()
+            .map(|(pred, sig, valid)| compute_voe_3d_pred_err(pred, &obs_flat, sig, valid, 0.0))
             .unwrap_or(0.0);
 
-        let patches_t = Tensor::<3>::from_data(
-            TensorData::new(
-                patches_16x16x320.to_vec(),
-                [1, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM],
-            ),
-            device,
-        );
-        let cam_delta_t = Tensor::<3>::from_data(
-            TensorData::new(cam_delta_xy.to_vec(), [1, 1, 2]),
-            device,
-        );
-        let cur_state = model.step_persistent_slots(
-            patches_t.clone(),
+        let prev_tap_arg = if has_highres_pyramid {
+            self.prev_tap.as_ref()
+        } else {
+            None
+        };
+        let (cur_state, pose_delta, _d64, _s64) = model.step_persistent_3d(
+            tap,
+            prev_tap_arg,
+            self.prev_spatial_16.as_ref(),
             self.prior_state.as_ref(),
-            Some(&cam_delta_t),
             grids,
-        );
+        )?;
+        self.pose_accumulator.integrate(&pose_delta);
+        self.last_pose_delta = pose_delta;
 
         let pres_vec = cur_state
             .presence
@@ -240,125 +229,142 @@ impl LivePhysicsWorldState {
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let obs_mass_vec = cur_state
-            .obs_mass
+        let occ_vec = cur_state
+            .occ_score
             .clone()
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .try_to_vec::<f32>()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-        let prior_obs_mass_vec: Vec<f32> = if let Some(ref pr) = self.prior_state {
-            pr.obs_mass
-                .clone()
-                .try_into_data()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-                .try_to_vec::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-        } else {
-            vec![0.0; PHYSICS_NUM_SLOTS]
-        };
 
         let mut active_slots = 0.0f32;
         let mut occluded_coasting_slots = 0usize;
         let mut all_finite = voe_score.is_finite();
-        for (i, &p) in pres_vec.iter().enumerate().take(PHYSICS_NUM_SLOTS) {
-            let om = obs_mass_vec.get(i).copied().unwrap_or(0.0);
-            let pom = prior_obs_mass_vec.get(i).copied().unwrap_or(0.0);
-            if !p.is_finite() || !om.is_finite() {
+        for i in 0..PHYSICS_NUM_SLOTS {
+            let p = pres_vec.get(i).copied().unwrap_or(0.0);
+            let oc = occ_vec.get(i).copied().unwrap_or(0.0);
+            if !p.is_finite() || !oc.is_finite() {
                 all_finite = false;
             }
             if p > 0.50 {
                 active_slots += 1.0;
-            }
-            if self.prior_state.is_some() && p > 0.50 && pom > 0.02 && om < 0.35 * pom {
-                occluded_coasting_slots += 1;
+                if oc > 0.55 {
+                    occluded_coasting_slots += 1;
+                }
             }
         }
 
-        let mut cam_vec = [0.0f32; PHYSICS_CAM_DIM];
-        cam_vec[0] = -cam_delta_xy[0] * 7.5;
-        cam_vec[1] = -cam_delta_xy[1] * 7.5;
+        let pose_arr = [
+            pose_delta.trans[0],
+            pose_delta.trans[1],
+            pose_delta.trans[2],
+            pose_delta.rot_axis_angle[0],
+            pose_delta.rot_axis_angle[1],
+            pose_delta.rot_axis_angle[2],
+            pose_delta.focal_norm,
+        ];
         if self.slot_history.len() >= PHYSICS_WINDOW_FRAMES {
             self.slot_history.pop_front();
         }
         self.slot_history.push_back((
             cur_state.slots.clone(),
-            cur_state.xy.clone(),
-            cur_state.vel_xy.clone(),
-            cam_vec,
+            cur_state.xyz.clone(),
+            cur_state.vel_xyz.clone(),
+            pose_arr,
         ));
-        if self.patch_history.len() >= 3 {
-            self.patch_history.pop_front();
+        if self.patch_map_history.len() >= 3 {
+            self.patch_map_history.pop_front();
         }
-        self.patch_history.push_back(patches_t);
+        self.patch_map_history.push_back(tap.spatial_16.clone());
 
-        // Build full W-frame window (padding front with earliest frame on startup).
         let mut s_frames = Vec::with_capacity(PHYSICS_WINDOW_FRAMES);
         let mut x_frames = Vec::with_capacity(PHYSICS_WINDOW_FRAMES);
         let mut v_frames = Vec::with_capacity(PHYSICS_WINDOW_FRAMES);
-        let mut c_frames = Vec::with_capacity(PHYSICS_WINDOW_FRAMES * PHYSICS_CAM_DIM);
+        let mut p_frames = Vec::with_capacity(PHYSICS_WINDOW_FRAMES * DORSAL_POSE_DIM);
         if let Some(first) = self.slot_history.front() {
             let pad = PHYSICS_WINDOW_FRAMES.saturating_sub(self.slot_history.len());
             for _ in 0..pad {
                 s_frames.push(first.0.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]));
-                x_frames.push(first.1.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 2]));
-                v_frames.push(first.2.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 2]));
-                c_frames.extend_from_slice(&first.3);
+                x_frames.push(first.1.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]));
+                v_frames.push(first.2.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]));
+                p_frames.extend_from_slice(&first.3);
             }
             for item in &self.slot_history {
                 s_frames.push(item.0.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]));
-                x_frames.push(item.1.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 2]));
-                v_frames.push(item.2.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 2]));
-                c_frames.extend_from_slice(&item.3);
+                x_frames.push(item.1.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]));
+                v_frames.push(item.2.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]));
+                p_frames.extend_from_slice(&item.3);
             }
         }
         let slot_win = Tensor::cat(s_frames, 1);
-        let xy_win = Tensor::cat(x_frames, 1);
+        let xyz_win = Tensor::cat(x_frames, 1);
         let vel_win = Tensor::cat(v_frames, 1);
-        let cam_win = Tensor::<3>::from_data(
-            TensorData::new(c_frames, [1, PHYSICS_WINDOW_FRAMES, PHYSICS_CAM_DIM]),
+        let pose_win = Tensor::<3>::from_data(
+            TensorData::new(p_frames, [1, PHYSICS_WINDOW_FRAMES, DORSAL_POSE_DIM]),
             device,
         );
-        let cur_p = self
-            .patch_history
+        let cur_m = self
+            .patch_map_history
             .back()
             .cloned()
             .ok_or_else(|| WorkspaceError::Store("empty patch history".to_string()))?;
-        let prev1_p = if self.patch_history.len() >= 2 {
-            self.patch_history[self.patch_history.len() - 2].clone()
+        let prev1_m = if self.patch_map_history.len() >= 2 {
+            self.patch_map_history[self.patch_map_history.len() - 2].clone()
         } else {
-            cur_p.clone()
+            cur_m.clone()
         };
-        let prev2_p = self.patch_history.front().cloned().unwrap_or_else(|| prev1_p.clone());
+        let prev2_m = self
+            .patch_map_history
+            .front()
+            .cloned()
+            .unwrap_or_else(|| prev1_m.clone());
 
-        let zero_next_cam = Tensor::<2>::zeros([1, PHYSICS_CAM_DIM], device);
-        let id_warp = grids.shift_c[2].clone();
-        let roll = model.rollout_multi_step(
+        let (_ns, _nxyz, _np, pred_map, valid_m) = model.predict_next_3d(
             slot_win,
-            xy_win,
+            xyz_win,
             vel_win,
-            cam_win,
-            &[zero_next_cam],
-            &[id_warp],
+            pose_win,
+            &pose_delta,
+            cur_state.inv_depth_16.clone(),
+            cur_state.sigma_16.clone(),
             cur_state.slot_app.clone(),
-            cur_p,
-            prev1_p,
-            prev2_p,
-            1,
+            cur_m,
+            prev1_m,
+            prev2_m,
             grids,
         );
-        if let Some((_, _, _, pred_p)) = roll.into_iter().next() {
-            let pred_vec = pred_p
-                .try_into_data()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
-                .try_to_vec::<f32>()
-                .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
-            if pred_vec.iter().any(|x| !x.is_finite()) {
-                all_finite = false;
-            }
-            self.prev_pred_patches = Some(pred_vec);
+        let pred_vec = pred_map
+            .permute([0, 2, 3, 1])
+            .reshape([expected])
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let sig_vec = cur_state
+            .sigma_16
+            .clone()
+            .reshape([PHYSICS_NUM_PATCHES])
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        let val_vec = valid_m
+            .reshape([PHYSICS_NUM_PATCHES])
+            .try_into_data()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?;
+        if pred_vec.iter().any(|x| !x.is_finite()) {
+            all_finite = false;
         }
+        self.prev_pred = Some((pred_vec, sig_vec, val_vec));
 
+        self.prev_spatial_16 = Some(tap.spatial_16.clone());
+        self.prev_tap = if has_highres_pyramid {
+            Some(tap.clone())
+        } else {
+            None
+        };
         self.prior_state = Some(cur_state);
         self.step_count += 1;
         self.last_voe_score = voe_score;
@@ -389,6 +395,36 @@ impl LivePhysicsWorldState {
             all_finite,
             voe_epistemic_triggered,
         })
+    }
+
+    /// Convenience entrypoint when only `16×16×320` spatial tokens are supplied.
+    pub fn step_patch_frame(
+        &mut self,
+        patches_16x16x320: &[f32],
+        _legacy_unused: [f32; 2],
+        device: &Device,
+    ) -> Result<PhysicsStepTelemetry, WorkspaceError> {
+        let expected = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
+        if patches_16x16x320.len() != expected {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "expected {expected} patch floats (16x16x320), got {}",
+                patches_16x16x320.len()
+            )));
+        }
+        let s16 = Tensor::<4>::from_data(
+            TensorData::new(
+                patches_16x16x320.to_vec(),
+                [1, PHYSICS_GRID_H, PHYSICS_GRID_W, PHYSICS_PATCH_DIM],
+            ),
+            device,
+        )
+        .permute([0, 3, 1, 2]);
+        let tap = DorsalPyramidTap {
+            s1_64: Tensor::<4>::zeros([1, 96, 64, 64], device),
+            s2_32: Tensor::<4>::zeros([1, 192, 32, 32], device),
+            spatial_16: s16,
+        };
+        self.step_dorsal_pyramid_tap(&tap, false, Some(patches_16x16x320), device)
     }
 }
 

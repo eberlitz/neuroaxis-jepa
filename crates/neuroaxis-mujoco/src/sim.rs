@@ -18,8 +18,8 @@ use crate::rewards::{
     reward_quadruped_walk, reward_reacher_easy, reward_walker_walk,
 };
 use crate::scenes::{
-    DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoError, MujocoObservation, MujocoTaskKind,
-    obs_to_sensor_channels,
+    DEFAULT_CAMERA_HEIGHT, DEFAULT_CAMERA_WIDTH, MujocoCameraExtrinsics, MujocoError,
+    MujocoObservation, MujocoTaskKind, obs_to_sensor_channels,
 };
 
 /// Safe wrapper around MuJoCo's `MjModel`, `MjData`, and optional headless EGL `MjRenderer`.
@@ -32,6 +32,8 @@ pub struct MujocoEnv {
     substeps: usize,
     camera_width: u32,
     camera_height: u32,
+    enable_depth: bool,
+    active_cam_id: Option<usize>,
     step_count: u64,
     last_vision_z: Option<Vec<f32>>,
 }
@@ -39,6 +41,26 @@ pub struct MujocoEnv {
 impl MujocoEnv {
     /// Loads the MJCF scene for `task` and optionally initializes a `128x128` headless EGL camera.
     pub fn new(task: MujocoTaskKind, enable_camera: bool) -> Result<Self, MujocoError> {
+        Self::new_inner(task, enable_camera, false, DEFAULT_CAMERA_WIDTH, DEFAULT_CAMERA_HEIGHT)
+    }
+
+    /// Loads the MJCF scene with synchronized RGB, metric depth (`Z` in metres), and 6-DoF
+    /// camera extrinsics rendering enabled (`M136-1`).
+    pub fn new_with_rgbd(
+        task: MujocoTaskKind,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, MujocoError> {
+        Self::new_inner(task, true, true, width, height)
+    }
+
+    fn new_inner(
+        task: MujocoTaskKind,
+        enable_camera: bool,
+        enable_depth: bool,
+        camera_width: u32,
+        camera_height: u32,
+    ) -> Result<Self, MujocoError> {
         let model = Arc::new(MjModel::from_xml_string(task.mjcf_xml()).map_err(|e| {
             MujocoError::Physics(format!("failed loading MJCF '{}': {e}", task.as_str()))
         })?);
@@ -46,14 +68,20 @@ impl MujocoEnv {
 
         let mut renderer = None;
         let mut renderer_warning = None;
+        let mut active_cam_id = None;
         if enable_camera {
             let mut builder = MjRenderer::builder()
-                .width(DEFAULT_CAMERA_WIDTH)
-                .height(DEFAULT_CAMERA_HEIGHT)
+                .width(camera_width)
+                .height(camera_height)
                 .rgb(true)
-                .depth(false);
+                .depth(enable_depth);
             if let Some(cam_id) = model.name_to_id(MjtObjBase::mjOBJ_CAMERA, "ego_cam") {
                 builder = builder.camera(MjvCamera::new_fixed(cam_id));
+                if cam_id >= 0 {
+                    active_cam_id = Some(cam_id as usize);
+                }
+            } else if model.ffi().ncam > 0 {
+                active_cam_id = Some(0);
             }
             match builder.build(&model) {
                 Ok(r) => {
@@ -74,8 +102,10 @@ impl MujocoEnv {
             renderer,
             renderer_warning,
             substeps: task.default_substeps(),
-            camera_width: DEFAULT_CAMERA_WIDTH,
-            camera_height: DEFAULT_CAMERA_HEIGHT,
+            camera_width,
+            camera_height,
+            enable_depth,
+            active_cam_id,
             step_count: 0,
             last_vision_z: None,
         };
@@ -394,10 +424,10 @@ impl MujocoEnv {
         let reward = dmcontrol_reward;
         let valence = (reward * 2.0 - 1.0).clamp(-1.0, 1.0);
 
-        let rgb_frame = if render_camera {
-            self.render_rgb_frame()?
+        let (rgb_frame, depth_frame_m, camera_extrinsics) = if render_camera {
+            self.render_rgbd_pose_frame()?
         } else {
-            None
+            (None, None, None)
         };
 
         Ok(MujocoObservation {
@@ -419,6 +449,8 @@ impl MujocoEnv {
             reward,
             valence,
             rgb_frame,
+            depth_frame_m,
+            camera_extrinsics,
         })
     }
 
@@ -476,9 +508,37 @@ impl MujocoEnv {
         }
     }
 
-    fn render_rgb_frame(&mut self) -> Result<Option<RgbImageFrame>, MujocoError> {
+    fn current_camera_extrinsics(&self) -> Option<MujocoCameraExtrinsics> {
+        let cam_id = self.active_cam_id?;
+        let xpos = self.data.cam_xpos();
+        let xmat = self.data.cam_xmat();
+        let fovys = self.model.cam_fovy();
+        let p = xpos.get(cam_id)?;
+        let m = xmat.get(cam_id)?;
+        let fovy = fovys.get(cam_id).copied().unwrap_or(45.0) as f32;
+        Some(MujocoCameraExtrinsics {
+            cam_pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+            cam_rot_row_major: [
+                m[0] as f32, m[1] as f32, m[2] as f32,
+                m[3] as f32, m[4] as f32, m[5] as f32,
+                m[6] as f32, m[7] as f32, m[8] as f32,
+            ],
+            fovy_deg: if fovy.is_finite() && fovy > 5.0 { fovy } else { 45.0 },
+        })
+    }
+
+    fn render_rgbd_pose_frame(
+        &mut self,
+    ) -> Result<
+        (
+            Option<RgbImageFrame>,
+            Option<Vec<f32>>,
+            Option<MujocoCameraExtrinsics>,
+        ),
+        MujocoError,
+    > {
         let Some(renderer) = self.renderer.as_mut() else {
-            return Ok(None);
+            return Ok((None, None, None));
         };
         renderer
             .sync_data(&mut self.data)
@@ -486,20 +546,78 @@ impl MujocoEnv {
         renderer
             .render()
             .map_err(|e| MujocoError::Renderer(e.to_string()))?;
-        if let Some(flat) = renderer.rgb_flat() {
-            let expected = (self.camera_width as usize)
-                .saturating_mul(self.camera_height as usize)
-                .saturating_mul(3);
-            if flat.len() == expected {
-                let frame = RgbImageFrame::new(
+        let expected_px = (self.camera_width as usize).saturating_mul(self.camera_height as usize);
+        let rgb = if let Some(flat) = renderer.rgb_flat() {
+            let expected_rgb = expected_px.saturating_mul(3);
+            if flat.len() == expected_rgb {
+                Some(RgbImageFrame::new(
                     self.camera_width,
                     self.camera_height,
                     flat.to_vec(),
-                )?;
-                return Ok(Some(frame));
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let depth = if self.enable_depth {
+            renderer.depth_flat().and_then(|d| {
+                if d.len() == expected_px {
+                    Some(d.to_vec())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let extrinsics = self.current_camera_extrinsics();
+        Ok((rgb, depth, extrinsics))
+    }
+
+    /// Rolls out `n_frames` with deterministic varied controls and returns synchronized
+    /// `(rgb_frame, metric_depth_m, camera_extrinsics)` tuples (`M136-1`).
+    pub fn render_rgbd_pose_clip(
+        &mut self,
+        n_frames: usize,
+        seed: u64,
+    ) -> Result<Vec<(RgbImageFrame, Vec<f32>, MujocoCameraExtrinsics)>, MujocoError> {
+        if !self.enable_depth {
+            return Err(MujocoError::Renderer(
+                "render_rgbd_pose_clip requires MujocoEnv::new_with_rgbd".to_string(),
+            ));
+        }
+        self.reset();
+        let nu = self.actuator_count();
+        let mut rng = seed ^ 0xA3C5_9AC3_0013_6001;
+        let next_f = |s: &mut u64| -> f32 {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            ((z >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        let phase: Vec<f32> = (0..nu).map(|_| next_f(&mut rng) * 6.283_185).collect();
+        let freq: Vec<f32> = (0..nu).map(|_| 0.25 + next_f(&mut rng) * 0.55).collect();
+        let amp: Vec<f32> = (0..nu).map(|_| 0.35 + next_f(&mut rng) * 0.65).collect();
+        let mut out = Vec::with_capacity(n_frames);
+        for ti in 0..n_frames {
+            let ctrls: Vec<f32> = (0..nu)
+                .map(|j| (amp[j] * (phase[j] + freq[j] * ti as f32).sin()).clamp(-1.0, 1.0))
+                .collect();
+            self.apply_controls(&ctrls);
+            for _ in 0..self.substeps {
+                self.data.step();
+            }
+            self.step_count = self.step_count.saturating_add(1);
+            let (rgb_opt, depth_opt, ext_opt) = self.render_rgbd_pose_frame()?;
+            if let (Some(rgb), Some(depth), Some(ext)) = (rgb_opt, depth_opt, ext_opt) {
+                out.push((rgb, depth, ext));
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// Encodes a [`MujocoObservation`] into `neuroaxis`'s multimodal [`SensoryInput::MultiFrame`]

@@ -1098,6 +1098,7 @@ fn run_daemon_camera_loop(
     handle: RuntimeHandle,
     dim: usize,
     neural_encoders: NeuralPerceptualEncoders,
+    dorsal_ckpt: Option<PathBuf>,
     device_path: String,
     fps: f32,
     shared_visual_bank: Arc<Mutex<crate::imagination_renderer::VisualDetailBank>>,
@@ -1117,6 +1118,13 @@ fn run_daemon_camera_loop(
         return;
     };
     let mut pose_canvas = PoseQueriedCanvas::new(dim, 64);
+    let mut mono_pose_tracker = dorsal_ckpt
+        .as_deref()
+        .filter(|_| neural_encoders.vision_dual_tower().is_some())
+        .and_then(|p| {
+            crate::dorsal_3d::MonocularPoseTracker::load_checkpoint(p, neural_encoders.device())
+                .ok()
+        });
     let mut diff_grid = crate::perceptual::FrameDiffGrid::new(8, 6, 0.04);
     let mut frame_window: VecDeque<Vec<f32>> = VecDeque::with_capacity(VIDEO_CLIP_FRAMES);
     let t_start = Instant::now();
@@ -1147,7 +1155,13 @@ fn run_daemon_camera_loop(
                     (emb, Some(desc), Vec::new(), Vec::new())
                 }
             };
-        let pose = CameraPose::default();
+        let pose = match (mono_pose_tracker.as_mut(), neural_encoders.vision_dual_tower()) {
+            (Some(tracker), Some(dual)) => tracker
+                .step_rgb_frame(dual, &frame, neural_encoders.device())
+                .map(|(p, _)| p)
+                .unwrap_or_default(),
+            _ => CameraPose::default(),
+        };
         let (canonical_emb, _revisit, alpha) = pose_canvas.observe(&raw_emb, &pose);
         alpha_sum += alpha;
         let thumb_b64 = encode_rgb_frame_png_base64(&frame, CAMERA_THUMB_SIZE).ok();
@@ -1379,13 +1393,14 @@ impl NeuroaxisDaemon {
         let phys_ckpt_opt = cfg
             .checkpoint_dir
             .as_deref()
-            .map(|dir| dir.join(crate::physics_slots::PHYSICS_CKPT_NAME))
+            .map(|dir| dir.join(crate::dorsal_3d::DORSAL_3D_CKPT_NAME))
             .filter(|p| p.is_file())
             .or_else(|| {
-                let staged = Path::new(crate::physics_slots::PHYSICS_STAGING_DIR)
-                    .join(crate::physics_slots::PHYSICS_CKPT_NAME);
+                let staged = Path::new(crate::dorsal_3d::DORSAL_3D_STAGING_DIR)
+                    .join(crate::dorsal_3d::DORSAL_3D_CKPT_NAME);
                 staged.is_file().then_some(staged)
             });
+        let cam_dorsal_ckpt = phys_ckpt_opt.clone();
         if let Some(phys_ckpt) = phys_ckpt_opt {
             let _ = engine.load_slot_physics_checkpoint(&phys_ckpt);
         }
@@ -1898,6 +1913,7 @@ impl NeuroaxisDaemon {
         let cam_handle = if cfg.enable_camera {
             let cam_rt = handle.clone();
             let cam_enc = neural_encoders.clone();
+            let cam_dorsal = cam_dorsal_ckpt.clone();
             let cam_shared = Arc::clone(&shared);
             let cam_bank = Arc::clone(&shared_visual_bank);
             let cam_stop = Arc::clone(&shutdown_flag);
@@ -1910,6 +1926,7 @@ impl NeuroaxisDaemon {
                         cam_rt,
                         concept_dim,
                         cam_enc,
+                        cam_dorsal,
                         cam_dev,
                         cam_fps,
                         cam_bank,

@@ -12527,9 +12527,9 @@ mod tests {
     #[test]
     fn m135_live_engine_slot_physics_checkpoint_occlusion_voe_and_epistemic_trigger() {
         let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/checkpoints_m133_physics/slot_physics_256_512d.bpk");
+            .join("../../data/checkpoints_m136_dorsal3d/dorsal_3d_physics_512d.bpk");
         if !ckpt.is_file() {
-            println!("[M135 Physics] skipped: checkpoint missing at {}", ckpt.display());
+            println!("[M136 Physics] skipped: checkpoint missing at {}", ckpt.display());
             return;
         }
         let device = Device::flex();
@@ -12619,6 +12619,51 @@ mod tests {
         // Snapshot rollback unloads checkpoint & restores pre-eval state cleanly.
         engine.restore_from_eval_snapshot(snap);
         assert!(!engine.physics_world().is_loaded());
+    }
+
+    #[test]
+    fn m136_4_live_engine_dorsal_3d_snapshot_rollback_and_affect_m67_isolation() {
+        let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints_m136_dorsal3d/dorsal_3d_physics_512d.bpk");
+        if !ckpt.is_file() {
+            println!("[M136-4] skipped: checkpoint missing at {}", ckpt.display());
+            return;
+        }
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mem = AssociativeMemory::new(neuroaxis_core::DEFAULT_CONCEPT_DIM);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device.clone());
+        let snap = engine.snapshot_for_eval();
+        engine
+            .load_slot_physics_checkpoint(&ckpt)
+            .expect("load dorsal_3d_physics_512d.bpk");
+        assert!(engine.physics_world().is_loaded());
+
+        let m67_before = engine.memory().quarantined_count();
+        for t in 0..4usize {
+            let v = (t as f32 + 1.0) * 0.1;
+            let tap = crate::vision_dual_tower::DorsalPyramidTap {
+                s1_64: Tensor::<4>::ones([1, 96, 64, 64], &device) * v,
+                s2_32: Tensor::<4>::ones([1, 192, 32, 32], &device) * (v * 0.5),
+                spatial_16: Tensor::<4>::ones([1, 320, 16, 16], &device) * (v * 0.25),
+            };
+            let tel = engine
+                .physics_world_mut()
+                .step_dorsal_pyramid_tap(&tap, true, None, &device)
+                .expect("step_dorsal_pyramid_tap");
+            assert!(tel.all_finite);
+            assert!(tel.voe_score.is_finite());
+        }
+        assert_eq!(engine.physics_world().step_count, 4);
+        assert_eq!(engine.memory().quarantined_count(), m67_before);
+
+        engine.restore_from_eval_snapshot(snap);
+        assert!(!engine.physics_world().is_loaded());
+        assert_eq!(
+            engine.physics_world().pose_accumulator.current_pose(),
+            crate::camera::CameraPose::default()
+        );
     }
 
     #[test]

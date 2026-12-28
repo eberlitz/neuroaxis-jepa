@@ -110,7 +110,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "vision-dual-merge" => m120::run_train_vision_dual_merge(rest),
         "trimodal" => m121::run_train_trimodal(rest),
         "trimodal-build-v3" => m121::run_build_trimodal_v3(rest),
-        "physics-slots" => bench::run_train_physics_slots_cli(rest),
+        "dorsal-3d" => bench::run_train_dorsal_3d_cli(rest),
         "realizer" => train::run_train_realizer_cli(rest),
         "realizer-lang" => train::run_train_realizer_lang_cli(rest),
         "language" => train::run_train_language(rest),
@@ -138,7 +138,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m117" => bench::run_m117_bench_cli(rest),
         "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
-        "m133" => bench::run_m133_bench_cli(rest),
+        "dorsal-3d" => bench::run_dorsal_3d_bench_cli(rest),
         "m92" => bench::run_m92_bench_cli(rest),
         "m93" => bench::run_m93_bench_cli(rest),
         "m94" => bench::run_m94_bench_cli(rest),
@@ -296,7 +296,7 @@ fn print_bench_usage() {
     println!("  m117          M117 dual-stream audio (ESC-50 Fold-5, SpeechCmd, 0dB overlap probe, FSD50K val) [--baseline] [--env-ckpt PATH] [--overlap-n N] [--calibrate-gate] [--json PATH]");
     println!("  m88           M88 speaker-conditioned SECS (indep+M79), persona stability & consent-gate bench [--baseline|--speaker] [--ckpt-dir PATH] [--json PATH]");
     println!("  m91           M91 zero-shot IntPhys 2 VoE surprise probe [--split Main|Debug] [--fps 15] [--max-scenes N] [--vision-bind] [--json PATH]");
-    println!("  m133          M133 SlotPhysicsWorldModel (256x256, 16x16 patches, cam-inv VoE) IntPhys 2 probe [--split Main|Debug] [--fps 3] [--ckpt PATH] [--max-scenes N] [--json PATH]");
+    println!("  dorsal-3d     M136 Two-Stream Dorsal-3D (1/Z depth, 6-DoF ego-motion, 3D slots, single voe_3d_pred_err) [--val-only|--intphys2-blind] [--split Main|Debug] [--fps 3] [--ckpt PATH] [--json PATH]");
     println!("  m92           M92 Plane-3 VisualRefEncoder & reference dropout sweep [--ckpt LABEL=PATH ...] [--json PATH]");
     println!("  m93           M93 non-speech sound imagination Step-0 & Fold-5 bench [--baseline] [--ckpt PATH] [--vocos PATH] [--steps N] [--cfg-scale F] [--max-eval N] [--json PATH]");
     println!("  m94           M94 motion-regime LoRA & multi-step video rollout bench [--step0-only] [--lora PATH] [--rho F] [--steps N] [--sim-episodes N] [--push-episodes N] [--json PATH]");

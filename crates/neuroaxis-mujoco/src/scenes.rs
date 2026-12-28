@@ -236,6 +236,33 @@ impl MujocoTaskKind {
     }
 }
 
+/// 6-DoF camera extrinsics and vertical FOV exported alongside MuJoCo RGB-D frames (`M136-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MujocoCameraExtrinsics {
+    /// Camera world position `(x, y, z)` in metres.
+    pub cam_pos: [f32; 3],
+    /// Camera-to-world rotation matrix (row-major `3x3`, `det ≈ +1.0`).
+    pub cam_rot_row_major: [f32; 9],
+    /// Vertical field of view in degrees.
+    pub fovy_deg: f32,
+}
+
+impl MujocoCameraExtrinsics {
+    /// Normalized pinhole focal length `f / H = 0.5 / tan(fovy / 2)`.
+    pub fn focal_norm(&self) -> f32 {
+        let half_rad = (self.fovy_deg.clamp(10.0, 150.0) * 0.5).to_radians();
+        0.5 / half_rad.tan().max(1e-4)
+    }
+
+    /// Determinant of `cam_rot_row_major` (for orthonormality checks).
+    pub fn rot_det(&self) -> f32 {
+        let r = &self.cam_rot_row_major;
+        r[0] * (r[4] * r[8] - r[5] * r[7])
+            - r[1] * (r[3] * r[8] - r[5] * r[6])
+            + r[2] * (r[3] * r[7] - r[4] * r[6])
+    }
+}
+
 /// Snapshot of a single MuJoCo physics step (strictly bounded & finite).
 #[derive(Debug, Clone)]
 pub struct MujocoObservation {
@@ -259,6 +286,10 @@ pub struct MujocoObservation {
     pub reward: f32,
     pub valence: f32,
     pub rgb_frame: Option<RgbImageFrame>,
+    /// Optional metric depth buffer (`width * height`, metres) when rendered with `depth=true` (`M136-1`).
+    pub depth_frame_m: Option<Vec<f32>>,
+    /// Optional 6-DoF camera extrinsics paired with `rgb_frame`/`depth_frame_m` (`M136-1`).
+    pub camera_extrinsics: Option<MujocoCameraExtrinsics>,
 }
 
 /// Builds a safety-bounded [`ElectricalSignalConfig`] matching the task's actuators.
@@ -923,6 +954,8 @@ mod tests {
             reward: 1.0,
             valence: 1.0,
             rgb_frame: None,
+            depth_frame_m: None,
+            camera_extrinsics: None,
         };
         let ch = obs_to_sensor_channels(&obs);
         assert!(ch.len() >= 10);
