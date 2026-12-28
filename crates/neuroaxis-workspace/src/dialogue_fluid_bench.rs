@@ -688,22 +688,9 @@ pub fn run_dialogue_fluid_bench(
     vram_mib: f32,
     surface_lexicon_path: Option<&Path>,
 ) -> Result<DialogueFluidBenchReport, String> {
-    let lex_table = surface_lexicon_path
+    let surface_lexicon = surface_lexicon_path
         .filter(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| {
-            let mut set = BTreeSet::new();
-            for line in s.lines() {
-                if let Some(word) = line.split('\t').next() {
-                    let w = word.trim().to_lowercase();
-                    if !w.is_empty() {
-                        set.insert(w);
-                    }
-                }
-            }
-            set
-        });
-    let _ = &lex_table;
+        .and_then(|p| crate::inner_voice::SurfaceLexicon::load_tsv(p).ok());
 
     let base_snap = engine.snapshot_for_eval();
     let mem_counts_before = (
@@ -948,8 +935,8 @@ pub fn run_dialogue_fluid_bench(
                             &sc.lang,
                             &copy_spans,
                             &cur_intent.strict_verbatim,
-                            None,
-                            None,
+                            surface_lexicon.as_ref(),
+                            Some(engine.memory()),
                         );
                         turn_gib.extend(gib);
                         if is_degenerate(&ut.text) {

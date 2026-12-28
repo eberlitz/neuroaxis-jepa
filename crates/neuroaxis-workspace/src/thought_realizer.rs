@@ -111,10 +111,21 @@ pub trait ThoughtIrRealizer: Send + Sync {
     ) -> Result<Vec<RealizedUtterance>, WorkspaceError> {
         let mut results = Vec::new();
         let mut prev_spoken: Vec<String> = Vec::new();
+        let mut prev_act: Option<SpeakAct> = None;
         for (idx, intent) in plan.speak_intents().enumerate() {
             let mut cur = intent.clone();
-            if cur.context.prev_spoken.is_empty() && !prev_spoken.is_empty() {
-                cur.context.prev_spoken = prev_spoken.clone();
+            let suppress_carryover =
+                cur.act == SpeakAct::AcknowledgeTeach && prev_act == Some(SpeakAct::AcknowledgeTeach);
+            if !suppress_carryover && !prev_spoken.is_empty() {
+                for s in &prev_spoken {
+                    if cur.context.prev_spoken.last() != Some(s) {
+                        cur.context.prev_spoken.push(s.clone());
+                    }
+                }
+                if cur.context.prev_spoken.len() > 2 {
+                    let drop_n = cur.context.prev_spoken.len() - 2;
+                    cur.context.prev_spoken.drain(..drop_n);
+                }
             }
             let ut = self.realize_speak_intent(&cur)?;
             if !ut.text.trim().is_empty() {
@@ -123,6 +134,7 @@ pub trait ThoughtIrRealizer: Send + Sync {
                     prev_spoken.remove(0);
                 }
             }
+            prev_act = Some(cur.act);
             on_sentence(idx, &cur, &ut);
             results.push(ut);
         }
@@ -992,6 +1004,33 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
                 grounded_content_count * 2 + 4
             ));
         }
+
+        // Reject obvious mid-sentence truncations ending on a dangling function word.
+        let ends_terminal = trimmed.ends_with('.')
+            || trimmed.ends_with('!')
+            || trimmed.ends_with('?')
+            || trimmed.ends_with('"');
+        if !ends_terminal {
+            if let Some(last_word) = trimmed
+                .split_whitespace()
+                .last()
+                .map(|w| fold_diacritics_lower(w.trim_matches(|c: char| !c.is_alphanumeric())))
+                .filter(|w| !w.is_empty())
+            {
+                if matches!(
+                    last_word.as_str(),
+                    "like" | "of" | "to" | "for" | "with" | "in" | "on" | "at"
+                        | "the" | "a" | "an" | "and" | "or" | "but" | "that" | "which"
+                        | "as" | "by" | "from" | "into" | "de" | "do" | "da" | "em"
+                        | "para" | "com" | "por" | "que" | "e" | "ou" | "en" | "con"
+                        | "y" | "o" | "und" | "oder" | "mit" | "fur" | "der" | "die"
+                        | "das" | "ein" | "eine"
+                ) {
+                    structural_ok = false;
+                    warnings.push(format!("truncated mid-sentence (ends with '{last_word}')"));
+                }
+            }
+        }
     }
 
     let faithful = polarity_ok && missing_spans.is_empty() && extra_entities.is_empty() && structural_ok;
@@ -1029,7 +1068,226 @@ pub fn verify_speak_intent_faithfulness(
         }
     }
     let _ = SpeakAct::Greet;
-    verify_realization_faithfulness(&ir, realized_text)
+    let mut rep = verify_realization_faithfulness(&ir, realized_text);
+    // Ordinary-concept lemma recall check for propositional / contrastive SpeakActs so dropped
+    // non-verbatim concepts (e.g. "cat", "mammal", "water") are caught and trigger Levelt repair.
+    if matches!(
+        intent.act,
+        SpeakAct::Answer
+            | SpeakAct::Elaborate
+            | SpeakAct::VerifyPolarity
+            | SpeakAct::CompareShared
+            | SpeakAct::CompareDifference
+            | SpeakAct::ExplainCause
+            | SpeakAct::StateConditional
+            | SpeakAct::AcknowledgeCorrection
+            | SpeakAct::AcknowledgeTeach
+    ) {
+        let mut ordinary_concepts: Vec<String> = Vec::new();
+        fn collect_ordinary_concepts(node: &ThoughtNode, out: &mut Vec<String>) {
+            match node {
+                ThoughtNode::Proposition {
+                    subject, object, ..
+                } => {
+                    for side in [subject.as_ref(), object.as_ref()] {
+                        if let ThoughtNode::NamedConcept { surface, .. } = side {
+                            out.push(surface.clone());
+                        } else {
+                            collect_ordinary_concepts(side, out);
+                        }
+                    }
+                }
+                ThoughtNode::Contrast { left, right } => {
+                    collect_ordinary_concepts(left, out);
+                    collect_ordinary_concepts(right, out);
+                }
+                ThoughtNode::NamedConcept { surface, .. } => {
+                    out.push(surface.clone());
+                }
+                _ => {}
+            }
+        }
+        for n in &intent.nodes {
+            collect_ordinary_concepts(n, &mut ordinary_concepts);
+        }
+        let text_words: HashSet<String> = realized_text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(fold_diacritics_lower)
+            .collect();
+        for surf in ordinary_concepts {
+            let trimmed_s = surf.trim();
+            let lc = trimmed_s.to_lowercase();
+            if matches!(
+                lc.as_str(),
+                "you"
+                    | "i"
+                    | "me"
+                    | "it"
+                    | "this"
+                    | "that"
+                    | "greeting"
+                    | "user"
+                    | "speaker"
+                    | "você"
+                    | "voce"
+                    | "eu"
+                    | "tú"
+                    | "tu"
+                    | "yo"
+                    | "du"
+                    | "ich"
+            ) {
+                continue;
+            }
+            if trimmed_s.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+                continue;
+            }
+            let toks: Vec<String> = trimmed_s
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| t.chars().count() >= 3)
+                .map(fold_diacritics_lower)
+                .collect();
+            if toks.is_empty() {
+                continue;
+            }
+            let matched = toks.iter().any(|t| {
+                word_matches_grounded_stem(t, &text_words)
+                    || (t.len() == 3
+                        && text_words
+                            .iter()
+                            .any(|tw| tw.starts_with(t.as_str()) && tw.len() <= 5))
+            });
+            if !matched {
+                if !rep
+                    .missing_spans
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(trimmed_s))
+                {
+                    rep.missing_spans.push(trimmed_s.to_string());
+                }
+                rep.faithful = false;
+                rep.warnings
+                    .push(format!("dropped ordinary concept: '{trimmed_s}'"));
+            }
+        }
+    }
+    // Language-specific ungrounded concrete-noun check (ONLY on Compare*, VerifyPolarity,
+    // AcknowledgeTeach — never on Empathize, Answer, or EmitCodeEdit).
+    if matches!(
+        intent.act,
+        SpeakAct::CompareShared
+            | SpeakAct::CompareDifference
+            | SpeakAct::VerifyPolarity
+            | SpeakAct::AcknowledgeTeach
+    ) {
+        let lang = intent.target_lang.as_str();
+        let mut grounded_words: HashSet<String> = HashSet::new();
+        for sp in intent
+            .collect_grounding_spans()
+            .into_iter()
+            .chain(intent.strict_verbatim.iter().cloned())
+        {
+            for raw in sp.split(|c: char| !c.is_alphanumeric()) {
+                if !raw.is_empty() {
+                    grounded_words.insert(fold_diacritics_lower(raw));
+                }
+            }
+        }
+        let is_generic_framing = |w: &str| -> bool {
+            matches!(
+                w,
+                "type" | "kind" | "sort" | "form" | "part" | "bit" | "lot" | "way"
+                    | "example" | "thing" | "fact" | "member" | "group" | "class"
+                    | "category" | "feature" | "trait" | "property" | "difference"
+                    | "similarity" | "topic" | "concept" | "term" | "word" | "detail"
+                    | "point" | "time" | "creature" | "animal" | "mammal" | "species"
+                    | "good" | "great" | "nice" | "little" | "small" | "large"
+                    | "very" | "much" | "more" | "less" | "certain" | "specific"
+                    | "particular" | "similar" | "different" | "common" | "shared"
+                    | "known" | "single" | "pair" | "couple" | "tipo" | "forma" | "parte"
+                    | "exemplo" | "coisa" | "fato" | "pouco" | "membro" | "grupo"
+                    | "classe" | "categoria" | "diferenca" | "semelhanca" | "ejemplo"
+                    | "cosa" | "hecho" | "poco" | "miembro" | "clase" | "art" | "teil"
+                    | "beispiel" | "ding" | "gruppe" | "klasse" | "unterschied"
+                    | "bisschen" | "wenig"
+            )
+        };
+        let is_lang_indef = |art: &str| -> bool {
+            match lang {
+                "pt" => matches!(art, "um" | "uma"),
+                "es" => matches!(art, "un" | "una"),
+                "de" => matches!(art, "ein" | "eine" | "einen"),
+                _ => matches!(art, "a" | "an"),
+            }
+        };
+        let mut check_cand = |cand_raw: &str| {
+            let cand = cand_raw.trim_matches(|c: char| !c.is_alphanumeric());
+            if cand.chars().count() < 4 || !cand.chars().all(|c| c.is_alphabetic()) {
+                return;
+            }
+            let folded = fold_diacritics_lower(cand);
+            if word_matches_grounded_stem(&folded, &grounded_words) || is_generic_framing(&folded) {
+                return;
+            }
+            if !rep
+                .extra_entities
+                .iter()
+                .any(|e: &String| e.eq_ignore_ascii_case(cand))
+            {
+                rep.extra_entities.push(cand.to_string());
+                rep.faithful = false;
+                rep.warnings
+                    .push(format!("ungrounded concrete noun: '{cand}'"));
+            }
+        };
+        let raw_words: Vec<&str> = realized_text.split_whitespace().collect();
+        for pair in raw_words.windows(2) {
+            let art = pair[0]
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
+            if is_lang_indef(&art) {
+                check_cand(pair[1]);
+            }
+        }
+        if lang == "en" {
+            for tri in raw_words.windows(3) {
+                let w0 = tri[0]
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase();
+                let w1 = tri[1]
+                    .trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase();
+                if matches!(w0.as_str(), "type" | "kind" | "sort" | "form" | "bit" | "example")
+                    && w1 == "of"
+                {
+                    check_cand(tri[2]);
+                }
+            }
+        }
+    }
+    // Reject greeting-introduction carryover on location-only AcknowledgeTeach sentences.
+    if intent.act == SpeakAct::AcknowledgeTeach {
+        let has_located_in = intent.nodes.iter().any(|n| {
+            matches!(n, ThoughtNode::Proposition { predicate_label, .. } if predicate_label == "located-in")
+        });
+        let has_name_is = intent.nodes.iter().any(|n| {
+            matches!(n, ThoughtNode::Proposition { predicate_label, .. } if predicate_label == "name-is")
+        });
+        if has_located_in && !has_name_is {
+            let lc = realized_text.to_lowercase();
+            if lc.contains("nice to meet")
+                || lc.contains("prazer em conhecer")
+                || lc.contains("mucho gusto")
+                || lc.contains("freut mich")
+            {
+                rep.faithful = false;
+                rep.warnings
+                    .push("greeting-introduction carryover on location fact".to_string());
+            }
+        }
+    }
+    rep
 }
 
 /// Builds natural, template-free system/user prompts for Option 2 (`LocalBrocaRealizer`) on a
@@ -1396,6 +1654,61 @@ impl ThoughtIrRoutedDecoder {
     }
 }
 
+fn combine_realized_utterances(
+    uts: Vec<RealizedUtterance>,
+    default_lang: &LanguageTag,
+) -> RealizedUtterance {
+    let mut parts = Vec::new();
+    let mut latency_ms = 0.0f32;
+    let mut faithful = true;
+    let mut polarity_ok = true;
+    let mut missing_spans = Vec::new();
+    let mut extra_entities = Vec::new();
+    let mut warnings = Vec::new();
+    let mut fallback_reason = None;
+    let language = uts
+        .first()
+        .map(|u| u.language.clone())
+        .unwrap_or_else(|| default_lang.clone());
+    let backend = uts
+        .first()
+        .map(|u| u.backend)
+        .unwrap_or(ThoughtRealizerBackend::DedicatedNeuralRealizer);
+    for u in uts {
+        let t = u.text.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+        latency_ms += u.latency_ms;
+        if !u.faithfulness.faithful {
+            faithful = false;
+        }
+        if !u.faithfulness.polarity_ok {
+            polarity_ok = false;
+        }
+        missing_spans.extend(u.faithfulness.missing_spans);
+        extra_entities.extend(u.faithfulness.extra_entities);
+        warnings.extend(u.faithfulness.warnings);
+        if fallback_reason.is_none() {
+            fallback_reason = u.fallback_reason;
+        }
+    }
+    RealizedUtterance {
+        text: parts.join(" "),
+        language,
+        backend,
+        latency_ms,
+        faithfulness: FaithfulnessReport {
+            faithful,
+            polarity_ok,
+            missing_spans,
+            extra_entities,
+            warnings,
+        },
+        fallback_reason,
+    }
+}
+
 impl RoutedDecoder for ThoughtIrRoutedDecoder {
     fn decoder_id(&self) -> &DecoderId {
         &self.id
@@ -1413,7 +1726,51 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return;
         }
-        let ir = if let Some(ref prebuilt) = packet.thought.telemetry.thought_ir {
+        let realized_res = if let Some(ref plan) = packet.thought.telemetry.turn_speech_plan {
+            if plan.speak_intents().next().is_some() {
+                if let Some(summary) = engine.last_thought_trajectory() {
+                    if summary.steps_taken > 1 || summary.think_more_count > 0 {
+                        self.stats.multi_step_trajectories =
+                            self.stats.multi_step_trajectories.saturating_add(1);
+                    }
+                    self.stats.think_more_sketches_accepted = self
+                        .stats
+                        .think_more_sketches_accepted
+                        .saturating_add(summary.sketches_accepted as u64);
+                    self.last_trajectory = Some(summary);
+                }
+                self.realizer
+                    .realize_speak_plan_streaming(plan, &mut |_, _, _| {})
+                    .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+            } else if let Some(ref prebuilt) = packet.thought.telemetry.thought_ir {
+                self.realizer.realize(prebuilt)
+            } else {
+                let planned = crate::discourse_planner::plan_thought_ir_trajectory_for_thought(
+                    engine,
+                    &packet.thought,
+                    "",
+                    self.listener_id,
+                    Some(&mut self.mental_sketchpad),
+                    self.sketch_renderer.as_mut(),
+                );
+                if planned.summary.steps_taken > 1 || planned.summary.think_more_count > 0 {
+                    self.stats.multi_step_trajectories =
+                        self.stats.multi_step_trajectories.saturating_add(1);
+                }
+                self.stats.think_more_sketches_accepted = self
+                    .stats
+                    .think_more_sketches_accepted
+                    .saturating_add(planned.summary.sketches_accepted as u64);
+                self.last_trajectory = Some(planned.summary);
+                if planned.plan.speak_intents().next().is_some() {
+                    self.realizer
+                        .realize_speak_plan_streaming(&planned.plan, &mut |_, _, _| {})
+                        .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+                } else {
+                    self.realizer.realize(&planned.ir)
+                }
+            }
+        } else if let Some(ref prebuilt) = packet.thought.telemetry.thought_ir {
             if let Some(summary) = engine.last_thought_trajectory() {
                 if summary.steps_taken > 1 || summary.think_more_count > 0 {
                     self.stats.multi_step_trajectories =
@@ -1425,7 +1782,7 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
                     .saturating_add(summary.sketches_accepted as u64);
                 self.last_trajectory = Some(summary);
             }
-            prebuilt.clone()
+            self.realizer.realize(prebuilt)
         } else {
             let planned = crate::discourse_planner::plan_thought_ir_trajectory_for_thought(
                 engine,
@@ -1444,9 +1801,15 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
                 .think_more_sketches_accepted
                 .saturating_add(planned.summary.sketches_accepted as u64);
             self.last_trajectory = Some(planned.summary);
-            planned.ir
+            if planned.plan.speak_intents().next().is_some() {
+                self.realizer
+                    .realize_speak_plan_streaming(&planned.plan, &mut |_, _, _| {})
+                    .map(|uts| combine_realized_utterances(uts, &packet.thought.preferred_lang))
+            } else {
+                self.realizer.realize(&planned.ir)
+            }
         };
-        match self.realizer.realize(&ir) {
+        match realized_res {
             Ok(ut) => {
                 self.stats.realized_count = self.stats.realized_count.saturating_add(1);
                 if !ut.faithfulness.faithful {
@@ -2286,5 +2649,172 @@ mod tests {
         // Tag leak fails.
         let leak = verify_speak_intent_faithfulness(&intent, "<ctx> The dogs chase Zynthor's cats. </ir>");
         assert!(!leak.faithful, "expected tag leak failure: {leak:?}");
+
+        // Audit #2: Dropped ordinary concept fails even when strict_verbatim is satisfied.
+        let dropped = verify_speak_intent_faithfulness(&intent, "The dogs are chasing Zynthor.");
+        assert!(!dropped.faithful, "expected dropped ordinary concept failure: {dropped:?}");
+        assert!(dropped.missing_spans.iter().any(|s| s == "cat"));
+    }
+
+    #[test]
+    fn m138b_audit_routed_decoder_uses_turn_speech_plan_and_streaming_preserves_prev_spoken() {
+        struct RecordingRealizer {
+            seen_prev: Mutex<Vec<Vec<String>>>,
+        }
+        impl ThoughtIrRealizer for RecordingRealizer {
+            fn name(&self) -> &str {
+                "recording_realizer"
+            }
+            fn backend_kind(&self) -> ThoughtRealizerBackend {
+                ThoughtRealizerBackend::DebugSexpr
+            }
+            fn realize(&self, _ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
+                panic!("on_routed must use realize_speak_intent when turn_speech_plan is present")
+            }
+            fn realize_speak_intent(
+                &self,
+                intent: &SpeakIntent,
+            ) -> Result<RealizedUtterance, WorkspaceError> {
+                self.seen_prev
+                    .lock()
+                    .unwrap()
+                    .push(intent.context.prev_spoken.clone());
+                let text = if intent.act == SpeakAct::Greet {
+                    "Hello there.".to_string()
+                } else {
+                    "I feel calm.".to_string()
+                };
+                Ok(RealizedUtterance {
+                    text,
+                    language: intent.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::DebugSexpr,
+                    latency_ms: 1.5,
+                    faithfulness: FaithfulnessReport {
+                        faithful: true,
+                        polarity_ok: true,
+                        missing_spans: Vec::new(),
+                        extra_entities: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    fallback_reason: None,
+                })
+            }
+        }
+
+        let rec = RecordingRealizer {
+            seen_prev: Mutex::new(Vec::new()),
+        };
+        let it1 = SpeakIntent {
+            act: SpeakAct::Greet,
+            target_lang: LanguageTag::en(),
+            context: neuroaxis_core::SpeakContext {
+                user_cue: None,
+                prev_spoken: vec!["Prior turn.".to_string()],
+            },
+            ..Default::default()
+        };
+        let it2 = SpeakIntent {
+            act: SpeakAct::ShareAffect,
+            target_lang: LanguageTag::en(),
+            context: neuroaxis_core::SpeakContext {
+                user_cue: None,
+                prev_spoken: vec!["Prior turn.".to_string()],
+            },
+            ..Default::default()
+        };
+        let plan = TurnSpeechPlan {
+            steps: vec![
+                neuroaxis_core::ThoughtStepAction::Speak(it1),
+                neuroaxis_core::ThoughtStepAction::Speak(it2),
+                neuroaxis_core::ThoughtStepAction::Yield,
+            ],
+        };
+        let mut captured = Vec::new();
+        let _ = rec
+            .realize_speak_plan_streaming(&plan, &mut |_, _, ut| captured.push(ut.text.clone()))
+            .expect("streaming ok");
+        let seen = rec.seen_prev.lock().unwrap();
+        assert_eq!(seen[0], vec!["Prior turn.".to_string()]);
+        assert_eq!(
+            seen[1],
+            vec!["Prior turn.".to_string(), "Hello there.".to_string()]
+        );
+
+        let voc_slot = Arc::new(Mutex::new(None));
+        let lat_slot = Arc::new(Mutex::new(None));
+        let mut dec = ThoughtIrRoutedDecoder::new(
+            "rec",
+            Box::new(RecordingRealizer {
+                seen_prev: Mutex::new(Vec::new()),
+            }),
+        )
+        .with_vocoder_slot(Arc::clone(&voc_slot))
+        .with_latest_slot(Arc::clone(&lat_slot));
+        let cfg = WorkspaceConfig {
+            dim: 16,
+            ..WorkspaceConfig::default()
+        };
+        let dev = burn::tensor::Device::flex();
+        let engine = CognitiveEngine::new(
+            WorkspaceModel::new(&cfg, &dev),
+            AssociativeMemory::new(16),
+            cfg,
+            dev,
+        );
+        let packet = RoutedOutputPacket {
+            epoch: 7,
+            decoder_id: DecoderId::new("rec"),
+            channel: DecoderChannelKind::TextVocoder,
+            gate_prob: 0.9,
+            workspace_summary: vec![0.0; 16],
+            context_state: vec![0.0; 16],
+            active_concepts: Vec::new(),
+            recalled_associations: Vec::new(),
+            thought: ThoughtState {
+                epoch: 7,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: LanguageTag::en(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: 0,
+                telemetry: EpochTelemetry {
+                    epoch: 7,
+                    input_summary: "test".to_string(),
+                    active_concepts: Vec::new(),
+                    recalled_associations: Vec::new(),
+                    workspace_energy: 0.0,
+                    slot_energies: Vec::new(),
+                    prediction_surprise: 0.0,
+                    active_specialists: Vec::new(),
+                    active_dynamic_specialists: Vec::new(),
+                    policy_probs: [
+                        (PolicyActionKind::InternalRuminate, 0.0),
+                        (PolicyActionKind::FocusAssociation, 0.0),
+                        (PolicyActionKind::StoreEpisode, 0.0),
+                        (PolicyActionKind::EmitConceptualResponse, 1.0),
+                    ],
+                    free_energy: 0.0,
+                    epistemic_dispersion: 0.0,
+                    elapsed_dt_secs: 0.1,
+                    subjective_time_density: 1.0,
+                    timestamp_unix_secs: 0,
+                    router_gates: Vec::new(),
+                    is_inner_voice: false,
+                    is_imagination: false,
+                    affect: neuroaxis_core::AffectSnapshot::default(),
+                    thought_ir: None,
+                    turn_speech_plan: Some(plan),
+                    contrast_correction: None,
+                    actions: Vec::new(),
+                },
+                context_state: vec![0.0; 16],
+                memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+            },
+        };
+        dec.on_routed(&packet, &engine);
+        let voc = voc_slot.lock().unwrap().clone().expect("vocoder slot");
+        assert_eq!(voc.text, "Hello there. I feel calm.");
+        assert!((voc.latency_ms - 3.0).abs() < 1e-4);
     }
 }

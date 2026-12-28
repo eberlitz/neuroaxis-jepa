@@ -202,6 +202,7 @@ pub struct DedicatedNeuralRealizer {
     retry_temp: f32,
     retry_rep_penalty: f32,
     model_id: String,
+    recent_prose_openers: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Vec<u16>>>>,
 }
 
 impl DedicatedNeuralRealizer {
@@ -313,6 +314,7 @@ impl DedicatedNeuralRealizer {
             retry_temp: cfg.retry_temp,
             retry_rep_penalty: cfg.retry_rep_penalty,
             model_id: format!("thought_realizer_{}", meta.profile),
+            recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -363,6 +365,7 @@ impl DedicatedNeuralRealizer {
             retry_temp: 0.25,
             retry_rep_penalty: 1.08,
             model_id: "thought_realizer_inmem".to_string(),
+            recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -414,12 +417,14 @@ impl DedicatedNeuralRealizer {
         protected_tok_ids: &HashSet<u16>,
         banned_tok_ids: &HashSet<u16>,
         prev_opener_toks: &HashSet<u16>,
+        opener_start_step: usize,
         copy_targets: &[VerbatimCopyTarget],
         first_tok_bias: f32,
         max_tokens_override: Option<usize>,
         prefilled_burn: Option<&mut Option<RealizerKvCache>>,
         prefilled_q8: Option<&mut Option<Q8KvCache>>,
     ) -> Result<String, WorkspaceError> {
+        const SOFT_SENTENCE_EXTEND: usize = 12;
         let max_ctx = self.model_config.max_seq_len;
         if prefix_ids.len() + 2 >= max_ctx {
             return Err(WorkspaceError::Store(format!(
@@ -428,12 +433,18 @@ impl DedicatedNeuralRealizer {
                 max_ctx
             )));
         }
+        let max_possible = max_ctx - prefix_ids.len() - 1;
         let budget = max_tokens_override
             .unwrap_or(self.max_new_tokens)
-            .min(max_ctx - prefix_ids.len() - 1);
+            .min(max_possible);
+        let soft_budget = if max_tokens_override.is_some() {
+            (budget + SOFT_SENTENCE_EXTEND).min(max_possible)
+        } else {
+            budget
+        };
         let lang_key = lang_tag.trim().to_ascii_lowercase();
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
-        let mut generated: Vec<u16> = Vec::with_capacity(budget);
+        let mut generated: Vec<u16> = Vec::with_capacity(soft_budget);
 
         match &self.engine {
             LoadedRealizerEngine::Burn {
@@ -472,7 +483,14 @@ impl DedicatedNeuralRealizer {
                     && prev_opener_toks.is_empty()
                     && copy_targets.is_empty();
                 let mut cur_tok = REALIZER_OUT_ID;
-                for step in 0..budget {
+                for step in 0..soft_budget {
+                    if step == budget {
+                        let so_far = self.bpe.decode(&generated);
+                        let t = so_far.trim_end();
+                        if t.ends_with('.') || t.ends_with('!') || t.ends_with('?') || t.ends_with('"') {
+                            break;
+                        }
+                    }
                     let pos = prefix_ids.len() + step;
                     let tok_t = Tensor::<2, Int>::from_data(
                         TensorData::new(vec![cur_tok as i32], [1, 1]),
@@ -507,6 +525,7 @@ impl DedicatedNeuralRealizer {
                             protected_tok_ids,
                             banned_tok_ids,
                             prev_opener_toks,
+                            opener_start_step,
                             copy_targets,
                             first_tok_bias,
                             temperature,
@@ -520,6 +539,12 @@ impl DedicatedNeuralRealizer {
                     }
                     generated.push(next_tok);
                     cur_tok = next_tok;
+                    if step >= budget {
+                        let piece = self.bpe.decode(&[next_tok]);
+                        if piece.contains('.') || piece.contains('!') || piece.contains('?') {
+                            break;
+                        }
+                    }
                 }
             }
             LoadedRealizerEngine::Q8 { model, loras, .. } => {
@@ -536,7 +561,14 @@ impl DedicatedNeuralRealizer {
                     model.prefill_prefix(prefix_ids, lora_ref)
                 };
                 let mut cur_tok = REALIZER_OUT_ID;
-                for step in 0..budget {
+                for step in 0..soft_budget {
+                    if step == budget {
+                        let so_far = self.bpe.decode(&generated);
+                        let t = so_far.trim_end();
+                        if t.ends_with('.') || t.ends_with('!') || t.ends_with('?') || t.ends_with('"') {
+                            break;
+                        }
+                    }
                     let pos = prefix_ids.len() + step;
                     let mut logits = model.decode_step(cur_tok, pos, &mut cache, lora_ref);
                     let next_tok = sample_next_token(
@@ -545,6 +577,7 @@ impl DedicatedNeuralRealizer {
                         protected_tok_ids,
                         banned_tok_ids,
                         prev_opener_toks,
+                        opener_start_step,
                         copy_targets,
                         first_tok_bias,
                         temperature,
@@ -557,6 +590,12 @@ impl DedicatedNeuralRealizer {
                     }
                     generated.push(next_tok);
                     cur_tok = next_tok;
+                    if step >= budget {
+                        let piece = self.bpe.decode(&[next_tok]);
+                        if piece.contains('.') || piece.contains('!') || piece.contains('?') {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -803,6 +842,7 @@ fn sample_next_token(
     protected: &HashSet<u16>,
     banned: &HashSet<u16>,
     prev_opener_toks: &HashSet<u16>,
+    opener_start_step: usize,
     copy_targets: &[VerbatimCopyTarget],
     first_tok_bias: f32,
     temperature: f32,
@@ -824,9 +864,13 @@ fn sample_next_token(
             }
         }
     }
-    // Conversational opener diversity penalty: discourage repeating the opening 2 words of the
-    // immediately preceding spoken sentence (language-agnostic, disabled on code/legacy v1).
-    if generated.len() < 2 && !prev_opener_toks.is_empty() {
+    // Conversational opener diversity penalty: discourage repeating the opening 2 words of recent
+    // spoken prose sentences (language-agnostic, disabled on code/legacy v1; shifted by +1 on
+    // VerifyPolarity so Yes/No token at step 0 is never penalized).
+    if generated.len() >= opener_start_step
+        && generated.len() < opener_start_step + 2
+        && !prev_opener_toks.is_empty()
+    {
         for &oid in prev_opener_toks {
             if oid >= 16 && !protected.contains(&oid) {
                 if let Some(v) = logits.get_mut(oid as usize) {
@@ -840,8 +884,9 @@ fn sample_next_token(
         }
     }
     if rep_penalty > 1.0 && !generated.is_empty() {
+        let mut seen = HashSet::with_capacity(generated.len());
         for &prev in generated {
-            if protected.contains(&prev) {
+            if protected.contains(&prev) || !seen.insert(prev) {
                 continue;
             }
             if let Some(v) = logits.get_mut(prev as usize) {
@@ -981,12 +1026,32 @@ impl DedicatedNeuralRealizer {
         );
         let empty_banned: HashSet<u16> = HashSet::new();
         let mut prev_opener_toks: HashSet<u16> = HashSet::new();
-        if !force_greedy {
+        let lang_key = lang.trim().to_ascii_lowercase();
+        let use_opener_diversity = !force_greedy
+            && !self.deterministic
+            && intent.act != neuroaxis_core::SpeakAct::EmitCodeEdit;
+        let opener_start_step = if intent.act == neuroaxis_core::SpeakAct::VerifyPolarity {
+            1
+        } else {
+            0
+        };
+        if use_opener_diversity {
             for prev in &intent.context.prev_spoken {
                 for word in prev.split_whitespace().take(2) {
                     let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
                     if !clean.is_empty() {
                         for id in self.bpe.encode(clean) {
+                            if id >= 16 && !protected.contains(&id) {
+                                prev_opener_toks.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(map) = self.recent_prose_openers.lock() {
+                if let Some(ring) = map.get(&lang_key) {
+                    for entry in ring.iter() {
+                        for &id in entry {
                             if id >= 16 && !protected.contains(&id) {
                                 prev_opener_toks.insert(id);
                             }
@@ -1022,6 +1087,7 @@ impl DedicatedNeuralRealizer {
             &protected,
             &empty_banned,
             &prev_opener_toks,
+            opener_start_step,
             &copy_targets0,
             3.2,
             max_tok_override,
@@ -1128,6 +1194,7 @@ impl DedicatedNeuralRealizer {
                     &protected,
                     &banned,
                     &prev_opener_toks,
+                    opener_start_step,
                     &copy_targets_k,
                     first_bias_k,
                     max_tok_override,
@@ -1148,6 +1215,42 @@ impl DedicatedNeuralRealizer {
             }
             (best_t, best_f)
         };
+        if use_opener_diversity {
+            let mut opener_ids: Vec<u16> = Vec::new();
+            let is_verify = intent.act == neuroaxis_core::SpeakAct::VerifyPolarity;
+            let skip_words = usize::from(is_verify);
+            for word in best_text.split_whitespace().skip(skip_words).take(2) {
+                let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+                if clean.is_empty() {
+                    continue;
+                }
+                if !is_verify {
+                    let lc = clean.to_lowercase();
+                    if matches!(
+                        lc.as_str(),
+                        "a" | "an" | "the" | "o" | "os" | "as" | "um" | "uma"
+                            | "el" | "la" | "un" | "una" | "ein" | "eine"
+                            | "der" | "die" | "das"
+                    ) {
+                        continue;
+                    }
+                }
+                for id in self.bpe.encode(clean) {
+                    if id >= 16 && !protected.contains(&id) {
+                        opener_ids.push(id);
+                    }
+                }
+            }
+            if !opener_ids.is_empty() {
+                if let Ok(mut map) = self.recent_prose_openers.lock() {
+                    let ring = map.entry(lang_key).or_default();
+                    ring.push_back(opener_ids);
+                    while ring.len() > 3 {
+                        ring.pop_front();
+                    }
+                }
+            }
+        }
         Ok(RealizedUtterance {
             text: best_text,
             language: intent.target_lang.clone(),
@@ -1202,6 +1305,7 @@ impl DedicatedNeuralRealizer {
             &protected,
             &empty_banned,
             &empty_opener,
+            0,
             &[],
             0.0,
             max_tok_override,
@@ -1312,6 +1416,7 @@ impl DedicatedNeuralRealizer {
                     &protected,
                     &banned,
                     &empty_opener,
+                    0,
                     &[],
                     0.0,
                     max_tok_override,
@@ -1436,5 +1541,30 @@ mod tests {
         let mut logits3 = vec![0.0f32; 256];
         apply_pointer_copy_bias(&mut logits3, &[50, 100, 101, 102, 51], &targets, 2.2);
         assert!(logits3.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn m138b_sample_next_token_dedups_rep_penalty() {
+        let mut logits = vec![f32::NEG_INFINITY; 256];
+        logits[40] = 2.0; // appears 3x in generated -> must divide by 1.25 ONCE (1.60), not 1.25^3 (1.024).
+        logits[41] = 1.4; // unpenalized competitor -> 40 must still win!
+        let empty = HashSet::new();
+        let mut rng = 42u64;
+        let pick = sample_next_token(
+            &mut logits,
+            &[40, 40, 40],
+            &empty,
+            &empty,
+            &empty,
+            0,
+            &[],
+            0.0,
+            0.0,
+            1.0,
+            1.25,
+            &mut rng,
+        );
+        assert_eq!(pick, 40, "rep_penalty must apply once per unique token");
+        assert!((logits[40] - 1.6).abs() < 1e-5);
     }
 }

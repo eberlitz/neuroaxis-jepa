@@ -2848,18 +2848,32 @@ impl AssociativeMemory {
         }
     }
 
-    fn rank_hits_by_pos(
+    fn rank_hits_by_pos_and_surface(
         &self,
         hits: &[(ConceptId, f32)],
+        lang: &LanguageTag,
+        norm: &str,
         pos_hint: Option<PartOfSpeech>,
     ) -> Vec<(ConceptId, f32)> {
-        let Some(hint) = pos_hint else {
+        if pos_hint.is_none() && hits.len() <= 1 {
             return hits.to_vec();
-        };
+        }
         let mut ranked = hits.to_vec();
         ranked.sort_by(|&(cid_a, conf_a), &(cid_b, conf_b)| {
-            let score_a = conf_a + self.pos_match_bonus(cid_a, hint);
-            let score_b = conf_b + self.pos_match_bonus(cid_b, hint);
+            let pos_a = pos_hint.map_or(0.0, |h| self.pos_match_bonus(cid_a, h));
+            let pos_b = pos_hint.map_or(0.0, |h| self.pos_match_bonus(cid_b, h));
+            let exact_a = if normalize_token(&self.label_for(cid_a, lang)) == norm {
+                0.15
+            } else {
+                0.0
+            };
+            let exact_b = if normalize_token(&self.label_for(cid_b, lang)) == norm {
+                0.15
+            } else {
+                0.0
+            };
+            let score_a = conf_a + pos_a + exact_a;
+            let score_b = conf_b + pos_b + exact_b;
             score_b
                 .total_cmp(&score_a)
                 .then_with(|| conf_b.total_cmp(&conf_a))
@@ -2939,7 +2953,7 @@ impl AssociativeMemory {
                     .any(|&(cid, _)| self.pos_match_bonus(cid, hint) > 0.0)
             });
             if !needs_morph_union {
-                return self.rank_hits_by_pos(hits, pos_hint);
+                return self.rank_hits_by_pos_and_surface(hits, lang, &norm, pos_hint);
             }
             let mut combined = hits.to_vec();
             for (cid, conf) in self.collect_morphological_hits(lang, &norm) {
@@ -2952,7 +2966,7 @@ impl AssociativeMemory {
                     combined.push((cid, conf));
                 }
             }
-            return self.rank_hits_by_pos(&combined, pos_hint);
+            return self.rank_hits_by_pos_and_surface(&combined, lang, &norm, pos_hint);
         }
 
         let morph_hits = self.collect_morphological_hits(lang, &norm);
@@ -2970,7 +2984,7 @@ impl AssociativeMemory {
                     }
                 }
             }
-            return self.rank_hits_by_pos(&morph_hits, effective_hint);
+            return self.rank_hits_by_pos_and_surface(&morph_hits, lang, &norm, effective_hint);
         }
         Vec::new()
     }
@@ -16472,5 +16486,41 @@ mod m97_priming_tests {
             neuroaxis_core::ConceptExpr::Call { concept, .. } => assert_eq!(*concept, keep),
             other => panic!("expected remapped Call body, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn m138b_resolve_lexeme_prefers_exact_canonical_label() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+        let compound_cid = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(101, 16),
+                None,
+                1,
+            )
+            .expect("compound_cid");
+        mem.set_canonical_label(compound_cid, en.clone(), "dolphinfish");
+        mem.bind_lexeme_hebbian("dolphin", en.clone(), compound_cid, 0.90);
+
+        let exact_cid = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(102, 16),
+                None,
+                1,
+            )
+            .expect("exact_cid");
+        mem.set_canonical_label(exact_cid, en.clone(), "dolphin");
+        mem.bind_lexeme_hebbian("dolphin", en.clone(), exact_cid, 0.90);
+
+        let hits = mem.resolve_lexeme(&en, "dolphin");
+        assert_eq!(hits.first().map(|&(c, _)| c), Some(exact_cid));
+        let hits_hint = mem.resolve_lexeme_with_hint(&en, "dolphin", Some(PartOfSpeech::Noun));
+        assert_eq!(hits_hint.first().map(|&(c, _)| c), Some(exact_cid));
     }
 }

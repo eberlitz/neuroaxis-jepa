@@ -1111,7 +1111,25 @@ pub fn try_contradict_typed_relation_with_grammar_and_source(
     }
 
     let (rel_start, rel_end, rel_kind) = grammar.match_relation_pattern(lang, &tokens, true)?;
-    let subj_slice = strip_leading_det(&tokens[..rel_start], lang, grammar);
+    let mut raw_subj = &tokens[..rel_start];
+    if raw_subj.len() >= 2
+        && ((raw_subj[0].eq_ignore_ascii_case("na")
+            && raw_subj[1].eq_ignore_ascii_case("verdade"))
+            || (raw_subj[0].eq_ignore_ascii_case("en")
+                && raw_subj[1].eq_ignore_ascii_case("realidad")))
+    {
+        raw_subj = &raw_subj[2..];
+    } else if let Some(first) = raw_subj.first() {
+        let f = first.to_lowercase();
+        if matches!(
+            f.as_str(),
+            "actually" | "no" | "nope" | "wait" | "well" | "não" | "nao" | "eigentlich" | "nein" | "doch"
+        ) && raw_subj.len() >= 2
+        {
+            raw_subj = &raw_subj[1..];
+        }
+    }
+    let subj_slice = strip_leading_det(raw_subj, lang, grammar);
     let obj_slice = strip_leading_det(&tokens[rel_end..], lang, grammar);
     if subj_slice.is_empty() || obj_slice.is_empty() || subj_slice.len() > 4 || obj_slice.len() > 4 {
         return None;

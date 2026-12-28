@@ -7119,47 +7119,49 @@ impl CognitiveEngine {
             .clone()
             .or_else(|| traces.iter().rev().find_map(|t| t.contrast_correction.clone()))
             .or_else(|| {
-                // Multilingual fallback for contrast belief corrections when terms are novel in
-                // target_lang (e.g. ES "En realidad, una ballena es un mamífero, no un pez.").
+                // Multilingual fallback for contrast & pure-negative belief corrections
+                // (e.g. "Actually, a whale is not a fish.", "No, a dolphin is not a fish.",
+                //  ES "En realidad, una ballena es un mamífero, no un pez.").
                 let cleaned = trimmed.trim_end_matches(['.', '!']);
                 let lc = cleaned.to_lowercase();
-                let stripped = if let Some(rest) = lc
-                    .strip_prefix("actually,")
-                    .or_else(|| lc.strip_prefix("actually "))
-                    .or_else(|| lc.strip_prefix("na verdade,"))
-                    .or_else(|| lc.strip_prefix("na verdade "))
-                    .or_else(|| lc.strip_prefix("en realidad,"))
-                    .or_else(|| lc.strip_prefix("en realidad "))
-                    .or_else(|| lc.strip_prefix("eigentlich,"))
-                    .or_else(|| lc.strip_prefix("eigentlich "))
+                let openers = [
+                    "actually,",
+                    "actually ",
+                    "no,",
+                    "no ",
+                    "nope,",
+                    "nope ",
+                    "na verdade,",
+                    "na verdade ",
+                    "não,",
+                    "nao,",
+                    "en realidad,",
+                    "en realidad ",
+                    "eigentlich,",
+                    "eigentlich ",
+                    "nein,",
+                    "nein ",
+                ];
+                let (stripped, had_opener) = if let Some(rest) =
+                    openers.iter().find_map(|op| lc.strip_prefix(op))
                 {
                     let off = cleaned.len().saturating_sub(rest.len());
-                    cleaned.get(off..).map(str::trim).unwrap_or(cleaned)
+                    (cleaned.get(off..).map(str::trim).unwrap_or(cleaned), true)
                 } else {
-                    cleaned
+                    (cleaned, false)
                 };
-                let (left, right) = stripped.split_once(',').or_else(|| stripped.split_once(';'))?;
-                let neg_cues = ["not ", "não ", "nao ", "no ", "nicht "];
-                let r_lc = right.trim().to_lowercase();
-                let rej_raw = neg_cues.iter().find_map(|c| r_lc.strip_prefix(c))?.trim();
-                let copulas = [" is ", " é ", " es ", " ist "];
-                let l_lc = left.trim().to_lowercase();
-                let (subj_raw, obj_raw) = copulas.iter().find_map(|c| l_lc.split_once(c))?;
                 let strip_art = |s: &str| {
-                    let t = s.trim();
-                    for a in ["ein ", "eine ", "einen ", "der ", "die ", "das ", "una ", "un ", "el ", "la ", "uma ", "um ", "the ", "an ", "a "] {
+                    let mut t = s.trim();
+                    for a in [
+                        "einen ", "eine ", "ein ", "keinen ", "keine ", "kein ", "der ", "die ",
+                        "das ", "una ", "un ", "el ", "la ", "uma ", "um ", "the ", "an ", "a ",
+                    ] {
                         if let Some(rest) = t.strip_prefix(a) {
-                            return rest.trim().to_string();
+                            t = rest.trim();
                         }
                     }
                     t.to_string()
                 };
-                let subj = strip_art(subj_raw);
-                let asserted = strip_art(obj_raw);
-                let retracted = strip_art(rej_raw);
-                if subj.is_empty() || asserted.is_empty() || retracted.is_empty() || asserted == retracted {
-                    return None;
-                }
                 let dim = self.memory.dim().max(1);
                 let ensure = |mem: &mut AssociativeMemory, label: &str| -> Option<ConceptId> {
                     if let Some(&(cid, _)) = mem.resolve_lexeme(lang, label).first() {
@@ -7171,7 +7173,9 @@ impl CognitiveEngine {
                             PartOfSpeech::Noun,
                             None,
                             neuroaxis_core::deterministic_unit_vec(
-                                neuroaxis_core::stable_hash(format!("corr:{}:{label}", lang.as_str()).as_bytes()),
+                                neuroaxis_core::stable_hash(
+                                    format!("corr:{}:{label}", lang.as_str()).as_bytes(),
+                                ),
                                 dim,
                             ),
                             None,
@@ -7182,11 +7186,125 @@ impl CognitiveEngine {
                     mem.set_canonical_label(cid, lang.clone(), label);
                     Some(cid)
                 };
-                let (sc, ac, rc) = (
-                    ensure(&mut self.memory, &subj)?,
-                    ensure(&mut self.memory, &asserted)?,
-                    ensure(&mut self.memory, &retracted)?,
-                );
+
+                // Branch A: comma/semicolon positive+negative contrast (`"X is Y, not Z"`).
+                if let Some((left, right)) =
+                    stripped.split_once(',').or_else(|| stripped.split_once(';'))
+                {
+                    let neg_cues = ["not ", "não ", "nao ", "no ", "nicht "];
+                    let r_lc = right.trim().to_lowercase();
+                    if let Some(rej_raw) = neg_cues.iter().find_map(|c| r_lc.strip_prefix(c)) {
+                        let copulas = [" is ", " é ", " es ", " ist "];
+                        let l_lc = left.trim().to_lowercase();
+                        if let Some((subj_raw, obj_raw)) =
+                            copulas.iter().find_map(|c| l_lc.split_once(c))
+                        {
+                            let subj = strip_art(subj_raw);
+                            let asserted = strip_art(obj_raw);
+                            let retracted = strip_art(rej_raw);
+                            if !subj.is_empty()
+                                && !asserted.is_empty()
+                                && !retracted.is_empty()
+                                && asserted != retracted
+                            {
+                                let (sc, ac, rc) = (
+                                    ensure(&mut self.memory, &subj)?,
+                                    ensure(&mut self.memory, &asserted)?,
+                                    ensure(&mut self.memory, &retracted)?,
+                                );
+                                self.memory.retract_relation_target_with_source(
+                                    sc,
+                                    SemanticRelationKind::Hypernym,
+                                    rc,
+                                    self.epoch,
+                                    RelationSource::HumanDirect,
+                                );
+                                self.memory.learn_relation_with_source(
+                                    sc,
+                                    SemanticRelationKind::Hypernym,
+                                    ac,
+                                    0.95,
+                                    self.epoch,
+                                    RelationSource::HumanDirect,
+                                );
+                                return Some(neuroaxis_core::ContrastCorrectionRecord {
+                                    subject: subj,
+                                    retracted_object: retracted,
+                                    asserted_object: asserted,
+                                    relation: SemanticRelationKind::Hypernym,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                // Branch B: pure negative copula correction (`"Actually, a whale is not a fish."`,
+                // `"No, a dolphin is not a fish."`, DE V2 `"Eigentlich ist ein Wal kein Fisch."`).
+                if trimmed.ends_with('?') {
+                    return None;
+                }
+                let s_lc = stripped.to_lowercase();
+                let parsed_neg: Option<(&str, &str)> = if let Some(after_v2) =
+                    s_lc.strip_prefix("ist ").or_else(|| s_lc.strip_prefix("sind "))
+                {
+                    [" kein ", " keine ", " keinen ", " nicht "]
+                        .iter()
+                        .find_map(|sep| after_v2.split_once(sep))
+                } else {
+                    [
+                        " is not ",
+                        " isn't ",
+                        " are not ",
+                        " aren't ",
+                        " não é ",
+                        " nao e ",
+                        " não são ",
+                        " nao sao ",
+                        " no es ",
+                        " no son ",
+                        " ist kein ",
+                        " ist keine ",
+                        " ist keinen ",
+                        " ist nicht ",
+                        " sind keine ",
+                        " sind nicht ",
+                    ]
+                    .iter()
+                    .find_map(|sep| s_lc.split_once(sep))
+                };
+                let (subj_raw, rej_raw) = parsed_neg?;
+                let subj = strip_art(subj_raw);
+                let retracted = strip_art(rej_raw);
+                if subj.is_empty()
+                    || retracted.is_empty()
+                    || subj.split_whitespace().count() > 3
+                    || retracted.split_whitespace().count() > 3
+                    || subj == retracted
+                {
+                    return None;
+                }
+                let existing_sc = self
+                    .memory
+                    .resolve_lexeme(lang, &subj)
+                    .first()
+                    .map(|&(c, _)| self.memory.canonical_id(c));
+                let existing_rc = self
+                    .memory
+                    .resolve_lexeme(lang, &retracted)
+                    .first()
+                    .map(|&(c, _)| self.memory.canonical_id(c));
+                let rel_existed = existing_sc.zip(existing_rc).is_some_and(|(sc, rc)| {
+                    self.memory.all_relations_for(sc).into_iter().any(|r| {
+                        self.memory.canonical_id(r.subject) == sc
+                            && r.relation == SemanticRelationKind::Hypernym
+                            && self.memory.canonical_id(r.target) == rc
+                    })
+                });
+                if !had_opener && !rel_existed {
+                    return None;
+                }
+                let sc = existing_sc.or_else(|| ensure(&mut self.memory, &subj))?;
+                let rc = existing_rc.or_else(|| ensure(&mut self.memory, &retracted))?;
                 self.memory.retract_relation_target_with_source(
                     sc,
                     SemanticRelationKind::Hypernym,
@@ -7194,18 +7312,10 @@ impl CognitiveEngine {
                     self.epoch,
                     RelationSource::HumanDirect,
                 );
-                self.memory.learn_relation_with_source(
-                    sc,
-                    SemanticRelationKind::Hypernym,
-                    ac,
-                    0.95,
-                    self.epoch,
-                    RelationSource::HumanDirect,
-                );
                 Some(neuroaxis_core::ContrastCorrectionRecord {
                     subject: subj,
                     retracted_object: retracted,
-                    asserted_object: asserted,
+                    asserted_object: String::new(),
                     relation: SemanticRelationKind::Hypernym,
                 })
             });
@@ -7291,7 +7401,16 @@ impl CognitiveEngine {
                         ),
                         epoch: last_tel.epoch,
                         context: neuroaxis_core::SpeakContext {
-                            user_cue: Some(trimmed.to_string()),
+                            user_cue: Some(if self_facts.name.is_some() {
+                                match lang.as_str() {
+                                    "pt" => format!("Eu moro em {loc}."),
+                                    "es" => format!("Vivo en {loc}."),
+                                    "de" => format!("Ich wohne in {loc}."),
+                                    _ => format!("I live in {loc}."),
+                                }
+                            } else {
+                                trimmed.to_string()
+                            }),
                             prev_spoken: Vec::new(),
                         },
                         ..neuroaxis_core::SpeakIntent::default()

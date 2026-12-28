@@ -128,13 +128,12 @@ pub fn extract_speaker_self_facts(lang: &LanguageTag, text: &str) -> SpeakerSelf
     let mut out = SpeakerSelfFacts::default();
     let lc = text.trim().to_lowercase();
     let lcode = lang.as_str();
-    let orig = text.trim();
 
     let extract_after = |patterns: &[&str]| -> Option<String> {
         for &pat in patterns {
             if let Some(pos) = lc.find(pat) {
                 let start = pos + pat.len();
-                if let Some(tail) = orig.get(start..) {
+                if let Some(tail) = lc.get(start..) {
                     let cut = truncate_trailing_conjunction(tail, lcode);
                     let cleaned = strip_leading_article(&cut, lcode);
                     let wc = cleaned.split_whitespace().count();
@@ -385,10 +384,14 @@ pub fn detect_personal_statement(lang: &LanguageTag, text: &str) -> Option<(Stri
         .map(|(_, norm)| norm.to_string())?;
 
     // Optional clean activity/topic cue from the clause (e.g. "project", "projeto", "proyecto").
+    let all_tokens: Vec<&str> = lc
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
     let topic_candidates = ["project", "projeto", "proyecto", "projekt", "work", "trabalho", "trabajo", "arbeit", "study", "estudo", "day", "dia", "día", "tag"];
     let topic = topic_candidates
         .iter()
-        .find(|w| lc.contains(*w))
+        .find(|w| all_tokens.iter().any(|tok| tok == *w))
         .map(|w| strip_leading_article(w, lcode));
     Some((feeling, topic))
 }
@@ -508,10 +511,41 @@ pub fn extract_clean_gap_entity(raw_gap: &str, raw_user_text: &str) -> Option<St
             return Some(tok.to_string());
         }
     }
-    for raw in &toks {
+    for (idx, raw) in toks.iter().enumerate() {
         let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
         if tok.chars().count() < 3 || is_closed_class_or_modal_span(tok) {
             continue;
+        }
+        if idx == 0 {
+            let lc = tok.to_lowercase();
+            if matches!(
+                lc.as_str(),
+                "actually"
+                    | "however"
+                    | "well"
+                    | "no"
+                    | "nope"
+                    | "yes"
+                    | "wait"
+                    | "really"
+                    | "honestly"
+                    | "na"
+                    | "en"
+                    | "eigentlich"
+                    | "nein"
+                    | "ja"
+                    | "sim"
+                    | "não"
+                    | "nao"
+                    | "doch"
+                    | "also"
+                    | "bueno"
+                    | "pero"
+                    | "mas"
+                    | "aber"
+            ) {
+                continue;
+            }
         }
         if is_strict_verbatim_candidate(tok) {
             return Some(tok.to_string());
@@ -612,10 +646,13 @@ pub fn build_correction_intents(
 ) -> Vec<SpeakIntent> {
     let pred = canonical_relation_tag(corr.relation).to_string();
     let pred_id = synthetic_rel_id(corr.relation);
+    let is_pure_negative = corr.asserted_object.trim().is_empty();
     let mut strict = Vec::new();
     push_strict_if_needed(&mut strict, &corr.subject);
     push_strict_if_needed(&mut strict, &corr.retracted_object);
-    push_strict_if_needed(&mut strict, &corr.asserted_object);
+    if !is_pure_negative {
+        push_strict_if_needed(&mut strict, &corr.asserted_object);
+    }
 
     let negated = ThoughtNode::Proposition {
         predicate: pred_id,
@@ -631,19 +668,24 @@ pub fn build_correction_intents(
         polarity: false,
         confidence: 0.95,
     };
-    let asserted = ThoughtNode::Proposition {
-        predicate: pred_id,
-        predicate_label: pred,
-        subject: Box::new(ThoughtNode::NamedConcept {
-            id: ConceptId(0),
-            surface: corr.subject.clone(),
-        }),
-        object: Box::new(ThoughtNode::NamedConcept {
-            id: ConceptId(0),
-            surface: corr.asserted_object.clone(),
-        }),
-        polarity: true,
-        confidence: 0.95,
+    let (nodes, expected_polarity) = if is_pure_negative {
+        (vec![negated], Some(false))
+    } else {
+        let asserted = ThoughtNode::Proposition {
+            predicate: pred_id,
+            predicate_label: pred,
+            subject: Box::new(ThoughtNode::NamedConcept {
+                id: ConceptId(0),
+                surface: corr.subject.clone(),
+            }),
+            object: Box::new(ThoughtNode::NamedConcept {
+                id: ConceptId(0),
+                surface: corr.asserted_object.clone(),
+            }),
+            polarity: true,
+            confidence: 0.95,
+        };
+        (vec![negated, asserted], None)
     };
     let tone = AffectToneHint::from_public_affect(affect, 0.95, "affirmative");
     vec![SpeakIntent {
@@ -651,10 +693,11 @@ pub fn build_correction_intents(
         link: DiscourseLink::Start,
         target_lang: lang.clone(),
         register: SpeechRegister::Conversational,
-        nodes: vec![negated, asserted],
+        listener_id: None,
+        nodes,
         strict_verbatim: strict,
         affect_tone_hint: tone,
-        expected_polarity: None,
+        expected_polarity,
         epoch,
         context: SpeakContext {
             user_cue: Some(user_cue.to_string()),
@@ -774,6 +817,7 @@ pub fn build_compare_intents(
             ],
             strict_verbatim: strict.clone(),
             affect_tone_hint: tone.clone(),
+            expected_polarity: Some(true),
             epoch,
             context: SpeakContext {
                 user_cue: Some(user_cue.to_string()),
@@ -1111,4 +1155,158 @@ pub fn enforce_non_empty_speak_intent(intent: &mut SpeakIntent, raw_user_text: &
         uncertainty: 0.90,
         gap: fallback_topic,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::CognitiveEngine;
+    use crate::model::{WorkspaceConfig, WorkspaceModel};
+    use neuroaxis_core::{deterministic_unit_vec, PartOfSpeech, SemanticCategory};
+    use neuroaxis_memory::RelationSource;
+
+    #[test]
+    fn m138b_extract_clean_gap_skips_sentence_initial_discourse_markers() {
+        assert_eq!(
+            extract_clean_gap_entity("", "Actually, a whale is not a fish."),
+            None
+        );
+        assert_eq!(
+            extract_clean_gap_entity("", "No, a dolphin is not a fish."),
+            None
+        );
+    }
+
+    #[test]
+    fn m138b_pure_negative_correction_routes_and_disambiguates_dolphin() {
+        let cfg = WorkspaceConfig {
+            dim: 32,
+            ..WorkspaceConfig::default()
+        };
+        let device = burn::tensor::Device::flex();
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mem = AssociativeMemory::new(32);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+        let en = LanguageTag::en();
+        let mem = engine.memory_mut();
+        let whale = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(1, 32),
+                None,
+                1,
+            )
+            .expect("whale");
+        mem.set_canonical_label(whale, en.clone(), "whale");
+        mem.bind_lexeme_hebbian("whale", en.clone(), whale, 0.95);
+
+        let fish = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(2, 32),
+                None,
+                1,
+            )
+            .expect("fish");
+        mem.set_canonical_label(fish, en.clone(), "fish");
+        mem.bind_lexeme_hebbian("fish", en.clone(), fish, 0.95);
+
+        let dolphinfish = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(3, 32),
+                None,
+                1,
+            )
+            .expect("dolphinfish");
+        mem.set_canonical_label(dolphinfish, en.clone(), "dolphinfish");
+        mem.bind_lexeme_hebbian("dolphin", en.clone(), dolphinfish, 0.90);
+
+        let dolphin = mem
+            .insert_concept(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(4, 32),
+                None,
+                1,
+            )
+            .expect("dolphin");
+        mem.set_canonical_label(dolphin, en.clone(), "dolphin");
+        mem.bind_lexeme_hebbian("dolphin", en.clone(), dolphin, 0.90);
+
+        mem.learn_relation_with_source(
+            whale,
+            SemanticRelationKind::Hypernym,
+            fish,
+            0.9,
+            1,
+            RelationSource::Dictionary,
+        );
+        mem.learn_relation_with_source(
+            dolphin,
+            SemanticRelationKind::Hypernym,
+            fish,
+            0.9,
+            1,
+            RelationSource::Dictionary,
+        );
+
+        let tel_whale = engine
+            .step_user_turn(&en, "Actually, a whale is not a fish.")
+            .expect("whale turn");
+        let plan_whale = tel_whale.turn_speech_plan.expect("whale plan");
+        let intents_whale: Vec<&SpeakIntent> = plan_whale.speak_intents().collect();
+        assert_eq!(intents_whale.len(), 1);
+        assert_eq!(intents_whale[0].act, SpeakAct::AcknowledgeCorrection);
+        assert_eq!(intents_whale[0].expected_polarity, Some(false));
+        assert!(
+            !intents_whale[0]
+                .strict_verbatim
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("Actually")),
+            "Actually must never leak into strict_verbatim: {:?}",
+            intents_whale[0].strict_verbatim
+        );
+
+        let tel_dolphin = engine
+            .step_user_turn(&en, "No, a dolphin is not a fish.")
+            .expect("dolphin turn");
+        let plan_dolphin = tel_dolphin.turn_speech_plan.expect("dolphin plan");
+        let sexpr = plan_dolphin
+            .speak_intents()
+            .map(SpeakIntent::to_sexpr)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(sexpr.contains("acknowledge-correction"), "got: {sexpr}");
+        assert!(sexpr.contains("\"dolphin\""), "got: {sexpr}");
+        assert!(!sexpr.contains("dolphinfish"), "got: {sexpr}");
+    }
+
+    #[test]
+    fn m138b_audit_unicode_self_facts_and_word_boundary_topic() {
+        // Turkish dotted İ expands in UTF-8 when lowercased; slicing lc must still extract cleanly.
+        let facts = extract_speaker_self_facts(
+            &LanguageTag::en(),
+            "İstanbul is nice and my name is Eduardo and I live in Germany.",
+        );
+        assert_eq!(facts.name.as_deref(), Some("Eduardo"));
+        assert_eq!(facts.location.as_deref(), Some("Germany"));
+
+        // Substring false-positives ("vintage" contains "tag", "estudiar" contains "dia") must not match.
+        let (_, topic_en) =
+            detect_personal_statement(&LanguageTag::en(), "I feel tired from vintage.")
+                .expect("personal statement");
+        assert_eq!(topic_en, None);
+        let (_, topic_es) =
+            detect_personal_statement(&LanguageTag::new("es"), "Estoy agotado de estudiar.")
+                .expect("personal statement");
+        assert_eq!(topic_es, None);
+    }
 }
