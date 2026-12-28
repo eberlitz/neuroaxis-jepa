@@ -5528,14 +5528,26 @@ pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String>
     let lang = realizer_flag(args, "--lang")
         .or(code_lang_arg)
         .ok_or_else(|| "missing --lang <TAG> or --code-lang <TAG>".to_string())?;
-    let trunk_ckpt = PathBuf::from(
-        realizer_flag(args, "--trunk-ckpt")
-            .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_136m.bpk"),
-    );
-    let bpe_path = PathBuf::from(
-        realizer_flag(args, "--bpe")
-            .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_bpe.json"),
-    );
+    let promoted_trunk = PathBuf::from("data/checkpoints/thought_realizer_136m_m134.bpk");
+    let use_promoted = promoted_trunk.is_file();
+    let trunk_ckpt = realizer_flag(args, "--trunk-ckpt")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if use_promoted {
+                promoted_trunk.clone()
+            } else {
+                PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_136m.bpk")
+            }
+        });
+    let bpe_path = realizer_flag(args, "--bpe")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            if use_promoted {
+                PathBuf::from("data/checkpoints/thought_realizer_bpe.json")
+            } else {
+                PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_bpe.json")
+            }
+        });
     let pairs_jsonl = PathBuf::from(
         realizer_flag(args, "--pairs")
             .ok_or_else(|| "missing --pairs <JSONL>".to_string())?,
@@ -5543,7 +5555,9 @@ pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String>
     let out_ckpt = realizer_flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            if code_lang_arg.is_some() {
+            if use_promoted {
+                PathBuf::from(format!("data/checkpoints/loras/realizer_lora_{lang}.bpk"))
+            } else if code_lang_arg.is_some() {
                 PathBuf::from(format!(
                     "data/checkpoints_m134_realizer/loras/realizer_lora_{lang}.bpk"
                 ))

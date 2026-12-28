@@ -3021,12 +3021,7 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
 
     let report = if let Some(ckpt_path) = realizer_ckpt {
         let bpe_path = realizer_bpe.unwrap_or_else(|| {
-            let side = ckpt_path.with_file_name("thought_realizer_bpe.json");
-            if side.is_file() {
-                side
-            } else {
-                data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json")
-            }
+            neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt_path)
         });
         let device_mode = if realizer_gpu {
             neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
@@ -3149,8 +3144,15 @@ pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
     let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
 
     let loaded_realizer = if let Some(ckpt_path) = realizer_ckpt {
+        let data_root = default_data_root();
         let bpe_path = realizer_bpe.unwrap_or_else(|| {
-            PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_bpe.json")
+            neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt_path)
+        });
+        let lora_dir = realizer_lora_dir.or_else(|| {
+            ckpt_path
+                .parent()
+                .map(|d| d.join("loras"))
+                .filter(|d| d.is_dir())
         });
         let device_mode = if realizer_gpu {
             neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
@@ -3160,7 +3162,7 @@ pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
         let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
             ckpt_path,
             bpe_path,
-            lora_dir: realizer_lora_dir,
+            lora_dir,
             surface_lexicon_path: None,
             device_mode,
             max_new_tokens: 192,

@@ -1120,7 +1120,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     } else if let Some(ckpt_path) = realizer_ckpt.clone() {
         let bpe_path = realizer_bpe
             .clone()
-            .unwrap_or_else(|| data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"));
+            .unwrap_or_else(|| neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt_path));
         Some((ckpt_path, bpe_path, realizer_lora_dir.clone()))
     } else {
         neuroaxis_workspace::default_realizer_paths(&data_root)
@@ -1289,7 +1289,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 let ckpt_p = PathBuf::from(ckpt_str);
                 let bpe_p = realizer_bpe
                     .clone()
-                    .unwrap_or_else(|| data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"));
+                    .unwrap_or_else(|| neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt_p));
                 let lex_p = ckpt_dir.join("surface_lexicon.tsv");
                 let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
                     ckpt_path: ckpt_p,

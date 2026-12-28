@@ -44,34 +44,50 @@ pub enum DedicatedRealizerDeviceMode {
 /// Resolves default `M134`/`M126` `DedicatedNeuralRealizer` artifact paths under `data_root`.
 ///
 /// Priority order:
-/// 1. `<data_root>/checkpoints_m134_realizer/thought_realizer_136m_m134.bpk`
-/// 2. `<data_root>/checkpoints/thought_realizer_136m_m134.bpk`
+/// 1. `<data_root>/checkpoints/thought_realizer_136m_m134.bpk`
+/// 2. `<data_root>/checkpoints_m134_realizer/thought_realizer_136m_m134.bpk`
 /// 3. `<data_root>/checkpoints/thought_realizer_136m.bpk`
 /// 4. `<data_root>/checkpoints_m126_realizer/thought_realizer_136m.bpk`
 ///
 /// Returns `(ckpt_path, bpe_path, optional_lora_dir)`.
 pub fn default_realizer_paths(data_root: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
     let ckpt_candidates = [
-        data_root.join("checkpoints_m134_realizer/thought_realizer_136m_m134.bpk"),
         data_root.join("checkpoints/thought_realizer_136m_m134.bpk"),
+        data_root.join("checkpoints_m134_realizer/thought_realizer_136m_m134.bpk"),
         data_root.join("checkpoints/thought_realizer_136m.bpk"),
         data_root.join("checkpoints_m126_realizer/thought_realizer_136m.bpk"),
     ];
     let ckpt_path = ckpt_candidates.into_iter().find(|p| p.is_file())?;
     let ckpt_dir = ckpt_path.parent().unwrap_or_else(|| Path::new("."));
-    let bpe_candidates = [
-        ckpt_dir.join("thought_realizer_bpe.json"),
-        data_root.join("checkpoints/thought_realizer_bpe.json"),
-        data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"),
-        data_root.join("checkpoints_m134_realizer/thought_realizer_bpe.json"),
-    ];
-    let bpe_path = bpe_candidates.into_iter().find(|p| p.is_file())?;
+    let bpe_path = default_realizer_bpe_for_ckpt(data_root, &ckpt_path);
     let lora_candidates = [
         ckpt_dir.join("loras"),
+        data_root.join("checkpoints/loras"),
         data_root.join("checkpoints_m134_realizer/loras"),
     ];
     let lora_dir = lora_candidates.into_iter().find(|p| p.is_dir());
     Some((ckpt_path, bpe_path, lora_dir))
+}
+
+/// Resolves the `thought_realizer_bpe.json` path matching a given checkpoint path.
+pub fn default_realizer_bpe_for_ckpt(data_root: &Path, ckpt_path: &Path) -> PathBuf {
+    let side = ckpt_path.with_file_name("thought_realizer_bpe.json");
+    if side.is_file() {
+        return side;
+    }
+    let promoted = data_root.join("checkpoints/thought_realizer_bpe.json");
+    if promoted.is_file() {
+        return promoted;
+    }
+    let m126 = data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json");
+    if m126.is_file() {
+        return m126;
+    }
+    let m134 = data_root.join("checkpoints_m134_realizer/thought_realizer_bpe.json");
+    if m134.is_file() {
+        return m134;
+    }
+    promoted
 }
 
 /// Thread-safe handle allowing one loaded `DedicatedNeuralRealizer` (`CpuQ8`, `0.0 MiB` VRAM)
@@ -111,12 +127,20 @@ pub struct DedicatedRealizerConfig {
 
 impl Default for DedicatedRealizerConfig {
     fn default() -> Self {
-        let base = PathBuf::from("data/checkpoints_m126_realizer");
+        let (ckpt_path, bpe_path, lora_dir) =
+            default_realizer_paths(Path::new("data")).unwrap_or_else(|| {
+                let base = PathBuf::from("data/checkpoints");
+                (
+                    base.join("thought_realizer_136m_m134.bpk"),
+                    base.join("thought_realizer_bpe.json"),
+                    None,
+                )
+            });
         let lex = PathBuf::from("data/checkpoints/surface_lexicon.tsv");
         Self {
-            ckpt_path: base.join("thought_realizer_136m.bpk"),
-            bpe_path: base.join("thought_realizer_bpe.json"),
-            lora_dir: None,
+            ckpt_path,
+            bpe_path,
+            lora_dir,
             surface_lexicon_path: lex.is_file().then_some(lex),
             device_mode: DedicatedRealizerDeviceMode::CpuQ8,
             max_new_tokens: 96,

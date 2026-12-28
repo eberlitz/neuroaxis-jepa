@@ -443,7 +443,9 @@ pub use code_sandbox::{
     CodeLang, CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome, SandboxedCodeVerifier,
     SandboxedVerifyResult, validate_scoped_syntax_with_spec,
 };
-pub use dedicated_realizer::{SharedDedicatedRealizer, default_realizer_paths};
+pub use dedicated_realizer::{
+    SharedDedicatedRealizer, default_realizer_bpe_for_ckpt, default_realizer_paths,
+};
 pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
 pub use thought_realizer::VerifiedReplyMeta;
 pub use runtime::{
