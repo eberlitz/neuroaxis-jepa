@@ -687,6 +687,9 @@ pub struct ConceptNode {
     /// Long-term memory stability / storage strength (`>= 1.0`, growing with spaced exercise).
     #[serde(default = "default_one_f32")]
     pub stability: f32,
+    /// True for generic meta-ontology root nouns (excluded from emergent category materialization).
+    #[serde(default)]
+    pub is_ontology_root: bool,
 }
 
 impl ConceptNode {

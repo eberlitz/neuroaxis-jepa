@@ -297,11 +297,32 @@ pub struct GroundedAtom {
     pub args: Vec<ConceptId>,
 }
 
+impl GroundedAtom {
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if self.predicate == from {
+            self.predicate = to;
+        }
+        for arg in &mut self.args {
+            if *arg == from {
+                *arg = to;
+            }
+        }
+    }
+}
+
 /// Parameterized primitive step inside a compiled multi-step [`ProceduralSkill`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SkillStep {
     pub action_kind: ConceptId,
     pub args: Vec<SkillArg>,
+}
+
+impl SkillStep {
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if self.action_kind == from {
+            self.action_kind = to;
+        }
+    }
 }
 
 /// Concrete executed primitive step recorded during Wake planning for skill compilation.
@@ -312,6 +333,27 @@ pub struct GroundedActionStep {
     pub pre: Vec<GroundedAtom>,
     pub add: Vec<GroundedAtom>,
     pub del: Vec<GroundedAtom>,
+}
+
+impl GroundedActionStep {
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if self.action_kind == from {
+            self.action_kind = to;
+        }
+        for arg in &mut self.args {
+            if *arg == from {
+                *arg = to;
+            }
+        }
+        for atom in self
+            .pre
+            .iter_mut()
+            .chain(self.add.iter_mut())
+            .chain(self.del.iter_mut())
+        {
+            atom.remap_concept_id(from, to);
+        }
+    }
 }
 
 /// Runtime utility tracking for `Minton (1990)` (`R-130`) Utility-Problem pruning.
@@ -616,6 +658,41 @@ impl ProceduralSkillLibrary {
             true
         } else {
             false
+        }
+    }
+
+    /// Remaps every occurrence of `from` to `to` across compiled skills and buffered wake traces.
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        for sk in &mut self.skills {
+            if sk.concept_id == Some(from) {
+                sk.concept_id = Some(to);
+            }
+            for pre in &mut sk.preconditions {
+                if pre.predicate == from {
+                    pre.predicate = to;
+                }
+            }
+            for add in &mut sk.add_effects {
+                if add.predicate == from {
+                    add.predicate = to;
+                }
+            }
+            for del in &mut sk.del_effects {
+                if del.predicate == from {
+                    del.predicate = to;
+                }
+            }
+            for step in &mut sk.steps {
+                step.remap_concept_id(from, to);
+            }
+        }
+        for trace in &mut self.wake_trace_buffer {
+            for step in trace {
+                step.remap_concept_id(from, to);
+            }
         }
     }
 
@@ -1707,6 +1784,37 @@ pub enum RelationalMotif {
     },
 }
 
+impl RelationalMotif {
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        match self {
+            Self::Chain2Hop { .. } => {}
+            Self::PropertyBundle { properties } => {
+                for (_, cid) in properties.iter_mut() {
+                    if *cid == from {
+                        *cid = to;
+                    }
+                }
+                properties.sort_unstable_by_key(|(k, c)| (*k as u8, c.0));
+                properties.dedup();
+            }
+            Self::ComposedChain {
+                first_predicate,
+                second_predicate,
+            } => {
+                if *first_predicate == from {
+                    *first_predicate = to;
+                }
+                if *second_predicate == from {
+                    *second_predicate = to;
+                }
+            }
+        }
+    }
+}
+
 /// Newly minted relational predicate / property-bundle abstraction (`M125-6`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationalAbstraction {
@@ -1720,6 +1828,15 @@ pub struct RelationalAbstraction {
     pub mdl_gain: f32,
     #[serde(default)]
     pub created_epoch: u64,
+}
+
+impl RelationalAbstraction {
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if self.concept_id == from {
+            self.concept_id = to;
+        }
+        self.motif.remap_concept_id(from, to);
+    }
 }
 
 /// Concrete inference emitted by applying an invented [`RelationalAbstraction`] to an entity (`M125-6`).

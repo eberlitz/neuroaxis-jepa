@@ -92,6 +92,28 @@ impl ConceptValue {
         }
     }
 
+    /// Remaps every `ConceptId` equal to `from` inside this value to `to` (used on sleep unification).
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        match self {
+            Self::Concept(c) if *c == from => *c = to,
+            Self::List(items) => {
+                for item in items {
+                    item.remap_concept_id(from, to);
+                }
+            }
+            Self::Closure { body, captured_env, .. } => {
+                body.remap_concept_id(from, to);
+                for v in captured_env {
+                    v.remap_concept_id(from, to);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Short deterministic descriptor for `ThoughtIR` unfolding (never leaks raw unnamed IDs).
     pub fn display_compact(&self) -> String {
         match self {
@@ -610,6 +632,73 @@ impl ConceptExpr {
             Self::Cmp { left, right, .. } => {
                 left.collect_concepts(out, seen);
                 right.collect_concepts(out, seen);
+            }
+        }
+    }
+
+    /// Remaps every `ConceptId` equal to `from` inside this expression AST to `to`.
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        match self {
+            Self::Var(_) => {}
+            Self::Const(v) => v.remap_concept_id(from, to),
+            Self::Call { concept, args } => {
+                if *concept == from {
+                    *concept = to;
+                }
+                for a in args {
+                    a.remap_concept_id(from, to);
+                }
+            }
+            Self::RelMatch { predicate, args } => {
+                if *predicate == from {
+                    *predicate = to;
+                }
+                for a in args {
+                    a.remap_concept_id(from, to);
+                }
+            }
+            Self::Lambda { body, .. } | Self::Not(body) => body.remap_concept_id(from, to),
+            Self::Map { list, func } => {
+                list.remap_concept_id(from, to);
+                func.remap_concept_id(from, to);
+            }
+            Self::Filter { list, pred } => {
+                list.remap_concept_id(from, to);
+                pred.remap_concept_id(from, to);
+            }
+            Self::Fold { list, init, func } => {
+                list.remap_concept_id(from, to);
+                init.remap_concept_id(from, to);
+                func.remap_concept_id(from, to);
+            }
+            Self::Compose { first, second } => {
+                first.remap_concept_id(from, to);
+                second.remap_concept_id(from, to);
+            }
+            Self::Seq(items) | Self::Fallback(items) | Self::And(items) => {
+                for item in items {
+                    item.remap_concept_id(from, to);
+                }
+            }
+            Self::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                cond.remap_concept_id(from, to);
+                then_br.remap_concept_id(from, to);
+                else_br.remap_concept_id(from, to);
+            }
+            Self::RepeatUntil { cond, body, .. } => {
+                cond.remap_concept_id(from, to);
+                body.remap_concept_id(from, to);
+            }
+            Self::Cmp { left, right, .. } => {
+                left.remap_concept_id(from, to);
+                right.remap_concept_id(from, to);
             }
         }
     }
@@ -1705,6 +1794,116 @@ impl ConceptProgramLibrary {
             .iter()
             .filter(|p| p.status != AbstractionStatus::Retired)
             .count()
+    }
+
+    /// Remaps every occurrence of `from` to `to` across all programs, dependencies, ASTs,
+    /// snapshots, counterexamples, and buffered wake traces (used during sleep unification).
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        for trace in &mut self.wake_traces {
+            trace.expr.remap_concept_id(from, to);
+            for (args, out) in &mut trace.io_samples {
+                for a in args {
+                    a.remap_concept_id(from, to);
+                }
+                out.remap_concept_id(from, to);
+            }
+        }
+
+        let mut from_idx = None;
+        let mut to_idx = None;
+        for (idx, prog) in self.programs.iter_mut().enumerate() {
+            if prog.concept_id == from {
+                from_idx = Some(idx);
+            } else if prog.concept_id == to {
+                to_idx = Some(idx);
+            }
+            for pre in &mut prog.preconditions {
+                pre.remap_concept_id(from, to);
+            }
+            prog.body.remap_concept_id(from, to);
+            let mut new_deps = Vec::with_capacity(prog.dependencies.len());
+            for &dep in &prog.dependencies {
+                let mapped = if dep == from { to } else { dep };
+                let is_self = (prog.concept_id == from && mapped == to)
+                    || (prog.concept_id != from && mapped == prog.concept_id);
+                if !is_self && !new_deps.contains(&mapped) {
+                    new_deps.push(mapped);
+                }
+            }
+            prog.dependencies = new_deps;
+            for snap in &mut prog.success_snapshots {
+                for a in &mut snap.args {
+                    a.remap_concept_id(from, to);
+                }
+                if let Some(ref mut e) = snap.expected {
+                    e.remap_concept_id(from, to);
+                }
+                if let Some(ref mut a) = snap.actual {
+                    a.remap_concept_id(from, to);
+                }
+                if let Some(ref mut r) = snap.recovery_expr {
+                    r.remap_concept_id(from, to);
+                }
+            }
+            for cx in &mut prog.counterexamples {
+                for a in &mut cx.args {
+                    a.remap_concept_id(from, to);
+                }
+                if let Some(ref mut e) = cx.expected {
+                    e.remap_concept_id(from, to);
+                }
+                if let Some(ref mut a) = cx.actual {
+                    a.remap_concept_id(from, to);
+                }
+                if let Some(ref mut r) = cx.recovery_expr {
+                    r.remap_concept_id(from, to);
+                }
+            }
+        }
+
+        match (from_idx, to_idx) {
+            (Some(fi), Some(ti)) => {
+                let removed = self.programs.remove(fi);
+                let target_idx = if fi < ti { ti - 1 } else { ti };
+                if let Some(dst) = self.programs.get_mut(target_idx) {
+                    dst.support = dst.support.saturating_add(removed.support);
+                    dst.stats.uses = dst.stats.uses.saturating_add(removed.stats.uses);
+                    dst.stats.successes =
+                        dst.stats.successes.saturating_add(removed.stats.successes);
+                    dst.stats.total_steps_saved = dst
+                        .stats
+                        .total_steps_saved
+                        .saturating_add(removed.stats.total_steps_saved);
+                    dst.stats.match_attempts = dst
+                        .stats
+                        .match_attempts
+                        .saturating_add(removed.stats.match_attempts);
+                    dst.stats.last_used_epoch =
+                        dst.stats.last_used_epoch.max(removed.stats.last_used_epoch);
+                    for dep in removed.dependencies {
+                        if dep != to && !dst.dependencies.contains(&dep) {
+                            dst.dependencies.push(dep);
+                        }
+                    }
+                    if dst.name_hint.is_empty() && !removed.name_hint.is_empty() {
+                        dst.name_hint = removed.name_hint;
+                    }
+                    if dst.effect_delta_vec.is_empty() && !removed.effect_delta_vec.is_empty() {
+                        dst.effect_delta_vec = removed.effect_delta_vec;
+                    }
+                }
+            }
+            (Some(fi), None) => {
+                if let Some(prog) = self.programs.get_mut(fi) {
+                    prog.concept_id = to;
+                    prog.dependencies.retain(|&d| d != to);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Returns all active `ConceptId`s that directly depend on `cid` (for `M128-3` cascade safety).

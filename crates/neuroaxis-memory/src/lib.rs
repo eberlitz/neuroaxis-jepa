@@ -340,6 +340,51 @@ const GENERIC_CORPUS_RELATION_TARGETS: &[&str] = &[
     "caso", "vez", "dia", "forma", "tipo", "parte", "lugar", "algo", "alguem", "alguém", "pessoa",
 ];
 
+/// Declarative / sleep-induced derivational suffix bridge for cross-lingual cognate alignment (`M137`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CrossLingualSuffixBridge {
+    pub src_suffix: String,
+    pub dst_suffix: String,
+    #[serde(default)]
+    pub support: u32,
+}
+
+/// Default Romance/Germanic derivational suffix bridges (pure data, extensible online in sleep).
+fn default_cross_lingual_suffix_bridges() -> Vec<CrossLingualSuffixBridge> {
+    const SEEDS: &[(&str, &str)] = &[
+        ("cao", "tion"),
+        ("cion", "tion"),
+        ("sao", "sion"),
+        ("sion", "sion"),
+        ("idade", "ity"),
+        ("idad", "ity"),
+        ("dade", "ty"),
+        ("dad", "ty"),
+        ("ismo", "ism"),
+        ("encia", "ence"),
+        ("ancia", "ance"),
+        ("mento", "ment"),
+        ("miento", "ment"),
+        ("logia", "logy"),
+        ("cracia", "cracy"),
+        ("grafia", "graphy"),
+        ("ia", "y"),
+        ("ica", "ic"),
+        ("ica", "ics"),
+        ("heit", "ness"),
+        ("keit", "ty"),
+        ("ung", "tion"),
+    ];
+    SEEDS
+        .iter()
+        .map(|&(src, dst)| CrossLingualSuffixBridge {
+            src_suffix: src.to_string(),
+            dst_suffix: dst.to_string(),
+            support: 0,
+        })
+        .collect()
+}
+
 fn strip_pt_accents(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -349,181 +394,55 @@ fn strip_pt_accents(s: &str) -> String {
             'ó' | 'ô' | 'õ' => 'o',
             'ú' | 'ü' => 'u',
             'ç' => 'c',
+            'ä' => 'a',
+            'ö' => 'o',
             other => other,
         })
         .collect()
 }
 
-fn curated_pt_abstract_en(ascii: &str) -> Option<&'static [&'static str]> {
-    match ascii {
-        "liberdade" => Some(&["freedom", "liberty"]),
-        "verdade" => Some(&["truth"]),
-        "amor" => Some(&["love"]),
-        "medo" => Some(&["fear"]),
-        "paz" => Some(&["peace"]),
-        "guerra" => Some(&["war"]),
-        "tempo" => Some(&["time"]),
-        "conhecimento" => Some(&["knowledge"]),
-        "justica" => Some(&["justice"]),
-        "esperanca" => Some(&["hope"]),
-        "fe" => Some(&["faith"]),
-        "poder" => Some(&["power"]),
-        "vida" => Some(&["life"]),
-        "morte" => Some(&["death"]),
-        "mente" => Some(&["mind"]),
-        "pensamento" => Some(&["thought"]),
-        "razao" => Some(&["reason"]),
-        "valor" => Some(&["value"]),
-        "saude" => Some(&["health"]),
-        "forca" => Some(&["strength", "force"]),
-        "trabalho" => Some(&["work"]),
-        "arte" => Some(&["art"]),
-        "natureza" => Some(&["nature"]),
-        "mundo" => Some(&["world"]),
-        "sabedoria" => Some(&["wisdom"]),
-        "coragem" => Some(&["courage"]),
-        "beleza" => Some(&["beauty"]),
-        "perigo" => Some(&["danger"]),
-        "silencio" => Some(&["silence"]),
-        "sonho" => Some(&["dream"]),
-        "lei" => Some(&["law"]),
-        "ciencia" => Some(&["science"]),
-        "musica" => Some(&["music"]),
-        "memoria" => Some(&["memory"]),
-        "historia" => Some(&["history"]),
-        "teoria" => Some(&["theory"]),
-        "energia" => Some(&["energy"]),
-        "filosofia" => Some(&["philosophy"]),
-        "economia" => Some(&["economy"]),
-        "politica" => Some(&["politics", "policy"]),
-        "cultura" => Some(&["culture"]),
-        "sociedade" => Some(&["society"]),
-        "democracia" => Some(&["democracy"]),
-        "felicidade" => Some(&["happiness"]),
-        "tristeza" => Some(&["sadness"]),
-        "raiva" => Some(&["anger"]),
-        "alegria" => Some(&["joy"]),
-        "dor" => Some(&["pain"]),
-        "culpa" => Some(&["guilt"]),
-        "orgulho" => Some(&["pride"]),
-        "honra" => Some(&["honor"]),
-        "dever" => Some(&["duty"]),
-        "destino" => Some(&["destiny", "fate"]),
-        "sorte" => Some(&["luck"]),
-        "caos" => Some(&["chaos"]),
-        "ordem" => Some(&["order"]),
-        "regra" => Some(&["rule"]),
-        "ideia" => Some(&["idea"]),
-        "conceito" => Some(&["concept"]),
-        "linguagem" => Some(&["language"]),
-        "espaco" => Some(&["space"]),
-        "materia" => Some(&["matter"]),
-        "movimento" => Some(&["motion", "movement"]),
-        "mudanca" => Some(&["change"]),
-        "crescimento" => Some(&["growth"]),
-        "sistema" => Some(&["system"]),
-        "estrutura" => Some(&["structure"]),
-        "funcao" => Some(&["function"]),
-        "processo" => Some(&["process"]),
-        "metodo" => Some(&["method"]),
-        "problema" => Some(&["problem"]),
-        "solucao" => Some(&["solution"]),
-        "fato" => Some(&["fact"]),
-        "prova" => Some(&["proof", "evidence"]),
-        "risco" => Some(&["risk"]),
-        "governo" => Some(&["government"]),
-        "estado" => Some(&["state"]),
-        "nacao" => Some(&["nation"]),
-        "proposito" => Some(&["purpose"]),
-        "significado" => Some(&["meaning"]),
-        "emocao" => Some(&["emotion"]),
-        "sentimento" => Some(&["feeling", "sentiment"]),
-        "psicologia" => Some(&["psychology"]),
-        _ => None,
-    }
-}
-
-/// Returns candidate English abstract surface equivalents for a Portuguese abstract noun surface
-/// via a compact curated core table plus systematic Romance suffix cognate transforms.
-/// Identical spellings (`en == pt`, e.g. English loanwords `"sun"` / `"rust"`) are excluded.
-pub fn bilingual_abstract_en_candidates(pt_surface: &str) -> Vec<String> {
-    let raw = pt_surface.trim().to_lowercase();
+/// Generates cognate target-language candidate stems using declarative/learned suffix bridges.
+pub fn bilingual_abstract_candidates_with_bridges(
+    surface: &str,
+    bridges: &[CrossLingualSuffixBridge],
+) -> Vec<String> {
+    let raw = surface.trim().to_lowercase();
     let ascii = strip_pt_accents(&raw);
-    if ascii.chars().count() < 2 {
+    if ascii.chars().count() < 5 {
         return Vec::new();
     }
 
     let mut out: Vec<String> = Vec::new();
-    if let Some(curated) = curated_pt_abstract_en(&ascii) {
-        for &c in curated {
-            out.push(c.to_string());
+    let mut push_stem = |cand: String| {
+        if cand != raw && cand != ascii && !out.contains(&cand) {
+            out.push(cand);
         }
-    }
-
-    if ascii.len() >= 5 {
-        let mut push_stem = |cand: String| {
-            if cand != raw && cand != ascii && !out.contains(&cand) {
-                out.push(cand);
-            }
-        };
-        if let Some(stem) = ascii.strip_suffix("cao") {
-            push_stem(format!("{stem}tion"));
+    };
+    for bridge in bridges {
+        if ascii.len() < bridge.src_suffix.len() + 3 {
+            continue;
         }
-        if let Some(stem) = ascii.strip_suffix("sao") {
-            push_stem(format!("{stem}sion"));
-        }
-        if let Some(stem) = ascii.strip_suffix("idade") {
-            push_stem(format!("{stem}ity"));
-        }
-        if let Some(stem) = ascii.strip_suffix("dade") {
-            push_stem(format!("{stem}ty"));
-        }
-        if let Some(stem) = ascii.strip_suffix("ismo") {
-            push_stem(format!("{stem}ism"));
-        }
-        if let Some(stem) = ascii.strip_suffix("encia") {
-            push_stem(format!("{stem}ence"));
-        }
-        if let Some(stem) = ascii.strip_suffix("ancia") {
-            push_stem(format!("{stem}ance"));
-        }
-        if let Some(stem) = ascii.strip_suffix("mento") {
-            push_stem(format!("{stem}ment"));
-        }
-        if let Some(stem) = ascii.strip_suffix("logia") {
-            push_stem(format!("{stem}logy"));
-        }
-        if let Some(stem) = ascii.strip_suffix("cracia") {
-            push_stem(format!("{stem}cracy"));
-        }
-        if let Some(stem) = ascii.strip_suffix("grafia") {
-            push_stem(format!("{stem}graphy"));
-        }
-        if ascii.len() >= 6 {
-            if let Some(stem) = ascii.strip_suffix("ia") {
-                let c = format!("{stem}y");
-                if let Some(rest) = c.strip_prefix('f') {
+        if let Some(stem) = ascii.strip_suffix(bridge.src_suffix.as_str()) {
+            let cand = format!("{stem}{}", bridge.dst_suffix);
+            if bridge.src_suffix == "ia" || bridge.src_suffix == "ica" {
+                if ascii.len() < 6 {
+                    continue;
+                }
+                if let Some(rest) = cand.strip_prefix('f') {
                     push_stem(format!("ph{rest}"));
                 }
-                push_stem(c);
             }
-        }
-        if let Some(stem) = ascii.strip_suffix("ica") {
-            let ic = format!("{stem}ic");
-            let ics = format!("{stem}ics");
-            if let Some(rest) = ic.strip_prefix('f') {
-                push_stem(format!("ph{rest}"));
-            }
-            if let Some(rest) = ics.strip_prefix('f') {
-                push_stem(format!("ph{rest}"));
-            }
-            push_stem(ic);
-            push_stem(ics);
+            push_stem(cand);
         }
     }
 
     out.retain(|c| c != &raw && c != &ascii);
     out
+}
+
+/// Compatibility helper using only the declarative derivational suffix bridges (zero dictionary!).
+pub fn bilingual_abstract_en_candidates(pt_surface: &str) -> Vec<String> {
+    bilingual_abstract_candidates_with_bridges(pt_surface, &default_cross_lingual_suffix_bridges())
 }
 
 /// Captured syntactic frame context around a concept occurrence, retained for
@@ -909,6 +828,8 @@ struct AssociativeMemorySnapshot {
     relational_abstractions: Vec<RelationalAbstraction>,
     #[serde(default)]
     concept_programs: Option<ConceptProgramLibrary>,
+    #[serde(default)]
+    cross_lingual_suffix_bridges: Vec<CrossLingualSuffixBridge>,
 }
 
 #[derive(Debug, Clone)]
@@ -1248,6 +1169,8 @@ pub struct AssociativeMemory {
     relational_abstractions: Vec<RelationalAbstraction>,
     /// Unified dual-faced `ConceptProgram` AST library (`M128-1`, CBOR/WAL backwards-compatible).
     concept_programs: ConceptProgramLibrary,
+    /// Declarative & sleep-induced cross-lingual derivational suffix bridges (`M137`).
+    cross_lingual_suffix_bridges: Vec<CrossLingualSuffixBridge>,
 }
 
 impl AssociativeMemory {
@@ -1305,6 +1228,7 @@ impl AssociativeMemory {
             speaker_memory: SpeakerMemory::default(),
             relational_abstractions: Vec::new(),
             concept_programs: ConceptProgramLibrary::default(),
+            cross_lingual_suffix_bridges: default_cross_lingual_suffix_bridges(),
         }
     }
 
@@ -1331,6 +1255,20 @@ impl AssociativeMemory {
             .get(lang)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Returns all `(surface, hits)` lexicon entries bound under `lang` (`M137`).
+    pub fn lexicon_entries_for_lang(&self, lang: &LanguageTag) -> Vec<(&str, &[(ConceptId, f32)])> {
+        self.lexicon
+            .iter()
+            .filter_map(|((l, surf), hits)| {
+                if l == lang {
+                    Some((surf.as_str(), hits.as_slice()))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Returns all grounded languages present in canonical labels or non-provisional lexicon
@@ -1479,7 +1417,7 @@ impl AssociativeMemory {
         }
 
         let new_id = self.insert_concept(
-            SemanticCategory::Unknown,
+            SemanticCategory::Abstract,
             PartOfSpeech::Unknown,
             None,
             emb,
@@ -2826,6 +2764,7 @@ impl AssociativeMemory {
             exercise_count: 0,
             last_exercised_epoch: origin_epoch,
             stability: 1.0,
+            is_ontology_root: false,
         };
 
         let norm_emb = l2_normalize(&embedding);
@@ -5685,102 +5624,356 @@ impl AssociativeMemory {
         }
     }
 
+    /// Returns `true` when `cid` is an invented abstraction (program, procedural skill, or
+    /// relational abstraction) reified inside `AssociativeMemory` (`M137`).
+    pub fn is_invented_abstraction(&self, cid: ConceptId) -> bool {
+        let c = self.canonical_id(cid);
+        self.concept_programs.get(c).is_some()
+            || self
+                .procedural_skills
+                .skills
+                .iter()
+                .any(|s| s.concept_id == Some(c))
+            || self
+                .relational_abstractions
+                .iter()
+                .any(|ra| ra.concept_id == c)
+    }
+
+    /// Returns `true` for generic meta-ontology root nouns excluded from emergent categories (`M137`).
+    fn is_generic_ontology_root(&self, cid: ConceptId) -> bool {
+        let c = self.canonical_id(cid);
+        if self
+            .concepts
+            .get(&c)
+            .is_some_and(|node| node.is_ontology_root)
+        {
+            return true;
+        }
+        let dict_hyponyms = self
+            .relations
+            .iter()
+            .filter(|r| {
+                r.relation == SemanticRelationKind::Hypernym
+                    && r.source == RelationSource::Dictionary
+                    && r.target == c
+            })
+            .count();
+        dict_hyponyms >= 24
+    }
+
+    /// Exposes active cross-lingual derivational suffix bridges (`M137`).
+    pub fn cross_lingual_suffix_bridges(&self) -> &[CrossLingualSuffixBridge] {
+        &self.cross_lingual_suffix_bridges
+    }
+
+    /// Induces new cross-lingual derivational suffix bridges from already-unified bilingual
+    /// concept pairs (`>= 2` distinct stem pairs sharing `(src_suffix, dst_suffix)`).
+    /// Runs in `O(|lexicon|)` via single-pass grouping by canonical `ConceptId` (`M137`).
+    fn induce_cross_lingual_suffix_bridges_in_sleep(&mut self) {
+        let mut by_cid: HashMap<ConceptId, HashMap<&str, Vec<String>>> = HashMap::new();
+        for ((lang, surf), hits) in &self.lexicon {
+            let ascii = strip_pt_accents(&surf.trim().to_lowercase());
+            if ascii.len() < 5 {
+                continue;
+            }
+            for &(h, _) in hits {
+                let cid = self.canonical_id(h);
+                by_cid
+                    .entry(cid)
+                    .or_default()
+                    .entry(lang.as_str())
+                    .or_default()
+                    .push(ascii.clone());
+            }
+        }
+        let mut counts: HashMap<(String, String), u32> = HashMap::new();
+        for langs in by_cid.values() {
+            if langs.len() < 2 {
+                continue;
+            }
+            let mut lang_keys: Vec<&str> = langs.keys().copied().collect();
+            lang_keys.sort_unstable();
+            for i in 0..lang_keys.len() {
+                for j in (i + 1)..lang_keys.len() {
+                    for sa in &langs[lang_keys[i]] {
+                        for sb in &langs[lang_keys[j]] {
+                            if sa == sb {
+                                continue;
+                            }
+                            let prefix_len = sa
+                                .chars()
+                                .zip(sb.chars())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            if prefix_len < 3 {
+                                continue;
+                            }
+                            let suf_a: String = sa.chars().skip(prefix_len).collect();
+                            let suf_b: String = sb.chars().skip(prefix_len).collect();
+                            if (1..=6).contains(&suf_a.len()) && (1..=6).contains(&suf_b.len()) {
+                                *counts.entry((suf_a, suf_b)).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ((src_s, dst_s), cnt) in counts {
+            if cnt < 2 {
+                continue;
+            }
+            if let Some(existing) = self
+                .cross_lingual_suffix_bridges
+                .iter_mut()
+                .find(|b| b.src_suffix == src_s && b.dst_suffix == dst_s)
+            {
+                existing.support = existing.support.max(cnt);
+            } else {
+                self.cross_lingual_suffix_bridges
+                    .push(CrossLingualSuffixBridge {
+                        src_suffix: src_s,
+                        dst_suffix: dst_s,
+                        support: cnt,
+                    });
+            }
+        }
+    }
+
+    /// Language-agnostic sleep alignment connecting ungrounded concepts across any languages
+    /// via (1) declarative/sleep-induced derivational suffix bridges and (2) 2nd-order typed-
+    /// relation / grounded-Hebbian pivot neighborhood overlap (`>= 2` shared pivots, Jaccard `>= 0.50`,
+    /// strict homograph/loanword exclusion). Zero hardcoded bilingual word dictionaries (`M137`).
     fn align_cross_lingual_abstract_concepts_in_sleep(&mut self, epoch: u64) {
-        let mut en_bound_cids: HashSet<ConceptId> = HashSet::new();
-        for ((lang, _), hits) in &self.lexicon {
-            if lang.as_str() == "en" {
-                for &(cid, _) in hits {
-                    en_bound_cids.insert(self.canonical_id(cid));
+        self.induce_cross_lingual_suffix_bridges_in_sleep();
+
+        let is_closed = |pos: PartOfSpeech| {
+            matches!(
+                pos,
+                PartOfSpeech::Verb
+                    | PartOfSpeech::MotionVerb
+                    | PartOfSpeech::Determiner
+                    | PartOfSpeech::Pronoun
+                    | PartOfSpeech::Conjunction
+                    | PartOfSpeech::Preposition
+                    | PartOfSpeech::SpatialPreposition
+            )
+        };
+
+        let mut grounded_cids: Vec<ConceptId> = Vec::new();
+        let mut grounded_sigs: HashMap<ConceptId, HashSet<(u8, ConceptId)>> = HashMap::new();
+        let mut grounded_labels: HashMap<ConceptId, HashSet<String>> = HashMap::new();
+        for (&cid, node) in &self.concepts {
+            if !self.is_grounded_lexicon_concept(cid) || is_closed(node.canonical_pos) {
+                continue;
+            }
+            if node.category != SemanticCategory::Abstract
+                && !matches!(node.canonical_pos, PartOfSpeech::Noun)
+            {
+                continue;
+            }
+            grounded_cids.push(cid);
+            let mut sig: HashSet<(u8, ConceptId)> = HashSet::new();
+            for rel in self.all_relations_for(cid) {
+                if rel.is_confirmed() && rel.source != RelationSource::ThoughtHypothesis {
+                    let tgt = self.canonical_id(rel.target);
+                    if tgt != cid && self.is_grounded_lexicon_concept(tgt) {
+                        sig.insert((rel.relation as u8, tgt));
+                    }
+                }
+            }
+            if let Some(&row) = self.concept_to_row.get(&cid) {
+                if let Some(adj) = self.synapses.get(row) {
+                    for &(nbr, w) in adj {
+                        let cn = self.canonical_id(nbr);
+                        if w >= 0.45 && cn != cid && self.is_grounded_lexicon_concept(cn) {
+                            sig.insert((255, cn));
+                        }
+                    }
+                }
+            }
+            if !sig.is_empty() {
+                grounded_sigs.insert(cid, sig);
+            }
+        }
+        grounded_cids.sort_unstable();
+
+        // Inverted index for O(degree) Path-B neighborhood matching (`M137`).
+        let mut pivot_to_dsts: HashMap<(u8, ConceptId), Vec<ConceptId>> = HashMap::new();
+        for (&cid, sig) in &grounded_sigs {
+            for &edge in sig {
+                pivot_to_dsts.entry(edge).or_default().push(cid);
+            }
+        }
+        for dsts in pivot_to_dsts.values_mut() {
+            dsts.sort_unstable();
+        }
+
+        // Pre-index grounded concepts by ASCII surface for O(1) Path-A lookup (`M137`).
+        let mut grounded_by_ascii: HashMap<String, Vec<(LanguageTag, ConceptId)>> = HashMap::new();
+        for ((dst_lang, surf), hits) in &self.lexicon {
+            let ascii = strip_pt_accents(&surf.trim().to_lowercase());
+            for &(raw, _) in hits {
+                let c = self.canonical_id(raw);
+                if grounded_sigs.contains_key(&c) || self.is_grounded_lexicon_concept(c) {
+                    grounded_labels.entry(c).or_default().insert(ascii.clone());
+                    grounded_by_ascii
+                        .entry(ascii.clone())
+                        .or_default()
+                        .push((dst_lang.clone(), c));
                 }
             }
         }
 
-        let en = LanguageTag::en();
-        let mut seen_pt: HashSet<ConceptId> = HashSet::new();
+        let mut seen_src: HashSet<ConceptId> = HashSet::new();
         let mut pairs: Vec<(ConceptId, ConceptId)> = Vec::new();
+        let bridges = self.cross_lingual_suffix_bridges.clone();
 
-        for ((lang, pt_surface), hits) in &self.lexicon {
-            if lang.as_str() != "pt" {
-                continue;
-            }
-            let candidates = bilingual_abstract_en_candidates(pt_surface);
-            if candidates.is_empty() {
-                continue;
-            }
-            let ascii = strip_pt_accents(&pt_surface.trim().to_lowercase());
-            let is_curated = curated_pt_abstract_en(&ascii).is_some();
+        for ((src_lang, src_surface), hits) in &self.lexicon {
+            let src_ascii = strip_pt_accents(&src_surface.trim().to_lowercase());
+            let candidates = bilingual_abstract_candidates_with_bridges(src_surface, &bridges);
 
-            for &(raw_pt_cid, _) in hits {
-                let pt_cid = self.canonical_id(raw_pt_cid);
-                if en_bound_cids.contains(&pt_cid)
-                    || seen_pt.contains(&pt_cid)
-                    || self.is_grounded_lexicon_concept(pt_cid)
-                {
+            for &(raw_src_cid, _) in hits {
+                let src_cid = self.canonical_id(raw_src_cid);
+                if seen_src.contains(&src_cid) || self.is_grounded_lexicon_concept(src_cid) {
                     continue;
                 }
-                let Some(pt_node) = self.concepts.get(&pt_cid) else {
+                let Some(src_node) = self.concepts.get(&src_cid) else {
                     continue;
                 };
-                if matches!(
-                    pt_node.canonical_pos,
-                    PartOfSpeech::Verb
-                        | PartOfSpeech::MotionVerb
-                        | PartOfSpeech::Determiner
-                        | PartOfSpeech::Pronoun
-                        | PartOfSpeech::Conjunction
-                        | PartOfSpeech::Preposition
-                        | PartOfSpeech::SpatialPreposition
-                ) {
+                if is_closed(src_node.canonical_pos) || src_node.nameless {
                     continue;
                 }
 
-                let mut matched_en: Option<ConceptId> = None;
-                for en_cand in &candidates {
-                    let Some(en_hits) = self.lexicon.get(&(en.clone(), en_cand.clone())) else {
-                        continue;
-                    };
-                    for &(raw_en_cid, _) in en_hits {
-                        let en_cid = self.canonical_id(raw_en_cid);
-                        if en_cid == pt_cid || !self.is_grounded_lexicon_concept(en_cid) {
+                let mut matched_dst: Option<ConceptId> = None;
+
+                // Path A: Derivational cognate suffix bridge (O(1) lookup via `grounded_by_ascii`).
+                if !candidates.is_empty() {
+                    'cand: for cand_surf in &candidates {
+                        if *cand_surf == src_ascii {
                             continue;
                         }
-                        let Some(en_node) = self.concepts.get(&en_cid) else {
+                        let Some(dst_entries) = grounded_by_ascii.get(cand_surf) else {
                             continue;
                         };
-                        if matches!(
-                            en_node.canonical_pos,
-                            PartOfSpeech::Verb
-                                | PartOfSpeech::MotionVerb
-                                | PartOfSpeech::Determiner
-                                | PartOfSpeech::Pronoun
-                                | PartOfSpeech::Conjunction
-                                | PartOfSpeech::Preposition
-                                | PartOfSpeech::SpatialPreposition
-                        ) {
-                            continue;
+                        for (dst_lang, dst_cid_ref) in dst_entries {
+                            if dst_lang == src_lang {
+                                continue;
+                            }
+                            let dst_cid = *dst_cid_ref;
+                            if dst_cid == src_cid {
+                                continue;
+                            }
+                            let Some(dst_node) = self.concepts.get(&dst_cid) else {
+                                continue;
+                            };
+                            if is_closed(dst_node.canonical_pos) {
+                                continue;
+                            }
+                            let valid_cat = dst_node.category == SemanticCategory::Abstract
+                                || (matches!(dst_node.canonical_pos, PartOfSpeech::Noun)
+                                    && src_node.category == SemanticCategory::Abstract);
+                            if valid_cat {
+                                matched_dst = Some(dst_cid);
+                                break 'cand;
+                            }
                         }
-                        let valid_cat = en_node.category == SemanticCategory::Abstract
-                            || (matches!(en_node.canonical_pos, PartOfSpeech::Noun)
-                                && (is_curated || pt_node.category == SemanticCategory::Abstract));
-                        if valid_cat {
-                            matched_en = Some(en_cid);
-                            break;
-                        }
-                    }
-                    if matched_en.is_some() {
-                        break;
                     }
                 }
 
-                if let Some(en_cid) = matched_en {
-                    seen_pt.insert(pt_cid);
-                    pairs.push((en_cid, pt_cid));
+                // Path B: Language-agnostic 2nd-order typed-relation / grounded-pivot neighborhood
+                // via inverted index (`O(degree)`, zero `O(|V|^2)` scan).
+                if matched_dst.is_none() {
+                    let mut src_sig: HashSet<(u8, ConceptId)> = HashSet::new();
+                    for rel in self.all_relations_for(src_cid) {
+                        if rel.is_confirmed() && rel.source != RelationSource::ThoughtHypothesis {
+                            let tgt = self.canonical_id(rel.target);
+                            if tgt != src_cid && self.is_grounded_lexicon_concept(tgt) {
+                                src_sig.insert((rel.relation as u8, tgt));
+                            }
+                        }
+                    }
+                    if let Some(&row) = self.concept_to_row.get(&src_cid) {
+                        if let Some(adj) = self.synapses.get(row) {
+                            for &(nbr, w) in adj {
+                                let cn = self.canonical_id(nbr);
+                                if w >= 0.45 && cn != src_cid && self.is_grounded_lexicon_concept(cn)
+                                {
+                                    src_sig.insert((255, cn));
+                                }
+                            }
+                        }
+                    }
+                    if src_sig.len() >= 2 {
+                        let mut inter_counts: HashMap<ConceptId, usize> = HashMap::new();
+                        for edge in &src_sig {
+                            if let Some(dsts) = pivot_to_dsts.get(edge) {
+                                if dsts.len() > 512 {
+                                    continue;
+                                }
+                                for &dst_cid in dsts {
+                                    if dst_cid != src_cid {
+                                        *inter_counts.entry(dst_cid).or_insert(0) += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let mut best: Option<(ConceptId, f32, usize)> = None;
+                        let mut runner_up = 0.0f32;
+                        let mut cand_list: Vec<(ConceptId, usize)> =
+                            inter_counts.into_iter().filter(|&(_, c)| c >= 2).collect();
+                        cand_list.sort_unstable_by_key(|&(cid, _)| cid.0);
+                        for (dst_cid, inter) in cand_list {
+                            if grounded_labels
+                                .get(&dst_cid)
+                                .is_some_and(|ls| ls.contains(&src_ascii))
+                            {
+                                continue;
+                            }
+                            let Some(dst_sig) = grounded_sigs.get(&dst_cid) else {
+                                continue;
+                            };
+                            let union = (src_sig.len() + dst_sig.len() - inter).max(1);
+                            let jaccard = inter as f32 / union as f32;
+                            if jaccard >= 0.50 {
+                                match best {
+                                    Some((_, bs, _)) if jaccard > bs => {
+                                        runner_up = bs;
+                                        best = Some((dst_cid, jaccard, inter));
+                                    }
+                                    None => {
+                                        best = Some((dst_cid, jaccard, inter));
+                                    }
+                                    _ if jaccard > runner_up => {
+                                        runner_up = jaccard;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some((dst_cid, bs, _)) = best {
+                            if bs - runner_up >= 0.15 {
+                                matched_dst = Some(dst_cid);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(dst_cid) = matched_dst {
+                    let already_in_src = self.lexicon.iter().any(|((l, _), hs)| {
+                        l == src_lang
+                            && hs.iter().any(|&(c, _)| self.canonical_id(c) == dst_cid)
+                    });
+                    if !already_in_src {
+                        seen_src.insert(src_cid);
+                        pairs.push((dst_cid, src_cid));
+                    }
                 }
             }
         }
 
-        for (en_cid, pt_cid) in pairs {
-            self.record_explicit_identity(en_cid, pt_cid, epoch);
+        for (dst_cid, src_cid) in pairs {
+            self.record_explicit_identity(dst_cid, src_cid, epoch);
         }
     }
 
@@ -5803,11 +5996,34 @@ impl AssociativeMemory {
         if self.visual_prototypes.contains_key(&b) && !mods_b.contains(&ModalityId::vision()) {
             mods_b.push(ModalityId::vision());
         }
-        !mods_a.iter().any(|ma| mods_b.contains(ma))
+        (!mods_a.is_empty() || !mods_b.is_empty())
+            && !mods_a.iter().any(|ma| mods_b.contains(ma))
+    }
+
+    /// True iff one concept is a nameless invented abstraction and the other is a named
+    /// non-abstraction lexical concept that is ungrounded or already `SemanticCategory::Abstract`.
+    /// Enables Wake->Sleep lexical naming of invented `L1..Lk` concepts without merging into
+    /// grounded concrete nouns (`M137`).
+    fn is_abstraction_lexical_naming_pair(&self, ca: ConceptId, cb: ConceptId) -> bool {
+        let check = |abs_id: ConceptId, lex_id: ConceptId| -> bool {
+            if !self.is_nameless(abs_id) || !self.is_invented_abstraction(abs_id) {
+                return false;
+            }
+            if self.is_nameless(lex_id) || self.is_invented_abstraction(lex_id) {
+                return false;
+            }
+            let Some(lex_node) = self.concepts.get(&lex_id) else {
+                return false;
+            };
+            !self.is_grounded_lexicon_concept(lex_id)
+                || lex_node.category == SemanticCategory::Abstract
+        };
+        check(ca, cb) || check(cb, ca)
     }
 
     /// Records cross-modal co-activation evidence between `a` and `b` during wakefulness,
-    /// guarded so only complementary modalities with at least one nameless concept accumulate merge evidence.
+    /// guarded so only complementary modalities OR invented-abstraction lexical naming pairs
+    /// with at least one nameless concept accumulate merge evidence (`M137`).
     pub fn record_cross_modal_coactivation(
         &mut self,
         a: ConceptId,
@@ -5839,7 +6055,9 @@ impl AssociativeMemory {
         if !self.is_nameless(ca) && !self.is_nameless(cb) {
             return false;
         }
-        if !self.has_disjoint_perceptual_modalities(ca, cb) {
+        if !self.has_disjoint_perceptual_modalities(ca, cb)
+            && !self.is_abstraction_lexical_naming_pair(ca, cb)
+        {
             return false;
         }
         let key = if ca <= cb { (ca, cb) } else { (cb, ca) };
@@ -5933,7 +6151,8 @@ impl AssociativeMemory {
             }
             if ev.explicit_links == 0
                 && ((!self.is_nameless(ca) && !self.is_nameless(cb))
-                    || !self.has_disjoint_perceptual_modalities(ca, cb))
+                    || (!self.has_disjoint_perceptual_modalities(ca, cb)
+                        && !self.is_abstraction_lexical_naming_pair(ca, cb)))
             {
                 continue;
             }
@@ -6103,9 +6322,17 @@ impl AssociativeMemory {
             let now_has_vis = self.visual_prototypes.contains_key(&keep);
             if let Some(keep_node) = self.concepts.get_mut(&keep) {
                 keep_node.has_visual_prototype = now_has_vis;
-                if keep_node.definition.is_none() {
-                    if let Some(ref an) = abs_node {
+                if let Some(ref an) = abs_node {
+                    if keep_node.definition.is_none() {
                         keep_node.definition = an.definition.clone();
+                    }
+                    if an.category == SemanticCategory::Abstract
+                        && keep_node.category == SemanticCategory::Unknown
+                    {
+                        keep_node.category = SemanticCategory::Abstract;
+                    }
+                    if an.is_ontology_root {
+                        keep_node.is_ontology_root = true;
                     }
                 }
                 if migrated_lex {
@@ -6179,7 +6406,13 @@ impl AssociativeMemory {
                 }
             }
 
-            // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence.
+            // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence
+            //    plus ConceptProgram, ProceduralSkill, and RelationalAbstraction references (`M137`).
+            self.concept_programs.remap_concept_id(absorbed, keep);
+            self.procedural_skills.remap_concept_id(absorbed, keep);
+            for ra in &mut self.relational_abstractions {
+                ra.remap_concept_id(absorbed, keep);
+            }
             self.speaker_memory.remap_concept_id(absorbed, keep);
             self.epistemic_state.remap_agent_id(absorbed, keep);
             self.change_tracker.epistemic_dirty = true;
@@ -6323,13 +6556,10 @@ impl AssociativeMemory {
             {
                 continue;
             }
-            let anchor_en = self.label_for(anchor_cid, &LanguageTag::en());
-            if matches!(
-                anchor_en.as_str(),
-                "place" | "object" | "thing" | "action" | "property"
-            ) {
+            if self.is_generic_ontology_root(anchor_cid) {
                 continue;
             }
+            let anchor_en = self.label_for(anchor_cid, &LanguageTag::en());
             let Some(anchor_emb) = self.concept_embedding(anchor_cid).map(ToOwned::to_owned) else {
                 continue;
             };
@@ -8729,6 +8959,7 @@ impl AssociativeMemory {
             } else {
                 Some(self.concept_programs.clone())
             },
+            cross_lingual_suffix_bridges: self.cross_lingual_suffix_bridges.clone(),
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -8957,6 +9188,11 @@ impl AssociativeMemory {
             speaker_memory: snap.speaker_memory.unwrap_or_default(),
             relational_abstractions: snap.relational_abstractions,
             concept_programs: snap.concept_programs.unwrap_or_default(),
+            cross_lingual_suffix_bridges: if snap.cross_lingual_suffix_bridges.is_empty() {
+                default_cross_lingual_suffix_bridges()
+            } else {
+                snap.cross_lingual_suffix_bridges
+            },
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
@@ -10004,6 +10240,14 @@ pub fn seed_english_lexicon(dim: usize) -> AssociativeMemory {
             visual_proto,
             0,
         ) {
+            if matches!(
+                entry.word,
+                "object" | "action" | "property" | "place" | "thing"
+            ) {
+                if let Some(node) = mem.concepts.get_mut(&cid) {
+                    node.is_ontology_root = true;
+                }
+            }
             mem.bind_lexeme_hebbian(entry.word, LanguageTag::en(), cid, 0.95);
             word_ids.insert(entry.word, cid);
         }
@@ -13599,6 +13843,7 @@ mod tests {
             )
             .unwrap();
         mem.bind_lexeme_hebbian("freedom", en.clone(), en_freedom, 0.95);
+        mem.bind_lexeme_hebbian("liberty", en.clone(), en_freedom, 0.95);
         mem.bind_lexeme_hebbian("energy", en.clone(), en_energy, 0.95);
         mem.bind_lexeme_hebbian("music", en.clone(), en_music, 0.95);
         mem.bind_lexeme_hebbian("sun", en.clone(), en_sun, 0.95);
@@ -16096,5 +16341,118 @@ mod m97_priming_tests {
         assert!(hits[0].1 > hits[1].1);
         assert!(hits[0].1.is_finite() && hits[1].1.is_finite());
         assert!(hits[1].1 <= 1.2, "score must stay bounded");
+    }
+
+    #[test]
+    fn m137_sleep_unification_remaps_concept_program_and_names_invented_abstraction() {
+        let mut mem = AssociativeMemory::new(16);
+        let en = LanguageTag::en();
+
+        // 1. Invented abstractions mint with SemanticCategory::Abstract and nameless == true.
+        let abs_l1 = mem.mint_abstraction_concept(&[], None, 1).expect("mint abs_l1");
+        let abs_node = mem.concept(abs_l1).expect("abs node exists");
+        assert_eq!(abs_node.category, SemanticCategory::Abstract);
+        assert!(abs_node.nameless);
+
+        // Register L1 program + L2 program calling L1 in both body and dependencies.
+        let l2_cid = mem.mint_abstraction_concept(&[abs_l1], None, 1).expect("mint l2");
+        let l1_prog = neuroaxis_core::ConceptProgram {
+            concept_id: abs_l1,
+            name_hint: "abs_l1".to_string(),
+            arity: 1,
+            param_types: vec![neuroaxis_core::ConceptType::Int],
+            return_type: neuroaxis_core::ConceptType::Int,
+            preconditions: Vec::new(),
+            body: neuroaxis_core::ConceptExpr::Var(0),
+            abstraction_level: 1,
+            status: neuroaxis_core::AbstractionStatus::Verified,
+            mdl_gain: 2.0,
+            support: 3,
+            stats: neuroaxis_core::SkillUtilityStats::default(),
+            effect_delta_vec: deterministic_unit_vec(11, 16),
+            dependencies: Vec::new(),
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        };
+        let l2_prog = neuroaxis_core::ConceptProgram {
+            concept_id: l2_cid,
+            name_hint: "abs_l2".to_string(),
+            arity: 1,
+            param_types: vec![neuroaxis_core::ConceptType::Int],
+            return_type: neuroaxis_core::ConceptType::Int,
+            preconditions: Vec::new(),
+            body: neuroaxis_core::ConceptExpr::Call {
+                concept: abs_l1,
+                args: vec![neuroaxis_core::ConceptExpr::Var(0)],
+            },
+            abstraction_level: 2,
+            status: neuroaxis_core::AbstractionStatus::Verified,
+            mdl_gain: 3.0,
+            support: 3,
+            stats: neuroaxis_core::SkillUtilityStats::default(),
+            effect_delta_vec: deterministic_unit_vec(22, 16),
+            dependencies: vec![abs_l1],
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        };
+        mem.register_concept_program(l1_prog);
+        mem.register_concept_program(l2_prog);
+
+        // 2. Two arbitrary modality-less non-abstraction concepts must NOT accumulate merge evidence.
+        let c1 = mem
+            .induce_anchor_noun("alpha_plain", en.clone(), &deterministic_unit_vec(31, 16), 1)
+            .expect("c1");
+        let c2 = mem
+            .induce_anchor_noun("beta_plain", en.clone(), &deterministic_unit_vec(32, 16), 1)
+            .expect("c2");
+        assert!(!mem.record_cross_modal_coactivation(c1, c2, 0.95, 2));
+
+        // 3. Novel lexical concept co-occurs with active nameless L1 abstraction across episodes.
+        let word_cid = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Unknown,
+                PartOfSpeech::Noun,
+                None,
+                None,
+                deterministic_unit_vec(40, 16),
+                None,
+                1,
+            )
+            .expect("word_cid");
+        mem.bind_lexeme_hebbian("bottleneck", en.clone(), word_cid, 0.95);
+        assert_eq!(mem.concept(word_cid).expect("word node").category, SemanticCategory::Unknown);
+        for ep in 2..=5u64 {
+            assert!(
+                mem.record_cross_modal_coactivation(abs_l1, word_cid, 0.95, ep),
+                "expected abstraction-lexical naming pair to accumulate evidence"
+            );
+        }
+
+        // 4. Sleep unification merges abs_l1 -> word_cid, promotes Abstract, and remaps L1 & L2 ASTs.
+        let merged = mem.unify_concepts_in_sleep(&SleepConfig::default());
+        assert!(!merged.is_empty(), "expected abs_l1 -> word_cid unification");
+        assert_eq!(mem.canonical_id(abs_l1), mem.canonical_id(word_cid));
+        let keep = mem.canonical_id(word_cid);
+        assert_eq!(
+            mem.concept(keep).expect("keep node").category,
+            SemanticCategory::Abstract,
+            "named concept absorbing an Abstract node should inherit SemanticCategory::Abstract"
+        );
+        let migrated_l1 = mem
+            .concept_programs()
+            .get(keep)
+            .expect("L1 program must migrate to keep ConceptId");
+        assert_eq!(migrated_l1.concept_id, keep);
+        let l2_after = mem
+            .concept_programs()
+            .get(l2_cid)
+            .expect("L2 program still exists");
+        assert_eq!(l2_after.dependencies, vec![keep]);
+        match &l2_after.body {
+            neuroaxis_core::ConceptExpr::Call { concept, .. } => assert_eq!(*concept, keep),
+            other => panic!("expected remapped Call body, got {other:?}"),
+        }
     }
 }

@@ -134,6 +134,8 @@ pub struct EngineEvalSnapshot {
     concept_runtime: crate::concept_runtime::ConceptRuntimeState,
     visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner,
     physics_world: crate::visual_mind::LivePhysicsWorldState,
+    recent_active_abstractions: Vec<(ConceptId, u64)>,
+    last_jepa1_reflex: Option<crate::concept_runtime::ReflexAttemptResult>,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -278,6 +280,10 @@ pub struct CognitiveEngine {
     concept_runtime: crate::concept_runtime::ConceptRuntimeState,
     visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner,
     physics_world: crate::visual_mind::LivePhysicsWorldState,
+    /// Recently executed/simulated invented abstraction `ConceptId`s for Wake->Sleep naming (`M137`).
+    recent_active_abstractions: Vec<(ConceptId, u64)>,
+    /// Outcome of the latest live auto-dispatched `JEPA-1` reflex attempt on embodied ticks (`M137`).
+    last_jepa1_reflex: Option<crate::concept_runtime::ReflexAttemptResult>,
     epoch: u64,
     device: Device,
 }
@@ -514,6 +520,8 @@ impl CognitiveEngine {
             online_immersion_buffer: HashMap::new(),
             visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner::default(),
             physics_world: crate::visual_mind::LivePhysicsWorldState::default(),
+            recent_active_abstractions: Vec::new(),
+            last_jepa1_reflex: None,
             epoch: initial_epoch,
             device: infer_device,
         }
@@ -1673,6 +1681,8 @@ impl CognitiveEngine {
             concept_runtime: self.concept_runtime.clone(),
             visual_reasoner: self.visual_reasoner.clone(),
             physics_world: self.physics_world.clone(),
+            recent_active_abstractions: self.recent_active_abstractions.clone(),
+            last_jepa1_reflex: self.last_jepa1_reflex.clone(),
         }
     }
 
@@ -1924,10 +1934,32 @@ impl CognitiveEngine {
     pub fn invent_relational_abstractions_in_sleep(
         &mut self,
     ) -> Vec<neuroaxis_core::RelationalAbstraction> {
-        crate::reasoning::AbstractReasoner::invent_relational_abstractions(
+        let mut out = crate::reasoning::AbstractReasoner::invent_relational_abstractions(
             &mut self.memory,
             self.epoch,
-        )
+        );
+        out.extend(crate::reasoning::AbstractReasoner::invent_cross_domain_analogies(
+            &mut self.memory,
+            self.epoch,
+        ));
+        out
+    }
+
+    /// Returns the outcome of the latest live auto-dispatched `JEPA-1` reflex tick (`M137`).
+    pub fn last_jepa1_reflex(&self) -> Option<&crate::concept_runtime::ReflexAttemptResult> {
+        self.last_jepa1_reflex.as_ref()
+    }
+
+    /// Tracks an invented abstraction as recently active so co-occurring lexical tokens can
+    /// accumulate Wake->Sleep naming evidence (`M137`).
+    fn mark_abstraction_active(&mut self, cid: ConceptId) {
+        let canon = self.memory.canonical_id(cid);
+        self.recent_active_abstractions.retain(|(c, _)| *c != canon);
+        self.recent_active_abstractions.push((canon, self.epoch));
+        if self.recent_active_abstractions.len() > 16 {
+            let drain = self.recent_active_abstractions.len() - 16;
+            self.recent_active_abstractions.drain(0..drain);
+        }
     }
 
     /// Runs sleep-time pure-Rust Stitch-style top-down MDL compression over buffered wake
@@ -2227,6 +2259,7 @@ impl CognitiveEngine {
         if is_imagination {
             return;
         }
+        self.mark_abstraction_active(cid);
         self.memory
             .concept_programs_mut()
             .record_program_outcome(cid, ok, sample);
@@ -2678,6 +2711,8 @@ impl CognitiveEngine {
         self.concept_runtime = snap.concept_runtime;
         self.visual_reasoner = snap.visual_reasoner;
         self.physics_world = snap.physics_world;
+        self.recent_active_abstractions = snap.recent_active_abstractions;
+        self.last_jepa1_reflex = snap.last_jepa1_reflex;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -3257,6 +3292,8 @@ impl CognitiveEngine {
         self.last_epistemic_dispersion = 0.0;
         self.last_thought_trajectory = None;
         self.physics_world.reset_trajectory();
+        self.recent_active_abstractions.clear();
+        self.last_jepa1_reflex = None;
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
         self.pending_action_cond = None;
@@ -5247,7 +5284,19 @@ impl CognitiveEngine {
                         );
                     }
                 }
+                for &(abs_cid, abs_ep) in &self.recent_active_abstractions {
+                    if ai > 0.25 && self.epoch.saturating_sub(abs_ep) <= 3 {
+                        self.memory.record_cross_modal_coactivation(
+                            abs_cid,
+                            ci,
+                            (ai * 0.85).clamp(0.1, 1.0),
+                            self.epoch,
+                        );
+                    }
+                }
             }
+            self.recent_active_abstractions
+                .retain(|(_, ep)| self.epoch.saturating_sub(*ep) <= 8);
         }
 
         // Sync any zero-shot induced, newly anchored, or definitionally adjusted concepts into VRAM.
@@ -5607,6 +5656,12 @@ impl CognitiveEngine {
                 for (keep, absorbed, keep_label, modalities_merged, evidence) in
                     report.unified_concepts
                 {
+                    self.concept_runtime.remap_concept_id(absorbed, keep);
+                    for (cid, _) in &mut self.recent_active_abstractions {
+                        if *cid == absorbed {
+                            *cid = keep;
+                        }
+                    }
                     self.uncertain_encounters.remove(&absorbed);
                     self.last_question_epoch.remove(&absorbed);
                     if !self.memory.is_nameless(keep)
@@ -6701,6 +6756,96 @@ impl CognitiveEngine {
         });
         // Strict one-way broadcast: AffectSnapshot -> private affect_meta (never read by policies/planners).
         let _ = self.affect_meta.update(&affect_snap, prediction_surprise);
+
+        // Auto-dispatch compiled read-only CPU JEPA-1 reflex on live embodied sensorimotor ticks (`M137`).
+        if !is_idle
+            && !is_internal_provenance
+            && !self.concept_runtime.concept_to_expert.is_empty()
+        {
+            let embodied_frame_opt = match &input {
+                SensoryInput::MultiFrame(frames) => frames.iter().find(|f| {
+                    f.modality == ModalityId::sensor()
+                        || f.modality == ModalityId::motor()
+                        || f.modality == ModalityId::tactile()
+                }),
+                SensoryInput::PerceptualFrame(f)
+                    if f.modality == ModalityId::sensor()
+                        || f.modality == ModalityId::motor()
+                        || f.modality == ModalityId::tactile() =>
+                {
+                    Some(f)
+                }
+                _ => None,
+            };
+            if let Some(ef) = embodied_frame_opt {
+                let ts_ms = now_unix_secs.saturating_mul(1000);
+                let mut obs = neuroaxis_core::Jepa1Observation {
+                    s1_obs: neuroaxis_core::S1Observation {
+                        affect_pain: affect_snap.pain,
+                        affect_overload_pain: affect_snap.overload_pain,
+                        prediction_surprise,
+                        timestamp_ms: ts_ms,
+                        ..neuroaxis_core::S1Observation::default()
+                    },
+                    timestamp_ms: ts_ms,
+                    ..neuroaxis_core::Jepa1Observation::default()
+                };
+                let src = match ef.raw_features.as_deref() {
+                    Some(rf) if !rf.is_empty() => rf,
+                    _ => ef.embedding.as_slice(),
+                };
+                for (dst, &v) in obs.s1_obs.sensor_channels.iter_mut().zip(src.iter()) {
+                    if v.is_finite() {
+                        *dst = v.clamp(-10.0, 10.0);
+                    }
+                }
+                for (dst, &v) in obs.features.iter_mut().zip(src.iter()) {
+                    if v.is_finite() {
+                        *dst = v.clamp(-10.0, 10.0);
+                    }
+                }
+                let mut target_cid = None;
+                for (cand, _) in self.propose_concept_programs(&ef.embedding, 8) {
+                    if self.concept_runtime.concept_to_expert.contains_key(&cand) {
+                        target_cid = Some(cand);
+                        break;
+                    }
+                }
+                if target_cid.is_none() {
+                    target_cid = self
+                        .concept_runtime
+                        .concept_to_expert
+                        .keys()
+                        .copied()
+                        .min();
+                }
+                if let Some(cid) = target_cid {
+                    let mut goal_z = [0.0f32; neuroaxis_core::JEPA1_LATENT_DIM];
+                    if let Some(emb) = self.memory.concept_embedding(cid) {
+                        for (dst, &v) in goal_z.iter_mut().zip(emb.iter()) {
+                            *dst = if v.is_finite() { v } else { 0.0 };
+                        }
+                    }
+                    let res = self.try_execute_jepa1_reflex(
+                        cid,
+                        &obs,
+                        goal_z,
+                        prediction_surprise,
+                        affect_snap.pain,
+                    );
+                    match &res {
+                        crate::concept_runtime::ReflexAttemptResult::Executed { .. } => {
+                            self.last_think_steps = 1;
+                        }
+                        crate::concept_runtime::ReflexAttemptResult::DeAutomatizedToConceptProgram { .. } => {
+                            self.last_think_steps = self.deliberative_max_think_steps.max(2);
+                        }
+                        crate::concept_runtime::ReflexAttemptResult::NoCompiledExpert => {}
+                    }
+                    self.last_jepa1_reflex = Some(res);
+                }
+            }
+        }
 
         // Record compact real System-2 demonstration on active non-inner-voice ticks so sleep
         // can compile/refine System 1 autonomic skills (`M33`/`M40`).
@@ -11828,6 +11973,155 @@ mod tests {
             crate::style_consolidation::HaltingStyleMode::Concise
         );
         assert_eq!(engine.style_recast_state().halting_quarantine.len(), 0);
+    }
+
+    #[test]
+    fn m137_live_step_internal_auto_dispatches_jepa1_reflex_and_deautomatizes_on_nmi() {
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mem = AssociativeMemory::new(32);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device);
+
+        let l2_cid = ConceptId(92_002);
+        let prim = ConceptId(92_000);
+        let prog = neuroaxis_core::ConceptProgram {
+            concept_id: l2_cid,
+            name_hint: "live_reflex_l2".to_string(),
+            arity: 1,
+            param_types: vec![neuroaxis_core::ConceptType::Int],
+            return_type: neuroaxis_core::ConceptType::Int,
+            preconditions: Vec::new(),
+            body: neuroaxis_core::ConceptExpr::Call {
+                concept: prim,
+                args: vec![neuroaxis_core::ConceptExpr::Var(0)],
+            },
+            abstraction_level: 2,
+            status: neuroaxis_core::AbstractionStatus::Verified,
+            mdl_gain: 3.0,
+            support: 6,
+            stats: neuroaxis_core::SkillUtilityStats::default(),
+            effect_delta_vec: neuroaxis_core::deterministic_unit_vec(88, 32),
+            dependencies: vec![prim],
+            created_epoch: 1,
+            success_snapshots: Vec::new(),
+            counterexamples: Vec::new(),
+        };
+        engine.memory_mut().register_concept_program(prog);
+
+        let base_z = neuroaxis_core::deterministic_unit_vec(12, 32);
+        let shift = neuroaxis_core::deterministic_unit_vec(24, 32);
+        for i in 0..6u64 {
+            let mut zb = base_z.clone();
+            zb[0] += (i as f32) * 0.02;
+            zb = neuroaxis_core::l2_normalize(&zb);
+            let mut za = vec![0.0f32; 32];
+            for d in 0..32 {
+                za[d] = zb[d] + 0.5 * shift[d];
+            }
+            za = neuroaxis_core::l2_normalize(&za);
+            let mut obs_f = [0.0f32; neuroaxis_core::JEPA1_OBS_DIM];
+            obs_f[0] = (i as f32) * 0.05;
+            let mut chunk = neuroaxis_core::Jepa1ActionChunk {
+                horizon: 1,
+                action_dim: 3,
+                steps: [[0.0; neuroaxis_core::JEPA1_MAX_ACTION_DIM]; neuroaxis_core::JEPA1_CHUNK_LEN],
+            };
+            chunk.steps[0][0] = 0.4;
+            let demo = crate::concept_runtime::ConceptDemoRecord {
+                concept_id: l2_cid,
+                obs_features: obs_f,
+                z_t: zb.clone(),
+                goal_z: za.clone(),
+                action_chunk: chunk,
+                next_z: za.clone(),
+                state_args: vec![neuroaxis_core::ConceptValue::Int(i as i64 + 1)],
+                expected_out: Some(neuroaxis_core::ConceptValue::Int(i as i64 + 2)),
+                epoch: i + 1,
+                is_imagination: false,
+            };
+            let tr = crate::concept_runtime::HJepaTransition {
+                concept_id: l2_cid,
+                z_before: zb,
+                z_after: za,
+                epoch: i + 1,
+                is_imagination: false,
+            };
+            engine.record_concept_program_wake_execution(
+                l2_cid,
+                true,
+                neuroaxis_core::ProgramExecutionSample {
+                    args: vec![neuroaxis_core::ConceptValue::Int(i as i64 + 1)],
+                    expected: Some(neuroaxis_core::ConceptValue::Int(i as i64 + 2)),
+                    actual: Some(neuroaxis_core::ConceptValue::Int(i as i64 + 2)),
+                    failure: None,
+                    recovery_expr: None,
+                    epoch: i + 1,
+                },
+                Some(demo),
+                Some(tr),
+                false,
+            );
+        }
+
+        // Sleep distills the mastered ConceptProgram into a read-only CPU JEPA-1 expert.
+        let interval = engine.sleep_config().idle_trigger_streak;
+        for _ in 0..interval {
+            let _ = engine.step(SensoryInput::Idle).expect("sleep step");
+        }
+        assert!(engine.concept_runtime().concept_to_expert.contains_key(&l2_cid));
+
+        // Snapshot before live embodied tick so we verify rollback isolation.
+        let snap = engine.snapshot_for_eval();
+        let sensor_frame = SensoryInput::PerceptualFrame(neuroaxis_core::SensoryFrame {
+            modality: ModalityId::sensor(),
+            embedding: base_z.clone(),
+            raw_features: Some(vec![0.1, 0.2, 0.3, 0.4]),
+            text: None,
+            salience: 0.7,
+            source_summary: None,
+            is_imagination: false,
+            slots: Vec::new(),
+            slot_boxes: Vec::new(),
+        });
+        let _ = engine.step(sensor_frame).expect("live embodied sensor step");
+        assert!(
+            matches!(
+                engine.last_jepa1_reflex(),
+                Some(crate::concept_runtime::ReflexAttemptResult::Executed { .. })
+                    | Some(
+                        crate::concept_runtime::ReflexAttemptResult::DeAutomatizedToConceptProgram { .. }
+                    )
+            ),
+            "expected live step_internal to auto-dispatch JEPA-1 reflex, got {:?}",
+            engine.last_jepa1_reflex()
+        );
+        if matches!(
+            engine.last_jepa1_reflex(),
+            Some(crate::concept_runtime::ReflexAttemptResult::Executed { .. })
+        ) {
+            assert_eq!(engine.last_think_steps(), 1);
+        }
+
+        // NMI preemption via direct surprise/pain spike de-automatizes cleanly.
+        let mut obs = neuroaxis_core::Jepa1Observation::default();
+        obs.s1_obs.prediction_surprise = 0.95;
+        obs.s1_obs.affect_pain = 0.85;
+        let mut goal_arr = [0.0f32; neuroaxis_core::JEPA1_LATENT_DIM];
+        for (dst, &v) in goal_arr.iter_mut().zip(base_z.iter()) {
+            *dst = v;
+        }
+        let deauto = engine.try_execute_jepa1_reflex(l2_cid, &obs, goal_arr, 0.95, 0.85);
+        assert!(matches!(
+            deauto,
+            crate::concept_runtime::ReflexAttemptResult::DeAutomatizedToConceptProgram { concept_id, .. }
+                if concept_id == l2_cid
+        ));
+        assert!(engine.concept_runtime().stats.nmi_deautomatizations >= 1);
+
+        // Snapshot restore clears last_jepa1_reflex cleanly.
+        engine.restore_from_eval_snapshot(snap);
+        assert!(engine.last_jepa1_reflex().is_none());
     }
 
     #[test]

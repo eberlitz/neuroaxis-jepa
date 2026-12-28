@@ -398,6 +398,37 @@ impl ConceptRuntimeState {
         }
     }
 
+    /// Remaps `from -> to` across compiled expert mappings, buffered demos, and H-JEPA predictors
+    /// when `unify_concepts_in_sleep` merges an invented abstraction into a named concept (`M137`).
+    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
+        if from == to {
+            return;
+        }
+        if let Some(expert_id) = self.concept_to_expert.remove(&from) {
+            self.concept_to_expert.entry(to).or_insert(expert_id.clone());
+            self.expert_to_concept.insert(expert_id, to);
+        }
+        if let Some(mut demos) = self.concept_demos.remove(&from) {
+            for d in &mut demos {
+                if d.concept_id == from {
+                    d.concept_id = to;
+                }
+            }
+            let target = self.concept_demos.entry(to).or_default();
+            for d in demos {
+                target.push_back(d);
+            }
+        }
+        for tr in &mut self.pending_h_jepa_transitions {
+            if tr.concept_id == from {
+                tr.concept_id = to;
+            }
+        }
+        if let Some(pred) = self.h_jepa_predictors.remove(&from) {
+            self.h_jepa_predictors.entry(to).or_insert(pred);
+        }
+    }
+
     /// Stage 3 — Sleep Distillation (`ConceptProgram -> JEPA-1 & 1-hop H-JEPA`).
     ///
     /// - Strictly enforces `R-075` `>= 50%` real-data floor when augmenting demos.

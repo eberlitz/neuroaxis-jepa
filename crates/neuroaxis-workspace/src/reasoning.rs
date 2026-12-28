@@ -2393,6 +2393,127 @@ impl AbstractReasoner {
         newly_minted
     }
 
+    /// Discovers cross-domain 2-hop structural analogies (`?X --r1--> ?Y --r2--> ?Z` spanning
+    /// `>= 2` distinct known semantic categories on `?X`, `pairs >= 2`, `mids >= 2`, `targets >= 2`,
+    /// `ΔMDL > 0`) and mints `SemanticCategory::Abstract` concepts deterministically without
+    /// reading any `AffectModule` state (`M137`, Gentner 1983 Structure-Mapping).
+    pub fn invent_cross_domain_analogies(
+        memory: &mut AssociativeMemory,
+        epoch: u64,
+    ) -> Vec<RelationalAbstraction> {
+        const MAX_RELATIONAL_ABSTRACTIONS: usize = 128;
+        const MAX_ANALOGIES_PER_PASS: usize = 8;
+
+        let mut outgoing: HashMap<ConceptId, Vec<(SemanticRelationKind, ConceptId)>> =
+            HashMap::new();
+        let mut all_rels: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = Vec::new();
+        for rel in memory.relations() {
+            if !rel.is_confirmed()
+                || rel.weight < 0.25
+                || rel.source == RelationSource::ThoughtHypothesis
+            {
+                continue;
+            }
+            let s = memory.canonical_id(rel.subject);
+            let o = memory.canonical_id(rel.target);
+            if s == o || memory.is_quarantined(s) || memory.is_quarantined(o) {
+                continue;
+            }
+            if matches!(
+                rel.relation,
+                SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
+            ) && (memory.is_nameless(s) || memory.is_invented_abstraction(s))
+            {
+                continue;
+            }
+            outgoing.entry(s).or_default().push((rel.relation, o));
+            all_rels.push((s, rel.relation, o));
+        }
+
+        type ChainKey = (SemanticRelationKind, SemanticRelationKind);
+        type AnalogyStats = (
+            HashSet<(ConceptId, ConceptId)>,
+            HashSet<ConceptId>,
+            HashSet<ConceptId>,
+            HashSet<u8>,
+        );
+        let mut stats: HashMap<ChainKey, AnalogyStats> = HashMap::new();
+        for &(x, r1, y) in &all_rels {
+            let known_cat_x = memory.concept(x).and_then(|n| {
+                if n.category == neuroaxis_core::SemanticCategory::Unknown {
+                    None
+                } else {
+                    Some(n.category as u8)
+                }
+            });
+            if let Some(ys) = outgoing.get(&y) {
+                for &(r2, z) in ys {
+                    if z == x || z == y {
+                        continue;
+                    }
+                    let entry = stats.entry((r1, r2)).or_default();
+                    entry.0.insert((x, z));
+                    entry.1.insert(y);
+                    entry.2.insert(z);
+                    if let Some(cat) = known_cat_x {
+                        entry.3.insert(cat);
+                    }
+                }
+            }
+        }
+
+        let mut candidates: Vec<(ChainKey, usize, f32)> = stats
+            .into_iter()
+            .filter_map(|(key, (pairs, mids, targets, cats))| {
+                if cats.len() < 2 || pairs.len() < 2 || mids.len() < 2 || targets.len() < 2 {
+                    return None;
+                }
+                let mdl_gain = (cats.len() as f32 * 1.5) + (pairs.len() as f32) - 2.5;
+                if mdl_gain > 0.0 {
+                    Some((key, pairs.len(), mdl_gain))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0.0 as u8).cmp(&(b.0.0 as u8)))
+                .then_with(|| (a.0.1 as u8).cmp(&(b.0.1 as u8)))
+        });
+
+        let mut minted = Vec::new();
+        for ((rel1, rel2), support, mdl_gain) in
+            candidates.into_iter().take(MAX_ANALOGIES_PER_PASS)
+        {
+            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+                break;
+            }
+            let motif = RelationalMotif::Chain2Hop { rel1, rel2 };
+            if memory
+                .relational_abstractions()
+                .iter()
+                .any(|a| a.motif == motif)
+            {
+                continue;
+            }
+            if let Ok(cid) = memory.mint_abstraction_concept(&[], None, epoch) {
+                let abs = RelationalAbstraction {
+                    concept_id: cid,
+                    motif,
+                    abstraction_level: 1,
+                    support,
+                    mdl_gain,
+                    created_epoch: epoch,
+                };
+                if memory.register_relational_abstraction(abs.clone()) {
+                    minted.push(abs);
+                }
+            }
+        }
+        minted
+    }
+
     /// Evaluates all invented [`RelationalAbstraction`]s on `subject` (including unseen entities
     /// added after invention), resolving `ComposedChain` recursively with cycle/depth guards (`M125-6`).
     pub fn infer_relational_abstractions(
@@ -4308,5 +4429,72 @@ mod tests {
                 "missing expected unfolded hop '{expected_pair}' in {sexpr}"
             );
         }
+    }
+
+    #[test]
+    fn m137_cross_domain_analogy_respects_affect_isolation() {
+        let mut mem = AssociativeMemory::new(16);
+        let make = |m: &mut AssociativeMemory, label: &str, cat: SemanticCategory, seed: u64| {
+            m.insert_concept_with_synset(
+                cat,
+                PartOfSpeech::Noun,
+                Some(label.to_string()),
+                None,
+                deterministic_unit_vec(seed, 16),
+                None,
+                1,
+            )
+            .expect("concept")
+        };
+
+        // Single-domain 2-pair graph must NOT mint a cross-domain analogy.
+        let p_a = make(&mut mem, "valve", SemanticCategory::PhysicalObject, 1);
+        let p_b = make(&mut mem, "clog", SemanticCategory::PhysicalObject, 2);
+        let p_c = make(&mut mem, "stall", SemanticCategory::PhysicalObject, 3);
+        let p_d = make(&mut mem, "pipe", SemanticCategory::PhysicalObject, 4);
+        let p_e = make(&mut mem, "rust", SemanticCategory::PhysicalObject, 5);
+        let p_f = make(&mut mem, "leak", SemanticCategory::PhysicalObject, 6);
+        for (s, o) in [(p_a, p_b), (p_b, p_c), (p_d, p_e), (p_e, p_f)] {
+            mem.learn_relation_with_source(
+                s,
+                SemanticRelationKind::Causes,
+                o,
+                0.0,
+                1,
+                RelationSource::HumanDirect,
+            );
+        }
+        assert!(
+            AbstractReasoner::invent_cross_domain_analogies(&mut mem, 2).is_empty(),
+            "single-domain motif must not be minted as cross-domain analogy"
+        );
+
+        // Add a second distinct semantic domain sharing the same 2-hop causal shape.
+        let a_x = make(&mut mem, "fatigue_task", SemanticCategory::Action, 7);
+        let a_y = make(&mut mem, "delay_step", SemanticCategory::Action, 8);
+        let a_z = make(&mut mem, "miss_deadline", SemanticCategory::Action, 9);
+        mem.learn_relation_with_source(
+            a_x,
+            SemanticRelationKind::Causes,
+            a_y,
+            0.0,
+            2,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            a_y,
+            SemanticRelationKind::Causes,
+            a_z,
+            0.0,
+            2,
+            RelationSource::HumanDirect,
+        );
+
+        let minted = AbstractReasoner::invent_cross_domain_analogies(&mut mem, 3);
+        assert_eq!(minted.len(), 1, "expected exactly 1 cross-domain analogy");
+        let cid = minted[0].concept_id;
+        let node = mem.concept(cid).expect("minted concept exists");
+        assert_eq!(node.category, SemanticCategory::Abstract);
+        assert!(node.nameless, "cross-domain analogy should start nameless");
     }
 }

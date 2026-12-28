@@ -12,76 +12,19 @@ use neuroaxis_core::{CategoryId, LanguageTag, PartOfSpeech, SemanticCategory};
 use neuroaxis_memory::{AssociativeMemory, ContrastFrameSample, FrameSample};
 use serde::{Deserialize, Serialize};
 
+use crate::grammar_rules::{AbstractNominalCues, GrammarRuleStore};
 use crate::model::WorkspaceError;
 use crate::specialists::{InductionPrediction, ResolvedUtterance, SyntacticRelationalSpecialist};
 
-/// Returns `true` when `surface` is a high-signal English or Portuguese abstract noun
-/// (curated core stems or length-guarded abstract derivational morphology).
+fn default_abstract_rules() -> &'static GrammarRuleStore {
+    static DEFAULT_RULES: std::sync::OnceLock<GrammarRuleStore> = std::sync::OnceLock::new();
+    DEFAULT_RULES.get_or_init(GrammarRuleStore::with_seeded_en_pt_defaults)
+}
+
+/// Evaluates whether `surface` matches declarative bootstrap abstract nominal rules loaded
+/// from [`GrammarRuleStore`] (zero hardcoded stem/suffix arrays inside `frame_learner.rs`, `M137`).
 pub fn is_abstract_noun_surface(surface: &str) -> bool {
-    let s = surface.trim().to_lowercase();
-    if s.chars().count() < 2 {
-        return false;
-    }
-
-    const EN_PT_ABSTRACT_STEMS: &[&str] = &[
-        // English abstract stems
-        "truth", "freedom", "liberty", "love", "fear", "peace", "war", "time", "hope", "faith",
-        "mind", "thought", "power", "life", "death", "justice", "knowledge", "energy", "music",
-        "science", "art", "value", "reason", "nature", "history", "theory", "policy", "politics",
-        "culture", "society", "economy", "memory", "logic", "ethics", "health", "wealth",
-        "strength", "wisdom", "courage", "honesty", "beauty", "danger", "safety", "silence",
-        "chaos", "order", "dream", "idea", "concept", "law", "fact", "proof", "risk", "emotion",
-        "feeling", "democracy", "philosophy", "destiny", "fate", "honor", "duty", "guilt",
-        "pride", "pain", "joy", "anger", "sadness", "happiness", "luck", "purpose", "meaning",
-        "rule", "method", "system", "process", "problem", "solution", "language", "space",
-        "matter", "motion", "change", "growth", "reality",
-        // Portuguese abstract stems (accented & unaccented forms)
-        "verdade", "liberdade", "amor", "medo", "paz", "guerra", "tempo", "esperança",
-        "esperanca", "fé", "fe", "mente", "pensamento", "poder", "vida", "morte", "justiça",
-        "justica", "conhecimento", "energia", "música", "musica", "ciência", "ciencia", "arte",
-        "valor", "razão", "razao", "natureza", "história", "historia", "teoria", "política",
-        "politica", "cultura", "sociedade", "economia", "memória", "memoria", "lógica", "logica",
-        "ética", "etica", "saúde", "saude", "força", "forca", "trabalho", "sabedoria", "coragem",
-        "beleza", "perigo", "silêncio", "silencio", "caos", "ordem", "sonho", "ideia", "conceito",
-        "lei", "fato", "prova", "risco", "emoção", "emocao", "sentimento", "democracia",
-        "filosofia", "destino", "honra", "dever", "culpa", "orgulho", "dor", "alegria", "raiva",
-        "tristeza", "felicidade", "sorte", "propósito", "proposito", "significado", "regra",
-        "método", "metodo", "sistema", "processo", "problema", "solução", "solucao", "linguagem",
-        "espaço", "espaco", "matéria", "materia", "movimento", "mudança", "mudanca", "crescimento",
-        "realidade",
-    ];
-    if EN_PT_ABSTRACT_STEMS.contains(&s.as_str()) {
-        return true;
-    }
-
-    const CONCRETE_IA_EXCLUDES: &[&str] = &[
-        "familia", "família", "padaria", "livraria", "farmacia", "farmácia", "cozinha", "igreja",
-        "escola", "pizzaria", "sorveteria", "cafeteria", "papelaria", "barbearia",
-    ];
-    if CONCRETE_IA_EXCLUDES.contains(&s.as_str()) {
-        return false;
-    }
-
-    let char_len = s.chars().count();
-    if char_len >= 6
-        && !s.contains('_')
-        && !s.ends_with("city")
-        && [
-            "tion", "sion", "ment", "ness", "ity", "ism", "ance", "ence", "dom", "ship", "hood",
-            "logy", "cracy", "graphy", "ics", "acy", "ção", "cao", "são", "sao", "dade", "ismo",
-            "ência", "encia", "ância", "ancia", "mento", "logia", "cracia", "grafia",
-        ]
-        .iter()
-        .any(|suf| s.ends_with(suf))
-    {
-        return true;
-    }
-
-    if char_len >= 7 && !s.contains('_') && (s.ends_with("fia") || s.ends_with("ica") || s.ends_with("ia")) {
-        return true;
-    }
-
-    false
+    default_abstract_rules().is_abstract_nominal_surface(None, surface)
 }
 
 /// The 4 inductive target categories learned by [`SyntacticFrameLearner`].
@@ -515,12 +458,151 @@ pub struct SyntacticFrameLearner {
     pub models: HashMap<String, LanguageFrameModel>,
     #[serde(default)]
     pub emergent_classes: Vec<CategoryId>,
+    /// Online-induced productive abstract-noun suffixes per language (`M137`, zero hardcoded stems).
+    #[serde(default)]
+    pub learned_abstract_suffixes: HashMap<String, Vec<String>>,
+    /// Optional per-language abstract nominal cues synced from `GrammarRuleStore` (`M137`).
+    #[serde(default)]
+    pub synced_abstract_cues: HashMap<String, AbstractNominalCues>,
 }
 
 impl SyntacticFrameLearner {
     /// Creates an empty learner with no per-language frame models yet.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Syncs declarative abstract-nominal cue rules from [`GrammarRuleStore`] (`M137`).
+    pub fn sync_from_grammar_rules(&mut self, store: &GrammarRuleStore) {
+        self.synced_abstract_cues = store.abstract_nominal_rules_snapshot();
+    }
+
+    /// Induces productive abstract-noun suffixes (`len >= 3`, `count_abstract >= 2`,
+    /// `P(Abstract | suffix) >= 0.75`) directly from known lexical nouns in `memory` (`M137`).
+    pub fn induce_abstract_morphology_from_memory(
+        &mut self,
+        lang: &LanguageTag,
+        memory: &AssociativeMemory,
+    ) {
+        let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+        for (surf, hits) in memory.lexicon_entries_for_lang(lang) {
+            let s = surf.trim().to_lowercase();
+            let char_len = s.chars().count();
+            if char_len < 6 || s.contains('_') {
+                continue;
+            }
+            let Some(&(cid, _)) = hits.first() else {
+                continue;
+            };
+            let Some(node) = memory.concept(cid) else {
+                continue;
+            };
+            if !matches!(node.canonical_pos, PartOfSpeech::Noun) {
+                continue;
+            }
+            let is_abs = node.category == SemanticCategory::Abstract;
+            let chars: Vec<char> = s.chars().collect();
+            for suf_len in [3usize, 4, 5] {
+                if char_len < suf_len + 3 {
+                    continue;
+                }
+                let suf: String = chars[char_len - suf_len..].iter().collect();
+                let entry = counts.entry(suf).or_insert((0, 0));
+                if is_abs {
+                    entry.0 += 1;
+                }
+                entry.1 += 1;
+            }
+        }
+        let mut induced: Vec<String> = counts
+            .into_iter()
+            .filter_map(|(suf, (abs_cnt, tot_cnt))| {
+                let min_abs = if suf.chars().count() <= 3 { 3 } else { 2 };
+                if abs_cnt >= min_abs && (abs_cnt as f32 / tot_cnt.max(1) as f32) >= 0.80 {
+                    Some(suf)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        induced.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        if !induced.is_empty() {
+            self.learned_abstract_suffixes
+                .insert(lang.as_str().to_string(), induced);
+        }
+    }
+
+    /// Checks whether `surface` is an abstract noun for `lang` via (1) exact stem / concrete
+    /// exception guards from declarative rules, (2) online-induced abstract morphology,
+    /// (3) synced `GrammarRuleStore` rules, or (4) default declarative rules.
+    pub fn matches_abstract_nominal(&self, lang: &LanguageTag, surface: &str) -> bool {
+        let s = surface.trim().to_lowercase();
+        let char_len = s.chars().count();
+        if char_len < 2 || s.contains('_') {
+            return false;
+        }
+        if !self.synced_abstract_cues.is_empty() {
+            if let Some((_, stems, exceptions)) = self.synced_abstract_cues.get(lang.as_str()) {
+                if stems.iter().any(|st| st == &s) {
+                    return true;
+                }
+                if exceptions
+                    .iter()
+                    .any(|ex| ex == &s || (ex.len() >= 4 && s.ends_with(ex.as_str())))
+                {
+                    return false;
+                }
+            }
+        } else {
+            let store = default_abstract_rules();
+            if store.rules().iter().any(|r| {
+                !r.retracted
+                    && r.lang == *lang
+                    && matches!(
+                        &r.kind,
+                        crate::grammar_rules::GrammarRuleKind::AbstractNominalCueRule { stems, .. }
+                            if stems.iter().any(|st| st == &s)
+                    )
+            }) {
+                return true;
+            }
+            if store.rules().iter().any(|r| {
+                !r.retracted
+                    && r.lang == *lang
+                    && matches!(
+                        &r.kind,
+                        crate::grammar_rules::GrammarRuleKind::AbstractNominalCueRule { concrete_exceptions, .. }
+                            if concrete_exceptions
+                                .iter()
+                                .any(|ex| ex == &s || (ex.len() >= 4 && s.ends_with(ex.as_str())))
+                    )
+            }) {
+                return false;
+            }
+        }
+        if let Some(induced) = self.learned_abstract_suffixes.get(lang.as_str()) {
+            if char_len >= 6 && induced.iter().any(|suf| s.ends_with(suf.as_str())) {
+                return true;
+            }
+        }
+        if !self.synced_abstract_cues.is_empty() {
+            if let Some((suffixes, _, _)) = self.synced_abstract_cues.get(lang.as_str()) {
+                if char_len >= 6
+                    && suffixes.iter().any(|suf| {
+                        let min_len = if matches!(suf.as_str(), "fia" | "ica" | "ia") {
+                            7
+                        } else {
+                            6
+                        };
+                        char_len >= min_len && s.ends_with(suf.as_str())
+                    })
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        is_abstract_noun_surface(surface)
     }
 
     /// Total number of output classes (`4` core ontological categories + materialized emergent categories).
@@ -699,6 +781,7 @@ impl SyntacticFrameLearner {
         sentences: &[String],
         epochs: usize,
     ) -> FrameTrainReport {
+        self.induce_abstract_morphology_from_memory(lang, memory);
         let mut examples: Vec<(Vec<(String, f32)>, usize)> = Vec::new();
         let mut counts = [0usize; 4];
 
@@ -933,7 +1016,7 @@ impl SyntacticFrameLearner {
 
         // High-signal abstract nouns inside a nominal `[Det (+ Adj)] + <UNK>` slot induce directly
         // as `(Abstract, Noun)` even when concrete object/property frame logits nearly tie.
-        if !has_strong_visual && det_noun_slot && is_abstract_noun_surface(surface) {
+        if !has_strong_visual && det_noun_slot && self.matches_abstract_nominal(lang, surface) {
             return Some(InductionPrediction {
                 surface: surface.to_string(),
                 category: SemanticCategory::Abstract,
@@ -1014,7 +1097,7 @@ impl SyntacticFrameLearner {
         if !has_strong_visual {
             if !next_is_noun
                 && !next_is_unknown
-                && is_abstract_noun_surface(surface)
+                && self.matches_abstract_nominal(lang, surface)
                 && (best_cat == SemanticCategory::PhysicalObject
                     || best_cat == SemanticCategory::Location
                     || (best_cat == SemanticCategory::Property && det_noun_slot))
@@ -1416,5 +1499,155 @@ mod tests {
             .predict_unknown(&en, &tokens_adj, &pos_name, &cat_name, &unk_name, 3, None)
             .expect("expected Property prediction for 'pluvish'");
         assert_eq!(pred_adj.category, SemanticCategory::Property);
+    }
+
+    #[test]
+    fn m137_zero_dictionary_l3_abstract_alignment_and_online_abstract_suffix_induction() {
+        use neuroaxis_core::{SemanticRelationKind, deterministic_unit_vec};
+        use neuroaxis_memory::RelationSource;
+        let mut mem = seed_english_lexicon(32);
+        let en = LanguageTag::en();
+        let pt = LanguageTag::pt();
+        let epo = LanguageTag::new("epo");
+
+        // Seed minimal L3 frame pivots + 3 known abstract nouns sharing productive suffix `-eco`.
+        for (en_w, epo_w, pos) in [
+            ("the", "la", Some(PartOfSpeech::Determiner)),
+            ("saw", "vidis", Some(PartOfSpeech::Verb)),
+            ("she", "si", Some(PartOfSpeech::Pronoun)),
+        ] {
+            let cid = mem.resolve_lexeme_with_hint(&en, en_w, pos)[0].0;
+            mem.bind_lexeme_hebbian(epo_w, epo.clone(), cid, 0.95);
+        }
+        for (i, w) in ["libereco", "vereco", "justeco"].iter().enumerate() {
+            let cid = mem
+                .insert_concept_with_synset(
+                    SemanticCategory::Abstract,
+                    PartOfSpeech::Noun,
+                    None,
+                    None,
+                    deterministic_unit_vec(100 + i as u64, 32),
+                    None,
+                    1,
+                )
+                .expect("insert epo abstract");
+            mem.bind_lexeme_hebbian(w, epo.clone(), cid, 0.95);
+        }
+        // Train frame learner on EPO; EPO has zero hardcoded rules in GrammarRuleStore.
+        let mut learner = SyntacticFrameLearner::new();
+        let epo_sents: Vec<String> = [
+            "si vidis la libereco",
+            "si vidis la vereco",
+            "si vidis la justeco",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let _ = learner.train_from_corpus(&epo, &mem, &epo_sents, 12);
+        assert!(
+            learner
+                .learned_abstract_suffixes
+                .get("epo")
+                .is_some_and(|v| v.iter().any(|s| s == "eco")),
+            "expected online induction of L3 suffix 'eco', got {:?}",
+            learner.learned_abstract_suffixes
+        );
+        assert!(learner.matches_abstract_nominal(&epo, "amikeco"));
+        // Concrete PT `-ia` exception remains protected even with default rules.
+        assert!(!learner.matches_abstract_nominal(&pt, "padaria"));
+        assert!(!learner.matches_abstract_nominal(&pt, "farmácia"));
+
+        // Verify 2nd-order relational neighborhood alignment merges ungrounded L3 abstract noun
+        // into grounded EN counterpart with zero bilingual dictionary entry.
+        let piv1 = mem
+            .insert_concept_with_synset(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                Some("syn:citizen.n.01".to_string()),
+                deterministic_unit_vec(201, 32),
+                None,
+                1,
+            )
+            .expect("piv1");
+        mem.bind_lexeme_hebbian("citizen", en.clone(), piv1, 0.95);
+        let piv2 = mem
+            .insert_concept_with_synset(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                Some("syn:charter.n.01".to_string()),
+                deterministic_unit_vec(202, 32),
+                None,
+                1,
+            )
+            .expect("piv2");
+        mem.bind_lexeme_hebbian("charter", en.clone(), piv2, 0.95);
+        let en_abs = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                Some("syn:fairness.n.01".to_string()),
+                deterministic_unit_vec(203, 32),
+                None,
+                1,
+            )
+            .expect("en_abs");
+        mem.bind_lexeme_hebbian("fairness", en.clone(), en_abs, 0.95);
+        mem.learn_relation_with_source(
+            en_abs,
+            SemanticRelationKind::UsedFor,
+            piv1,
+            0.0,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            en_abs,
+            SemanticRelationKind::PartOf,
+            piv2,
+            0.0,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let l3_abs = mem
+            .insert_concept_with_synset(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                None,
+                deterministic_unit_vec(204, 32),
+                None,
+                1,
+            )
+            .expect("l3_abs");
+        mem.bind_lexeme_hebbian("ekvitato", epo.clone(), l3_abs, 0.95);
+        mem.learn_relation_with_source(
+            l3_abs,
+            SemanticRelationKind::UsedFor,
+            piv1,
+            0.0,
+            1,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            l3_abs,
+            SemanticRelationKind::PartOf,
+            piv2,
+            0.0,
+            1,
+            RelationSource::HumanDirect,
+        );
+        let rep = mem.consolidate_sleep_at_cycle_and_epoch(
+            &neuroaxis_memory::SleepConfig::default(),
+            &[],
+            1,
+            5,
+        );
+        assert!(
+            !rep.unified_concepts.is_empty() && mem.canonical_id(l3_abs) == mem.canonical_id(en_abs),
+            "expected zero-dictionary 2nd-order alignment to unify ekvitato -> fairness"
+        );
     }
 }

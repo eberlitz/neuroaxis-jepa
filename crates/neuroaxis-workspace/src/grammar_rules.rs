@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
 
+/// Declarative abstract nominal cue bundle: `(suffixes, stems, concrete_exceptions)` (`M137`).
+pub type AbstractNominalCues = (Vec<String>, Vec<String>, Vec<String>);
+
 /// Grammatical case tag for morphosyntactic rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GrammaticalCase {
@@ -210,6 +213,13 @@ pub enum GrammarRuleKind {
     PragmaticCueRule {
         phrase: String,
         intent: String,
+    },
+    /// Declarative / learned abstract nominal cues (suffixes, optional bootstrap stems, and
+    /// concrete exceptions) retiring hardcoded EN/PT arrays from `frame_learner.rs` (`M137`).
+    AbstractNominalCueRule {
+        suffixes: Vec<String>,
+        stems: Vec<String>,
+        concrete_exceptions: Vec<String>,
     },
 }
 
@@ -971,6 +981,76 @@ impl GrammarRuleStore {
                 );
             }
         }
+
+        // Declarative bootstrap abstract nominal cues (replacing hardcoded arrays in frame_learner.rs, `M137`).
+        store.add_seeded_rule(
+            LanguageTag::en(),
+            GrammarRuleKind::AbstractNominalCueRule {
+                suffixes: [
+                    "tion", "sion", "ment", "ness", "ity", "ism", "ance", "ence", "dom", "ship",
+                    "hood", "logy", "cracy", "graphy", "ics", "acy",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                stems: [
+                    "truth", "freedom", "liberty", "love", "fear", "peace", "war", "time", "hope",
+                    "faith", "mind", "thought", "power", "life", "death", "justice", "knowledge",
+                    "energy", "music", "science", "art", "value", "reason", "nature", "history",
+                    "theory", "policy", "politics", "culture", "society", "economy", "memory",
+                    "logic", "ethics", "health", "wealth", "strength", "wisdom", "courage",
+                    "honesty", "beauty", "danger", "safety", "silence", "chaos", "order", "dream",
+                    "idea", "concept", "law", "fact", "proof", "risk", "emotion", "feeling",
+                    "democracy", "philosophy", "destiny", "fate", "honor", "duty", "guilt",
+                    "pride", "pain", "joy", "anger", "sadness", "happiness", "luck", "purpose",
+                    "meaning", "rule", "method", "system", "process", "problem", "solution",
+                    "language", "space", "matter", "motion", "change", "growth", "reality",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                concrete_exceptions: ["city"].into_iter().map(str::to_string).collect(),
+            },
+        );
+        store.add_seeded_rule(
+            LanguageTag::pt(),
+            GrammarRuleKind::AbstractNominalCueRule {
+                suffixes: [
+                    "ção", "cao", "são", "sao", "dade", "ismo", "ência", "encia", "ância",
+                    "ancia", "mento", "logia", "cracia", "grafia", "fia", "ica", "ia",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                stems: [
+                    "verdade", "liberdade", "amor", "medo", "paz", "guerra", "tempo", "esperança",
+                    "esperanca", "fé", "fe", "mente", "pensamento", "poder", "vida", "morte",
+                    "justiça", "justica", "conhecimento", "energia", "música", "musica", "ciência",
+                    "ciencia", "arte", "valor", "razão", "razao", "natureza", "história",
+                    "historia", "teoria", "política", "politica", "cultura", "sociedade",
+                    "economia", "memória", "memoria", "lógica", "logica", "ética", "etica",
+                    "saúde", "saude", "força", "forca", "trabalho", "sabedoria", "coragem",
+                    "beleza", "perigo", "silêncio", "silencio", "caos", "ordem", "sonho", "ideia",
+                    "conceito", "lei", "fato", "prova", "risco", "emoção", "emocao", "sentimento",
+                    "democracia", "filosofia", "destino", "honra", "dever", "culpa", "orgulho",
+                    "dor", "alegria", "raiva", "tristeza", "felicidade", "sorte", "propósito",
+                    "proposito", "significado", "regra", "método", "metodo", "sistema", "processo",
+                    "problema", "solução", "solucao", "linguagem", "espaço", "espaco", "matéria",
+                    "materia", "movimento", "mudança", "mudanca", "crescimento", "realidade",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+                concrete_exceptions: [
+                    "familia", "família", "padaria", "livraria", "farmacia", "farmácia", "cozinha",
+                    "igreja", "escola", "pizzaria", "sorveteria", "cafeteria", "papelaria",
+                    "barbearia",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            },
+        );
 
         store
     }
@@ -2270,6 +2350,92 @@ impl GrammarRuleStore {
             if let GrammarRuleKind::MorphologySuffixRule { suffix } = &r.kind {
                 if !out.contains(&suffix.as_str()) {
                     out.push(suffix.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates whether `surface` matches an active declarative `AbstractNominalCueRule`
+    /// for `lang` (or any active rule when `lang` is `None`) (`M137`).
+    pub fn is_abstract_nominal_surface(&self, lang: Option<&LanguageTag>, surface: &str) -> bool {
+        let s = surface.trim().to_lowercase();
+        let char_len = s.chars().count();
+        if char_len < 2 || s.contains('_') {
+            return false;
+        }
+        for r in &self.rules {
+            if r.retracted {
+                continue;
+            }
+            if let Some(target_lang) = lang {
+                if r.lang != *target_lang {
+                    continue;
+                }
+            }
+            if let GrammarRuleKind::AbstractNominalCueRule {
+                suffixes,
+                stems,
+                concrete_exceptions,
+            } = &r.kind
+            {
+                if stems.iter().any(|st| st == &s) {
+                    return true;
+                }
+                if concrete_exceptions
+                    .iter()
+                    .any(|ex| ex == &s || (ex.len() >= 4 && s.ends_with(ex.as_str())))
+                {
+                    continue;
+                }
+                if char_len >= 6
+                    && suffixes.iter().any(|suf| {
+                        let min_len = if matches!(suf.as_str(), "fia" | "ica" | "ia") {
+                            7
+                        } else {
+                            6
+                        };
+                        char_len >= min_len && s.ends_with(suf.as_str())
+                    })
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Extracts `(lang -> AbstractNominalCues)` from active `AbstractNominalCueRule` entries.
+    pub fn abstract_nominal_rules_snapshot(
+        &self,
+    ) -> std::collections::HashMap<String, AbstractNominalCues> {
+        let mut out: std::collections::HashMap<String, AbstractNominalCues> =
+            std::collections::HashMap::new();
+        for r in &self.rules {
+            if r.retracted {
+                continue;
+            }
+            if let GrammarRuleKind::AbstractNominalCueRule {
+                suffixes,
+                stems,
+                concrete_exceptions,
+            } = &r.kind
+            {
+                let entry = out.entry(r.lang.as_str().to_string()).or_default();
+                for s in suffixes {
+                    if !entry.0.contains(s) {
+                        entry.0.push(s.clone());
+                    }
+                }
+                for st in stems {
+                    if !entry.1.contains(st) {
+                        entry.1.push(st.clone());
+                    }
+                }
+                for ex in concrete_exceptions {
+                    if !entry.2.contains(ex) {
+                        entry.2.push(ex.clone());
+                    }
                 }
             }
         }
