@@ -1,6 +1,6 @@
-# `M139` (`D-164`): End-to-End Video Concept Abstraction, Dorsal-3D Scale-Up (`M136b`), Top-Down Physical VoE, Cross-Domain Video → Visual Program Transfer (`M129k`), and Redundant 2D Vision Sunset
+# `M139` (`D-167`): End-to-End Video Concept Abstraction, Dorsal-3D Scale-Up (`M136b`), Top-Down Physical VoE, Cross-Domain Video → Visual Program Transfer (`M129k`), and Redundant 2D Vision Sunset
 
-> **Status (`2026-12-28`, `D-164` Step 0):** **In Progress** (gates pre-registered before training; `M138`/`D-163` reserved for [`docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md`](PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md)).
+> **Status (`2026-12-28`, `D-167` Rebased on `main @ 665b6d5`):** **In Progress** (gates pre-registered before training; `D-163`–`D-166` reserved for `M138`/`M138b`/`M138c`; `R-363`–`R-366` reserved for `M129k` `665b6d5`).
 >
 > **Core Rule (Anti-Crutch & Anti-Leak, [`docs/EVAL_CHARTER.md`](EVAL_CHARTER.md) & [`.agents/rules/innate_vs_learned.md`](../.agents/rules/innate_vs_learned.md)):**
 > 1. **Zero held-out eval tuning:** All Dorsal-3D, VoE, video-abstraction, and cross-domain visual synthesis iterations run strictly on permissive train + disjoint internal dev/val splits (`m139_voe_dev`, `CLEVRER-val` `09500..09999`, `Kubric-val`, `MuJoCo-val`, `m139_visual_synth_dev`). `data/eval/intphys2/Main/` and `data/eval/concept_arc/corpus/` are never inspected or tuned against.
@@ -48,7 +48,7 @@ flowchart LR
 
 ---
 
-## 4. Pre-Registered 4-Column Charter Gates (`D-164`)
+## 4. Pre-Registered 4-Column Charter Gates (`D-167`)
 
 | Ticket | Gate Criteria |
 |---|---|
@@ -61,17 +61,17 @@ flowchart LR
 ---
 
 ## 5. References
-`R-109`, `R-182`, `R-294`–`R-296`, `R-323`, `R-327`–`R-331`, `R-337`–`R-343`, `R-348`–`R-359`, `R-363`–`R-366`.
+`R-109`, `R-182`, `R-294`–`R-296`, `R-323`, `R-327`–`R-331`, `R-337`–`R-343`, `R-348`–`R-359`, `R-367`–`R-370`.
 
 ---
 
-## 6. Current Checkpoint Scorecard (Rebased on `main @ b6b33c4`)
+## 6. Current Checkpoint Scorecard (Rebased on `main @ 665b6d5`)
 
 | Ticket | Status | Verified Result & File Pointer |
 |---|---|---|
 | **`M139-0`** | **PASS** | `40,362` clean train shards (`92.6%` photorealistic/multi-body 3D, Apache-2.0 `Depth-Anything-V2-Small` distilled on `CLEVRER`, `audit-licenses == 0`), `1,317` clean val shards, `400`-pair 20-frame `m139_voe_dev`. |
-| **`M139-1`** | **Partial (5/6 Dev Geometry Gates PASS)** | `data/baselines/m139_1_pass4b_internal_val.json`: `monocular_revisit = 100.0% (55/55)`, `pose_rot = 0.637°`, `pose_trans = 0.0306`, `occlusion = 97.04%`, `roll_drop = 0.0 pp`, `depth_spearman = 0.8189` (`0.0011` shy of `0.82`). |
+| **`M139-1`** | **Partial (6/6 Geometry/Pose/Revisit/Roll PASS; VoE `69.8%`)** | Pass 6 (`data/baselines/m139_1_pass6_{internal_val,voe_dev}.json`, `stride_t=1`, `rebound_m=0.85`): **`depth_spearman = 0.8284`** (`>= 0.82`), **`pose_rot = 0.610°`**, **`pose_trans = 0.0291`**, **`monocular_revisit = 98.2% (54/55)`**, **`occlusion = 97.46%`**, **`roll_drop = 0.0 pp`**, **`m139_voe_dev (lambda=25.0) = 69.8% (279/400)`** (`cont=74%`, `imm=76%`, `perm=70%`, `sol=59%`, `Fix=78.7%`, `Mov=64.4%`, `Roll=65.9%`; `td_only:solidity=69%`). *(Pass 4b backup kept at `/tmp/dorsal_3d_pass4_backup.bpk`; Pass 5 at `/tmp/dorsal_3d_pass5_backup.bpk`; Pass 6 at `/tmp/dorsal_3d_pass6_backup.bpk`.)* |
 | **`M139-2`** | **PASS (ALL GATES)** | `data/baselines/m139_2_video_abstraction.json` (48 real Dorsal-3D val scenes + 80 eval scenes): `ws = 100.0%`, `pred = 97.5%`, `cf = 100.0%`, `+67.5 pp` vs `flat`, `+71.25 pp` vs `subsymbolic`, `node_ratio = 0.50×`, `max_lvl = 3`, `noise = 0`, `leaks = 0`, `ToM_comp = 90.9%`, `M67 = 0`, `CBOR = PASS`. |
-| **`M139-3`** | **Partial (`open-visual` PASS)** | `open-visual`: **`93.8%` (`45/48`, `dream_L2 = 8`, `Nodes < flat`, `M67 = 0`, `CBOR = PASS`)**. `ConceptARC` deterministic plateau: `stratified-50-50 = 38.8%/42.1%` (target `45%/50%`), `cross-group-12v4 = 45.8%/54.2%` (target `48.5%/56.7%`), `--no-bootstrap-accelerator = 26.2%` vs `26.7%` flat. |
-| **`M139-4`** | **Honest Partial (Baselines Preserved)** | Locked `lambda_topdown = 25.0` from `data/baselines/m139_4_voe_dev_lambda_sweep_400.json`: `m139_voe_dev (400 pairs) = 67.5%` (`+7.5 pp` vs bottom-up `60.0%`, `cont=78%`, `imm=78%`, `perm=62%`, `sol=52%`, `Fixed=74.3%`, `Moving=64.4%`, `Roll=63.6%`). Blind `IntPhys 2 Main fps=2` (`m139_4_intphys2_fps2.json`): **`ALL = 53.3% ± 4.9`** (`Fixed=54.5%`, `Moving=52.7%`, `\|F-M\|=1.8 pp`, `cont=57.3%`, `imm=58.1%`, `perm=55.3%`, `sol=46.8%`, beats `ctrl=50.0%`, `temporal_vision=52.5%`, M136 `50.8%`). Blind `IntPhys 2 Main fps=3` (`m139_4_intphys2_fps3.json`): `ALL = 50.3% ± 4.9` (`Fixed=50.0%`, `Moving=50.4%`, `perm=56.5%`, `sol=48.9%`, `imm=48.8%`, `cont=47.6%`, vs `ctrl=51.3%`) — short of `>= 60.0%` & `M133b` (`55.8%`). |
+| **`M139-3`** | **Partial (`open-visual` PASS; `M129k` ready)** | `open-visual`: **`93.8%` (`45/48`, `dream_L2 = 8`, `Nodes 33.6 < 37.0 flat`, `M67 = 0`, `CBOR = PASS`)**. After `allow_p0_skills=false` on `ms_probe` + `ms_deep` after Sections 3 & 4: `cross-group-12v4 = 48.3%/56.7%` (`TopBottom2D=24/30`, `WNode=89.7 < 90.3 flat`), `stratified-50-50 = 38.8%/42.5%` (`+1.25 pp` Grid@2 > flat). Remaining `ConceptARC` closure mapped to pure-CPU `M129k` (`665b6d5`). |
+| **`M139-4`** | **Honest Partial (Baselines Preserved)** | Pass 4b blind `IntPhys 2 Main` (locked `lambda_topdown = 25.0`): `fps=2` (`m139_4_intphys2_fps2.json`): **`ALL = 53.3% ± 4.9`** (`Fixed=54.5%`, `Moving=52.7%`, `\|F-M\|=1.8 pp`, `cont=57.3%`, `imm=58.1%`, `perm=55.3%`, `sol=46.8%`, beats `ctrl=50.0%`, `temporal_vision=52.5%`, M136 `50.8%`). `fps=3` (`m139_4_intphys2_fps3.json`): `ALL = 50.3% ± 4.9` (`Fixed=50.0%`, `Moving=50.4%`, `perm=56.5%`, `sol=48.9%`, `imm=48.8%`, `cont=47.6%`, vs `ctrl=51.3%`) — short of `>= 60.0%` & `M133b` (`55.8%`). Pass 6 blind `IntPhys 2 Main` not yet run. |
 | **`M139-5`** | **Deferred** | `temporal_vision_512d.bpk`, `slot_physics_256_512d.bpk`, and all 5 frozen Ventral/Fovea/Imagination `.bpk` files remain **untouched** until `M139-4` clears blind `IntPhys 2 Main`. Staged checkpoint: `data/checkpoints_m139_dorsal3d/dorsal_3d_physics_512d.bpk` (`ATTRIBUTION.json` committed). |
