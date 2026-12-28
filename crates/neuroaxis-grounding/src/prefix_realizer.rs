@@ -1672,20 +1672,65 @@ impl Q8Matrix {
         &self,
         x_q: &[[i8; Q8_BLOCK_SIZE]],
         x_s: &[f32],
+        x_b: &[f32],
         out: &mut [f32],
     ) {
         let all_w = self.quants.as_chunks::<Q8_BLOCK_SIZE>().0;
         let bpr = self.blocks_per_row;
         let use_avx2 = has_avx2();
-        for (o, dst) in out.iter_mut().enumerate().take(self.out_dim) {
-            let base = o * bpr;
-            *dst = dot_q8_row_blocks_dispatch(
-                &all_w[base..base + bpr],
-                &self.scales[base..base + bpr],
-                &x_q[..bpr],
-                &x_s[..bpr],
-                use_avx2,
-            );
+        matvec_range_q8_dispatch(
+            all_w,
+            &self.scales,
+            bpr,
+            0,
+            self.out_dim,
+            &x_q[..bpr],
+            &x_s[..bpr],
+            &x_b[..bpr],
+            &mut out[..self.out_dim],
+            use_avx2,
+        );
+    }
+
+    pub fn matvec_serial_batch_n(
+        &self,
+        count: usize,
+        x_q: &[Vec<[i8; Q8_BLOCK_SIZE]>],
+        x_s: &[Vec<f32>],
+        x_b: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+    ) {
+        if count == 0 {
+            return;
+        }
+        if count == 1 {
+            self.matvec_serial_with_q8_act(&x_q[0], &x_s[0], &x_b[0], &mut out[0]);
+            return;
+        }
+        let all_w = self.quants.as_chunks::<Q8_BLOCK_SIZE>().0;
+        let bpr = self.blocks_per_row;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx512_vnni() {
+            unsafe {
+                match count {
+                    2 => matvec_range_q8_xn_avx512_vnni::<2>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    3 => matvec_range_q8_xn_avx512_vnni::<3>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    4 => matvec_range_q8_xn_avx512_vnni::<4>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    5 => matvec_range_q8_xn_avx512_vnni::<5>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    6 => matvec_range_q8_xn_avx512_vnni::<6>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    7 => matvec_range_q8_xn_avx512_vnni::<7>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    8 => matvec_range_q8_xn_avx512_vnni::<8>(all_w, &self.scales, bpr, self.out_dim, x_q, x_s, x_b, out),
+                    _ => {
+                        for k in 0..count {
+                            self.matvec_serial_with_q8_act(&x_q[k], &x_s[k], &x_b[k], &mut out[k]);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for k in 0..count {
+            self.matvec_serial_with_q8_act(&x_q[k], &x_s[k], &x_b[k], &mut out[k]);
         }
     }
 
@@ -1693,11 +1738,12 @@ impl Q8Matrix {
         &self,
         x_q: &[[i8; Q8_BLOCK_SIZE]],
         x_s: &[f32],
+        x_b: &[f32],
         out: &mut [f32],
     ) {
         let out_dim = self.out_dim;
         if out_dim < 256 {
-            self.matvec_serial_with_q8_act(x_q, x_s, out);
+            self.matvec_serial_with_q8_act(x_q, x_s, x_b, out);
             return;
         }
         let all_w = self.quants.as_chunks::<Q8_BLOCK_SIZE>().0;
@@ -1707,11 +1753,6 @@ impl Q8Matrix {
         let pool = q8_worker_pool();
         let n_chunks = pool.num_threads().min(out_dim);
         let chunk = out_dim.div_ceil(n_chunks);
-        let out_ptr = out.as_mut_ptr();
-        let w_ptr = all_w.as_ptr();
-        let s_ptr = scales.as_ptr();
-        let xq_ptr = x_q.as_ptr();
-        let xs_ptr = x_s.as_ptr();
 
         struct MatvecCtx {
             out_ptr: *mut f32,
@@ -1719,6 +1760,7 @@ impl Q8Matrix {
             s_ptr: *const f32,
             xq_ptr: *const [i8; Q8_BLOCK_SIZE],
             xs_ptr: *const f32,
+            xb_ptr: *const f32,
             out_dim: usize,
             bpr: usize,
             chunk: usize,
@@ -1727,11 +1769,12 @@ impl Q8Matrix {
         unsafe impl Sync for MatvecCtx {}
 
         let ctx = MatvecCtx {
-            out_ptr,
-            w_ptr,
-            s_ptr,
-            xq_ptr,
-            xs_ptr,
+            out_ptr: out.as_mut_ptr(),
+            w_ptr: all_w.as_ptr(),
+            s_ptr: scales.as_ptr(),
+            xq_ptr: x_q.as_ptr(),
+            xs_ptr: x_s.as_ptr(),
+            xb_ptr: x_b.as_ptr(),
             out_dim,
             bpr,
             chunk,
@@ -1748,21 +1791,16 @@ impl Q8Matrix {
                     return;
                 }
                 let end = (start + c.chunk).min(c.out_dim);
+                let w_all = std::slice::from_raw_parts(c.w_ptr, c.out_dim * c.bpr);
+                let s_all = std::slice::from_raw_parts(c.s_ptr, c.out_dim * c.bpr);
                 let x_blocks = std::slice::from_raw_parts(c.xq_ptr, c.bpr);
                 let x_scales = std::slice::from_raw_parts(c.xs_ptr, c.bpr);
-                for o in start..end {
-                    let base = o * c.bpr;
-                    let w_blocks = std::slice::from_raw_parts(c.w_ptr.add(base), c.bpr);
-                    let w_scales = std::slice::from_raw_parts(c.s_ptr.add(base), c.bpr);
-                    let val = dot_q8_row_blocks_dispatch(
-                        w_blocks,
-                        w_scales,
-                        x_blocks,
-                        x_scales,
-                        c.use_avx2,
-                    );
-                    *c.out_ptr.add(o) = val;
-                }
+                let x_bias = std::slice::from_raw_parts(c.xb_ptr, c.bpr);
+                let out_slice = std::slice::from_raw_parts_mut(c.out_ptr.add(start), end - start);
+                matvec_range_q8_dispatch(
+                    w_all, s_all, c.bpr, start, end, x_blocks, x_scales, x_bias, out_slice,
+                    c.use_avx2,
+                );
             }
         }
 
@@ -1770,8 +1808,9 @@ impl Q8Matrix {
         pool.parallel_for(actual_chunks, (&ctx as *const MatvecCtx) as *const (), worker);
     }
 
-    /// Fused parallel execution of `2` matrices sharing the same quantized activation `(x_q, x_s)`
+    /// Fused parallel execution of `2` matrices sharing the same quantized activation `(x_q, x_s, x_b)`
     /// (e.g. `gate` + `up`) in a **single** `Q8WorkerPool` barrier.
+    #[allow(clippy::too_many_arguments)]
     pub fn matvec_pair_with_q8_act(
         m0: &Q8Matrix,
         out0: &mut [f32],
@@ -1779,11 +1818,12 @@ impl Q8Matrix {
         out1: &mut [f32],
         x_q: &[[i8; Q8_BLOCK_SIZE]],
         x_s: &[f32],
+        x_b: &[f32],
     ) {
         let total = m0.out_dim + m1.out_dim;
         if total < 256 {
-            m0.matvec_serial_with_q8_act(x_q, x_s, out0);
-            m1.matvec_serial_with_q8_act(x_q, x_s, out1);
+            m0.matvec_serial_with_q8_act(x_q, x_s, x_b, out0);
+            m1.matvec_serial_with_q8_act(x_q, x_s, x_b, out1);
             return;
         }
         let pool = q8_worker_pool();
@@ -1800,6 +1840,10 @@ impl Q8Matrix {
             w1: *const [i8; Q8_BLOCK_SIZE],
             s1: *const f32,
             o1: *mut f32,
+            d1: usize,
+            xq: *const [i8; Q8_BLOCK_SIZE],
+            xs: *const f32,
+            xb: *const f32,
             total: usize,
             bpr: usize,
             chunk: usize,
@@ -1815,6 +1859,10 @@ impl Q8Matrix {
             w1: w1.as_ptr(),
             s1: m1.scales.as_ptr(),
             o1: out1.as_mut_ptr(),
+            d1: m1.out_dim,
+            xq: x_q.as_ptr(),
+            xs: x_s.as_ptr(),
+            xb: x_b.as_ptr(),
             total,
             bpr: m0.blocks_per_row,
             chunk,
@@ -1829,55 +1877,35 @@ impl Q8Matrix {
                     return;
                 }
                 let end = (start + c.chunk).min(c.total);
-                // Rebind via PairCtx2 below.
-                let _ = (start, end);
-            }
-        }
-        let _ = worker;
-
-        struct PairCtx2 {
-            c: PairCtx,
-            xq: *const [i8; Q8_BLOCK_SIZE],
-            xs: *const f32,
-        }
-        unsafe impl Sync for PairCtx2 {}
-        let ctx2 = PairCtx2 {
-            c: ctx,
-            xq: x_q.as_ptr(),
-            xs: x_s.as_ptr(),
-        };
-        fn worker2(raw_ctx: *const (), chunk_idx: usize) {
-            unsafe {
-                let p = &*(raw_ctx as *const PairCtx2);
-                let c = &p.c;
-                let start = chunk_idx * c.chunk;
-                if start >= c.total {
-                    return;
+                let xb = std::slice::from_raw_parts(c.xq, c.bpr);
+                let xs = std::slice::from_raw_parts(c.xs, c.bpr);
+                let xbias = std::slice::from_raw_parts(c.xb, c.bpr);
+                if start < c.d0 {
+                    let e0 = end.min(c.d0);
+                    let w_all = std::slice::from_raw_parts(c.w0, c.d0 * c.bpr);
+                    let s_all = std::slice::from_raw_parts(c.s0, c.d0 * c.bpr);
+                    let out_slice = std::slice::from_raw_parts_mut(c.o0.add(start), e0 - start);
+                    matvec_range_q8_dispatch(
+                        w_all, s_all, c.bpr, start, e0, xb, xs, xbias, out_slice, c.use_avx2,
+                    );
                 }
-                let end = (start + c.chunk).min(c.total);
-                let xb = std::slice::from_raw_parts(p.xq, c.bpr);
-                let xs = std::slice::from_raw_parts(p.xs, c.bpr);
-                for g in start..end {
-                    if g < c.d0 {
-                        let base = g * c.bpr;
-                        let wb = std::slice::from_raw_parts(c.w0.add(base), c.bpr);
-                        let ws = std::slice::from_raw_parts(c.s0.add(base), c.bpr);
-                        *c.o0.add(g) = dot_q8_row_blocks_dispatch(wb, ws, xb, xs, c.use_avx2);
-                    } else {
-                        let r = g - c.d0;
-                        let base = r * c.bpr;
-                        let wb = std::slice::from_raw_parts(c.w1.add(base), c.bpr);
-                        let ws = std::slice::from_raw_parts(c.s1.add(base), c.bpr);
-                        *c.o1.add(r) = dot_q8_row_blocks_dispatch(wb, ws, xb, xs, c.use_avx2);
-                    }
+                if end > c.d0 {
+                    let s1 = start.saturating_sub(c.d0);
+                    let e1 = end - c.d0;
+                    let w_all = std::slice::from_raw_parts(c.w1, c.d1 * c.bpr);
+                    let s_all = std::slice::from_raw_parts(c.s1, c.d1 * c.bpr);
+                    let out_slice = std::slice::from_raw_parts_mut(c.o1.add(s1), e1 - s1);
+                    matvec_range_q8_dispatch(
+                        w_all, s_all, c.bpr, s1, e1, xb, xs, xbias, out_slice, c.use_avx2,
+                    );
                 }
             }
         }
         let actual_chunks = total.div_ceil(chunk);
-        pool.parallel_for(actual_chunks, (&ctx2 as *const PairCtx2) as *const (), worker2);
+        pool.parallel_for(actual_chunks, (&ctx as *const PairCtx) as *const (), worker);
     }
 
-    /// Fused parallel execution of `3` matrices sharing the same quantized activation `(x_q, x_s)`
+    /// Fused parallel execution of `3` matrices sharing the same quantized activation `(x_q, x_s, x_b)`
     /// (e.g. `Q` + `K` + `V`) in a **single** `Q8WorkerPool` barrier.
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_triple_with_q8_act(
@@ -1889,14 +1917,15 @@ impl Q8Matrix {
         out2: &mut [f32],
         x_q: &[[i8; Q8_BLOCK_SIZE]],
         x_s: &[f32],
+        x_b: &[f32],
     ) {
         let d0 = m0.out_dim;
         let d01 = d0 + m1.out_dim;
         let total = d01 + m2.out_dim;
         if total < 256 {
-            m0.matvec_serial_with_q8_act(x_q, x_s, out0);
-            m1.matvec_serial_with_q8_act(x_q, x_s, out1);
-            m2.matvec_serial_with_q8_act(x_q, x_s, out2);
+            m0.matvec_serial_with_q8_act(x_q, x_s, x_b, out0);
+            m1.matvec_serial_with_q8_act(x_q, x_s, x_b, out1);
+            m2.matvec_serial_with_q8_act(x_q, x_s, x_b, out2);
             return;
         }
         let pool = q8_worker_pool();
@@ -1914,12 +1943,15 @@ impl Q8Matrix {
             w1: *const [i8; Q8_BLOCK_SIZE],
             s1: *const f32,
             o1: *mut f32,
+            d1: usize,
             d01: usize,
             w2: *const [i8; Q8_BLOCK_SIZE],
             s2: *const f32,
             o2: *mut f32,
+            d2: usize,
             xq: *const [i8; Q8_BLOCK_SIZE],
             xs: *const f32,
+            xb: *const f32,
             total: usize,
             bpr: usize,
             chunk: usize,
@@ -1935,12 +1967,15 @@ impl Q8Matrix {
             w1: w1.as_ptr(),
             s1: m1.scales.as_ptr(),
             o1: out1.as_mut_ptr(),
+            d1: m1.out_dim,
             d01,
             w2: w2.as_ptr(),
             s2: m2.scales.as_ptr(),
             o2: out2.as_mut_ptr(),
+            d2: m2.out_dim,
             xq: x_q.as_ptr(),
             xs: x_s.as_ptr(),
+            xb: x_b.as_ptr(),
             total,
             bpr: m0.blocks_per_row,
             chunk,
@@ -1957,25 +1992,35 @@ impl Q8Matrix {
                 let end = (start + c.chunk).min(c.total);
                 let xb = std::slice::from_raw_parts(c.xq, c.bpr);
                 let xs = std::slice::from_raw_parts(c.xs, c.bpr);
-                for g in start..end {
-                    if g < c.d0 {
-                        let base = g * c.bpr;
-                        let wb = std::slice::from_raw_parts(c.w0.add(base), c.bpr);
-                        let ws = std::slice::from_raw_parts(c.s0.add(base), c.bpr);
-                        *c.o0.add(g) = dot_q8_row_blocks_dispatch(wb, ws, xb, xs, c.use_avx2);
-                    } else if g < c.d01 {
-                        let r = g - c.d0;
-                        let base = r * c.bpr;
-                        let wb = std::slice::from_raw_parts(c.w1.add(base), c.bpr);
-                        let ws = std::slice::from_raw_parts(c.s1.add(base), c.bpr);
-                        *c.o1.add(r) = dot_q8_row_blocks_dispatch(wb, ws, xb, xs, c.use_avx2);
-                    } else {
-                        let r = g - c.d01;
-                        let base = r * c.bpr;
-                        let wb = std::slice::from_raw_parts(c.w2.add(base), c.bpr);
-                        let ws = std::slice::from_raw_parts(c.s2.add(base), c.bpr);
-                        *c.o2.add(r) = dot_q8_row_blocks_dispatch(wb, ws, xb, xs, c.use_avx2);
-                    }
+                let xbias = std::slice::from_raw_parts(c.xb, c.bpr);
+                if start < c.d0 {
+                    let e0 = end.min(c.d0);
+                    let w_all = std::slice::from_raw_parts(c.w0, c.d0 * c.bpr);
+                    let s_all = std::slice::from_raw_parts(c.s0, c.d0 * c.bpr);
+                    let out_slice = std::slice::from_raw_parts_mut(c.o0.add(start), e0 - start);
+                    matvec_range_q8_dispatch(
+                        w_all, s_all, c.bpr, start, e0, xb, xs, xbias, out_slice, c.use_avx2,
+                    );
+                }
+                if start < c.d01 && end > c.d0 {
+                    let s1 = start.saturating_sub(c.d0);
+                    let e1 = end.min(c.d01) - c.d0;
+                    let w_all = std::slice::from_raw_parts(c.w1, c.d1 * c.bpr);
+                    let s_all = std::slice::from_raw_parts(c.s1, c.d1 * c.bpr);
+                    let out_slice = std::slice::from_raw_parts_mut(c.o1.add(s1), e1 - s1);
+                    matvec_range_q8_dispatch(
+                        w_all, s_all, c.bpr, s1, e1, xb, xs, xbias, out_slice, c.use_avx2,
+                    );
+                }
+                if end > c.d01 {
+                    let s2 = start.saturating_sub(c.d01);
+                    let e2 = end - c.d01;
+                    let w_all = std::slice::from_raw_parts(c.w2, c.d2 * c.bpr);
+                    let s_all = std::slice::from_raw_parts(c.s2, c.d2 * c.bpr);
+                    let out_slice = std::slice::from_raw_parts_mut(c.o2.add(s2), e2 - s2);
+                    matvec_range_q8_dispatch(
+                        w_all, s_all, c.bpr, s2, e2, xb, xs, xbias, out_slice, c.use_avx2,
+                    );
                 }
             }
         }
@@ -1987,16 +2032,18 @@ impl Q8Matrix {
         let bpr = self.blocks_per_row;
         let mut xq = vec![[0i8; Q8_BLOCK_SIZE]; bpr];
         let mut xs = vec![1.0f32; bpr];
-        quantize_act_q8(x, bpr, &mut xq, &mut xs);
-        self.matvec_with_q8_act(&xq, &xs, out);
+        let mut xb = vec![0.0f32; bpr];
+        quantize_act_q8_with_bias(x, bpr, &mut xq, &mut xs, &mut xb);
+        self.matvec_with_q8_act(&xq, &xs, &xb, out);
     }
 
     pub fn matvec_serial(&self, x: &[f32], out: &mut [f32]) {
         let bpr = self.blocks_per_row;
         let mut xq = vec![[0i8; Q8_BLOCK_SIZE]; bpr];
         let mut xs = vec![1.0f32; bpr];
-        quantize_act_q8(x, bpr, &mut xq, &mut xs);
-        self.matvec_serial_with_q8_act(&xq, &xs, out);
+        let mut xb = vec![0.0f32; bpr];
+        quantize_act_q8_with_bias(x, bpr, &mut xq, &mut xs, &mut xb);
+        self.matvec_serial_with_q8_act(&xq, &xs, &xb, out);
     }
 }
 
@@ -2007,6 +2054,98 @@ pub fn quantize_act_q8(
     out_q: &mut [[i8; Q8_BLOCK_SIZE]],
     out_s: &mut [f32],
 ) {
+    let mut dummy = vec![0.0f32; blocks];
+    quantize_act_q8_with_bias(x, blocks, out_q, out_s, &mut dummy);
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn quantize_act_q8_with_bias_avx512(
+    x: &[f32],
+    blocks: usize,
+    out_q: &mut [[i8; Q8_BLOCK_SIZE]],
+    out_s: &mut [f32],
+    out_bias: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let abs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFF_FFFFu32 as i32));
+        let lo_q = _mm512_set1_epi32(-127);
+        let hi_q = _mm512_set1_epi32(127);
+        let xlen = x.len();
+        let xp_base = x.as_ptr();
+        for br in 0..blocks {
+            let start = br * Q8_BLOCK_SIZE;
+            if start + Q8_BLOCK_SIZE <= xlen {
+                let xp = xp_base.add(start);
+                let v0 = _mm512_loadu_ps(xp);
+                let v1 = _mm512_loadu_ps(xp.add(16));
+                let vmax = _mm512_max_ps(_mm512_and_ps(v0, abs_mask), _mm512_and_ps(v1, abs_mask));
+                let amax = _mm512_reduce_max_ps(vmax);
+                let dst = out_q[br].as_mut_ptr() as *mut __m128i;
+                if amax > 0.0 {
+                    let scale = amax / 127.0;
+                    let inv = _mm512_set1_ps(127.0 / amax);
+                    let r0 = _mm512_roundscale_ps(_mm512_mul_ps(v0, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    let r1 = _mm512_roundscale_ps(_mm512_mul_ps(v1, inv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                    let q0 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(r0), lo_q), hi_q);
+                    let q1 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(r1), lo_q), hi_q);
+                    let isum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+                    _mm_storeu_si128(dst, _mm512_cvtepi32_epi8(q0));
+                    _mm_storeu_si128(dst.add(1), _mm512_cvtepi32_epi8(q1));
+                    out_s[br] = scale;
+                    out_bias[br] = (128.0f32 * isum as f32) * scale;
+                } else {
+                    out_q[br].fill(0);
+                    out_s[br] = 1.0;
+                    out_bias[br] = 0.0;
+                }
+            } else {
+                let end = xlen;
+                let slice = &x[start..end];
+                let mut amax = 0.0f32;
+                for &v in slice {
+                    let av = v.abs();
+                    if av > amax {
+                        amax = av;
+                    }
+                }
+                let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+                let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+                out_s[br] = scale;
+                let dst = &mut out_q[br];
+                dst.fill(0);
+                let mut isum = 0i32;
+                for (j, &v) in slice.iter().enumerate() {
+                    let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    dst[j] = q;
+                    isum += q as i32;
+                }
+                out_bias[br] = (128.0f32 * isum as f32) * scale;
+            }
+        }
+    }
+}
+
+#[inline]
+pub fn quantize_act_q8_with_bias(
+    x: &[f32],
+    blocks: usize,
+    out_q: &mut [[i8; Q8_BLOCK_SIZE]],
+    out_s: &mut [f32],
+    out_bias: &mut [f32],
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx512_vnni() {
+        unsafe {
+            quantize_act_q8_with_bias_avx512(x, blocks, out_q, out_s, out_bias);
+        }
+        return;
+    }
     for br in 0..blocks {
         let start = br * Q8_BLOCK_SIZE;
         let end = (start + Q8_BLOCK_SIZE).min(x.len());
@@ -2023,9 +2162,13 @@ pub fn quantize_act_q8(
         out_s[br] = scale;
         let dst = &mut out_q[br];
         dst.fill(0);
+        let mut isum = 0i32;
         for (j, &v) in slice.iter().enumerate() {
-            dst[j] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            dst[j] = q;
+            isum += q as i32;
         }
+        out_bias[br] = (128.0f32 * isum as f32) * scale;
     }
 }
 
@@ -2068,14 +2211,141 @@ fn dot_q8_row_blocks_scalar(
     sum
 }
 
+#[inline]
+fn has_avx512_vnni() -> bool {
+    static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512vnni")
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    })
+}
+
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_q8_row_blocks_avx2(
-    w_blocks: &[[i8; Q8_BLOCK_SIZE]],
-    w_scales: &[f32],
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+unsafe fn matvec_range_q8_avx512_vnni(
+    w_all: &[[i8; Q8_BLOCK_SIZE]],
+    s_all: &[f32],
+    bpr: usize,
+    row_start: usize,
+    row_end: usize,
     x_blocks: &[[i8; Q8_BLOCK_SIZE]],
     x_scales: &[f32],
-) -> f32 {
+    x_bias: &[f32],
+    out_slice: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let c128 = _mm512_set1_epi8(128u8 as i8);
+        let zero = _mm512_setzero_si512();
+        let c128_256 = _mm256_set1_epi8(128u8 as i8);
+        let zero_256 = _mm256_setzero_si256();
+
+        let pairs = bpr / 2;
+        let mut xs_zmm = [_mm512_setzero_ps(); 64];
+        let mut xs_zmm_heap: Vec<__m512> = Vec::new();
+        let xs_zmm_ptr: *const __m512 = if pairs <= 64 {
+            for p2 in 0..pairs {
+                xs_zmm[p2] = _mm512_insertf32x8(
+                    _mm512_castps256_ps512(_mm256_set1_ps(*x_scales.get_unchecked(2 * p2))),
+                    _mm256_set1_ps(*x_scales.get_unchecked(2 * p2 + 1)),
+                    1,
+                );
+            }
+            xs_zmm.as_ptr()
+        } else {
+            xs_zmm_heap.reserve(pairs);
+            for p2 in 0..pairs {
+                xs_zmm_heap.push(_mm512_insertf32x8(
+                    _mm512_castps256_ps512(_mm256_set1_ps(*x_scales.get_unchecked(2 * p2))),
+                    _mm256_set1_ps(*x_scales.get_unchecked(2 * p2 + 1)),
+                    1,
+                ));
+            }
+            xs_zmm_heap.as_ptr()
+        };
+        let w_ptr = w_all.as_ptr();
+        let s_ptr = s_all.as_ptr();
+        let xq_ptr = x_blocks.as_ptr();
+        let xb_ptr = x_bias.as_ptr();
+        let out_ptr = out_slice.as_mut_ptr();
+
+        for r in row_start..row_end {
+            let base = r * bpr;
+            let mut acc = _mm512_setzero_ps();
+            let mut bias = 0.0f32;
+            let mut p2 = 0usize;
+            let mut i = 0usize;
+            while p2 < pairs {
+                let vx = _mm512_loadu_si512(xq_ptr.add(i) as *const __m512i);
+                let wu = _mm512_xor_si512(
+                    _mm512_loadu_si512(w_ptr.add(base + i) as *const __m512i),
+                    c128,
+                );
+                let ws0 = *s_ptr.add(base + i);
+                let ws1 = *s_ptr.add(base + i + 1);
+                let v_ws = _mm512_insertf32x8(
+                    _mm512_castps256_ps512(_mm256_set1_ps(ws0)),
+                    _mm256_set1_ps(ws1),
+                    1,
+                );
+                let sc = _mm512_mul_ps(v_ws, *xs_zmm_ptr.add(p2));
+                acc = _mm512_fmadd_ps(
+                    _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, wu, vx)),
+                    sc,
+                    acc,
+                );
+                bias += ws0 * *xb_ptr.add(i) + ws1 * *xb_ptr.add(i + 1);
+                i += 2;
+                p2 += 1;
+            }
+            let mut v = _mm512_reduce_add_ps(acc) - bias;
+            if i < bpr {
+                let vx = _mm256_loadu_si256(x_blocks[i].as_ptr() as *const __m256i);
+                let wu = _mm256_xor_si256(
+                    _mm256_loadu_si256(w_all[base + i].as_ptr() as *const __m256i),
+                    c128_256,
+                );
+                let d = _mm256_dpbusd_epi32(zero_256, wu, vx);
+                let lo = _mm256_castsi256_si128(d);
+                let hi = _mm256_extracti128_si256(d, 1);
+                let s128 = _mm_add_epi32(lo, hi);
+                let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+                let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+                let ws = s_all[base + i];
+                v += (_mm_cvtsi128_si32(s32) as f32) * (ws * x_scales[i]) - ws * x_bias[i];
+            }
+            *out_ptr.add(r - row_start) = v;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matvec_range_q8_avx2(
+    w_all: &[[i8; Q8_BLOCK_SIZE]],
+    s_all: &[f32],
+    bpr: usize,
+    row_start: usize,
+    row_end: usize,
+    x_blocks: &[[i8; Q8_BLOCK_SIZE]],
+    x_scales: &[f32],
+    out_slice: &mut [f32],
+) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -2083,65 +2353,220 @@ unsafe fn dot_q8_row_blocks_avx2(
 
     unsafe {
         let ones_16 = _mm256_set1_epi16(1);
-        let mut acc = _mm256_setzero_ps();
-        let n = w_blocks.len();
-        for i in 0..n {
-            let vw = _mm256_loadu_si256(w_blocks[i].as_ptr() as *const __m256i);
-            let vx = _mm256_loadu_si256(x_blocks[i].as_ptr() as *const __m256i);
-            // Safe: quantizers clamp to [-127, 127], so |w| never overflows i8 and
-            // 2 * 127 * 127 = 32,258 < 32,767 in _mm256_maddubs_epi16.
-            let ax = _mm256_sign_epi8(vx, vw);
-            let aw = _mm256_sign_epi8(vw, vw);
-            let prod16 = _mm256_maddubs_epi16(aw, ax);
-            let prod32 = _mm256_madd_epi16(prod16, ones_16);
-            let s = _mm256_set1_ps(w_scales[i] * x_scales[i]);
-            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), s, acc);
+        for r in row_start..row_end {
+            let base = r * bpr;
+            let mut acc = _mm256_setzero_ps();
+            for i in 0..bpr {
+                let vw = _mm256_loadu_si256(w_all[base + i].as_ptr() as *const __m256i);
+                let vx = _mm256_loadu_si256(x_blocks[i].as_ptr() as *const __m256i);
+                let ax = _mm256_sign_epi8(vx, vw);
+                let aw = _mm256_sign_epi8(vw, vw);
+                let prod16 = _mm256_maddubs_epi16(aw, ax);
+                let prod32 = _mm256_madd_epi16(prod16, ones_16);
+                let s = _mm256_set1_ps(s_all[base + i] * x_scales[i]);
+                acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(prod32), s, acc);
+            }
+            let hi = _mm256_extractf128_ps(acc, 1);
+            let lo = _mm256_castps256_ps128(acc);
+            let sum128 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(sum128);
+            let sums = _mm_add_ps(sum128, shuf);
+            let shuf2 = _mm_movehl_ps(sums, sums);
+            out_slice[r - row_start] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
         }
-        let hi = _mm256_extractf128_ps(acc, 1);
-        let lo = _mm256_castps256_ps128(acc);
-        let sum128 = _mm_add_ps(lo, hi);
-        let shuf = _mm_movehdup_ps(sum128);
-        let sums = _mm_add_ps(sum128, shuf);
-        let shuf2 = _mm_movehl_ps(sums, sums);
-        _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
     }
 }
 
 #[inline]
-fn dot_q8_row_blocks_dispatch(
-    w_blocks: &[[i8; Q8_BLOCK_SIZE]],
-    w_scales: &[f32],
+#[allow(clippy::too_many_arguments)]
+fn matvec_range_q8_dispatch(
+    w_all: &[[i8; Q8_BLOCK_SIZE]],
+    s_all: &[f32],
+    bpr: usize,
+    row_start: usize,
+    row_end: usize,
     x_blocks: &[[i8; Q8_BLOCK_SIZE]],
     x_scales: &[f32],
+    x_bias: &[f32],
+    out_slice: &mut [f32],
     use_avx2: bool,
-) -> f32 {
+) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if use_avx2 {
-        // SAFETY: guarded by runtime AVX2 detection (`has_avx2()`).
-        return unsafe { dot_q8_row_blocks_avx2(w_blocks, w_scales, x_blocks, x_scales) };
+    {
+        if has_avx512_vnni() {
+            unsafe {
+                matvec_range_q8_avx512_vnni(
+                    w_all, s_all, bpr, row_start, row_end, x_blocks, x_scales, x_bias, out_slice,
+                );
+            }
+            return;
+        }
+        if use_avx2 {
+            unsafe {
+                matvec_range_q8_avx2(w_all, s_all, bpr, row_start, row_end, x_blocks, x_scales, out_slice);
+            }
+            return;
+        }
     }
-    let _ = use_avx2;
-    dot_q8_row_blocks_scalar(w_blocks, w_scales, x_blocks, x_scales)
+    let _ = (use_avx2, x_bias);
+    for r in row_start..row_end {
+        let base = r * bpr;
+        out_slice[r - row_start] = dot_q8_row_blocks_scalar(
+            &w_all[base..base + bpr],
+            &s_all[base..base + bpr],
+            x_blocks,
+            x_scales,
+        );
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+unsafe fn matvec_range_q8_xn_avx512_vnni<const N: usize>(
+    w_all: &[[i8; Q8_BLOCK_SIZE]],
+    s_all: &[f32],
+    bpr: usize,
+    out_dim: usize,
+    x_q: &[Vec<[i8; Q8_BLOCK_SIZE]>],
+    x_s: &[Vec<f32>],
+    x_b: &[Vec<f32>],
+    out: &mut [Vec<f32>],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    debug_assert!(w_all.len() >= out_dim * bpr);
+    debug_assert!(s_all.len() >= out_dim * bpr);
+    debug_assert!(x_q.len() >= N && x_s.len() >= N && x_b.len() >= N && out.len() >= N);
+
+    let w_ptr = w_all.as_ptr();
+    let s_ptr = s_all.as_ptr();
+    let xq_ptrs: [*const [i8; Q8_BLOCK_SIZE]; N] = std::array::from_fn(|k| x_q[k].as_ptr());
+    let xs_ptrs: [*const f32; N] = std::array::from_fn(|k| x_s[k].as_ptr());
+    let xb_ptrs: [*const f32; N] = std::array::from_fn(|k| x_b[k].as_ptr());
+    let out_ptrs: [*mut f32; N] = std::array::from_fn(|k| out[k].as_mut_ptr());
+
+    unsafe {
+        let c128 = _mm512_set1_epi8(128u8 as i8);
+        let zero = _mm512_setzero_si512();
+        let c128_256 = _mm256_set1_epi8(128u8 as i8);
+        let zero_256 = _mm256_setzero_si256();
+
+        let pairs = bpr / 2;
+        let mut xs_zmm = [[_mm512_setzero_ps(); 64]; N];
+        let mut xs_zmm_heap: Vec<__m512> = Vec::new();
+        let use_stack = pairs <= 64;
+        if use_stack {
+            for k in 0..N {
+                for p2 in 0..pairs {
+                    xs_zmm[k][p2] = _mm512_insertf32x8(
+                        _mm512_castps256_ps512(_mm256_set1_ps(*xs_ptrs[k].add(2 * p2))),
+                        _mm256_set1_ps(*xs_ptrs[k].add(2 * p2 + 1)),
+                        1,
+                    );
+                }
+            }
+        } else {
+            xs_zmm_heap.reserve(N * pairs);
+            for k in 0..N {
+                for p2 in 0..pairs {
+                    xs_zmm_heap.push(_mm512_insertf32x8(
+                        _mm512_castps256_ps512(_mm256_set1_ps(*xs_ptrs[k].add(2 * p2))),
+                        _mm256_set1_ps(*xs_ptrs[k].add(2 * p2 + 1)),
+                        1,
+                    ));
+                }
+            }
+        }
+        let heap_ptr = xs_zmm_heap.as_ptr();
+
+        for o in 0..out_dim {
+            let base = o * bpr;
+            let mut acc = [_mm512_setzero_ps(); N];
+            let mut bias = [0.0f32; N];
+            let mut p2 = 0usize;
+            let mut i = 0usize;
+            while p2 < pairs {
+                let wu = _mm512_xor_si512(
+                    _mm512_loadu_si512(w_ptr.add(base + i) as *const __m512i),
+                    c128,
+                );
+                let ws0 = *s_ptr.add(base + i);
+                let ws1 = *s_ptr.add(base + i + 1);
+                let v_ws = _mm512_insertf32x8(
+                    _mm512_castps256_ps512(_mm256_set1_ps(ws0)),
+                    _mm256_set1_ps(ws1),
+                    1,
+                );
+                for k in 0..N {
+                    let vx = _mm512_loadu_si512(xq_ptrs[k].add(i) as *const __m512i);
+                    let xs_v = if use_stack {
+                        xs_zmm[k][p2]
+                    } else {
+                        *heap_ptr.add(k * pairs + p2)
+                    };
+                    let sc = _mm512_mul_ps(v_ws, xs_v);
+                    acc[k] = _mm512_fmadd_ps(
+                        _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(zero, wu, vx)),
+                        sc,
+                        acc[k],
+                    );
+                    bias[k] += ws0 * *xb_ptrs[k].add(i) + ws1 * *xb_ptrs[k].add(i + 1);
+                }
+                i += 2;
+                p2 += 1;
+            }
+            if i < bpr {
+                let wu = _mm256_xor_si256(
+                    _mm256_loadu_si256(w_ptr.add(base + i) as *const __m256i),
+                    c128_256,
+                );
+                let ws = *s_ptr.add(base + i);
+                for k in 0..N {
+                    let vx = _mm256_loadu_si256(xq_ptrs[k].add(i) as *const __m256i);
+                    let d = _mm256_dpbusd_epi32(zero_256, wu, vx);
+                    let lo = _mm256_castsi256_si128(d);
+                    let hi = _mm256_extracti128_si256(d, 1);
+                    let s128 = _mm_add_epi32(lo, hi);
+                    let s64 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
+                    let s32 = _mm_add_epi32(s64, _mm_srli_si128(s64, 4));
+                    *out_ptrs[k].add(o) = (_mm512_reduce_add_ps(acc[k]) - bias[k])
+                        + (_mm_cvtsi128_si32(s32) as f32) * (ws * *xs_ptrs[k].add(i))
+                        - ws * *xb_ptrs[k].add(i);
+                }
+            } else {
+                for k in 0..N {
+                    *out_ptrs[k].add(o) = _mm512_reduce_add_ps(acc[k]) - bias[k];
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Q8PoolJob {
-    gen: u64,
-    active: bool,
     n_chunks: usize,
     ctx: *const (),
     func: fn(*const (), usize),
 }
 unsafe impl Send for Q8PoolJob {}
 
+struct Q8JobCell(std::cell::UnsafeCell<Q8PoolJob>);
+unsafe impl Sync for Q8JobCell {}
+
 struct Q8WorkerPool {
     n_threads: usize,
+    n_workers: usize,
     gen_atomic: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    state: std::sync::Arc<(std::sync::Mutex<Q8PoolJob>, std::sync::Condvar)>,
+    job: std::sync::Arc<Q8JobCell>,
+    sleep_state: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
+    sleeping_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     call_lock: std::sync::Mutex<()>,
     next_chunk: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    remaining: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    workers_inside: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    workers_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Q8WorkerPool {
@@ -2150,90 +2575,90 @@ impl Q8WorkerPool {
         use std::sync::{Arc, Condvar, Mutex};
 
         let n_threads = n_threads.max(1);
-        let workers = n_threads.saturating_sub(1);
+        let n_workers = n_threads.saturating_sub(1);
         let noop: fn(*const (), usize) = |_, _| {};
         let gen_atomic = Arc::new(AtomicU64::new(0));
-        let state = Arc::new((
-            Mutex::new(Q8PoolJob {
-                gen: 0,
-                active: false,
-                n_chunks: 0,
-                ctx: std::ptr::null(),
-                func: noop,
-            }),
-            Condvar::new(),
-        ));
+        let job = Arc::new(Q8JobCell(std::cell::UnsafeCell::new(Q8PoolJob {
+            n_chunks: 0,
+            ctx: std::ptr::null(),
+            func: noop,
+        })));
+        let sleep_state = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let sleeping_workers = Arc::new(AtomicUsize::new(0));
         let next_chunk = Arc::new(AtomicUsize::new(0));
-        let remaining = Arc::new(AtomicUsize::new(0));
-        let workers_inside = Arc::new(AtomicUsize::new(0));
+        let workers_done = Arc::new(AtomicUsize::new(0));
 
-        for _ in 0..workers {
+        for _worker_idx in 0..n_workers {
             let ga = Arc::clone(&gen_atomic);
-            let st = Arc::clone(&state);
+            let jb = Arc::clone(&job);
+            let ss = Arc::clone(&sleep_state);
+            let sw = Arc::clone(&sleeping_workers);
             let nc = Arc::clone(&next_chunk);
-            let rem = Arc::clone(&remaining);
-            let wi = Arc::clone(&workers_inside);
+            let wd = Arc::clone(&workers_done);
             let _ = std::thread::Builder::new()
                 .name("q8-realizer".to_string())
                 .spawn(move || {
                     let mut seen_gen = 0u64;
                     loop {
-                        // Brief adaptive spin so back-to-back layer matvecs avoid futex wake/sleep latency.
-                        let mut found = false;
-                        for _ in 0..8_000 {
-                            if ga.load(Ordering::Acquire) != seen_gen {
-                                found = true;
-                                break;
+                        // Lock-free spin so back-to-back layer dispatches never touch a Mutex.
+                        let mut cur_gen = ga.load(Ordering::SeqCst);
+                        if cur_gen == seen_gen {
+                            for _ in 0..20_000 {
+                                std::hint::spin_loop();
+                                cur_gen = ga.load(Ordering::SeqCst);
+                                if cur_gen != seen_gen {
+                                    break;
+                                }
                             }
-                            std::hint::spin_loop();
                         }
-                        let maybe_job = {
-                            let Ok(mut guard) = st.0.lock() else {
-                                return;
-                            };
-                            if !found {
-                                while guard.gen == seen_gen {
-                                    match st.1.wait(guard) {
+                        if cur_gen == seen_gen {
+                            // SeqCst Dekker pairing with main's store(gen) -> load(sw).
+                            sw.fetch_add(1, Ordering::SeqCst);
+                            if ga.load(Ordering::SeqCst) == seen_gen {
+                                let Ok(mut guard) = ss.0.lock() else {
+                                    sw.fetch_sub(1, Ordering::SeqCst);
+                                    return;
+                                };
+                                while ga.load(Ordering::SeqCst) == seen_gen {
+                                    match ss.1.wait(guard) {
                                         Ok(g) => guard = g,
-                                        Err(_) => return,
+                                        Err(_) => {
+                                            sw.fetch_sub(1, Ordering::SeqCst);
+                                            return;
+                                        }
                                     }
                                 }
+                                let _ = *guard;
                             }
-                            seen_gen = guard.gen;
-                            if guard.active {
-                                // Increment strictly under the Mutex while `active == true` so
-                                // `parallel_for` cannot return and invalidate `ctx` before we finish.
-                                wi.fetch_add(1, Ordering::AcqRel);
-                                Some(*guard)
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(job) = maybe_job {
-                            loop {
-                                let idx = nc.fetch_add(1, Ordering::Relaxed);
-                                if idx >= job.n_chunks {
-                                    break;
-                                }
-                                (job.func)(job.ctx, idx);
-                                if rem.fetch_sub(1, Ordering::Release) == 1 {
-                                    break;
-                                }
-                            }
-                            wi.fetch_sub(1, Ordering::Release);
+                            sw.fetch_sub(1, Ordering::SeqCst);
+                            cur_gen = ga.load(Ordering::SeqCst);
                         }
+                        seen_gen = cur_gen;
+                        // SAFETY: writer holds `call_lock` and does not mutate `job` again until
+                        // every worker increments `workers_done` after finishing this generation.
+                        let j = unsafe { *jb.0.get() };
+                        loop {
+                            let idx = nc.fetch_add(1, Ordering::Relaxed);
+                            if idx >= j.n_chunks {
+                                break;
+                            }
+                            (j.func)(j.ctx, idx);
+                        }
+                        wd.fetch_add(1, Ordering::Release);
                     }
                 });
         }
 
         Self {
             n_threads,
+            n_workers,
             gen_atomic,
-            state,
+            job,
+            sleep_state,
+            sleeping_workers,
             call_lock: Mutex::new(()),
             next_chunk,
-            remaining,
-            workers_inside,
+            workers_done,
         }
     }
 
@@ -2244,7 +2669,7 @@ impl Q8WorkerPool {
 
     fn parallel_for(&self, n_chunks: usize, ctx: *const (), func: fn(*const (), usize)) {
         use std::sync::atomic::Ordering;
-        if n_chunks <= 1 || self.n_threads <= 1 {
+        if n_chunks <= 1 || self.n_workers == 0 {
             for idx in 0..n_chunks {
                 func(ctx, idx);
             }
@@ -2256,23 +2681,25 @@ impl Q8WorkerPool {
             }
             return;
         };
-        self.next_chunk.store(0, Ordering::Relaxed);
-        self.remaining.store(n_chunks, Ordering::Release);
-        {
-            let Ok(mut guard) = self.state.0.lock() else {
-                for idx in 0..n_chunks {
-                    func(ctx, idx);
-                }
-                return;
+        // SAFETY: `call_lock` guarantees exclusive write access, and no worker is reading `job`
+        // because the previous `parallel_for` waited for `workers_done == n_workers`.
+        unsafe {
+            *self.job.0.get() = Q8PoolJob {
+                n_chunks,
+                ctx,
+                func,
             };
-            let new_gen = guard.gen.wrapping_add(1);
-            guard.gen = new_gen;
-            guard.active = true;
-            guard.n_chunks = n_chunks;
-            guard.ctx = ctx;
-            guard.func = func;
-            self.gen_atomic.store(new_gen, Ordering::Release);
-            self.state.1.notify_all();
+        }
+        self.next_chunk.store(0, Ordering::Relaxed);
+        self.workers_done.store(0, Ordering::Release);
+        let new_gen = self.gen_atomic.load(Ordering::Relaxed).wrapping_add(1);
+        // SeqCst Dekker pairing with worker fetch_add(sw) -> load(ga).
+        self.gen_atomic.store(new_gen, Ordering::SeqCst);
+        if self.sleeping_workers.load(Ordering::SeqCst) > 0 {
+            if let Ok(mut guard) = self.sleep_state.0.lock() {
+                *guard = new_gen;
+                self.sleep_state.1.notify_all();
+            }
         }
         loop {
             let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
@@ -2280,16 +2707,8 @@ impl Q8WorkerPool {
                 break;
             }
             func(ctx, idx);
-            self.remaining.fetch_sub(1, Ordering::Release);
         }
-        while self.remaining.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
-        }
-        // Deactivate job under Mutex, then wait for any worker that entered while `active == true`.
-        if let Ok(mut guard) = self.state.0.lock() {
-            guard.active = false;
-        }
-        while self.workers_inside.load(Ordering::Acquire) != 0 {
+        while self.workers_done.load(Ordering::Acquire) < self.n_workers {
             std::hint::spin_loop();
         }
     }
@@ -2298,9 +2717,16 @@ impl Q8WorkerPool {
 fn q8_worker_pool() -> &'static Q8WorkerPool {
     static POOL: std::sync::OnceLock<Q8WorkerPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism()
-            .map(|x| (x.get() / 2).clamp(4, 16))
-            .unwrap_or(8);
+        let env_n = std::env::var("NEUROAXIS_Q8_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let n = env_n
+            .map(|x| x.clamp(1, 32))
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|x| (x.get() / 2).clamp(4, 16))
+                    .unwrap_or(8)
+            });
         Q8WorkerPool::new(n)
     })
 }
@@ -2420,11 +2846,35 @@ pub struct Q8Layer {
     pub down: Q8Matrix,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct Q8DecodeScratch {
+    h: Vec<f32>,
+    xn: Vec<f32>,
+    q: Vec<f32>,
+    k_new: Vec<f32>,
+    v_new: Vec<f32>,
+    ctx: Vec<f32>,
+    o_out: Vec<f32>,
+    g_out: Vec<f32>,
+    u_out: Vec<f32>,
+    dm_q: Vec<[i8; Q8_BLOCK_SIZE]>,
+    dm_s: Vec<f32>,
+    dm_b: Vec<f32>,
+    qd_q: Vec<[i8; Q8_BLOCK_SIZE]>,
+    qd_s: Vec<f32>,
+    qd_b: Vec<f32>,
+    dff_q: Vec<[i8; Q8_BLOCK_SIZE]>,
+    dff_s: Vec<f32>,
+    dff_b: Vec<f32>,
+    scores: Vec<f32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Q8KvCache {
     pub k: Vec<Vec<f32>>, // per layer: [cached_len * kv_dim]
     pub v: Vec<Vec<f32>>, // per layer: [cached_len * kv_dim]
     pub cached_len: usize,
+    pub scratch: Q8DecodeScratch,
 }
 
 /// CPU `Q8_0` fallback engine for `ThoughtRealizerPrefixLM` (`0` VRAM).
@@ -2464,6 +2914,319 @@ fn apply_rope_vec(x: &mut [f32], cos_row: &[f32], sin_row: &[f32], n_heads: usiz
     }
 }
 
+#[inline(always)]
+fn fast_exp_neg(x: f32) -> f32 {
+    if x <= -87.0 {
+        return 0.0;
+    }
+    let t = x * std::f32::consts::LOG2_E;
+    let k = t.floor();
+    let f = t - k;
+    let p = 1.0
+        + f * (std::f32::consts::LN_2
+            + f * (0.240_226_5
+                + f * (0.055_504_11
+                    + f * (0.009_618_13 + f * (0.001_333_36 + f * 0.000_154_04)))));
+    let pow2k = f32::from_bits(((k as i32 + 127) as u32) << 23);
+    pow2k * p
+}
+
+#[inline(always)]
+fn fast_exp_clamped(x: f32) -> f32 {
+    let xc = x.clamp(-87.0, 87.0);
+    let t = xc * std::f32::consts::LOG2_E;
+    let k = t.floor();
+    let f = t - k;
+    let p = 1.0
+        + f * (std::f32::consts::LN_2
+            + f * (0.240_226_5
+                + f * (0.055_504_11
+                    + f * (0.009_618_13 + f * (0.001_333_36 + f * 0.000_154_04)))));
+    let pow2k = f32::from_bits(((k as i32 + 127) as u32) << 23);
+    pow2k * p
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn swiglu_mul_avx512(g: &mut [f32], u: &[f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let lo_c = _mm512_set1_ps(-87.0);
+        let hi_c = _mm512_set1_ps(87.0);
+        let log2e = _mm512_set1_ps(std::f32::consts::LOG2_E);
+        let one = _mm512_set1_ps(1.0);
+        let c1 = _mm512_set1_ps(std::f32::consts::LN_2);
+        let c2 = _mm512_set1_ps(0.240_226_5);
+        let c3 = _mm512_set1_ps(0.055_504_11);
+        let c4 = _mm512_set1_ps(0.009_618_13);
+        let c5 = _mm512_set1_ps(0.001_333_36);
+        let c6 = _mm512_set1_ps(0.000_154_04);
+        let bias = _mm512_set1_epi32(127);
+
+        let n = g.len();
+        let gp = g.as_mut_ptr();
+        let up = u.as_ptr();
+        let mut j = 0usize;
+        while j + 16 <= n {
+            let gv = _mm512_loadu_ps(gp.add(j));
+            let uv = _mm512_loadu_ps(up.add(j));
+            let x = _mm512_min_ps(_mm512_max_ps(_mm512_sub_ps(_mm512_setzero_ps(), gv), lo_c), hi_c);
+            let t = _mm512_mul_ps(x, log2e);
+            let k = _mm512_roundscale_ps(t, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+            let f = _mm512_sub_ps(t, k);
+            let mut poly = _mm512_fmadd_ps(f, c6, c5);
+            poly = _mm512_fmadd_ps(f, poly, c4);
+            poly = _mm512_fmadd_ps(f, poly, c3);
+            poly = _mm512_fmadd_ps(f, poly, c2);
+            poly = _mm512_fmadd_ps(f, poly, c1);
+            poly = _mm512_fmadd_ps(f, poly, one);
+            let pow2k = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(k), bias), 23));
+            let e = _mm512_mul_ps(pow2k, poly);
+            let silu = _mm512_div_ps(gv, _mm512_add_ps(one, e));
+            _mm512_storeu_ps(gp.add(j), _mm512_mul_ps(silu, uv));
+            j += 16;
+        }
+        while j < n {
+            let gv = *gp.add(j);
+            *gp.add(j) = (gv / (1.0 + fast_exp_clamped(-gv))) * *up.add(j);
+            j += 1;
+        }
+    }
+}
+
+#[inline]
+fn swiglu_mul_dispatch(g: &mut [f32], u: &[f32]) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx512_vnni() {
+        unsafe { swiglu_mul_avx512(g, u) };
+        return;
+    }
+    for j in 0..g.len() {
+        let gv = g[j];
+        g[j] = (gv / (1.0 + fast_exp_clamped(-gv))) * u[j];
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn attn_head_scalar(
+    q_slice: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    total_len: usize,
+    kvd: usize,
+    kvh_off: usize,
+    hd: usize,
+    scale: f32,
+    scores: &mut [f32],
+    c_dst: &mut [f32],
+) {
+    let mut max_s = f32::NEG_INFINITY;
+    for kt in 0..total_len {
+        let base = kt * kvd + kvh_off;
+        let k_slice = &k_all[base..base + hd];
+        let mut dot = 0.0f32;
+        for j in 0..hd {
+            dot += q_slice[j] * k_slice[j];
+        }
+        let s = dot * scale;
+        scores[kt] = s;
+        if s > max_s {
+            max_s = s;
+        }
+    }
+    let mut denom = 0.0f32;
+    for s in &mut scores[..total_len] {
+        *s = fast_exp_neg(*s - max_s);
+        denom += *s;
+    }
+    let inv_d = 1.0f32 / denom.max(1e-12);
+    c_dst.fill(0.0);
+    for kt in 0..total_len {
+        let w = scores[kt] * inv_d;
+        let base = kt * kvd + kvh_off;
+        let v_slice = &v_all[base..base + hd];
+        for j in 0..hd {
+            c_dst[j] += w * v_slice[j];
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_head_avx512(
+    q_slice: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    total_len: usize,
+    kvd: usize,
+    kvh_off: usize,
+    scale: f32,
+    scores: &mut [f32],
+    c_dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let qp = q_slice.as_ptr();
+        let q0 = _mm512_loadu_ps(qp);
+        let q1 = _mm512_loadu_ps(qp.add(16));
+        let q2 = _mm512_loadu_ps(qp.add(32));
+        let q3 = _mm512_loadu_ps(qp.add(48));
+        let k_base = k_all.as_ptr().add(kvh_off);
+        let mut max_s = f32::NEG_INFINITY;
+        for kt in 0..total_len {
+            let kp = k_base.add(kt * kvd);
+            let mut d0 = _mm512_mul_ps(q0, _mm512_loadu_ps(kp));
+            let mut d1 = _mm512_mul_ps(q1, _mm512_loadu_ps(kp.add(16)));
+            d0 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kp.add(32)), d0);
+            d1 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kp.add(48)), d1);
+            let s = _mm512_reduce_add_ps(_mm512_add_ps(d0, d1)) * scale;
+            *scores.get_unchecked_mut(kt) = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut denom = 0.0f32;
+        for s in &mut scores[..total_len] {
+            *s = fast_exp_neg(*s - max_s);
+            denom += *s;
+        }
+        let inv_d = 1.0f32 / denom.max(1e-12);
+        let v_base = v_all.as_ptr().add(kvh_off);
+        let mut o0 = _mm512_setzero_ps();
+        let mut o1 = _mm512_setzero_ps();
+        let mut o2 = _mm512_setzero_ps();
+        let mut o3 = _mm512_setzero_ps();
+        for kt in 0..total_len {
+            let w = _mm512_set1_ps(*scores.get_unchecked(kt) * inv_d);
+            let vp = v_base.add(kt * kvd);
+            o0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp), o0);
+            o1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp.add(16)), o1);
+            o2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp.add(32)), o2);
+            o3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(vp.add(48)), o3);
+        }
+        let dp = c_dst.as_mut_ptr();
+        _mm512_storeu_ps(dp, o0);
+        _mm512_storeu_ps(dp.add(16), o1);
+        _mm512_storeu_ps(dp.add(32), o2);
+        _mm512_storeu_ps(dp.add(48), o3);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn attn_head_avx2(
+    q_slice: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    total_len: usize,
+    kvd: usize,
+    kvh_off: usize,
+    scale: f32,
+    scores: &mut [f32],
+    c_dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    unsafe {
+        let qp = q_slice.as_ptr();
+        let qs: [__m256; 8] = std::array::from_fn(|k| _mm256_loadu_ps(qp.add(k * 8)));
+        let k_base = k_all.as_ptr().add(kvh_off);
+        let mut max_s = f32::NEG_INFINITY;
+        for kt in 0..total_len {
+            let kp = k_base.add(kt * kvd);
+            let mut d0 = _mm256_mul_ps(qs[0], _mm256_loadu_ps(kp));
+            let mut d1 = _mm256_mul_ps(qs[1], _mm256_loadu_ps(kp.add(8)));
+            d0 = _mm256_fmadd_ps(qs[2], _mm256_loadu_ps(kp.add(16)), d0);
+            d1 = _mm256_fmadd_ps(qs[3], _mm256_loadu_ps(kp.add(24)), d1);
+            d0 = _mm256_fmadd_ps(qs[4], _mm256_loadu_ps(kp.add(32)), d0);
+            d1 = _mm256_fmadd_ps(qs[5], _mm256_loadu_ps(kp.add(40)), d1);
+            d0 = _mm256_fmadd_ps(qs[6], _mm256_loadu_ps(kp.add(48)), d0);
+            d1 = _mm256_fmadd_ps(qs[7], _mm256_loadu_ps(kp.add(56)), d1);
+            let sum256 = _mm256_add_ps(d0, d1);
+            let hi = _mm256_extractf128_ps(sum256, 1);
+            let lo = _mm256_castps256_ps128(sum256);
+            let s128 = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(s128);
+            let sums = _mm_add_ps(s128, shuf);
+            let shuf2 = _mm_movehl_ps(sums, sums);
+            let s = _mm_cvtss_f32(_mm_add_ss(sums, shuf2)) * scale;
+            *scores.get_unchecked_mut(kt) = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut denom = 0.0f32;
+        for s in &mut scores[..total_len] {
+            *s = fast_exp_neg(*s - max_s);
+            denom += *s;
+        }
+        let inv_d = 1.0f32 / denom.max(1e-12);
+        let v_base = v_all.as_ptr().add(kvh_off);
+        let mut os = [_mm256_setzero_ps(); 8];
+        for kt in 0..total_len {
+            let w = _mm256_set1_ps(*scores.get_unchecked(kt) * inv_d);
+            let vp = v_base.add(kt * kvd);
+            for (k, o) in os.iter_mut().enumerate() {
+                *o = _mm256_fmadd_ps(w, _mm256_loadu_ps(vp.add(k * 8)), *o);
+            }
+        }
+        let dp = c_dst.as_mut_ptr();
+        for (k, &o) in os.iter().enumerate() {
+            _mm256_storeu_ps(dp.add(k * 8), o);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn attn_head_dispatch(
+    q_slice: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    total_len: usize,
+    kvd: usize,
+    kvh_off: usize,
+    hd: usize,
+    scale: f32,
+    scores: &mut [f32],
+    c_dst: &mut [f32],
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if hd == 64 {
+        if has_avx512_vnni() {
+            unsafe {
+                attn_head_avx512(
+                    q_slice, k_all, v_all, total_len, kvd, kvh_off, scale, scores, c_dst,
+                );
+            }
+            return;
+        }
+        if has_avx2() {
+            unsafe {
+                attn_head_avx2(
+                    q_slice, k_all, v_all, total_len, kvd, kvh_off, scale, scores, c_dst,
+                );
+            }
+            return;
+        }
+    }
+    attn_head_scalar(q_slice, k_all, v_all, total_len, kvd, kvh_off, hd, scale, scores, c_dst);
+}
+
+#[allow(clippy::too_many_arguments)]
 impl ThoughtRealizerQ8Cpu {
     pub fn from_burn_model(model: &ThoughtRealizerPrefixLM) -> Result<Self, GroundingError> {
         let cfg = model.config();
@@ -2500,7 +3263,6 @@ impl ThoughtRealizerQ8Cpu {
             }
             Ok(Q8Matrix::quantize_row_major(&tr, out_d, in_d))
         };
-
         let (_, emb_data) = read_2d(model.token_embed.weight.val())?;
         let token_embed = Q8Matrix::quantize_row_major(&emb_data, cfg.vocab_size, cfg.d_model);
         let qd = cfg.q_dim();
@@ -2554,33 +3316,40 @@ impl ThoughtRealizerQ8Cpu {
         self.resident_bytes() as f32 / (1024.0 * 1024.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attn_linear_q8(
         mat: &Q8Matrix,
         lora: Option<&Q8LoraLinear>,
         scale: f32,
         x_q: &[[i8; Q8_BLOCK_SIZE]],
         x_s: &[f32],
+        x_b: &[f32],
         x_f32: &[f32],
         out: &mut [f32],
     ) {
-        mat.matvec_with_q8_act(x_q, x_s, out);
+        mat.matvec_with_q8_act(x_q, x_s, x_b, out);
         if let Some(lp) = lora {
             lp.add_delta(x_f32, scale, out);
         }
     }
 
-    fn attn_linear_serial_q8(
+    #[allow(clippy::too_many_arguments)]
+    fn attn_linear_serial_batch_n(
         mat: &Q8Matrix,
         lora: Option<&Q8LoraLinear>,
         scale: f32,
-        x_q: &[[i8; Q8_BLOCK_SIZE]],
-        x_s: &[f32],
-        x_f32: &[f32],
-        out: &mut [f32],
+        count: usize,
+        x_q: &[Vec<[i8; Q8_BLOCK_SIZE]>],
+        x_s: &[Vec<f32>],
+        x_b: &[Vec<f32>],
+        x_f32: &[Vec<f32>],
+        out: &mut [Vec<f32>],
     ) {
-        mat.matvec_serial_with_q8_act(x_q, x_s, out);
+        mat.matvec_serial_batch_n(count, x_q, x_s, x_b, out);
         if let Some(lp) = lora {
-            lp.add_delta(x_f32, scale, out);
+            for k in 0..count {
+                lp.add_delta(&x_f32[k], scale, &mut out[k]);
+            }
         }
     }
 
@@ -2593,6 +3362,7 @@ impl ThoughtRealizerQ8Cpu {
         let dm = cfg.d_model;
         let qd = cfg.q_dim();
         let kvd = cfg.kv_dim();
+        let dff = cfg.d_ff;
         let hd = cfg.head_dim;
         let group = cfg.n_heads / cfg.n_kv_heads;
         let scale = 1.0f32 / (hd as f32).sqrt();
@@ -2615,6 +3385,53 @@ impl ThoughtRealizerQ8Cpu {
         let t_chunk = p.max(1).div_ceil(n_chunks);
         let actual_chunks = p.div_ceil(t_chunk);
 
+        let dm_blocks = dm.div_ceil(Q8_BLOCK_SIZE);
+        let qd_blocks = qd.div_ceil(Q8_BLOCK_SIZE);
+        let dff_blocks = dff.div_ceil(Q8_BLOCK_SIZE);
+
+        struct PrefillChunkScratch {
+            xn: [Vec<f32>; 8],
+            dm_q: [Vec<[i8; Q8_BLOCK_SIZE]>; 8],
+            dm_s: [Vec<f32>; 8],
+            dm_b: [Vec<f32>; 8],
+            q_buf: [Vec<f32>; 8],
+            k_buf: [Vec<f32>; 8],
+            v_buf: [Vec<f32>; 8],
+            ctx: [Vec<f32>; 8],
+            o_out: [Vec<f32>; 8],
+            g_out: [Vec<f32>; 8],
+            u_out: [Vec<f32>; 8],
+            qd_q: [Vec<[i8; Q8_BLOCK_SIZE]>; 8],
+            qd_s: [Vec<f32>; 8],
+            qd_b: [Vec<f32>; 8],
+            dff_q: [Vec<[i8; Q8_BLOCK_SIZE]>; 8],
+            dff_s: [Vec<f32>; 8],
+            dff_b: [Vec<f32>; 8],
+            scores: Vec<f32>,
+        }
+        let mut scratches: Vec<PrefillChunkScratch> = (0..actual_chunks)
+            .map(|_| PrefillChunkScratch {
+                xn: std::array::from_fn(|_| vec![0.0f32; dm]),
+                dm_q: std::array::from_fn(|_| vec![[0i8; Q8_BLOCK_SIZE]; dm_blocks]),
+                dm_s: std::array::from_fn(|_| vec![1.0f32; dm_blocks]),
+                dm_b: std::array::from_fn(|_| vec![0.0f32; dm_blocks]),
+                q_buf: std::array::from_fn(|_| vec![0.0f32; qd]),
+                k_buf: std::array::from_fn(|_| vec![0.0f32; kvd]),
+                v_buf: std::array::from_fn(|_| vec![0.0f32; kvd]),
+                ctx: std::array::from_fn(|_| vec![0.0f32; qd]),
+                o_out: std::array::from_fn(|_| vec![0.0f32; dm]),
+                g_out: std::array::from_fn(|_| vec![0.0f32; dff]),
+                u_out: std::array::from_fn(|_| vec![0.0f32; dff]),
+                qd_q: std::array::from_fn(|_| vec![[0i8; Q8_BLOCK_SIZE]; qd_blocks]),
+                qd_s: std::array::from_fn(|_| vec![1.0f32; qd_blocks]),
+                qd_b: std::array::from_fn(|_| vec![0.0f32; qd_blocks]),
+                dff_q: std::array::from_fn(|_| vec![[0i8; Q8_BLOCK_SIZE]; dff_blocks]),
+                dff_s: std::array::from_fn(|_| vec![1.0f32; dff_blocks]),
+                dff_b: std::array::from_fn(|_| vec![0.0f32; dff_blocks]),
+                scores: vec![0.0f32; p],
+            })
+            .collect();
+
         struct PrefillACtx {
             cfg: *const ThoughtRealizerConfig,
             layer: *const Q8Layer,
@@ -2627,11 +3444,11 @@ impl ThoughtRealizerQ8Cpu {
             v_ptr: *mut f32,
             rope_cos: *const f32,
             rope_sin: *const f32,
+            scratch_ptr: *mut PrefillChunkScratch,
             p: usize,
             t_chunk: usize,
         }
         unsafe impl Sync for PrefillACtx {}
-
         fn prefill_a_worker(raw_ctx: *const (), chunk_idx: usize) {
             unsafe {
                 let c = &*(raw_ctx as *const PrefillACtx);
@@ -2643,55 +3460,43 @@ impl ThoughtRealizerQ8Cpu {
                 let cfg = &*c.cfg;
                 let layer = &*c.layer;
                 let ll = if c.has_ll { Some(&*c.ll) } else { None };
+                let sc = &mut *c.scratch_ptr.add(chunk_idx);
                 let dm = cfg.d_model;
                 let qd = cfg.q_dim();
                 let kvd = cfg.kv_dim();
                 let hd = cfg.head_dim;
                 let half = hd / 2;
                 let dm_blocks = dm.div_ceil(Q8_BLOCK_SIZE);
-                let mut xn = vec![0.0f32; dm];
-                let mut dm_q = vec![[0i8; Q8_BLOCK_SIZE]; dm_blocks];
-                let mut dm_s = vec![1.0f32; dm_blocks];
 
-                for t in t_start..t_end {
-                    let h_row = std::slice::from_raw_parts(c.h_ptr.add(t * dm), dm);
-                    rms_norm_slice_into(h_row, &layer.attn_norm, cfg.rms_eps, &mut xn);
-                    quantize_act_q8(&xn, dm_blocks, &mut dm_q, &mut dm_s);
-                    let qs = std::slice::from_raw_parts_mut(c.q_ptr.add(t * qd), qd);
-                    let ks = std::slice::from_raw_parts_mut(c.k_ptr.add(t * kvd), kvd);
-                    let vs = std::slice::from_raw_parts_mut(c.v_ptr.add(t * kvd), kvd);
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.q,
-                        ll.map(|x| &x.q),
-                        c.lscale,
-                        &dm_q,
-                        &dm_s,
-                        &xn,
-                        qs,
+                let mut t = t_start;
+                while t < t_end {
+                    let b = (t_end - t).min(8);
+                    for k in 0..b {
+                        let h_row = std::slice::from_raw_parts(c.h_ptr.add((t + k) * dm), dm);
+                        rms_norm_slice_into(h_row, &layer.attn_norm, cfg.rms_eps, &mut sc.xn[k]);
+                        quantize_act_q8_with_bias(&sc.xn[k], dm_blocks, &mut sc.dm_q[k], &mut sc.dm_s[k], &mut sc.dm_b[k]);
+                    }
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.q, ll.map(|x| &x.q), c.lscale, b, &sc.dm_q, &sc.dm_s, &sc.dm_b, &sc.xn, &mut sc.q_buf,
                     );
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.k,
-                        ll.map(|x| &x.k),
-                        c.lscale,
-                        &dm_q,
-                        &dm_s,
-                        &xn,
-                        ks,
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.k, ll.map(|x| &x.k), c.lscale, b, &sc.dm_q, &sc.dm_s, &sc.dm_b, &sc.xn, &mut sc.k_buf,
                     );
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.v,
-                        ll.map(|x| &x.v),
-                        c.lscale,
-                        &dm_q,
-                        &dm_s,
-                        &xn,
-                        vs,
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.v, ll.map(|x| &x.v), c.lscale, b, &sc.dm_q, &sc.dm_s, &sc.dm_b, &sc.xn, &mut sc.v_buf,
                     );
-                    let roff = t * half;
-                    let cos_s = std::slice::from_raw_parts(c.rope_cos.add(roff), half);
-                    let sin_s = std::slice::from_raw_parts(c.rope_sin.add(roff), half);
-                    apply_rope_vec(qs, cos_s, sin_s, cfg.n_heads, hd);
-                    apply_rope_vec(ks, cos_s, sin_s, cfg.n_kv_heads, hd);
+                    for k in 0..b {
+                        let tt = t + k;
+                        let roff = tt * half;
+                        let cos_s = std::slice::from_raw_parts(c.rope_cos.add(roff), half);
+                        let sin_s = std::slice::from_raw_parts(c.rope_sin.add(roff), half);
+                        apply_rope_vec(&mut sc.q_buf[k], cos_s, sin_s, cfg.n_heads, hd);
+                        apply_rope_vec(&mut sc.k_buf[k], cos_s, sin_s, cfg.n_kv_heads, hd);
+                        std::slice::from_raw_parts_mut(c.q_ptr.add(tt * qd), qd).copy_from_slice(&sc.q_buf[k]);
+                        std::slice::from_raw_parts_mut(c.k_ptr.add(tt * kvd), kvd).copy_from_slice(&sc.k_buf[k]);
+                        std::slice::from_raw_parts_mut(c.v_ptr.add(tt * kvd), kvd).copy_from_slice(&sc.v_buf[k]);
+                    }
+                    t += b;
                 }
             }
         }
@@ -2706,13 +3511,14 @@ impl ThoughtRealizerQ8Cpu {
             q_ptr: *const f32,
             k_ptr: *const f32,
             v_ptr: *const f32,
+            scratch_ptr: *mut PrefillChunkScratch,
             p: usize,
             t_chunk: usize,
             group: usize,
             scale: f32,
         }
         unsafe impl Sync for PrefillBCtx {}
-
+        #[allow(clippy::needless_range_loop)]
         fn prefill_b_worker(raw_ctx: *const (), chunk_idx: usize) {
             unsafe {
                 let c = &*(raw_ctx as *const PrefillBCtx);
@@ -2724,113 +3530,61 @@ impl ThoughtRealizerQ8Cpu {
                 let cfg = &*c.cfg;
                 let layer = &*c.layer;
                 let ll = if c.has_ll { Some(&*c.ll) } else { None };
+                let sc = &mut *c.scratch_ptr.add(chunk_idx);
                 let dm = cfg.d_model;
                 let qd = cfg.q_dim();
                 let kvd = cfg.kv_dim();
-                let dff = cfg.d_ff;
                 let hd = cfg.head_dim;
                 let dm_blocks = dm.div_ceil(Q8_BLOCK_SIZE);
                 let qd_blocks = qd.div_ceil(Q8_BLOCK_SIZE);
-                let dff_blocks = dff.div_ceil(Q8_BLOCK_SIZE);
-                let mut ctx = vec![0.0f32; qd];
-                let mut o_out = vec![0.0f32; dm];
-                let mut xn = vec![0.0f32; dm];
-                let mut g_out = vec![0.0f32; dff];
-                let mut u_out = vec![0.0f32; dff];
-                let mut scores = vec![0.0f32; c.p];
-                let mut dm_q = vec![[0i8; Q8_BLOCK_SIZE]; dm_blocks];
-                let mut dm_s = vec![1.0f32; dm_blocks];
-                let mut qd_q = vec![[0i8; Q8_BLOCK_SIZE]; qd_blocks];
-                let mut qd_s = vec![1.0f32; qd_blocks];
-                let mut dff_q = vec![[0i8; Q8_BLOCK_SIZE]; dff_blocks];
-                let mut dff_s = vec![1.0f32; dff_blocks];
+                let dff_blocks = cfg.d_ff.div_ceil(Q8_BLOCK_SIZE);
+                let k_all = std::slice::from_raw_parts(c.k_ptr, c.p * kvd);
+                let v_all = std::slice::from_raw_parts(c.v_ptr, c.p * kvd);
 
-                for t in t_start..t_end {
-                    for qh in 0..cfg.n_heads {
-                        let kvh = qh / c.group;
-                        let q_slice = std::slice::from_raw_parts(c.q_ptr.add(t * qd + qh * hd), hd);
-                        let mut max_s = f32::NEG_INFINITY;
-                        for (kt, sc_dst) in scores.iter_mut().enumerate().take(c.p) {
-                            let k_slice =
-                                std::slice::from_raw_parts(c.k_ptr.add(kt * kvd + kvh * hd), hd);
-                            let mut dot = 0.0f32;
-                            for j in 0..hd {
-                                dot += q_slice[j] * k_slice[j];
-                            }
-                            let sc = dot * c.scale;
-                            *sc_dst = sc;
-                            if sc > max_s {
-                                max_s = sc;
-                            }
+                let mut t = t_start;
+                while t < t_end {
+                    let b = (t_end - t).min(8);
+                    for k in 0..b {
+                        let tt = t + k;
+                        for qh in 0..cfg.n_heads {
+                            let kvh = qh / c.group;
+                            let q_slice = std::slice::from_raw_parts(c.q_ptr.add(tt * qd + qh * hd), hd);
+                            let c_dst = &mut sc.ctx[k][qh * hd..(qh + 1) * hd];
+                            attn_head_dispatch(q_slice, k_all, v_all, c.p, kvd, kvh * hd, hd, c.scale, &mut sc.scores, c_dst);
                         }
-                        let mut denom = 0.0f32;
-                        for sc in &mut scores[..c.p] {
-                            *sc = (*sc - max_s).exp();
-                            denom += *sc;
+                        quantize_act_q8_with_bias(&sc.ctx[k], qd_blocks, &mut sc.qd_q[k], &mut sc.qd_s[k], &mut sc.qd_b[k]);
+                    }
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.o, ll.map(|x| &x.o), c.lscale, b, &sc.qd_q, &sc.qd_s, &sc.qd_b, &sc.ctx, &mut sc.o_out,
+                    );
+                    for k in 0..b {
+                        let h_row = std::slice::from_raw_parts_mut(c.h_ptr.add((t + k) * dm), dm);
+                        for j in 0..dm {
+                            h_row[j] += sc.o_out[k][j];
                         }
-                        let inv_d = 1.0f32 / denom.max(1e-12);
-                        let c_dst = &mut ctx[qh * hd..(qh + 1) * hd];
-                        c_dst.fill(0.0);
-                        for (kt, &sc) in scores.iter().enumerate().take(c.p) {
-                            let w = sc * inv_d;
-                            let v_slice =
-                                std::slice::from_raw_parts(c.v_ptr.add(kt * kvd + kvh * hd), hd);
-                            for j in 0..hd {
-                                c_dst[j] += w * v_slice[j];
-                            }
+                        rms_norm_slice_into(h_row, &layer.ffn_norm, cfg.rms_eps, &mut sc.xn[k]);
+                        quantize_act_q8_with_bias(&sc.xn[k], dm_blocks, &mut sc.dm_q[k], &mut sc.dm_s[k], &mut sc.dm_b[k]);
+                    }
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.gate, ll.map(|x| &x.gate), c.lscale, b, &sc.dm_q, &sc.dm_s, &sc.dm_b, &sc.xn, &mut sc.g_out,
+                    );
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.up, ll.map(|x| &x.up), c.lscale, b, &sc.dm_q, &sc.dm_s, &sc.dm_b, &sc.xn, &mut sc.u_out,
+                    );
+                    for k in 0..b {
+                        swiglu_mul_dispatch(&mut sc.g_out[k], &sc.u_out[k]);
+                        quantize_act_q8_with_bias(&sc.g_out[k], dff_blocks, &mut sc.dff_q[k], &mut sc.dff_s[k], &mut sc.dff_b[k]);
+                    }
+                    ThoughtRealizerQ8Cpu::attn_linear_serial_batch_n(
+                        &layer.down, ll.map(|x| &x.down), c.lscale, b, &sc.dff_q, &sc.dff_s, &sc.dff_b, &sc.g_out, &mut sc.o_out,
+                    );
+                    for k in 0..b {
+                        let h_row = std::slice::from_raw_parts_mut(c.h_ptr.add((t + k) * dm), dm);
+                        for j in 0..dm {
+                            h_row[j] += sc.o_out[k][j];
                         }
                     }
-                    quantize_act_q8(&ctx, qd_blocks, &mut qd_q, &mut qd_s);
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.o,
-                        ll.map(|x| &x.o),
-                        c.lscale,
-                        &qd_q,
-                        &qd_s,
-                        &ctx,
-                        &mut o_out,
-                    );
-                    let h_row = std::slice::from_raw_parts_mut(c.h_ptr.add(t * dm), dm);
-                    for j in 0..dm {
-                        h_row[j] += o_out[j];
-                    }
-                    rms_norm_slice_into(h_row, &layer.ffn_norm, cfg.rms_eps, &mut xn);
-                    quantize_act_q8(&xn, dm_blocks, &mut dm_q, &mut dm_s);
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.gate,
-                        ll.map(|x| &x.gate),
-                        c.lscale,
-                        &dm_q,
-                        &dm_s,
-                        &xn,
-                        &mut g_out,
-                    );
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.up,
-                        ll.map(|x| &x.up),
-                        c.lscale,
-                        &dm_q,
-                        &dm_s,
-                        &xn,
-                        &mut u_out,
-                    );
-                    for j in 0..dff {
-                        let g = g_out[j];
-                        g_out[j] = (g / (1.0 + (-g).exp())) * u_out[j];
-                    }
-                    quantize_act_q8(&g_out, dff_blocks, &mut dff_q, &mut dff_s);
-                    ThoughtRealizerQ8Cpu::attn_linear_serial_q8(
-                        &layer.down,
-                        ll.map(|x| &x.down),
-                        c.lscale,
-                        &dff_q,
-                        &dff_s,
-                        &g_out,
-                        &mut o_out,
-                    );
-                    for j in 0..dm {
-                        h_row[j] += o_out[j];
-                    }
+                    t += b;
                 }
             }
         }
@@ -2849,16 +3603,17 @@ impl ThoughtRealizerQ8Cpu {
                 v_ptr: v_all.as_mut_ptr(),
                 rope_cos: self.rope_cos.as_ptr(),
                 rope_sin: self.rope_sin.as_ptr(),
+                scratch_ptr: scratches.as_mut_ptr(),
                 p,
                 t_chunk,
             };
-            pool.parallel_for(
-                actual_chunks,
-                (&ctx_a as *const PrefillACtx) as *const (),
-                prefill_a_worker,
-            );
-            cache_k.push(k_all.clone());
-            cache_v.push(v_all.clone());
+            pool.parallel_for(actual_chunks, (&ctx_a as *const PrefillACtx) as *const (), prefill_a_worker);
+            let mut ck = Vec::with_capacity((p + 256) * kvd);
+            ck.extend_from_slice(&k_all);
+            cache_k.push(ck);
+            let mut cv = Vec::with_capacity((p + 256) * kvd);
+            cv.extend_from_slice(&v_all);
+            cache_v.push(cv);
 
             let ctx_b = PrefillBCtx {
                 cfg: cfg as *const ThoughtRealizerConfig,
@@ -2870,22 +3625,39 @@ impl ThoughtRealizerQ8Cpu {
                 q_ptr: q_all.as_ptr(),
                 k_ptr: k_all.as_ptr(),
                 v_ptr: v_all.as_ptr(),
+                scratch_ptr: scratches.as_mut_ptr(),
                 p,
                 t_chunk,
                 group,
                 scale,
             };
-            pool.parallel_for(
-                actual_chunks,
-                (&ctx_b as *const PrefillBCtx) as *const (),
-                prefill_b_worker,
-            );
+            pool.parallel_for(actual_chunks, (&ctx_b as *const PrefillBCtx) as *const (), prefill_b_worker);
         }
-
         Q8KvCache {
             k: cache_k,
             v: cache_v,
             cached_len: p,
+            scratch: Q8DecodeScratch {
+                h: vec![0.0f32; dm],
+                xn: vec![0.0f32; dm],
+                q: vec![0.0f32; qd],
+                k_new: vec![0.0f32; kvd],
+                v_new: vec![0.0f32; kvd],
+                ctx: vec![0.0f32; qd],
+                o_out: vec![0.0f32; dm],
+                g_out: vec![0.0f32; dff],
+                u_out: vec![0.0f32; dff],
+                dm_q: vec![[0i8; Q8_BLOCK_SIZE]; dm_blocks],
+                dm_s: vec![1.0f32; dm_blocks],
+                dm_b: vec![0.0f32; dm_blocks],
+                qd_q: vec![[0i8; Q8_BLOCK_SIZE]; qd_blocks],
+                qd_s: vec![1.0f32; qd_blocks],
+                qd_b: vec![0.0f32; qd_blocks],
+                dff_q: vec![[0i8; Q8_BLOCK_SIZE]; dff_blocks],
+                dff_s: vec![1.0f32; dff_blocks],
+                dff_b: vec![0.0f32; dff_blocks],
+                scores: Vec::with_capacity(p + 256),
+            },
         }
     }
 
@@ -2906,134 +3678,168 @@ impl ThoughtRealizerQ8Cpu {
         let group = cfg.n_heads / cfg.n_kv_heads;
         let scale = 1.0f32 / (hd as f32).sqrt();
         let roff = pos * half;
-
-        let mut h = vec![0.0f32; dm];
-        self.token_embed.row_dequant_into(token as usize, &mut h);
-        let mut xn = vec![0.0f32; dm];
-        let mut q = vec![0.0f32; qd];
-        let mut k_new = vec![0.0f32; kvd];
-        let mut v_new = vec![0.0f32; kvd];
-        let mut ctx = vec![0.0f32; qd];
-        let mut o_out = vec![0.0f32; dm];
-        let mut g_out = vec![0.0f32; dff];
-        let mut u_out = vec![0.0f32; dff];
         let dm_blocks = dm.div_ceil(Q8_BLOCK_SIZE);
         let qd_blocks = qd.div_ceil(Q8_BLOCK_SIZE);
         let dff_blocks = dff.div_ceil(Q8_BLOCK_SIZE);
-        let mut dm_q = vec![[0i8; Q8_BLOCK_SIZE]; dm_blocks];
-        let mut dm_s = vec![1.0f32; dm_blocks];
-        let mut qd_q = vec![[0i8; Q8_BLOCK_SIZE]; qd_blocks];
-        let mut qd_s = vec![1.0f32; qd_blocks];
-        let mut dff_q = vec![[0i8; Q8_BLOCK_SIZE]; dff_blocks];
-        let mut dff_s = vec![1.0f32; dff_blocks];
         let total_len = cache.cached_len + 1;
-        let mut scores = vec![0.0f32; total_len];
         let lscale = lora.map(|lp| lp.scale).unwrap_or(0.0);
+
+        let sc = &mut cache.scratch;
+        if sc.h.len() != dm {
+            sc.h.resize(dm, 0.0);
+            sc.xn.resize(dm, 0.0);
+            sc.q.resize(qd, 0.0);
+            sc.k_new.resize(kvd, 0.0);
+            sc.v_new.resize(kvd, 0.0);
+            sc.ctx.resize(qd, 0.0);
+            sc.o_out.resize(dm, 0.0);
+            sc.g_out.resize(dff, 0.0);
+            sc.u_out.resize(dff, 0.0);
+            sc.dm_q.resize(dm_blocks, [0i8; Q8_BLOCK_SIZE]);
+            sc.dm_s.resize(dm_blocks, 1.0);
+            sc.dm_b.resize(dm_blocks, 0.0);
+            sc.qd_q.resize(qd_blocks, [0i8; Q8_BLOCK_SIZE]);
+            sc.qd_s.resize(qd_blocks, 1.0);
+            sc.qd_b.resize(qd_blocks, 0.0);
+            sc.dff_q.resize(dff_blocks, [0i8; Q8_BLOCK_SIZE]);
+            sc.dff_s.resize(dff_blocks, 1.0);
+            sc.dff_b.resize(dff_blocks, 0.0);
+        }
+        sc.scores.resize(total_len, 0.0);
+        self.token_embed.row_dequant_into(token as usize, &mut sc.h);
 
         for (li, layer) in self.layers.iter().enumerate() {
             let ll = lora.and_then(|lp| lp.layers.get(li));
-            rms_norm_slice_into(&h, &layer.attn_norm, cfg.rms_eps, &mut xn);
-            quantize_act_q8(&xn, dm_blocks, &mut dm_q, &mut dm_s);
+            rms_norm_slice_into(&sc.h, &layer.attn_norm, cfg.rms_eps, &mut sc.xn);
+            quantize_act_q8_with_bias(&sc.xn, dm_blocks, &mut sc.dm_q, &mut sc.dm_s, &mut sc.dm_b);
             Q8Matrix::matvec_triple_with_q8_act(
                 &layer.q,
-                &mut q,
+                &mut sc.q,
                 &layer.k,
-                &mut k_new,
+                &mut sc.k_new,
                 &layer.v,
-                &mut v_new,
-                &dm_q,
-                &dm_s,
+                &mut sc.v_new,
+                &sc.dm_q,
+                &sc.dm_s,
+                &sc.dm_b,
             );
             if let Some(l) = ll {
-                l.q.add_delta(&xn, lscale, &mut q);
-                l.k.add_delta(&xn, lscale, &mut k_new);
-                l.v.add_delta(&xn, lscale, &mut v_new);
+                l.q.add_delta(&sc.xn, lscale, &mut sc.q);
+                l.k.add_delta(&sc.xn, lscale, &mut sc.k_new);
+                l.v.add_delta(&sc.xn, lscale, &mut sc.v_new);
             }
+
             apply_rope_vec(
-                &mut q,
+                &mut sc.q,
                 &self.rope_cos[roff..roff + half],
                 &self.rope_sin[roff..roff + half],
                 cfg.n_heads,
                 hd,
             );
             apply_rope_vec(
-                &mut k_new,
+                &mut sc.k_new,
                 &self.rope_cos[roff..roff + half],
                 &self.rope_sin[roff..roff + half],
                 cfg.n_kv_heads,
                 hd,
             );
-            cache.k[li].extend_from_slice(&k_new);
-            cache.v[li].extend_from_slice(&v_new);
+            cache.k[li].extend_from_slice(&sc.k_new);
+            cache.v[li].extend_from_slice(&sc.v_new);
             let k_all = &cache.k[li];
             let v_all = &cache.v[li];
 
-            for qh in 0..cfg.n_heads {
-                let kvh = qh / group;
-                let q_slice = &q[qh * hd..(qh + 1) * hd];
-                let mut max_s = f32::NEG_INFINITY;
-                for kt in 0..total_len {
-                    let k_slice = &k_all[kt * kvd + kvh * hd..kt * kvd + (kvh + 1) * hd];
-                    let mut dot = 0.0f32;
-                    for j in 0..hd {
-                        dot += q_slice[j] * k_slice[j];
-                    }
-                    let s = dot * scale;
-                    scores[kt] = s;
-                    if s > max_s {
-                        max_s = s;
+            if cfg.n_heads >= 4 && total_len >= 16 {
+                struct DecAttnCtx {
+                    q_ptr: *const f32,
+                    k_ptr: *const f32,
+                    v_ptr: *const f32,
+                    ctx_ptr: *mut f32,
+                    total_len: usize,
+                    kvd: usize,
+                    hd: usize,
+                    group: usize,
+                    scale: f32,
+                }
+                unsafe impl Sync for DecAttnCtx {}
+                let actx = DecAttnCtx {
+                    q_ptr: sc.q.as_ptr(),
+                    k_ptr: k_all.as_ptr(),
+                    v_ptr: v_all.as_ptr(),
+                    ctx_ptr: sc.ctx.as_mut_ptr(),
+                    total_len,
+                    kvd,
+                    hd,
+                    group,
+                    scale,
+                };
+                fn dec_attn_worker(raw_ctx: *const (), qh: usize) {
+                    unsafe {
+                        let c = &*(raw_ctx as *const DecAttnCtx);
+                        let kvh = qh / c.group;
+                        let q_slice = std::slice::from_raw_parts(c.q_ptr.add(qh * c.hd), c.hd);
+                        let k_all = std::slice::from_raw_parts(c.k_ptr, c.total_len * c.kvd);
+                        let v_all = std::slice::from_raw_parts(c.v_ptr, c.total_len * c.kvd);
+                        let c_dst = std::slice::from_raw_parts_mut(c.ctx_ptr.add(qh * c.hd), c.hd);
+                        if c.total_len <= 512 {
+                            let mut stack_scores = [0.0f32; 512];
+                            attn_head_dispatch(
+                                q_slice, k_all, v_all, c.total_len, c.kvd, kvh * c.hd, c.hd,
+                                c.scale, &mut stack_scores[..c.total_len], c_dst,
+                            );
+                        } else {
+                            let mut heap_scores = vec![0.0f32; c.total_len];
+                            attn_head_dispatch(
+                                q_slice, k_all, v_all, c.total_len, c.kvd, kvh * c.hd, c.hd,
+                                c.scale, &mut heap_scores, c_dst,
+                            );
+                        }
                     }
                 }
-                let mut denom = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - max_s).exp();
-                    denom += *s;
-                }
-                let inv_d = 1.0f32 / denom.max(1e-12);
-                let c_dst = &mut ctx[qh * hd..(qh + 1) * hd];
-                c_dst.fill(0.0);
-                for kt in 0..total_len {
-                    let w = scores[kt] * inv_d;
-                    let v_slice = &v_all[kt * kvd + kvh * hd..kt * kvd + (kvh + 1) * hd];
-                    for j in 0..hd {
-                        c_dst[j] += w * v_slice[j];
-                    }
+                q8_worker_pool().parallel_for(cfg.n_heads, (&actx as *const DecAttnCtx) as *const (), dec_attn_worker);
+            } else {
+                for qh in 0..cfg.n_heads {
+                    let kvh = qh / group;
+                    let q_slice = &sc.q[qh * hd..(qh + 1) * hd];
+                    let c_dst = &mut sc.ctx[qh * hd..(qh + 1) * hd];
+                    attn_head_dispatch(
+                        q_slice, k_all, v_all, total_len, kvd, kvh * hd, hd, scale, &mut sc.scores, c_dst,
+                    );
                 }
             }
-            quantize_act_q8(&ctx, qd_blocks, &mut qd_q, &mut qd_s);
-            Self::attn_linear_q8(&layer.o, ll.map(|x| &x.o), lscale, &qd_q, &qd_s, &ctx, &mut o_out);
+
+            quantize_act_q8_with_bias(&sc.ctx, qd_blocks, &mut sc.qd_q, &mut sc.qd_s, &mut sc.qd_b);
+            Self::attn_linear_q8(&layer.o, ll.map(|x| &x.o), lscale, &sc.qd_q, &sc.qd_s, &sc.qd_b, &sc.ctx, &mut sc.o_out);
             for j in 0..dm {
-                h[j] += o_out[j];
+                sc.h[j] += sc.o_out[j];
             }
-            rms_norm_slice_into(&h, &layer.ffn_norm, cfg.rms_eps, &mut xn);
-            quantize_act_q8(&xn, dm_blocks, &mut dm_q, &mut dm_s);
+
+            rms_norm_slice_into(&sc.h, &layer.ffn_norm, cfg.rms_eps, &mut sc.xn);
+            quantize_act_q8_with_bias(&sc.xn, dm_blocks, &mut sc.dm_q, &mut sc.dm_s, &mut sc.dm_b);
             Q8Matrix::matvec_pair_with_q8_act(
                 &layer.gate,
-                &mut g_out,
+                &mut sc.g_out,
                 &layer.up,
-                &mut u_out,
-                &dm_q,
-                &dm_s,
+                &mut sc.u_out,
+                &sc.dm_q,
+                &sc.dm_s,
+                &sc.dm_b,
             );
             if let Some(l) = ll {
-                l.gate.add_delta(&xn, lscale, &mut g_out);
-                l.up.add_delta(&xn, lscale, &mut u_out);
+                l.gate.add_delta(&sc.xn, lscale, &mut sc.g_out);
+                l.up.add_delta(&sc.xn, lscale, &mut sc.u_out);
             }
-            for j in 0..dff {
-                let g = g_out[j];
-                g_out[j] = (g / (1.0 + (-g).exp())) * u_out[j];
-            }
-            quantize_act_q8(&g_out, dff_blocks, &mut dff_q, &mut dff_s);
-            Self::attn_linear_q8(&layer.down, ll.map(|x| &x.down), lscale, &dff_q, &dff_s, &g_out, &mut o_out);
+            swiglu_mul_dispatch(&mut sc.g_out, &sc.u_out);
+            quantize_act_q8_with_bias(&sc.g_out, dff_blocks, &mut sc.dff_q, &mut sc.dff_s, &mut sc.dff_b);
+            Self::attn_linear_q8(&layer.down, ll.map(|x| &x.down), lscale, &sc.dff_q, &sc.dff_s, &sc.dff_b, &sc.g_out, &mut sc.o_out);
             for j in 0..dm {
-                h[j] += o_out[j];
+                sc.h[j] += sc.o_out[j];
             }
         }
         cache.cached_len = total_len;
-        rms_norm_slice_into(&h, &self.final_norm, cfg.rms_eps, &mut xn);
-        quantize_act_q8(&xn, dm_blocks, &mut dm_q, &mut dm_s);
+        rms_norm_slice_into(&sc.h, &self.final_norm, cfg.rms_eps, &mut sc.xn);
+        quantize_act_q8_with_bias(&sc.xn, dm_blocks, &mut sc.dm_q, &mut sc.dm_s, &mut sc.dm_b);
         let mut logits = vec![0.0f32; cfg.vocab_size];
-        self.token_embed.matvec_with_q8_act(&dm_q, &dm_s, &mut logits);
+        self.token_embed.matvec_with_q8_act(&sc.dm_q, &sc.dm_s, &sc.dm_b, &mut logits);
         logits
     }
 }
@@ -3316,30 +4122,175 @@ mod tests {
 
     #[test]
     fn m126_1_avx2_q8_dot_matches_scalar_exact() {
-        let n_blocks = 24usize;
+        let n_blocks = 25usize; // Odd block count exercises the 256-bit VNNI tail too.
         let mut w = vec![[0i8; Q8_BLOCK_SIZE]; n_blocks];
         let mut x = vec![[0i8; Q8_BLOCK_SIZE]; n_blocks];
         let mut ws = vec![0.0f32; n_blocks];
         let mut xs = vec![0.0f32; n_blocks];
+        let mut xb = vec![0.0f32; n_blocks];
         let mut state = 0x1234_5678_9abc_def0u64;
         for b in 0..n_blocks {
             ws[b] = 0.001 * ((b % 11) as f32 + 1.0);
             xs[b] = 0.002 * ((b % 7) as f32 + 1.0);
+            let mut isum = 0i32;
             for k in 0..Q8_BLOCK_SIZE {
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
                 w[b][k] = (((state >> 32) % 255) as i32 - 127) as i8;
                 state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-                x[b][k] = (((state >> 32) % 255) as i32 - 127) as i8;
+                let q = (((state >> 32) % 255) as i32 - 127) as i8;
+                x[b][k] = q;
+                isum += q as i32;
             }
+            xb[b] = (128.0f32 * isum as f32) * xs[b];
         }
         // Boundary stress: -127 * -127 and -127 * +127 across entire block.
         w[0] = [-127; Q8_BLOCK_SIZE];
         x[0] = [-127; Q8_BLOCK_SIZE];
+        xb[0] = (128.0f32 * (-127 * Q8_BLOCK_SIZE as i32) as f32) * xs[0];
         w[1] = [-127; Q8_BLOCK_SIZE];
         x[1] = [127; Q8_BLOCK_SIZE];
+        xb[1] = (128.0f32 * (127 * Q8_BLOCK_SIZE as i32) as f32) * xs[1];
         let ref_v = dot_q8_row_blocks_scalar(&w, &ws, &x, &xs);
-        let fast_v = dot_q8_row_blocks_dispatch(&w, &ws, &x, &xs, has_avx2());
-        let diff = (ref_v - fast_v).abs();
-        assert!(diff < 1e-4, "AVX2 Q8 dot mismatch: ref={ref_v} fast={fast_v} diff={diff}");
+        let mut fast_out = [0.0f32; 1];
+        matvec_range_q8_dispatch(&w, &ws, n_blocks, 0, 1, &x, &xs, &xb, &mut fast_out, has_avx2());
+        let diff = (ref_v - fast_out[0]).abs();
+        assert!(diff < 1e-4, "AVX Q8 dot mismatch: ref={ref_v} fast={} diff={diff}", fast_out[0]);
+
+        // Verify hoisted 4-row unrolled range kernel across odd row count (7) & odd block count (25).
+        let out_dim = 7usize;
+        let mut w_mat = vec![[0i8; Q8_BLOCK_SIZE]; out_dim * n_blocks];
+        let mut s_mat = vec![0.0f32; out_dim * n_blocks];
+        for r in 0..out_dim {
+            for b in 0..n_blocks {
+                s_mat[r * n_blocks + b] = 0.001 * (((r + b) % 11) as f32 + 1.0);
+                for dst in w_mat[r * n_blocks + b].iter_mut().take(Q8_BLOCK_SIZE) {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *dst = (((state >> 32) % 255) as i32 - 127) as i8;
+                }
+            }
+        }
+        let mut out_range = vec![0.0f32; out_dim];
+        matvec_range_q8_dispatch(
+            &w_mat,
+            &s_mat,
+            n_blocks,
+            0,
+            out_dim,
+            &x,
+            &xs,
+            &xb,
+            &mut out_range,
+            has_avx2(),
+        );
+        for (r, &got) in out_range.iter().enumerate() {
+            let base = r * n_blocks;
+            let ref_r = dot_q8_row_blocks_scalar(&w_mat[base..base + n_blocks], &s_mat[base..base + n_blocks], &x, &xs);
+            let d = (ref_r - got).abs();
+            assert!(d < 1e-4, "matvec_range_q8 mismatch r={r}: ref={ref_r} got={got} diff={d}");
+        }
+    }
+
+    #[test]
+    fn m126_1_attn_head_avx512_matches_scalar() {
+        let hd = 64usize;
+        let kvd = 256usize;
+        let total_len = 97usize;
+        let kvh_off = 64usize;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let mut state = 0xdead_beef_1234_5678u64;
+        let mut next_f = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
+        };
+        let q: Vec<f32> = (0..hd).map(|_| next_f()).collect();
+        let k: Vec<f32> = (0..total_len * kvd).map(|_| next_f()).collect();
+        let v: Vec<f32> = (0..total_len * kvd).map(|_| next_f()).collect();
+        let mut scores_ref = vec![0.0f32; total_len];
+        let mut scores_fast = vec![0.0f32; total_len];
+        let mut out_ref = vec![0.0f32; hd];
+        let mut out_fast = vec![0.0f32; hd];
+        attn_head_scalar(&q, &k, &v, total_len, kvd, kvh_off, hd, scale, &mut scores_ref, &mut out_ref);
+        attn_head_dispatch(&q, &k, &v, total_len, kvd, kvh_off, hd, scale, &mut scores_fast, &mut out_fast);
+        let max_d = out_ref
+            .iter()
+            .zip(out_fast.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_d < 1e-5, "attn_head_dispatch max_diff={max_d}");
+    }
+
+    #[test]
+    fn m126_1_fast_exp_and_matmat_parity() {
+        for i in 0..=500 {
+            let x = -0.1 * i as f32;
+            let exact = x.exp();
+            let approx = fast_exp_neg(x);
+            let rel = if exact > 1e-30 { (approx - exact).abs() / exact } else { (approx - exact).abs() };
+            assert!(rel < 1e-5, "fast_exp_neg({x}) exact={exact} approx={approx} rel={rel}");
+        }
+        let qx: Vec<f32> = (0..96).map(|i| ((i * 37 % 200) as f32 - 100.0) * 0.03).collect();
+        let mut oq = vec![[0i8; Q8_BLOCK_SIZE]; 3];
+        let mut os = vec![0.0f32; 3];
+        let mut ob = vec![0.0f32; 3];
+        quantize_act_q8_with_bias(&qx, 3, &mut oq, &mut os, &mut ob);
+        for br in 0..3 {
+            let sl = &qx[br * 32..(br + 1) * 32];
+            let amax = sl.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            let sc_ref = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            assert!((os[br] - sc_ref).abs() < 1e-6, "quant scale mismatch br={br}");
+            let isum: i32 = oq[br].iter().map(|&v| v as i32).sum();
+            let b_ref = (128.0f32 * isum as f32) * os[br];
+            assert!((ob[br] - b_ref).abs() < 1e-4, "quant bias mismatch br={br}");
+            for j in 0..32 {
+                let q_ref = (sl[j] * (127.0 / amax)).round().clamp(-127.0, 127.0) as i8;
+                assert!((oq[br][j] as i32 - q_ref as i32).abs() <= 1, "quant q mismatch br={br} j={j}");
+            }
+        }
+        let mut sg: Vec<f32> = (0..64).map(|i| -20.0 + i as f32 * (40.0 / 63.0)).collect();
+        let su: Vec<f32> = (0..64).map(|i| 0.5 * ((i % 7) as f32 - 3.0)).collect();
+        let sref: Vec<f32> = sg.iter().zip(&su).map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u).collect();
+        swiglu_mul_dispatch(&mut sg, &su);
+        for (i, (&got, &exp)) in sg.iter().zip(&sref).enumerate() {
+            assert!((got - exp).abs() < 1e-4, "swiglu mismatch i={i}: got={got} exp={exp}");
+        }
+        let out_dim = 16usize;
+        let in_dim = 64usize;
+        let p = 7usize;
+        let mut state = 0x1357_9bdf_2468_ace0u64;
+        let mut next_f = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 2.0
+        };
+        let w: Vec<f32> = (0..out_dim * in_dim).map(|_| next_f()).collect();
+        let mat = Q8Matrix::quantize_row_major(&w, out_dim, in_dim);
+        let bpr = mat.blocks_per_row;
+        let xs_raw: Vec<f32> = (0..p * in_dim).map(|_| next_f()).collect();
+        let mut xq = vec![[0i8; Q8_BLOCK_SIZE]; p * bpr];
+        let mut xs = vec![1.0f32; p * bpr];
+        let mut xb = vec![0.0f32; p * bpr];
+        for t in 0..p {
+            quantize_act_q8_with_bias(
+                &xs_raw[t * in_dim..(t + 1) * in_dim],
+                bpr,
+                &mut xq[t * bpr..(t + 1) * bpr],
+                &mut xs[t * bpr..(t + 1) * bpr],
+                &mut xb[t * bpr..(t + 1) * bpr],
+            );
+        }
+        let mut out_ref = vec![0.0f32; out_dim];
+        for &count in &[5usize, 8usize] {
+            let xq_v: Vec<Vec<[i8; Q8_BLOCK_SIZE]>> = (0..count).map(|t| xq[(t % p) * bpr..((t % p) + 1) * bpr].to_vec()).collect();
+            let xs_v: Vec<Vec<f32>> = (0..count).map(|t| xs[(t % p) * bpr..((t % p) + 1) * bpr].to_vec()).collect();
+            let xb_v: Vec<Vec<f32>> = (0..count).map(|t| xb[(t % p) * bpr..((t % p) + 1) * bpr].to_vec()).collect();
+            let mut out_v: Vec<Vec<f32>> = (0..count).map(|_| vec![0.0f32; out_dim]).collect();
+            mat.matvec_serial_batch_n(count, &xq_v, &xs_v, &xb_v, &mut out_v);
+            for t in 0..count {
+                mat.matvec_serial_with_q8_act(&xq_v[t], &xs_v[t], &xb_v[t], &mut out_ref);
+                for r in 0..out_dim {
+                    let d = (out_v[t][r] - out_ref[r]).abs();
+                    assert!(d < 1e-4, "batch_n({count}) mismatch t={t} r={r}: got={} ref={} d={d}", out_v[t][r], out_ref[r]);
+                }
+            }
+        }
     }
 }

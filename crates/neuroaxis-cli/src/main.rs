@@ -166,6 +166,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "pillar2b" => bench::run_pillar2b_bench_cli(rest),
         "pillar3" => bench::run_pillar3_bench_cli(rest),
         "realizer" => bench::run_realizer_bench_cli(rest),
+        "brain-code" => bench::run_brain_code_bench_cli(rest),
         "scientist" => bench::run_scientist_bench_cli(rest),
         "thought" => bench::run_thought_bench_cli(rest),
         "tom" => bench::run_tom_bench_cli(rest),
@@ -331,6 +332,7 @@ fn print_bench_usage() {
     println!("  pillar2b      M132b hardened Pillar 2: real NL CognitiveEngine stream, novel Day-31 + shared interference, memory-native LongMemEval-S/Oracle & LoCoMo, graded ThoughtIR & optional Qwen3-4B+RAG [--step0-only] [--seed N] [--lme-split s|oracle|both] [--session PATH] [--bench-dir PATH] [--llm-url URL] [--llm-model M] [--llm-model-mib F] [--llm-max-lme N] [--llm-max-locomo N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  pillar3       M131 Pillar 3 compositional embodied A+B transfer & 5-10-var causal science lab [--step0-only] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  realizer      M126 ThoughtIR -> Text realizer bench [--broca-url URL] [--broca-model MODEL] [--no-broca] [--timeout-ms N] [--max-tokens N] [--warmup N] [--model-size-mib F] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
+    println!("  brain-code    M134 multi-file structural eye, foveated 16-slot CodeBrain & Step-0 bench [--seed N] [--realizer-ckpt PATH] [--realizer-bpe PATH] [--realizer-lora-dir DIR] [--realizer-gpu] [--show-samples] [--json PATH] [--strict-gates]");
     println!("  scientist     M63 active causal EIG experimentation & procedural skill library");
     println!("  thought       M114 source-monitored learning from thought, 4 channels + false-memory soak [--json PATH]");
     println!("  tom           M62 Theory of Mind, epistemic vigilance & SelfModel calibration");

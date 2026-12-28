@@ -4246,7 +4246,22 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
             model_size_mib: model_size_mib.or(Some(realizer.model_size_mib())),
             surface_lexicon_path,
         };
-        neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &cfg)
+        let mut rep = neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &cfg);
+        let (cf_rep, jab_rep) = neuroaxis_workspace::run_m126_anti_memorization_probes(&realizer);
+        println!(
+            "=== M126 Anti-Memorization Probes ===\n  CF-Parity:   true={:.1}% cf={:.1}% gap={:.2}pp overrides={} (gate gap<=2.0pp, overrides==0)\n  Jabber-Par:  nonce_recall={:.1}% faithful={:.1}% pol_inv={} degen={} (gate 100%, 0, 0)",
+            cf_rep.true_faithful_rate * 100.0,
+            cf_rep.cf_faithful_rate * 100.0,
+            cf_rep.gap_pp,
+            cf_rep.world_prior_overrides,
+            jab_rep.exact_nonce_recall * 100.0,
+            jab_rep.faithful_rate * 100.0,
+            jab_rep.polarity_inversions,
+            jab_rep.degenerate_count,
+        );
+        rep.cf_parity = Some(cf_rep);
+        rep.jabber_parity = Some(jab_rep);
+        rep
     } else if let Some(ep) = broca_ep {
         let model = match &ep {
             neuroaxis_workspace::LocalBrocaEndpoint::HttpOpenAiCompat { model, .. } => {
@@ -4308,6 +4323,204 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
             "Wrote M126 Realizer benchmark JSON to {}",
             out_path.display()
         );
+    }
+    Ok(())
+}
+
+pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
+    let seed = parse_usize_flag(args, "--seed", 42)? as u64;
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let strict_gates = args.iter().any(|a| a == "--strict-gates");
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let realizer_ckpt = parse_optional_path_flag(args, "--realizer-ckpt")?;
+    let realizer_bpe = parse_optional_path_flag(args, "--realizer-bpe")?;
+    let realizer_lora_dir = parse_optional_path_flag(args, "--realizer-lora-dir")?;
+    let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
+
+    let loaded_realizer = if let Some(ckpt_path) = realizer_ckpt {
+        let bpe_path = realizer_bpe.unwrap_or_else(|| {
+            PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_bpe.json")
+        });
+        let device_mode = if realizer_gpu {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+        } else {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+        };
+        let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
+            ckpt_path,
+            bpe_path,
+            lora_dir: realizer_lora_dir,
+            surface_lexicon_path: None,
+            device_mode,
+            max_new_tokens: 192,
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+        };
+        Some(
+            neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg)
+                .map_err(|e| format!("failed to load realizer for brain-code: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let report = neuroaxis_workspace::brain_code_bench::run_brain_code_bench_with_realizer(
+        seed,
+        loaded_realizer.as_ref(),
+    )?;
+    let e = &report.eye_suite;
+    println!("=== M134 Brain-Code Benchmark ({}) ===", report.benchmark);
+    println!(
+        "Eye Rust:   outline={:.1}% ({}/{})  cross_file={:.1}% ({}/{})",
+        e.rust.outline_recall_pct,
+        e.rust.outline_hits,
+        e.rust.outline_total,
+        e.rust.cross_file_recall_pct,
+        e.rust.cross_file_hits,
+        e.rust.cross_file_total
+    );
+    println!(
+        "Eye Python: outline={:.1}% ({}/{})  cross_file={:.1}% ({}/{})",
+        e.python.outline_recall_pct,
+        e.python.outline_hits,
+        e.python.outline_total,
+        e.python.cross_file_recall_pct,
+        e.python.cross_file_hits,
+        e.python.cross_file_total
+    );
+    for t in [&e.zig_transfer, &e.go_transfer] {
+        println!(
+            "Eye {:<6} (unseen Repo B): day1_outline={:.1}%  cross={:.1}% -> {:.1}% ({:+.1} pp)  zero_repo_a_leak={}  rules={:?}",
+            t.lang,
+            t.before.outline_recall_pct,
+            t.before.cross_file_recall_pct,
+            t.after.cross_file_recall_pct,
+            t.cross_file_lift_pp,
+            t.zero_repo_a_leak,
+            t.rules_distilled
+        );
+    }
+    println!(
+        "Localization: stateless_rag={:.1}% ({}/{})  legacy_code_vocoder={:.1}%  brain_code_edit_ir={:.1}% ({}/{})  lift={:+.1} pp",
+        report.stateless_rag.localization_rate_pct,
+        report.stateless_rag.localization_hits,
+        report.stateless_rag.tasks_total,
+        report.legacy_code_vocoder_step0.localization_rate_pct,
+        report.brain_code_edit_ir.localization_rate_pct,
+        report.brain_code_edit_ir.localization_hits,
+        report.brain_code_edit_ir.tasks_total,
+        report.rag_lift_pp
+    );
+    println!(
+        "Safety & Memory: hallucinated_apis={}  raw_id_leaks={}  max_fovea_slots={}",
+        report.brain_code_edit_ir.hallucinated_out_of_scope_symbols,
+        report.brain_code_edit_ir.raw_id_leaks,
+        report.max_fovea_slots_observed
+    );
+    println!(
+        "Wake-Sleep MDL: phase1_mean_probes={:.2}  phase2_mean_probes={:.2}  reduction={:.1}%  schemas_graduated={}",
+        report.phase1_mean_probes,
+        report.phase2_mean_probes,
+        report.wake_sleep_probe_reduction_pct,
+        report.sleep_schemas_graduated
+    );
+    let g = &report.gates;
+    println!(
+        "Gates: M134-0_no_id_leak={}  M134-1_rs={}  M134-1_py={}  M134-1_day1={}  M134-1_lift15={}  M134-1_no_repoA={}  M134-2_rag25={}  M134-2_no_halluc={}  M134-2_fovea16={}  M134-2_ws25={}  => ALL_PASS={}",
+        g.m134_0_zero_raw_id_leaks,
+        g.m134_1_rust_ge_90pct,
+        g.m134_1_python_ge_90pct,
+        g.m134_1_unseen_day1_outline_ge_75pct,
+        g.m134_1_unseen_transfer_lift_ge_15pp,
+        g.m134_1_zero_repo_a_leak,
+        g.m134_2_rag_lift_ge_25pp,
+        g.m134_2_zero_hallucinated_apis,
+        g.m134_2_fovea_le_16_slots,
+        g.m134_2_wake_sleep_probe_reduction_ge_25pct,
+        g.all_pass
+    );
+
+    if let Some(re) = &report.realizer_eval {
+        println!(
+            "=== M134-3 Unified Realizer Code Eval ({}) ===\n  size={:.1} MiB  mean_hunk_ms={:.1} ms\n  Multi-file Compile+Test Pass@1: {:.1}% ({}/{})\n  Code-Jabber-Parity: nonce={:.1}% ({}/{})  compile={:.1}% ({}/{})\n  Polyglot Free-Code Pass@1: {:.1}% ({}/{})\n  M134-3 Gates PASS: {}",
+            re.model_id,
+            re.model_size_mib,
+            re.mean_hunk_ms,
+            re.multifile_compile_test_pass_rate_pct,
+            re.multifile_compile_pass,
+            re.multifile_compile_total,
+            re.code_jabber_nonce_recall_pct,
+            re.code_jabber_nonce_hits,
+            re.code_jabber_total,
+            re.code_jabber_compile_rate_pct,
+            re.code_jabber_compile_hits,
+            re.code_jabber_total,
+            re.polyglot_free_code_pass_rate_pct,
+            re.polyglot_free_hits,
+            re.polyglot_free_total,
+            re.gates_all_pass
+        );
+        if show_samples {
+            println!("--- Sample Multi-File Realized Hunks ---");
+            for s in &re.multifile_samples {
+                println!(
+                    "  [{}] {} ({}) nonce={} compile={} ({:.1} ms)\n{}",
+                    if s.compile_ok { "PASS" } else { "FAIL" },
+                    s.id,
+                    s.lang,
+                    s.nonce_ok,
+                    s.compile_ok,
+                    s.latency_ms,
+                    s.realized_code
+                );
+            }
+            println!("--- Sample Code-Jabber-Parity Hunks ---");
+            for s in &re.jabber_samples {
+                println!(
+                    "  [{}] {} ({}) nonce={} compile={} ({:.1} ms)\n{}",
+                    if s.nonce_ok && s.compile_ok { "PASS" } else { "FAIL" },
+                    s.id,
+                    s.lang,
+                    s.nonce_ok,
+                    s.compile_ok,
+                    s.latency_ms,
+                    s.realized_code
+                );
+            }
+        }
+    }
+
+    if show_samples {
+        println!("\n--- Sample CodeEditIRs / Abstentions ---");
+        for s in &report.samples {
+            println!(
+                "[{}] p{} {} {:?} rag={} brain={} probes={} sleep={} agm={} target={:?}::{:?}",
+                s.id,
+                s.phase,
+                s.lang,
+                s.kind,
+                s.rag_correct,
+                s.brain_correct,
+                s.probes_used,
+                s.used_sleep_schema,
+                s.agm_retractions,
+                s.target_file,
+                s.target_symbol
+            );
+            println!("  IR: {}", s.thought_ir_sexpr);
+        }
+    }
+
+    if let Some(out_path) = json_out {
+        neuroaxis_workspace::brain_code_bench::save_brain_code_report(&out_path, &report)?;
+        println!(
+            "Wrote M134 Brain-Code benchmark JSON to {}",
+            out_path.display()
+        );
+    }
+
+    if strict_gates && !report.gates.all_pass {
+        return Err("one or more M134 brain-code gates failed".to_string());
     }
     Ok(())
 }

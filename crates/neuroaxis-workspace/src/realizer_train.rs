@@ -2756,6 +2756,7 @@ pub fn realize_ir_multivariant_natural(ir: &ThoughtIR, variant: usize) -> Option
                 _ => format!("Hello, {name}."),
             })
         }
+        ThoughtSpeechAct::EmitCodeEdit => None,
     }
 }
 

@@ -19,7 +19,7 @@ use burn::prelude::*;
 use burn::tensor::{FloatDType, Int, TensorData};
 use neuroaxis_core::{ThoughtIR, stable_hash};
 use neuroaxis_grounding::{
-    Q8LoraPack, REALIZER_EOS_ID, REALIZER_OUT_ID, REALIZER_PAD_ID, RealizerBpeTokenizer,
+    Q8KvCache, Q8LoraPack, REALIZER_EOS_ID, REALIZER_OUT_ID, REALIZER_PAD_ID, RealizerBpeTokenizer,
     RealizerKvCache, RealizerLoraMeta, RealizerLoraPack, RealizerRopeCache, ThoughtRealizerConfig,
     ThoughtRealizerMeta, ThoughtRealizerPrefixLM, ThoughtRealizerQ8Cpu,
 };
@@ -309,7 +309,9 @@ impl DedicatedNeuralRealizer {
         seed: u64,
         protected_tok_ids: &HashSet<u16>,
         banned_tok_ids: &HashSet<u16>,
+        max_tokens_override: Option<usize>,
         prefilled_burn: Option<&mut Option<RealizerKvCache>>,
+        prefilled_q8: Option<&mut Option<Q8KvCache>>,
     ) -> Result<String, WorkspaceError> {
         let max_ctx = self.model_config.max_seq_len;
         if prefix_ids.len() + 2 >= max_ctx {
@@ -319,7 +321,9 @@ impl DedicatedNeuralRealizer {
                 max_ctx
             )));
         }
-        let budget = self.max_new_tokens.min(max_ctx - prefix_ids.len() - 1);
+        let budget = max_tokens_override
+            .unwrap_or(self.max_new_tokens)
+            .min(max_ctx - prefix_ids.len() - 1);
         let lang_key = lang_tag.trim().to_ascii_lowercase();
         let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
         let mut generated: Vec<u16> = Vec::with_capacity(budget);
@@ -406,7 +410,17 @@ impl DedicatedNeuralRealizer {
             }
             LoadedRealizerEngine::Q8 { model, loras, .. } => {
                 let lora_ref = loras.get(&lang_key).map(Arc::as_ref);
-                let mut cache = model.prefill_prefix(prefix_ids, lora_ref);
+                let mut cache = if let Some(slot) = prefilled_q8 {
+                    if let Some(cached) = slot.as_ref() {
+                        cached.clone()
+                    } else {
+                        let c = model.prefill_prefix(prefix_ids, lora_ref);
+                        *slot = Some(c.clone());
+                        c
+                    }
+                } else {
+                    model.prefill_prefix(prefix_ids, lora_ref)
+                };
                 let mut cur_tok = REALIZER_OUT_ID;
                 for step in 0..budget {
                     let pos = prefix_ids.len() + step;
@@ -438,17 +452,27 @@ impl DedicatedNeuralRealizer {
         text: &str,
         faith: &FaithfulnessReport,
     ) -> (i32, usize) {
-        let degen = LeveltSelfMonitor::is_degenerate(text);
+        let is_code = ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit;
+        let degen = if is_code {
+            is_code_degenerate(text)
+        } else {
+            LeveltSelfMonitor::is_degenerate(text)
+        };
         let empty = text.trim().is_empty();
-        let copy_spans = ir.collect_grounding_spans();
-        let gib = LeveltSelfMonitor::unknown_gibberish_words(
-            text,
-            ir.target_lang.as_str(),
-            &copy_spans,
-            &ir.verbatim_spans,
-            self.surface_lexicon.as_ref(),
-            None,
-        );
+        let gib_count = if is_code {
+            0
+        } else {
+            let copy_spans = ir.collect_grounding_spans();
+            LeveltSelfMonitor::unknown_gibberish_words(
+                text,
+                ir.target_lang.as_str(),
+                &copy_spans,
+                &ir.verbatim_spans,
+                self.surface_lexicon.as_ref(),
+                None,
+            )
+            .len()
+        };
         let mut score = 0i32;
         if faith.faithful {
             score += 100;
@@ -464,9 +488,39 @@ impl DedicatedNeuralRealizer {
         }
         score -= (faith.missing_spans.len() * 15) as i32;
         score -= (faith.extra_entities.len() * 10) as i32;
-        score -= (gib.len() * 8) as i32;
-        (score, faith.warnings.len() + gib.len() + usize::from(degen) + usize::from(empty))
+        score -= (gib_count * 8) as i32;
+        (score, faith.warnings.len() + gib_count + usize::from(degen) + usize::from(empty))
     }
+}
+
+fn is_code_degenerate(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.len() < 3 {
+        return true;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '\u{FFFD}' || (c.is_control() && !c.is_whitespace()))
+    {
+        return true;
+    }
+    if trimmed.contains("[mask]") || trimmed.contains("{slot_") || trimmed.contains("(thought ") {
+        return true;
+    }
+    let mut prev = "";
+    let mut run = 0usize;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == prev {
+            run += 1;
+            if run >= 4 {
+                return true;
+            }
+        } else {
+            prev = line;
+            run = 1;
+        }
+    }
+    false
 }
 
 fn next_rand_f32(state: &mut u64) -> f32 {
@@ -583,9 +637,13 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
             }
         }
 
-        // k = 0: deterministic greedy decode (cache prefix KV on Burn to reuse on k=1 retry).
+        let is_code = ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit;
+        let max_tok_override = is_code.then_some(self.max_new_tokens.max(192));
+
+        // k = 0: deterministic greedy decode (cache prefix KV on Burn & Q8 to reuse on retries).
         let empty_banned: HashSet<u16> = HashSet::new();
         let mut burn_prefill: Option<RealizerKvCache> = None;
+        let mut q8_prefill: Option<Q8KvCache> = None;
         let text0 = self.decode_once(
             &prefix_ids,
             lang,
@@ -594,7 +652,9 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
             0,
             &protected,
             &empty_banned,
+            max_tok_override,
             Some(&mut burn_prefill),
+            Some(&mut q8_prefill),
         )?;
         let faith0 = verify_realization_faithfulness(ir, &text0);
         let (score0, issues0) = self.score_candidate(ir, &text0, &faith0);
@@ -602,48 +662,118 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
         let (best_text, best_faith) = if issues0 == 0 {
             (text0, faith0)
         } else {
-            // Build deterministic Levelt suppression set from first subword token of each flagged
-            // out-of-lexicon word (never banning protected grounding/verbatim tokens or control IDs).
-            let gib0 = LeveltSelfMonitor::unknown_gibberish_words(
-                &text0,
-                lang,
-                &copy_spans,
-                &ir.verbatim_spans,
-                self.surface_lexicon.as_ref(),
-                None,
-            );
+            let max_retries = if is_code { 5 } else { 1 };
+            let mut best_t = text0.clone();
+            let mut best_f = faith0.clone();
+            let mut last_t = text0;
+            let mut last_f = faith0;
+            let mut best_sc = score0;
+            let mut best_iss = issues0;
             let mut banned: HashSet<u16> = HashSet::new();
-            for word in &gib0 {
-                if let Some(&first_id) = self.bpe.encode(word).first() {
-                    if first_id >= 16 && !protected.contains(&first_id) {
-                        banned.insert(first_id);
+            let seed = stable_hash(sexpr.as_bytes());
+
+            for attempt in 0..max_retries {
+                if best_iss == 0 {
+                    break;
+                }
+                let prev_banned_len = banned.len();
+                if !is_code {
+                    let gib_prev = LeveltSelfMonitor::unknown_gibberish_words(
+                        &last_t,
+                        lang,
+                        &copy_spans,
+                        &ir.verbatim_spans,
+                        self.surface_lexicon.as_ref(),
+                        None,
+                    );
+                    for word in &gib_prev {
+                        if let Some(&first_id) = self.bpe.encode(word).first() {
+                            if first_id >= 16 && !protected.contains(&first_id) {
+                                banned.insert(first_id);
+                            }
+                        }
+                    }
+                } else if !last_f.missing_spans.is_empty() {
+                    let emitted_idents: Vec<&str> = last_t
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .filter(|w| w.len() >= 4)
+                        .collect();
+                    for miss in &last_f.missing_spans {
+                        let miss_b = miss.as_bytes();
+                        let miss_toks = self.bpe.encode(miss);
+                        for emitted in &emitted_idents {
+                            if *emitted == miss.as_str() {
+                                continue;
+                            }
+                            let em_b = emitted.as_bytes();
+                            let common = miss_b
+                                .iter()
+                                .zip(em_b.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            if common >= 2 && common < em_b.len() {
+                                let em_toks = self.bpe.encode(emitted);
+                                let div_idx = miss_toks
+                                    .iter()
+                                    .zip(em_toks.iter())
+                                    .take_while(|(a, b)| a == b)
+                                    .count();
+                                if div_idx < em_toks.len() {
+                                    let div_id = em_toks[div_idx];
+                                    if div_id >= 16 && !protected.contains(&div_id) {
+                                        banned.insert(div_id);
+                                    } else {
+                                        for &cand_id in &em_toks[div_idx + 1..] {
+                                            if cand_id >= 16 && !protected.contains(&cand_id) {
+                                                banned.insert(cand_id);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if div_idx == 0 && common >= 3 {
+                                    if let Some(&t0) = em_toks.first() {
+                                        if t0 >= 16 && !protected.contains(&t0) {
+                                            banned.insert(t0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                if is_code && banned.len() == prev_banned_len {
+                    break;
+                }
+                let (t_k, rp_k) = if !banned.is_empty() && (best_f.faithful || is_code) {
+                    (0.0, 1.0)
+                } else {
+                    (self.retry_temp, self.retry_rep_penalty)
+                };
+                let text_k = self.decode_once(
+                    &prefix_ids,
+                    lang,
+                    t_k,
+                    rp_k,
+                    seed.wrapping_add(attempt as u64),
+                    &protected,
+                    &banned,
+                    max_tok_override,
+                    Some(&mut burn_prefill),
+                    Some(&mut q8_prefill),
+                )?;
+                let faith_k = verify_realization_faithfulness(ir, &text_k);
+                let (score_k, issues_k) = self.score_candidate(ir, &text_k, &faith_k);
+                if score_k > best_sc || (score_k == best_sc && issues_k < best_iss) {
+                    best_t = text_k.clone();
+                    best_f = faith_k.clone();
+                    best_sc = score_k;
+                    best_iss = issues_k;
+                }
+                last_t = text_k;
+                last_f = faith_k;
             }
-            let seed = stable_hash(sexpr.as_bytes());
-            let (t1, rp1) = if !banned.is_empty() && faith0.faithful {
-                // Deterministic greedy Levelt repair: suppress the out-of-lexicon token without sampling noise.
-                (0.0, 1.0)
-            } else {
-                (self.retry_temp, self.retry_rep_penalty)
-            };
-            let text1 = self.decode_once(
-                &prefix_ids,
-                lang,
-                t1,
-                rp1,
-                seed,
-                &protected,
-                &banned,
-                Some(&mut burn_prefill),
-            )?;
-            let faith1 = verify_realization_faithfulness(ir, &text1);
-            let (score1, _) = self.score_candidate(ir, &text1, &faith1);
-            if score1 > score0 {
-                (text1, faith1)
-            } else {
-                (text0, faith0)
-            }
+            (best_t, best_f)
         };
 
         Ok(RealizedUtterance {

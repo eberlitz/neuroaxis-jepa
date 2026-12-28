@@ -3,8 +3,11 @@
 
 pub mod audio_dual_stream;
 pub mod audio_spatial;
+pub mod brain_code_bench;
 pub mod camera;
+pub mod code_brain;
 pub mod code_deliberation;
+pub mod code_eye;
 pub mod concept_arc_bench;
 pub mod concept_runtime;
 pub mod list_string_bench;

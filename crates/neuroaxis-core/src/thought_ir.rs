@@ -59,6 +59,7 @@ pub enum ThoughtSpeechAct {
     SocialGreeting,
     ExpressAffect,
     Abstain,
+    EmitCodeEdit,
 }
 
 impl ThoughtSpeechAct {
@@ -78,6 +79,7 @@ impl ThoughtSpeechAct {
             Self::SocialGreeting => "social-greeting",
             Self::ExpressAffect => "express-affect",
             Self::Abstain => "abstain",
+            Self::EmitCodeEdit => "emit-code-edit",
         }
     }
 }
@@ -179,13 +181,30 @@ pub enum ThoughtNode {
         #[serde(default)]
         gap: Option<String>,
     },
+    /// Localized code-edit intent (`M134` Process 6 handoff from the Code Brain to Broca).
+    CodeEdit {
+        #[serde(default)]
+        lang: String,
+        #[serde(default)]
+        file_path: String,
+        #[serde(default)]
+        symbol: String,
+        #[serde(default)]
+        op: String,
+        #[serde(default)]
+        contract: String,
+        #[serde(default)]
+        local_context: String,
+        #[serde(default)]
+        verbatim_identifiers: Vec<String>,
+    },
 }
 
 impl ThoughtNode {
     /// Total number of AST nodes in this subtree.
     pub fn node_count(&self) -> usize {
         match self {
-            Self::NamedConcept { .. } | Self::EpistemicState { .. } => 1,
+            Self::NamedConcept { .. } | Self::EpistemicState { .. } | Self::CodeEdit { .. } => 1,
             Self::Unfold { args, children, .. } => {
                 1 + args.iter().map(Self::node_count).sum::<usize>()
                     + children.iter().map(Self::node_count).sum::<usize>()
@@ -306,6 +325,48 @@ impl ThoughtNode {
                 }
                 out.push(')');
             }
+            Self::CodeEdit {
+                lang,
+                file_path,
+                symbol,
+                op,
+                contract,
+                local_context,
+                verbatim_identifiers,
+            } => {
+                out.push_str("(code-edit :lang ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(lang));
+                out.push_str(" :file ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(file_path));
+                out.push_str(" :sym ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(symbol));
+                out.push_str(" :op ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(op));
+                out.push_str(" :contract ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(contract));
+                let ctx = local_context.trim();
+                if !ctx.is_empty() {
+                    out.push_str(" :ctx ");
+                    write_quoted_sexpr(out, &sanitize_surface_for_sexpr(ctx));
+                }
+                let clean_ids: Vec<&str> = verbatim_identifiers
+                    .iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_raw_unnamed_id_surface(s))
+                    .collect();
+                if !clean_ids.is_empty() {
+                    out.push_str(" :ids (");
+                    for (i, id_str) in clean_ids.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                        }
+                        write_quoted_sexpr(out, id_str);
+                    }
+                    out.push(')');
+                }
+                out.push(')');
+            }
         }
     }
 
@@ -362,6 +423,22 @@ impl ThoughtNode {
                     }
                 }
             }
+            Self::CodeEdit {
+                symbol,
+                verbatim_identifiers,
+                ..
+            } => {
+                let sym = symbol.trim();
+                if !sym.is_empty() && !is_raw_unnamed_id_surface(sym) {
+                    push_unique_ci(out, sym);
+                }
+                for id_str in verbatim_identifiers {
+                    let s = id_str.trim();
+                    if !s.is_empty() && !is_raw_unnamed_id_surface(s) {
+                        push_unique_ci(out, s);
+                    }
+                }
+            }
         }
     }
 
@@ -395,6 +472,27 @@ impl ThoughtNode {
             Self::EpistemicState { gap, .. } => gap
                 .as_deref()
                 .is_some_and(|g| !g.trim().is_empty() && contains_raw_unnamed_id_token(g)),
+            Self::CodeEdit {
+                lang,
+                file_path,
+                symbol,
+                op,
+                contract,
+                local_context,
+                verbatim_identifiers,
+            } => {
+                let field_leaks = |s: &str| {
+                    !s.trim().is_empty()
+                        && (is_raw_unnamed_id_surface(s) || contains_raw_unnamed_id_token(s))
+                };
+                field_leaks(lang)
+                    || field_leaks(file_path)
+                    || field_leaks(symbol)
+                    || field_leaks(op)
+                    || field_leaks(contract)
+                    || field_leaks(local_context)
+                    || verbatim_identifiers.iter().any(|s| field_leaks(s))
+            }
         }
     }
 }
@@ -1464,6 +1562,42 @@ fn unfold_node_inner(
                 gap: clean_gap,
             }
         }
+        ThoughtNode::CodeEdit {
+            lang,
+            file_path,
+            symbol,
+            op,
+            contract,
+            local_context,
+            verbatim_identifiers,
+        } => {
+            let scrub = |s: &str| {
+                let t = s.trim();
+                if is_raw_unnamed_id_surface(t) || contains_raw_unnamed_id_token(t) {
+                    "unnamed symbol".to_string()
+                } else {
+                    t.to_string()
+                }
+            };
+            ThoughtNode::CodeEdit {
+                lang: lang.trim().to_string(),
+                file_path: file_path.trim().to_string(),
+                symbol: scrub(symbol),
+                op: op.trim().to_string(),
+                contract: scrub(contract),
+                local_context: scrub(local_context),
+                verbatim_identifiers: verbatim_identifiers
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !is_raw_unnamed_id_surface(s)
+                            && !contains_raw_unnamed_id_token(s)
+                    })
+                    .map(str::to_string)
+                    .collect(),
+            }
+        }
     }
 }
 
@@ -1881,5 +2015,101 @@ mod tests {
         assert_eq!(inf_count, 1);
         let compression = 1.0 - (inf_count as f32 / uninf_count as f32);
         assert!(compression >= 0.5, "expected >= 50% ToM compression, got {compression}");
+    }
+
+    #[test]
+    fn m134_0_code_edit_ir_json_cbor_roundtrip_and_zero_raw_id_leaks() {
+        let ir = ThoughtIR {
+            schema_version: THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: ThoughtSpeechAct::EmitCodeEdit,
+            target_lang: LanguageTag::new("rust"),
+            listener_id: None,
+            nodes: vec![ThoughtNode::CodeEdit {
+                lang: "rust".to_string(),
+                file_path: "src/calc.rs".to_string(),
+                symbol: "clamp_ratio".to_string(),
+                op: "replace_boundary".to_string(),
+                contract: "if denom == 0 { return 0; }".to_string(),
+                local_context: "pub fn clamp_ratio(num: i32, denom: i32) -> i32".to_string(),
+                verbatim_identifiers: vec![
+                    "clamp_ratio".to_string(),
+                    "num".to_string(),
+                    "denom".to_string(),
+                ],
+            }],
+            verbatim_spans: vec!["clamp_ratio".to_string(), "denom".to_string()],
+            affect_tone_hint: AffectToneHint::default(),
+            expected_polarity: None,
+            epoch: 42,
+        };
+
+        assert_eq!(ir.node_count(), 1);
+        assert_eq!(ir.speech_act.as_sexpr_tag(), "emit-code-edit");
+        assert!(!ir.has_raw_unnamed_id_leak());
+
+        let sexpr = ir.to_sexpr();
+        assert!(sexpr.contains(":act emit-code-edit"), "sexpr={sexpr}");
+        assert!(
+            sexpr.contains("(code-edit :lang \"rust\" :file \"src/calc.rs\" :sym \"clamp_ratio\""),
+            "sexpr={sexpr}"
+        );
+        assert!(sexpr.contains(":ids (\"clamp_ratio\" \"num\" \"denom\")"), "sexpr={sexpr}");
+
+        let spans = ir.collect_grounding_spans();
+        assert!(spans.contains(&"clamp_ratio".to_string()));
+        assert!(spans.contains(&"num".to_string()));
+        assert!(spans.contains(&"denom".to_string()));
+
+        // JSON roundtrip
+        let json = ir.to_json().expect("json encode");
+        let from_json = ThoughtIR::from_json(&json).expect("json decode");
+        assert_eq!(from_json, ir);
+
+        // CBOR roundtrip
+        let mut cbor_bytes = Vec::new();
+        ciborium::into_writer(&ir, &mut cbor_bytes).expect("cbor encode");
+        let from_cbor: ThoughtIR =
+            ciborium::from_reader(cbor_bytes.as_slice()).expect("cbor decode");
+        assert_eq!(from_cbor, ir);
+
+        // Backwards-compatible serde defaults for omitted fields
+        let minimal_json = r#"{"CodeEdit":{"symbol":"foo_bar"}}"#;
+        let minimal_node: ThoughtNode =
+            serde_json::from_str(minimal_json).expect("minimal CodeEdit decode");
+        assert_eq!(minimal_node.node_count(), 1);
+        assert!(!minimal_node.has_raw_unnamed_id_leak());
+
+        // Raw unnamed ID leak detection
+        let mut leaked_c123 = ir.clone();
+        leaked_c123.nodes = vec![ThoughtNode::CodeEdit {
+            lang: "rust".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "C123".to_string(),
+            op: "edit".to_string(),
+            contract: "fix".to_string(),
+            local_context: String::new(),
+            verbatim_identifiers: vec![],
+        }];
+        assert!(leaked_c123.has_raw_unnamed_id_leak());
+
+        let mut leaked_hash = ir.clone();
+        leaked_hash.nodes = vec![ThoughtNode::CodeEdit {
+            lang: "rust".to_string(),
+            file_path: "src/lib.rs".to_string(),
+            symbol: "helper".to_string(),
+            op: "edit".to_string(),
+            contract: "replace #42 with guard".to_string(),
+            local_context: String::new(),
+            verbatim_identifiers: vec![],
+        }];
+        assert!(leaked_hash.has_raw_unnamed_id_leak());
+
+        // Unfolding scrubs leaked raw IDs cleanly
+        let resolver = MockResolver {
+            known: HashMap::new(),
+            defs: HashMap::new(),
+        };
+        let unfolded = unfold_for_listener(&leaked_c123, &resolver, 4);
+        assert!(!unfolded.has_raw_unnamed_id_leak());
     }
 }

@@ -351,6 +351,8 @@ and the (:pol true) proposition IS true. Do NOT start with Yes/No."
             "Write a concise, natural {lang} sentence listing the action steps in order once without duplicating \
 the sequence. Do NOT start with Yes/No."
         ),
+        ThoughtSpeechAct::EmitCodeEdit => "Output ONLY the localized code hunk satisfying the (code-edit ...) contract. \
+Preserve every identifier in :ids and :verbatim character-for-character. Output NO markdown fences, NO prose preamble, and NO explanation.".to_string(),
         _ => format!(
             "Write a concise, natural, fluid {lang} sentence faithfully expressing every node in the ThoughtIR. \
 Do NOT start with Yes/No. Preserve uncertainty or abstention when known is false."
@@ -388,7 +390,10 @@ fn node_allows_declarative_negation(node: &ThoughtNode) -> bool {
         ThoughtNode::Conditional { cond, then_branch } => {
             node_allows_declarative_negation(cond) || node_allows_declarative_negation(then_branch)
         }
-        ThoughtNode::NamedConcept { .. } | ThoughtNode::Proposition { polarity: true, .. } | ThoughtNode::EpistemicState { known: true, .. } => false,
+        ThoughtNode::NamedConcept { .. }
+        | ThoughtNode::Proposition { polarity: true, .. }
+        | ThoughtNode::EpistemicState { known: true, .. }
+        | ThoughtNode::CodeEdit { .. } => false,
     }
 }
 
@@ -463,7 +468,7 @@ fn collect_epistemic_allowed_numbers(nodes: &[ThoughtNode], out: &mut HashSet<St
                 collect_epistemic_allowed_numbers(std::slice::from_ref(cond.as_ref()), out);
                 collect_epistemic_allowed_numbers(std::slice::from_ref(then_branch.as_ref()), out);
             }
-            ThoughtNode::NamedConcept { .. } => {}
+            ThoughtNode::NamedConcept { .. } | ThoughtNode::CodeEdit { .. } => {}
         }
     }
 }
@@ -675,6 +680,34 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
             faithful: false,
             polarity_ok: false,
             missing_spans: ir.verbatim_spans.clone(),
+            extra_entities: Vec::new(),
+            warnings,
+        };
+    }
+
+    if ir.speech_act == ThoughtSpeechAct::EmitCodeEdit {
+        let mut missing_spans = Vec::new();
+        for sp in ir.collect_grounding_spans() {
+            let s = sp.trim();
+            if !s.is_empty() && !trimmed.contains(s) {
+                missing_spans.push(s.to_string());
+            }
+        }
+        if !missing_spans.is_empty() {
+            warnings.push(format!(
+                "missing code identifiers: [{}]",
+                missing_spans.join(", ")
+            ));
+        }
+        let leaked_tag = find_leaked_ir_tag(trimmed, ir);
+        if let Some(tag) = leaked_tag {
+            warnings.push(format!("leaked raw IR tag: {tag}"));
+        }
+        let faithful = missing_spans.is_empty() && leaked_tag.is_none();
+        return FaithfulnessReport {
+            faithful,
+            polarity_ok: true,
+            missing_spans,
             extra_entities: Vec::new(),
             warnings,
         };

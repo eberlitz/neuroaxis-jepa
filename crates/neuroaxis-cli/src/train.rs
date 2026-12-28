@@ -6160,10 +6160,12 @@ pub(crate) fn run_train_realizer_cli(args: &[String]) -> Result<(), String> {
     Err("usage: neuroaxis-cli train realizer <--build-bpe | --emit-candidates | --filter-distilled <RAW> | --pack-stage1 | --import-canonical-fp32 <BIN> | --eval-bench> [flags]".into())
 }
 
-/// `M126-4` Tier-2: train an on-demand per-language `r=8..16` LoRA pack against the frozen trunk.
+/// `M126-4` / `M134-3` Tier-2: train an on-demand per-language `r=8..16` LoRA pack against the frozen trunk.
 pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String> {
+    let code_lang_arg = realizer_flag(args, "--code-lang");
     let lang = realizer_flag(args, "--lang")
-        .ok_or_else(|| "missing --lang <TAG>".to_string())?;
+        .or(code_lang_arg)
+        .ok_or_else(|| "missing --lang <TAG> or --code-lang <TAG>".to_string())?;
     let trunk_ckpt = PathBuf::from(
         realizer_flag(args, "--trunk-ckpt")
             .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_136m.bpk"),
@@ -6179,9 +6181,15 @@ pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String>
     let out_ckpt = realizer_flag(args, "--out")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "data/checkpoints_m126_realizer/loras/realizer_lora_{lang}.bpk"
-            ))
+            if code_lang_arg.is_some() {
+                PathBuf::from(format!(
+                    "data/checkpoints_m134_realizer/loras/realizer_lora_{lang}.bpk"
+                ))
+            } else {
+                PathBuf::from(format!(
+                    "data/checkpoints_m126_realizer/loras/realizer_lora_{lang}.bpk"
+                ))
+            }
         });
     let rank = realizer_flag(args, "--rank")
         .and_then(|s| s.parse::<usize>().ok())
