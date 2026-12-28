@@ -114,6 +114,8 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "trimodal" => m121::run_train_trimodal(rest),
         "trimodal-build-v3" => m121::run_build_trimodal_v3(rest),
         "physics-slots" => bench::run_train_physics_slots_cli(rest),
+        "realizer" => train::run_train_realizer_cli(rest),
+        "realizer-lang" => train::run_train_realizer_lang_cli(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();

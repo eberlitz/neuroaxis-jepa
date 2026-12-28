@@ -29,6 +29,7 @@ pub mod daemon;
 pub mod decoders;
 pub mod declarative_index;
 pub mod deep_sleep;
+pub mod dedicated_realizer;
 pub mod dialogue_bench;
 pub mod discourse;
 pub mod discourse_director;
@@ -72,6 +73,7 @@ pub mod prosody;
 pub mod abstraction_bench;
 pub mod qa;
 pub mod reactive;
+pub mod realizer_train;
 pub mod reasoning;
 pub mod retention_gate;
 pub mod rim;
@@ -114,11 +116,23 @@ pub use thought_realizer::{
     ThoughtIrRoutedDecoder, ThoughtRealizerBackend, build_dumb_mouth_prompts, strip_think_tags,
     verify_realization_faithfulness,
 };
+pub use dedicated_realizer::{
+    DedicatedNeuralRealizer, DedicatedRealizerConfig, DedicatedRealizerDeviceMode,
+    default_m126_realizer_paths,
+};
+pub use realizer_train::{
+    CandidateIrRecord, DistilledPairRecord, M126FilterReport, build_m126_bpe_tokenizer,
+    build_m126_stage1_content_given_pack, build_m126_verified_sft_dataset,
+    filter_m126_distilled_pairs, generate_m126_candidate_irs, import_canonical_fp32_to_bpk,
+    realize_ir_multivariant_natural, train_realizer_lora_pack, write_candidate_irs_jsonl,
+};
 pub use thought_realizer_bench::{
-    BrainIrAudit, M126_REALIZER_SUITE_VERSION, RealizerBenchConfig, RealizerBenchReport,
-    RealizerCaseSample, RealizerCategoryStats, RealizerLangStats, ThoughtRealizerCase,
-    audit_brain_thought_irs, build_m126_heldout_thought_ir_suite, print_realizer_bench_comparison,
-    print_realizer_bench_report, run_realizer_bench,
+    BrainIrAudit, CfParityReport, JabberParityReport, M126_REALIZER_SUITE_VERSION,
+    RealizerBenchConfig, RealizerBenchReport, RealizerCaseSample, RealizerCategoryStats,
+    RealizerLangStats, ThoughtRealizerCase, audit_brain_thought_irs, build_m126_cf_parity_suite,
+    build_m126_heldout_thought_ir_suite, build_m126_jabber_parity_suite,
+    print_realizer_bench_comparison, print_realizer_bench_report,
+    run_m126_anti_memorization_probes, run_realizer_bench,
 };
 pub use concept_arc_bench::{
     ConceptArcArmMetrics, ConceptArcBenchConfig, ConceptArcBenchReport, ConceptArcCborProbe,

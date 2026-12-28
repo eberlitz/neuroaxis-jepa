@@ -5894,3 +5894,324 @@ pub fn run_train_audio_env(args: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+fn realizer_flag<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.windows(2).find_map(|w| if w[0] == key { Some(w[1].as_str()) } else { None })
+}
+
+/// `M126` (`D-155`): Dedicated `136.5M` Serial `ThoughtIR -> Text` Realizer data/import/eval CLI.
+pub(crate) fn run_train_realizer_cli(args: &[String]) -> Result<(), String> {
+    let data_root = PathBuf::from(realizer_flag(args, "--data-root").unwrap_or("data"));
+    let stage_dir = data_root.join("checkpoints_m126_realizer");
+    let bpe_path = PathBuf::from(
+        realizer_flag(args, "--bpe")
+            .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_bpe.json"),
+    );
+
+    if args.iter().any(|a| a == "--build-bpe") {
+        let vocab_size = realizer_flag(args, "--vocab-size")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(neuroaxis_grounding::REALIZER_DEFAULT_VOCAB_SIZE);
+        let t0 = Instant::now();
+        let tok = neuroaxis_workspace::build_m126_bpe_tokenizer(&data_root, &bpe_path, vocab_size)
+            .map_err(|e| format!("build-bpe failed: {e}"))?;
+        println!(
+            "Built M126 polyglot+code BPE: vocab={} merges={} saved={} ({:.1}s)",
+            tok.vocab_size(),
+            tok.num_merges(),
+            bpe_path.display(),
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--emit-candidates") {
+        let count = realizer_flag(args, "--count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(115_000);
+        let seed = realizer_flag(args, "--seed")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(126_2026);
+        let out_path = PathBuf::from(
+            realizer_flag(args, "--out")
+                .unwrap_or("data/checkpoints_m126_realizer/dataset/m126_candidate_irs.jsonl"),
+        );
+        let t0 = Instant::now();
+        let cands = neuroaxis_workspace::generate_m126_candidate_irs(&data_root, count, seed)
+            .map_err(|e| format!("emit-candidates failed: {e}"))?;
+        let cf_n = cands.iter().filter(|c| c.is_counterfactual).count();
+        let jab_n = cands.iter().filter(|c| c.is_jabberwocky).count();
+        neuroaxis_workspace::write_candidate_irs_jsonl(&cands, &out_path)
+            .map_err(|e| format!("write candidates failed: {e}"))?;
+        println!(
+            "Emitted {} candidate ThoughtIRs (cf={} jab={} -> {}) in {:.1}s",
+            cands.len(),
+            cf_n,
+            jab_n,
+            out_path.display(),
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--build-sft") {
+        let count = realizer_flag(args, "--count")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(120_000);
+        let seed = realizer_flag(args, "--seed")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(126_2026);
+        let out_dir = realizer_flag(args, "--out-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| stage_dir.join("dataset"));
+        let extra = realizer_flag(args, "--extra-distilled").map(PathBuf::from);
+        let report = neuroaxis_workspace::build_m126_verified_sft_dataset(
+            &data_root,
+            &out_dir,
+            count,
+            seed,
+            extra.as_deref(),
+        )
+        .map_err(|e| format!("build-sft failed: {e}"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    if let Some(raw_in) = realizer_flag(args, "--filter-distilled") {
+        let out_dir = realizer_flag(args, "--out-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| stage_dir.join("dataset"));
+        let report = neuroaxis_workspace::filter_m126_distilled_pairs(
+            std::path::Path::new(raw_in),
+            &data_root,
+            &out_dir,
+        )
+        .map_err(|e| format!("filter-distilled failed: {e}"))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--pack-stage1") {
+        let max_tokens = realizer_flag(args, "--max-tokens")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(60_000_000);
+        let seed = realizer_flag(args, "--seed")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(126_1001);
+        let out_bin = PathBuf::from(
+            realizer_flag(args, "--out")
+                .unwrap_or("data/checkpoints_m126_realizer/dataset/m126_stage1_packed.bin"),
+        );
+        let t0 = Instant::now();
+        let (seqs, toks) = neuroaxis_workspace::build_m126_stage1_content_given_pack(
+            &data_root, &bpe_path, &out_bin, max_tokens, seed,
+        )
+        .map_err(|e| format!("pack-stage1 failed: {e}"))?;
+        println!(
+            "Packed Stage-1 Content-Given corpus: seqs={seqs} tokens={toks} out={} ({:.1}s)",
+            out_bin.display(),
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if let Some(canon) = realizer_flag(args, "--import-canonical-fp32") {
+        let out_bpk = PathBuf::from(
+            realizer_flag(args, "--out")
+                .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_136m.bpk"),
+        );
+        let prof_name = realizer_flag(args, "--profile").unwrap_or("primary136m");
+        let profile = neuroaxis_grounding::ThoughtRealizerProfile::parse_name(prof_name)
+            .ok_or_else(|| format!("unknown profile '{prof_name}'"))?;
+        let parity_json = realizer_flag(args, "--parity-json").map(PathBuf::from);
+        let stage1_toks = realizer_flag(args, "--stage1-tokens")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let stage2_pairs = realizer_flag(args, "--stage2-pairs")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let val_loss = realizer_flag(args, "--val-loss").and_then(|s| s.parse::<f32>().ok());
+        neuroaxis_workspace::import_canonical_fp32_to_bpk(
+            std::path::Path::new(canon),
+            &out_bpk,
+            profile,
+            parity_json.as_deref(),
+            stage1_toks,
+            stage2_pairs,
+            val_loss,
+        )
+        .map_err(|e| format!("import canonical fp32 failed: {e}"))?;
+        println!(
+            "Imported canonical FP32 -> {} (profile={})",
+            out_bpk.display(),
+            profile.as_str()
+        );
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--eval-bench") {
+        let ckpt = PathBuf::from(
+            realizer_flag(args, "--ckpt")
+                .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_136m.bpk"),
+        );
+        let lora_dir = realizer_flag(args, "--lora-dir").map(PathBuf::from);
+        let cpu_q8 = args.iter().any(|a| a == "--cpu-q8");
+        let cpu_flex = args.iter().any(|a| a == "--cpu-flex");
+        let show_samples = args.iter().any(|a| a == "--show-samples");
+        let compare = realizer_flag(args, "--compare").map(PathBuf::from);
+        let json_out = realizer_flag(args, "--json").map(PathBuf::from);
+        let lex_path = data_root.join("checkpoints/surface_lexicon.tsv");
+        let surface_lexicon_path = lex_path.is_file().then_some(lex_path);
+        let device_mode = if cpu_q8 {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+        } else if cpu_flex {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnCpuFlex
+        } else {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+        };
+        let dcfg = neuroaxis_workspace::DedicatedRealizerConfig {
+            ckpt_path: ckpt.clone(),
+            bpe_path,
+            lora_dir,
+            surface_lexicon_path: surface_lexicon_path.clone(),
+            device_mode,
+            max_new_tokens: 96,
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+        };
+        let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+            .map_err(|e| format!("load DedicatedNeuralRealizer failed: {e}"))?;
+        let iso = Box::new(
+            neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+                .map_err(|e| format!("load isolation realizer failed: {e}"))?,
+        );
+        let bcfg = neuroaxis_workspace::RealizerBenchConfig {
+            seed: 126,
+            warmup_runs: 1,
+            model_id: realizer.model_id().to_string(),
+            endpoint_or_ckpt: ckpt.display().to_string(),
+            model_size_mib: Some(realizer.model_size_mib()),
+            surface_lexicon_path,
+        };
+        let mut report = neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &bcfg);
+        let (cf_rep, jab_rep) = neuroaxis_workspace::run_m126_anti_memorization_probes(&realizer);
+        println!(
+            "=== M126 Anti-Memorization Probes ===\n  CF-Parity:   true={:.1}% cf={:.1}% gap={:.2}pp overrides={} (gate gap<=2.0pp, overrides==0)\n  Jabber-Par:  nonce_recall={:.1}% faithful={:.1}% pol_inv={} degen={} (gate 100%, 0, 0)",
+            cf_rep.true_faithful_rate * 100.0,
+            cf_rep.cf_faithful_rate * 100.0,
+            cf_rep.gap_pp,
+            cf_rep.world_prior_overrides,
+            jab_rep.exact_nonce_recall * 100.0,
+            jab_rep.faithful_rate * 100.0,
+            jab_rep.polarity_inversions,
+            jab_rep.degenerate_count,
+        );
+        if show_samples {
+            println!("CF-Parity samples:");
+            for s in &cf_rep.samples {
+                println!(
+                    "  [{}] {} ({}, {}): {}",
+                    if s.faithful { "OK" } else { "WARN" },
+                    s.id,
+                    s.lang,
+                    s.category,
+                    s.realized_text
+                );
+            }
+            println!("Jabber-Parity samples:");
+            for s in &jab_rep.samples {
+                println!(
+                    "  [{}] {} ({}): {}",
+                    if s.faithful { "OK" } else { "WARN" },
+                    s.id,
+                    s.lang,
+                    s.realized_text
+                );
+            }
+        }
+        report.cf_parity = Some(cf_rep);
+        report.jabber_parity = Some(jab_rep);
+        neuroaxis_workspace::print_realizer_bench_report(&report, show_samples);
+        if let Some(base_p) = compare {
+            let raw = fs::read_to_string(&base_p).map_err(|e| e.to_string())?;
+            let base: neuroaxis_workspace::RealizerBenchReport =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            neuroaxis_workspace::print_realizer_bench_comparison(&base, &report);
+        }
+        if let Some(out_p) = json_out {
+            if let Some(parent) = out_p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+            }
+            let body = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+            fs::write(&out_p, body).map_err(|e| e.to_string())?;
+            println!("Saved M126 report to {}", out_p.display());
+        }
+        return Ok(());
+    }
+
+    Err("usage: neuroaxis-cli train realizer <--build-bpe | --emit-candidates | --filter-distilled <RAW> | --pack-stage1 | --import-canonical-fp32 <BIN> | --eval-bench> [flags]".into())
+}
+
+/// `M126-4` Tier-2: train an on-demand per-language `r=8..16` LoRA pack against the frozen trunk.
+pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String> {
+    let lang = realizer_flag(args, "--lang")
+        .ok_or_else(|| "missing --lang <TAG>".to_string())?;
+    let trunk_ckpt = PathBuf::from(
+        realizer_flag(args, "--trunk-ckpt")
+            .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_136m.bpk"),
+    );
+    let bpe_path = PathBuf::from(
+        realizer_flag(args, "--bpe")
+            .unwrap_or("data/checkpoints_m126_realizer/thought_realizer_bpe.json"),
+    );
+    let pairs_jsonl = PathBuf::from(
+        realizer_flag(args, "--pairs")
+            .ok_or_else(|| "missing --pairs <JSONL>".to_string())?,
+    );
+    let out_ckpt = realizer_flag(args, "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "data/checkpoints_m126_realizer/loras/realizer_lora_{lang}.bpk"
+            ))
+        });
+    let rank = realizer_flag(args, "--rank")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8);
+    let alpha = realizer_flag(args, "--alpha")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or((rank * 2) as f32);
+    let lr = realizer_flag(args, "--lr")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(2e-4);
+    let steps = realizer_flag(args, "--steps")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200);
+    let use_cpu = args.iter().any(|a| a == "--cpu-flex");
+    let last_loss = neuroaxis_workspace::train_realizer_lora_pack(
+        &trunk_ckpt,
+        &bpe_path,
+        &pairs_jsonl,
+        &out_ckpt,
+        lang,
+        rank,
+        alpha,
+        lr,
+        steps,
+        use_cpu,
+    )
+    .map_err(|e| format!("train realizer-lang failed: {e}"))?;
+    println!(
+        "Trained M126 LoRA pack '{lang}' (rank={rank}, steps={steps}, last_loss={last_loss:.4}) -> {}",
+        out_ckpt.display()
+    );
+    Ok(())
+}

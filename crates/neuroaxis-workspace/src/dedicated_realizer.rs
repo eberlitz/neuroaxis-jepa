@@ -1,0 +1,730 @@
+//! `M126-4` (`D-155`): Dedicated Serial `ThoughtIR -> Text` Neural Realizer (`DedicatedNeuralRealizer`).
+//!
+//! Hot-swaps cleanly behind [`ThoughtIrRealizer`] (`ThoughtRealizerBackend::DedicatedNeuralRealizer`,
+//! `TalkerSource::NativeVocoder`, Invariant 5) with:
+//! - Zero cognitive core changes and zero memory writes (`&ThoughtIR` immutable input only)
+//! - **Hybrid deployment:** GPU `Burn` (`F16`/`BF16`, `~290 MiB`) or CPU `Q8_0` (`~160 MiB`, `0` VRAM)
+//! - **Deterministic LoRA language-pack hot-binding:** selects `realizer_lora_<lang>.bpk` by
+//!   `:lang` / `:code-lang` with zero router uncertainty and zero mutation of Tier-1 trunk weights
+//! - **`k = 0 / 1` faithfulness retry:** greedy `temp = 0.0` pass followed by at most one seeded
+//!   retry (`temp = 0.35`, mild non-verbatim repetition penalty) if `verify_realization_faithfulness`
+//!   or degeneracy/lexicon checks flag the `k = 0` candidate.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use burn::prelude::*;
+use burn::tensor::{FloatDType, Int, TensorData};
+use neuroaxis_core::{ThoughtIR, stable_hash};
+use neuroaxis_grounding::{
+    Q8LoraPack, REALIZER_EOS_ID, REALIZER_OUT_ID, REALIZER_PAD_ID, RealizerBpeTokenizer,
+    RealizerKvCache, RealizerLoraMeta, RealizerLoraPack, RealizerRopeCache, ThoughtRealizerConfig,
+    ThoughtRealizerMeta, ThoughtRealizerPrefixLM, ThoughtRealizerQ8Cpu,
+};
+
+use crate::inner_voice::{LeveltSelfMonitor, SurfaceLexicon};
+use crate::model::WorkspaceError;
+use crate::thought_realizer::{
+    FaithfulnessReport, RealizedUtterance, ThoughtIrRealizer, ThoughtRealizerBackend,
+    verify_realization_faithfulness,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedicatedRealizerDeviceMode {
+    /// Run on Burn `wgpu` / GPU backend (`~260-290 MiB` VRAM).
+    BurnGpu,
+    /// Run on Burn CPU `flex` backend (`FP32` reference).
+    BurnCpuFlex,
+    /// Run on pure-Rust block-quantized `Q8_0` CPU fallback (`0` VRAM, `~140-170 MiB` RAM).
+    CpuQ8,
+}
+
+#[derive(Debug, Clone)]
+pub struct DedicatedRealizerConfig {
+    pub ckpt_path: PathBuf,
+    pub bpe_path: PathBuf,
+    pub lora_dir: Option<PathBuf>,
+    pub surface_lexicon_path: Option<PathBuf>,
+    pub device_mode: DedicatedRealizerDeviceMode,
+    pub max_new_tokens: usize,
+    pub retry_temp: f32,
+    pub retry_rep_penalty: f32,
+}
+
+impl Default for DedicatedRealizerConfig {
+    fn default() -> Self {
+        let base = PathBuf::from("data/checkpoints_m126_realizer");
+        let lex = PathBuf::from("data/checkpoints/surface_lexicon.tsv");
+        Self {
+            ckpt_path: base.join("thought_realizer_136m.bpk"),
+            bpe_path: base.join("thought_realizer_bpe.json"),
+            lora_dir: None,
+            surface_lexicon_path: lex.is_file().then_some(lex),
+            device_mode: DedicatedRealizerDeviceMode::CpuQ8,
+            max_new_tokens: 96,
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum LoadedRealizerEngine {
+    Burn {
+        model: ThoughtRealizerPrefixLM,
+        device: Device,
+        rope_cache: RealizerRopeCache,
+        greedy_ctrl_mask: Tensor<3>,
+        loras: HashMap<String, Arc<RealizerLoraPack>>,
+        model_size_mib: f32,
+    },
+    Q8 {
+        model: ThoughtRealizerQ8Cpu,
+        loras: HashMap<String, Arc<Q8LoraPack>>,
+        model_size_mib: f32,
+    },
+}
+
+fn build_greedy_ctrl_mask(vocab_size: usize, device: &Device) -> Tensor<3> {
+    let mut mask = vec![0.0f32; vocab_size];
+    for (id, v) in mask.iter_mut().enumerate().take(16) {
+        if id as u16 != REALIZER_EOS_ID {
+            *v = -1.0e4;
+        }
+    }
+    Tensor::<3>::from_data(TensorData::new(mask, [1, 1, vocab_size]), device).cast(FloatDType::F32)
+}
+
+/// Pure-Rust `M126` Option 1 serial neural realizer implementing [`ThoughtIrRealizer`].
+pub struct DedicatedNeuralRealizer {
+    engine: LoadedRealizerEngine,
+    bpe: RealizerBpeTokenizer,
+    surface_lexicon: Option<SurfaceLexicon>,
+    model_config: ThoughtRealizerConfig,
+    max_new_tokens: usize,
+    retry_temp: f32,
+    retry_rep_penalty: f32,
+    model_id: String,
+}
+
+impl DedicatedNeuralRealizer {
+    /// Loads a trained `ThoughtRealizerPrefixLM` checkpoint (`.bpk` + `.meta.json`) and its
+    /// matching `RealizerBpeTokenizer` JSON, optionally pre-loading deterministic `:lang` LoRA packs.
+    pub fn load(cfg: &DedicatedRealizerConfig) -> Result<Self, WorkspaceError> {
+        let meta = ThoughtRealizerMeta::load_for_ckpt(&cfg.ckpt_path)
+            .map_err(|e| WorkspaceError::Store(format!("load realizer meta: {e}")))?;
+        let bpe = RealizerBpeTokenizer::load_json(&cfg.bpe_path)
+            .map_err(|e| WorkspaceError::Store(format!("load realizer bpe: {e}")))?;
+        let surface_lexicon = cfg
+            .surface_lexicon_path
+            .as_deref()
+            .and_then(|p| SurfaceLexicon::load_tsv(p).ok());
+
+        let (device, bytes_per_param) = match cfg.device_mode {
+            DedicatedRealizerDeviceMode::BurnGpu => {
+                let mut d = Device::default();
+                let bpp = if (d.supports_dtype(FloatDType::BF16) && d.configure(FloatDType::BF16).is_ok())
+                    || (d.supports_dtype(FloatDType::F16) && d.configure(FloatDType::F16).is_ok())
+                {
+                    2.0f32
+                } else {
+                    4.0f32
+                };
+                (d, bpp)
+            }
+            DedicatedRealizerDeviceMode::BurnCpuFlex | DedicatedRealizerDeviceMode::CpuQ8 => {
+                (Device::flex(), 4.0f32)
+            }
+        };
+
+        let model = ThoughtRealizerPrefixLM::new(&meta.config, &device)
+            .load_checkpoint(&cfg.ckpt_path)
+            .map_err(|e| WorkspaceError::Store(format!("load realizer ckpt: {e}")))?;
+
+        let mut burn_loras: HashMap<String, Arc<RealizerLoraPack>> = HashMap::new();
+        if let Some(lora_dir) = &cfg.lora_dir {
+            if lora_dir.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(lora_dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if let Some(tag) = name
+                            .strip_prefix("realizer_lora_")
+                            .and_then(|s| s.strip_suffix(".bpk"))
+                        {
+                            let Ok(lmeta) = RealizerLoraMeta::load_for_ckpt(&path) else {
+                                continue;
+                            };
+                            let Ok(pack) = RealizerLoraPack::new(&lmeta.config, &device)
+                                .load_checkpoint(&path)
+                            else {
+                                continue;
+                            };
+                            burn_loras.insert(tag.to_ascii_lowercase(), Arc::new(pack));
+                        }
+                    }
+                }
+            }
+        }
+
+        let engine = match cfg.device_mode {
+            DedicatedRealizerDeviceMode::BurnGpu | DedicatedRealizerDeviceMode::BurnCpuFlex => {
+                let active_dtype: FloatDType = model.token_embed.weight.val().dtype().into();
+                let rope_cache = model.build_rope_cache(active_dtype, &device);
+                let greedy_ctrl_mask = build_greedy_ctrl_mask(meta.config.vocab_size, &device);
+                let size_mib = (meta.param_count as f32 * bytes_per_param) / (1024.0 * 1024.0)
+                    + 9.0; // KV cache headroom @ seq=512
+                LoadedRealizerEngine::Burn {
+                    model,
+                    device,
+                    rope_cache,
+                    greedy_ctrl_mask,
+                    loras: burn_loras,
+                    model_size_mib: size_mib,
+                }
+            }
+            DedicatedRealizerDeviceMode::CpuQ8 => {
+                let q8 = ThoughtRealizerQ8Cpu::from_burn_model(&model)
+                    .map_err(|e| WorkspaceError::Store(format!("quantize Q8_0: {e}")))?;
+                let mut q8_loras = HashMap::new();
+                for (tag, bp) in &burn_loras {
+                    if let Ok(qp) = Q8LoraPack::from_burn(bp) {
+                        q8_loras.insert(tag.clone(), Arc::new(qp));
+                    }
+                }
+                let size_mib = q8.resident_mib();
+                LoadedRealizerEngine::Q8 {
+                    model: q8,
+                    loras: q8_loras,
+                    model_size_mib: size_mib,
+                }
+            }
+        };
+
+        Ok(Self {
+            engine,
+            bpe,
+            surface_lexicon,
+            model_config: meta.config,
+            max_new_tokens: cfg.max_new_tokens.max(8),
+            retry_temp: cfg.retry_temp,
+            retry_rep_penalty: cfg.retry_rep_penalty,
+            model_id: format!("thought_realizer_{}", meta.profile),
+        })
+    }
+
+    /// Constructs directly from an already-loaded `ThoughtRealizerPrefixLM` (useful for unit tests
+    /// and in-memory parity checks without disk I/O).
+    pub fn from_burn_model(
+        model: ThoughtRealizerPrefixLM,
+        bpe: RealizerBpeTokenizer,
+        cpu_q8: bool,
+        surface_lexicon: Option<SurfaceLexicon>,
+    ) -> Result<Self, WorkspaceError> {
+        let model_config = model.config();
+        let param_count = model.num_params();
+        let device = model.token_embed.weight.val().device();
+        let engine = if cpu_q8 {
+            let q8 = ThoughtRealizerQ8Cpu::from_burn_model(&model)
+                .map_err(|e| WorkspaceError::Store(format!("quantize Q8_0: {e}")))?;
+            let mib = q8.resident_mib();
+            LoadedRealizerEngine::Q8 {
+                model: q8,
+                loras: HashMap::new(),
+                model_size_mib: mib,
+            }
+        } else {
+            let active_dtype: FloatDType = model.token_embed.weight.val().dtype().into();
+            let rope_cache = model.build_rope_cache(active_dtype, &device);
+            let greedy_ctrl_mask = build_greedy_ctrl_mask(model_config.vocab_size, &device);
+            let mib = (param_count as f32 * 4.0) / (1024.0 * 1024.0);
+            LoadedRealizerEngine::Burn {
+                model,
+                device,
+                rope_cache,
+                greedy_ctrl_mask,
+                loras: HashMap::new(),
+                model_size_mib: mib,
+            }
+        };
+        Ok(Self {
+            engine,
+            bpe,
+            surface_lexicon,
+            model_config,
+            max_new_tokens: 96,
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+            model_id: "thought_realizer_inmem".to_string(),
+        })
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn model_size_mib(&self) -> f32 {
+        match &self.engine {
+            LoadedRealizerEngine::Burn { model_size_mib, .. } => *model_size_mib,
+            LoadedRealizerEngine::Q8 { model_size_mib, .. } => *model_size_mib,
+        }
+    }
+
+    /// Attaches a deterministic `:lang` LoRA pack without mutating Tier-1 trunk weights.
+    pub fn attach_lora(&mut self, lang_tag: &str, pack: RealizerLoraPack) -> Result<(), WorkspaceError> {
+        let key = lang_tag.trim().to_ascii_lowercase();
+        match &mut self.engine {
+            LoadedRealizerEngine::Burn { loras, .. } => {
+                loras.insert(key, Arc::new(pack));
+            }
+            LoadedRealizerEngine::Q8 { loras, .. } => {
+                let qp = Q8LoraPack::from_burn(&pack)
+                    .map_err(|e| WorkspaceError::Store(format!("Q8 lora convert: {e}")))?;
+                loras.insert(key, Arc::new(qp));
+            }
+        }
+        Ok(())
+    }
+
+    /// Detaches a `:lang` LoRA pack, restoring exact Tier-1 trunk logits.
+    pub fn detach_lora(&mut self, lang_tag: &str) -> bool {
+        let key = lang_tag.trim().to_ascii_lowercase();
+        match &mut self.engine {
+            LoadedRealizerEngine::Burn { loras, .. } => loras.remove(&key).is_some(),
+            LoadedRealizerEngine::Q8 { loras, .. } => loras.remove(&key).is_some(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_once(
+        &self,
+        prefix_ids: &[u16],
+        lang_tag: &str,
+        temperature: f32,
+        rep_penalty: f32,
+        seed: u64,
+        protected_tok_ids: &HashSet<u16>,
+        banned_tok_ids: &HashSet<u16>,
+        prefilled_burn: Option<&mut Option<RealizerKvCache>>,
+    ) -> Result<String, WorkspaceError> {
+        let max_ctx = self.model_config.max_seq_len;
+        if prefix_ids.len() + 2 >= max_ctx {
+            return Err(WorkspaceError::Store(format!(
+                "prefix length {} exceeds max_seq_len {}",
+                prefix_ids.len(),
+                max_ctx
+            )));
+        }
+        let budget = self.max_new_tokens.min(max_ctx - prefix_ids.len() - 1);
+        let lang_key = lang_tag.trim().to_ascii_lowercase();
+        let mut rng = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut generated: Vec<u16> = Vec::with_capacity(budget);
+
+        match &self.engine {
+            LoadedRealizerEngine::Burn {
+                model,
+                device,
+                rope_cache,
+                greedy_ctrl_mask,
+                loras,
+                ..
+            } => {
+                let lora_ref = loras.get(&lang_key).map(Arc::as_ref);
+                let mut cache = if let Some(slot) = prefilled_burn {
+                    if let Some(cached) = slot.as_ref() {
+                        cached.clone()
+                    } else {
+                        let p_i32: Vec<i32> = prefix_ids.iter().map(|&t| t as i32).collect();
+                        let p_t = Tensor::<2, Int>::from_data(
+                            TensorData::new(p_i32, [1, prefix_ids.len()]),
+                            device,
+                        );
+                        let c = model.prefill_prefix_cached(p_t, rope_cache, lora_ref);
+                        *slot = Some(c.clone());
+                        c
+                    }
+                } else {
+                    let p_i32: Vec<i32> = prefix_ids.iter().map(|&t| t as i32).collect();
+                    let p_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(p_i32, [1, prefix_ids.len()]),
+                        device,
+                    );
+                    model.prefill_prefix_cached(p_t, rope_cache, lora_ref)
+                };
+                let use_gpu_greedy =
+                    temperature <= 1e-4 && rep_penalty <= 1.0 && banned_tok_ids.is_empty();
+                let mut cur_tok = REALIZER_OUT_ID;
+                for step in 0..budget {
+                    let pos = prefix_ids.len() + step;
+                    let tok_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(vec![cur_tok as i32], [1, 1]),
+                        device,
+                    );
+                    let logits_t = model.decode_step_cached(
+                        tok_t,
+                        pos,
+                        &mut cache,
+                        rope_cache,
+                        lora_ref,
+                    );
+                    let next_tok = if use_gpu_greedy {
+                        let masked = logits_t.cast(FloatDType::F32) + greedy_ctrl_mask.clone();
+                        let next_vec = masked
+                            .argmax(2)
+                            .try_into_data()
+                            .map_err(|e| WorkspaceError::Store(format!("argmax read: {e:?}")))?
+                            .try_to_vec::<i32>()
+                            .map_err(|e| WorkspaceError::Store(format!("argmax vec: {e:?}")))?;
+                        next_vec.first().copied().unwrap_or(REALIZER_EOS_ID as i32) as u16
+                    } else {
+                        let mut logits = logits_t
+                            .cast(FloatDType::F32)
+                            .try_into_data()
+                            .map_err(|e| WorkspaceError::Store(format!("logits read: {e:?}")))?
+                            .try_to_vec::<f32>()
+                            .map_err(|e| WorkspaceError::Store(format!("logits vec: {e:?}")))?;
+                        sample_next_token(
+                            &mut logits,
+                            &generated,
+                            protected_tok_ids,
+                            banned_tok_ids,
+                            temperature,
+                            rep_penalty,
+                            &mut rng,
+                        )
+                    };
+                    if next_tok == REALIZER_EOS_ID || next_tok == REALIZER_PAD_ID {
+                        break;
+                    }
+                    generated.push(next_tok);
+                    cur_tok = next_tok;
+                }
+            }
+            LoadedRealizerEngine::Q8 { model, loras, .. } => {
+                let lora_ref = loras.get(&lang_key).map(Arc::as_ref);
+                let mut cache = model.prefill_prefix(prefix_ids, lora_ref);
+                let mut cur_tok = REALIZER_OUT_ID;
+                for step in 0..budget {
+                    let pos = prefix_ids.len() + step;
+                    let mut logits = model.decode_step(cur_tok, pos, &mut cache, lora_ref);
+                    let next_tok = sample_next_token(
+                        &mut logits,
+                        &generated,
+                        protected_tok_ids,
+                        banned_tok_ids,
+                        temperature,
+                        rep_penalty,
+                        &mut rng,
+                    );
+                    if next_tok == REALIZER_EOS_ID || next_tok == REALIZER_PAD_ID {
+                        break;
+                    }
+                    generated.push(next_tok);
+                    cur_tok = next_tok;
+                }
+            }
+        }
+
+        Ok(self.bpe.decode(&generated).trim().to_string())
+    }
+
+    fn score_candidate(
+        &self,
+        ir: &ThoughtIR,
+        text: &str,
+        faith: &FaithfulnessReport,
+    ) -> (i32, usize) {
+        let degen = LeveltSelfMonitor::is_degenerate(text);
+        let empty = text.trim().is_empty();
+        let copy_spans = ir.collect_grounding_spans();
+        let gib = LeveltSelfMonitor::unknown_gibberish_words(
+            text,
+            ir.target_lang.as_str(),
+            &copy_spans,
+            &ir.verbatim_spans,
+            self.surface_lexicon.as_ref(),
+            None,
+        );
+        let mut score = 0i32;
+        if faith.faithful {
+            score += 100;
+        }
+        if faith.polarity_ok {
+            score += 30;
+        }
+        if !degen {
+            score += 20;
+        }
+        if !empty {
+            score += 10;
+        }
+        score -= (faith.missing_spans.len() * 15) as i32;
+        score -= (faith.extra_entities.len() * 10) as i32;
+        score -= (gib.len() * 8) as i32;
+        (score, faith.warnings.len() + gib.len() + usize::from(degen) + usize::from(empty))
+    }
+}
+
+fn next_rand_f32(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    ((z >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn sample_next_token(
+    logits: &mut [f32],
+    generated: &[u16],
+    protected: &HashSet<u16>,
+    banned: &HashSet<u16>,
+    temperature: f32,
+    rep_penalty: f32,
+    rng: &mut u64,
+) -> u16 {
+    // Never emit structural control tokens other than <eos>.
+    for (id, v) in logits.iter_mut().enumerate().take(16) {
+        if id as u16 != REALIZER_EOS_ID {
+            *v = f32::NEG_INFINITY;
+        }
+    }
+    // Suppress Levelt-flagged out-of-lexicon tokens during deterministic k=1 repair.
+    for &bid in banned {
+        if bid >= 16 && !protected.contains(&bid) {
+            if let Some(v) = logits.get_mut(bid as usize) {
+                *v = f32::NEG_INFINITY;
+            }
+        }
+    }
+    if rep_penalty > 1.0 && !generated.is_empty() {
+        for &prev in generated {
+            if protected.contains(&prev) {
+                continue;
+            }
+            if let Some(v) = logits.get_mut(prev as usize) {
+                if *v > 0.0 {
+                    *v /= rep_penalty;
+                } else {
+                    *v *= rep_penalty;
+                }
+            }
+        }
+    }
+    if temperature <= 1e-4 {
+        let mut best_id = REALIZER_EOS_ID;
+        let mut best_v = f32::NEG_INFINITY;
+        for (id, &v) in logits.iter().enumerate() {
+            if v.is_finite() && v > best_v {
+                best_v = v;
+                best_id = id as u16;
+            }
+        }
+        return best_id;
+    }
+
+    // Nucleus/top-k (k=16) temperature sampling for deterministic k=1 retry.
+    let mut ranked: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .map(|(i, &v)| (i, v / temperature))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.truncate(16);
+    if ranked.is_empty() {
+        return REALIZER_EOS_ID;
+    }
+    let max_l = ranked[0].1;
+    let mut probs: Vec<(u16, f32)> = Vec::with_capacity(ranked.len());
+    let mut sum = 0.0f32;
+    for (id, lv) in ranked {
+        let p = (lv - max_l).exp();
+        sum += p;
+        probs.push((id as u16, p));
+    }
+    let draw = next_rand_f32(rng) * sum.max(1e-12);
+    let mut acc = 0.0f32;
+    for (id, p) in &probs {
+        acc += *p;
+        if acc >= draw {
+            return *id;
+        }
+    }
+    probs[0].0
+}
+
+impl ThoughtIrRealizer for DedicatedNeuralRealizer {
+    fn name(&self) -> &str {
+        "dedicated_prefix_lm_realizer_m126"
+    }
+
+    fn backend_kind(&self) -> ThoughtRealizerBackend {
+        ThoughtRealizerBackend::DedicatedNeuralRealizer
+    }
+
+    fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
+        let t0 = Instant::now();
+        let sexpr = ir.to_sexpr();
+        let prefix_ids = self.bpe.encode_ir_prefix(&sexpr);
+        let lang = ir.target_lang.as_str();
+
+        // Protect verbatim + semantic grounding span subwords (incl. :gap and nonces) from
+        // repetition penalty and Levelt k=1 suppression.
+        let copy_spans = ir.collect_grounding_spans();
+        let mut protected: HashSet<u16> = HashSet::new();
+        for sp in ir.verbatim_spans.iter().chain(copy_spans.iter()) {
+            for id in self.bpe.encode(sp) {
+                protected.insert(id);
+            }
+        }
+
+        // k = 0: deterministic greedy decode (cache prefix KV on Burn to reuse on k=1 retry).
+        let empty_banned: HashSet<u16> = HashSet::new();
+        let mut burn_prefill: Option<RealizerKvCache> = None;
+        let text0 = self.decode_once(
+            &prefix_ids,
+            lang,
+            0.0,
+            1.0,
+            0,
+            &protected,
+            &empty_banned,
+            Some(&mut burn_prefill),
+        )?;
+        let faith0 = verify_realization_faithfulness(ir, &text0);
+        let (score0, issues0) = self.score_candidate(ir, &text0, &faith0);
+
+        let (best_text, best_faith) = if issues0 == 0 {
+            (text0, faith0)
+        } else {
+            // Build deterministic Levelt suppression set from first subword token of each flagged
+            // out-of-lexicon word (never banning protected grounding/verbatim tokens or control IDs).
+            let gib0 = LeveltSelfMonitor::unknown_gibberish_words(
+                &text0,
+                lang,
+                &copy_spans,
+                &ir.verbatim_spans,
+                self.surface_lexicon.as_ref(),
+                None,
+            );
+            let mut banned: HashSet<u16> = HashSet::new();
+            for word in &gib0 {
+                if let Some(&first_id) = self.bpe.encode(word).first() {
+                    if first_id >= 16 && !protected.contains(&first_id) {
+                        banned.insert(first_id);
+                    }
+                }
+            }
+            let seed = stable_hash(sexpr.as_bytes());
+            let (t1, rp1) = if !banned.is_empty() && faith0.faithful {
+                // Deterministic greedy Levelt repair: suppress the out-of-lexicon token without sampling noise.
+                (0.0, 1.0)
+            } else {
+                (self.retry_temp, self.retry_rep_penalty)
+            };
+            let text1 = self.decode_once(
+                &prefix_ids,
+                lang,
+                t1,
+                rp1,
+                seed,
+                &protected,
+                &banned,
+                Some(&mut burn_prefill),
+            )?;
+            let faith1 = verify_realization_faithfulness(ir, &text1);
+            let (score1, _) = self.score_candidate(ir, &text1, &faith1);
+            if score1 > score0 {
+                (text1, faith1)
+            } else {
+                (text0, faith0)
+            }
+        };
+
+        Ok(RealizedUtterance {
+            text: best_text,
+            language: ir.target_lang.clone(),
+            backend: ThoughtRealizerBackend::DedicatedNeuralRealizer,
+            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            faithfulness: best_faith,
+            fallback_reason: None,
+        })
+    }
+}
+
+/// Optional helper returning the default staging path for `M126` weights.
+pub fn default_m126_realizer_paths(data_root: &Path) -> (PathBuf, PathBuf) {
+    let dir = data_root.join("checkpoints_m126_realizer");
+    (
+        dir.join("thought_realizer_136m.bpk"),
+        dir.join("thought_realizer_bpe.json"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neuroaxis_core::{LanguageTag, ThoughtNode, ThoughtSpeechAct};
+    use neuroaxis_grounding::RealizerLoraConfig;
+
+    #[test]
+    fn m126_4_dedicated_realizer_hot_swaps_and_lora_attach_detach_identical() {
+        let device = Device::flex();
+        device.seed(11);
+        let cfg = ThoughtRealizerConfig {
+            vocab_size: 384,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 16,
+            d_ff: 128,
+            max_seq_len: 512,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-5,
+        };
+        let bpe = RealizerBpeTokenizer::byte_only(cfg.vocab_size);
+        let model = ThoughtRealizerPrefixLM::new(&cfg, &device);
+        let mut realizer = DedicatedNeuralRealizer::from_burn_model(model, bpe, false, None).unwrap();
+        realizer.max_new_tokens = 12;
+
+        assert_eq!(
+            realizer.backend_kind(),
+            ThoughtRealizerBackend::DedicatedNeuralRealizer
+        );
+        assert_eq!(realizer.name(), "dedicated_prefix_lm_realizer_m126");
+
+        let ir = ThoughtIR {
+            schema_version: 1,
+            speech_act: ThoughtSpeechAct::Assert,
+            target_lang: LanguageTag::new("en"),
+            listener_id: None,
+            nodes: vec![ThoughtNode::EpistemicState {
+                known: false,
+                uncertainty: 0.9,
+                gap: Some("evidence".into()),
+            }],
+            verbatim_spans: vec!["evidence".into()],
+            affect_tone_hint: Default::default(),
+            expected_polarity: None,
+            epoch: 1,
+        };
+        let out1 = realizer.realize(&ir).unwrap();
+        assert_eq!(out1.backend, ThoughtRealizerBackend::DedicatedNeuralRealizer);
+        assert!(out1.fallback_reason.is_none());
+
+        let lora = RealizerLoraPack::new(&RealizerLoraConfig::for_model(&cfg, 8, 16.0), &device);
+        realizer.attach_lora("en", lora).unwrap();
+        let out_lora = realizer.realize(&ir).unwrap();
+        assert_eq!(out1.text, out_lora.text, "zero-init LoRA must match trunk");
+
+        assert!(realizer.detach_lora("en"));
+        let out2 = realizer.realize(&ir).unwrap();
+        assert_eq!(out1.text, out2.text, "detached LoRA must match trunk bit-for-bit");
+    }
+}

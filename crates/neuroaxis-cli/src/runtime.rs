@@ -1060,6 +1060,10 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     let lang_arg = parse_string_flag(args, "--lang")?.unwrap_or_else(|| "en".to_string());
     let talker_endpoint = parse_talker_endpoint_flags(args)?;
     let broca_endpoint = parse_broca_endpoint_flags(args)?;
+    let realizer_ckpt = parse_string_flag(args, "--realizer-ckpt")?.map(PathBuf::from);
+    let realizer_bpe = parse_string_flag(args, "--realizer-bpe")?.map(PathBuf::from);
+    let realizer_lora_dir = parse_string_flag(args, "--realizer-lora-dir")?.map(PathBuf::from);
+    let realizer_cpu_q8 = args.iter().any(|a| a == "--realizer-cpu-q8");
     let mut show_thought_ir = !args.iter().any(|a| a == "--no-thought-ir");
     let show_thought_ir_json = args.iter().any(|a| a == "--thought-ir-json");
     let enable_inner_voice = args.iter().any(|a| a == "--inner-voice");
@@ -1114,11 +1118,49 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             ..neuroaxis_workspace::LlmTalkerConfig::default()
         })
     });
-    let mut broca_realizer = broca_endpoint.clone().map(|ep| {
-        neuroaxis_workspace::LocalBrocaRealizer::new(
-            neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
-        )
-    });
+    let (mut broca_realizer, mut broca_desc): (
+        Option<Box<dyn neuroaxis_workspace::ThoughtIrRealizer>>,
+        Option<String>,
+    ) = if let Some(ckpt_path) = realizer_ckpt.clone() {
+        let bpe_path = realizer_bpe
+            .clone()
+            .unwrap_or_else(|| data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"));
+        let lex_p = ckpt_dir.join("surface_lexicon.tsv");
+        let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
+            ckpt_path: ckpt_path.clone(),
+            bpe_path,
+            lora_dir: realizer_lora_dir.clone(),
+            surface_lexicon_path: lex_p.is_file().then_some(lex_p),
+            device_mode: if realizer_cpu_q8 {
+                neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+            } else {
+                neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+            },
+            max_new_tokens: 96,
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+        };
+        let r = neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg)
+            .map_err(|e| format!("failed to load --realizer-ckpt: {e}"))?;
+        let desc = format!(
+            "{} ({}, {:.1} MiB)",
+            r.model_id(),
+            if realizer_cpu_q8 { "cpu-q8" } else { "gpu" },
+            r.model_size_mib()
+        );
+        (Some(Box::new(r)), Some(desc))
+    } else {
+        match broca_endpoint.clone() {
+            Some(ep) => {
+                let d = ep.describe();
+                let r = neuroaxis_workspace::LocalBrocaRealizer::new(
+                    neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
+                );
+                (Some(Box::new(r)), Some(d))
+            }
+            None => (None, None),
+        }
+    };
     let text_voc_exists = ckpt_dir.join(ckpt_name("text_vocoder", dim)).is_file();
     let mut native_vocoder = if !disable_vocoder && explicit_vocoder && text_voc_exists {
         match neuroaxis_workspace::TextVocoderPipeline::load_from_dir(
@@ -1217,10 +1259,9 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
     println!(
         "ThoughtIR: {} | Broca realizer: {}",
         if show_thought_ir { "ON" } else { "OFF" },
-        broca_realizer
-            .as_ref()
-            .map(|r| r.config().endpoint.describe())
-            .unwrap_or_else(|| "OFF (use --broca-url, NEUROAXIS_BROCA_URL, or /broca <URL> [MODEL])".to_string()),
+        broca_desc
+            .clone()
+            .unwrap_or_else(|| "OFF (use --realizer-ckpt, --broca-url, NEUROAXIS_BROCA_URL, or /broca <URL|ckpt PATH>)".to_string()),
     );
     print_chat_help();
     println!();
@@ -1263,23 +1304,60 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         if trimmed == "/broca" || trimmed.starts_with("/broca ") {
             let rest = trimmed.strip_prefix("/broca").unwrap_or("").trim();
             if rest.is_empty() {
-                match &broca_realizer {
-                    Some(r) => println!("Broca realizer: ON ({})", r.config().endpoint.describe()),
-                    None => println!("Broca realizer: OFF (ThoughtIR-only; use `/broca <LOCAL_URL> [MODEL]`)"),
+                match &broca_desc {
+                    Some(d) => println!("Broca realizer: ON ({d})"),
+                    None => println!("Broca realizer: OFF (ThoughtIR-only; use `/broca ckpt <PATH>` or `/broca <LOCAL_URL> [MODEL]`)"),
                 }
             } else if matches!(rest.to_ascii_lowercase().as_str(), "off" | "0" | "false") {
                 broca_realizer = None;
+                broca_desc = None;
                 println!("Broca realizer: OFF (emitting ThoughtIR only)");
+            } else if let Some(ckpt_str) = rest.strip_prefix("ckpt ").map(str::trim) {
+                let ckpt_p = PathBuf::from(ckpt_str);
+                let bpe_p = realizer_bpe
+                    .clone()
+                    .unwrap_or_else(|| data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json"));
+                let lex_p = ckpt_dir.join("surface_lexicon.tsv");
+                let cfg = neuroaxis_workspace::DedicatedRealizerConfig {
+                    ckpt_path: ckpt_p,
+                    bpe_path: bpe_p,
+                    lora_dir: realizer_lora_dir.clone(),
+                    surface_lexicon_path: lex_p.is_file().then_some(lex_p),
+                    device_mode: if realizer_cpu_q8 {
+                        neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+                    } else {
+                        neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+                    },
+                    max_new_tokens: 96,
+                    retry_temp: 0.35,
+                    retry_rep_penalty: 1.12,
+                };
+                match neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg) {
+                    Ok(r) => {
+                        let d = format!(
+                            "{} ({}, {:.1} MiB)",
+                            r.model_id(),
+                            if realizer_cpu_q8 { "cpu-q8" } else { "gpu" },
+                            r.model_size_mib()
+                        );
+                        println!("Broca realizer: ON ({d})");
+                        broca_desc = Some(d);
+                        broca_realizer = Some(Box::new(r));
+                    }
+                    Err(err) => println!("Broca realizer ckpt error: {err}"),
+                }
             } else {
                 let mut parts = rest.split_whitespace();
                 let url = parts.next().unwrap_or("");
                 let model = parts.next().unwrap_or("local-broca");
                 match neuroaxis_workspace::LocalBrocaEndpoint::parse_local_spec(url, model) {
                     Ok(ep) => {
-                        println!("Broca realizer: ON ({})", ep.describe());
-                        broca_realizer = Some(neuroaxis_workspace::LocalBrocaRealizer::new(
+                        let d = ep.describe();
+                        println!("Broca realizer: ON ({d})");
+                        broca_desc = Some(d);
+                        broca_realizer = Some(Box::new(neuroaxis_workspace::LocalBrocaRealizer::new(
                             neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep),
-                        ));
+                        )));
                     }
                     Err(err) => println!("Broca realizer error: {err}"),
                 }
@@ -1829,7 +1907,6 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     }
                 }
                 if let Some(ref realizer) = broca_realizer {
-                    use neuroaxis_workspace::ThoughtIrRealizer;
                     match realizer.realize(&ir) {
                         Ok(ut) => {
                             let fb = ut

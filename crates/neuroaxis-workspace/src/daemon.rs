@@ -363,6 +363,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub enable_code_vocoder: bool,
     #[serde(default)]
+    pub realizer_ckpt_path: Option<PathBuf>,
+    #[serde(default)]
     pub enable_camera: bool,
     #[serde(default = "default_true")]
     pub enable_imagination: bool,
@@ -410,6 +412,7 @@ impl DaemonConfig {
             enable_voice_playback: false,
             enable_text_vocoder: false,
             enable_code_vocoder: false,
+            realizer_ckpt_path: None,
             enable_camera: false,
             enable_imagination: true,
             enable_affect_meta_params: false,
@@ -1645,7 +1648,50 @@ impl NeuroaxisDaemon {
             engine.set_think_more_sketch_renderer(Some(renderer));
         }
         let mut text_vocoder_loaded = false;
-        if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
+        if let Some(realizer_ckpt) = cfg.realizer_ckpt_path.clone() {
+            let bpe_path = {
+                let side = realizer_ckpt.with_file_name("thought_realizer_bpe.json");
+                if side.is_file() {
+                    side
+                } else {
+                    PathBuf::from("data/checkpoints_m126_realizer/thought_realizer_bpe.json")
+                }
+            };
+            let lex_path = PathBuf::from("data/checkpoints/surface_lexicon.tsv");
+            let dcfg = crate::dedicated_realizer::DedicatedRealizerConfig {
+                ckpt_path: realizer_ckpt.clone(),
+                bpe_path,
+                lora_dir: None,
+                surface_lexicon_path: lex_path.is_file().then_some(lex_path),
+                device_mode: crate::dedicated_realizer::DedicatedRealizerDeviceMode::CpuQ8,
+                max_new_tokens: 96,
+                retry_temp: 0.35,
+                retry_rep_penalty: 1.12,
+            };
+            match crate::dedicated_realizer::DedicatedNeuralRealizer::load(&dcfg) {
+                Ok(realizer) => {
+                    let mib = realizer.model_size_mib();
+                    reg.register(Box::new(
+                        crate::thought_realizer::ThoughtIrRoutedDecoder::new(
+                            "thought_ir_dedicated_realizer_m126",
+                            Box::new(realizer),
+                        )
+                        .with_vocoder_slot(Arc::clone(&latest_vocoder_slot)),
+                    ));
+                    text_vocoder_loaded = true;
+                    eprintln!(
+                        "[daemon] M126 DedicatedNeuralRealizer (CpuQ8, {mib:.1} MiB, 0 VRAM) active from {}",
+                        realizer_ckpt.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[daemon] WARNING: failed to load DedicatedNeuralRealizer {}: {e}",
+                        realizer_ckpt.display()
+                    );
+                }
+            }
+        } else if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
             let realizer = crate::thought_realizer::LocalBrocaRealizer::new(
                 crate::thought_realizer::LocalBrocaConfig::for_endpoint(broca_ep.clone()),
             );

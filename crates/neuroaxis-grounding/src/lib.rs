@@ -16,6 +16,7 @@ pub mod lexicon;
 pub mod mixed_precision;
 pub mod model;
 pub mod plausibility;
+pub mod prefix_realizer;
 pub mod proposal_validator;
 pub mod sense_head;
 pub mod text_vocoder;
@@ -77,6 +78,17 @@ pub use mixed_precision::{
 };
 pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
+pub use prefix_realizer::{
+    LayerKvCache, PrefixRealizerLayer, Q8KvCache, Q8Layer, Q8LoraLayer, Q8LoraLinear, Q8LoraPack,
+    Q8Matrix, REALIZER_BOS_ID, REALIZER_BYTE_BASE_ID, REALIZER_CANONICAL_MAGIC,
+    REALIZER_CTX_CLOSE_ID, REALIZER_CTX_OPEN_ID, REALIZER_DEFAULT_VOCAB_SIZE, REALIZER_EOS_ID,
+    REALIZER_IR_CLOSE_ID, REALIZER_IR_OPEN_ID, REALIZER_MERGES_BASE_ID, REALIZER_OUT_ID,
+    REALIZER_PAD_ID, RealizerBpeTokenizer, RealizerKvCache, RealizerLoraConfig,
+    RealizerLoraLayer, RealizerLoraMeta, RealizerLoraPack, RealizerRmsNorm, RealizerRopeCache,
+    ThoughtRealizerConfig, ThoughtRealizerMeta, ThoughtRealizerPrefixLM, ThoughtRealizerProfile,
+    ThoughtRealizerQ8Cpu, build_1d_rope_cos_sin_table, build_prefix_lm_attn_bias,
+    pretokenize_polyglot_text_code, realizer_meta_path,
+};
 pub use proposal_validator::{
     DelimiterTreeValidator, InvalidSpan, ProposalValidationError, ProposalValidator,
     default_proposal_validator, map_invalid_spans_to_hole_positions, merge_invalid_spans,

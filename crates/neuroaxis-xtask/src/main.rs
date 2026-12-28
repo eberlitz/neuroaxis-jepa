@@ -18,6 +18,7 @@
 //! - `cargo xtask audit-licenses [--data-root data]`
 
 mod downloaders;
+mod realizer_data;
 mod trimodal;
 
 use std::env;
@@ -1987,6 +1988,7 @@ fn main() -> Result<(), XtaskError> {
             downloaders::fetch_robotics(&data_root, libero_eps, tactile_eps)
         }
         "audit-licenses" => run_audit_licenses(&data_root),
+        "build-m126-realizer-data" => realizer_data::audit_m126_realizer_staging(&data_root),
         "build-surface-lexicon" => {
             let out_lex = parse_flag_value(rest, "--out")?
                 .map(PathBuf::from)

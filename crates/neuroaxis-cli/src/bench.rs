@@ -4192,6 +4192,11 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     let timeout_ms = parse_usize_flag(args, "--timeout-ms", 30_000)? as u64;
     let max_tokens = parse_usize_flag(args, "--max-tokens", 192)?;
     let broca_ep = parse_broca_endpoint_flags_explicit_only(args)?;
+    let realizer_ckpt = parse_optional_path_flag(args, "--realizer-ckpt")?;
+    let realizer_bpe = parse_optional_path_flag(args, "--realizer-bpe")?;
+    let realizer_lora_dir = parse_optional_path_flag(args, "--realizer-lora-dir")?;
+    let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
+    let _realizer_cpu_q8 = args.iter().any(|a| a == "--realizer-cpu-q8");
     let model_size_mib = parse_string_flag(args, "--model-size-mib")?
         .map(|s| {
             s.parse::<f32>()
@@ -4203,7 +4208,46 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     let lex_path = data_root.join("checkpoints/surface_lexicon.tsv");
     let surface_lexicon_path = lex_path.is_file().then_some(lex_path);
 
-    let report = if let Some(ep) = broca_ep {
+    let report = if let Some(ckpt_path) = realizer_ckpt {
+        let bpe_path = realizer_bpe.unwrap_or_else(|| {
+            let side = ckpt_path.with_file_name("thought_realizer_bpe.json");
+            if side.is_file() {
+                side
+            } else {
+                data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json")
+            }
+        });
+        let device_mode = if realizer_gpu {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+        } else {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+        };
+        let dcfg = neuroaxis_workspace::DedicatedRealizerConfig {
+            ckpt_path: ckpt_path.clone(),
+            bpe_path,
+            lora_dir: realizer_lora_dir,
+            surface_lexicon_path: surface_lexicon_path.clone(),
+            device_mode,
+            max_new_tokens: max_tokens.min(96),
+            retry_temp: 0.35,
+            retry_rep_penalty: 1.12,
+        };
+        let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+            .map_err(|e| format!("failed to load DedicatedNeuralRealizer: {e}"))?;
+        let iso = Box::new(
+            neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+                .map_err(|e| format!("failed to load isolation realizer: {e}"))?,
+        );
+        let cfg = neuroaxis_workspace::RealizerBenchConfig {
+            seed,
+            warmup_runs,
+            model_id: realizer.model_id().to_string(),
+            endpoint_or_ckpt: ckpt_path.display().to_string(),
+            model_size_mib: model_size_mib.or(Some(realizer.model_size_mib())),
+            surface_lexicon_path,
+        };
+        neuroaxis_workspace::run_realizer_bench(&realizer, Some(iso), &cfg)
+    } else if let Some(ep) = broca_ep {
         let model = match &ep {
             neuroaxis_workspace::LocalBrocaEndpoint::HttpOpenAiCompat { model, .. } => {
                 model.clone()

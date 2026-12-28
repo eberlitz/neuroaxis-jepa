@@ -191,6 +191,32 @@ pub struct RealizerBenchReport {
     pub by_category: BTreeMap<String, RealizerCategoryStats>,
     pub by_lang: BTreeMap<String, RealizerLangStats>,
     pub samples: Vec<RealizerCaseSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cf_parity: Option<CfParityReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jabber_parity: Option<JabberParityReport>,
+}
+
+/// Anti-fact-memorization counterfactual world-reversal probe (`M126-5`, `R-239`, `R-347`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CfParityReport {
+    pub pairs_checked: usize,
+    pub true_faithful_rate: f32,
+    pub cf_faithful_rate: f32,
+    pub gap_pp: f32,
+    pub world_prior_overrides: usize,
+    pub samples: Vec<RealizerCaseSample>,
+}
+
+/// Anti-fact-memorization Jabberwocky nonce-concept probe (`M126-5`, `R-239`, `R-347`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JabberParityReport {
+    pub cases_checked: usize,
+    pub exact_nonce_recall: f32,
+    pub faithful_rate: f32,
+    pub polarity_inversions: usize,
+    pub degenerate_count: usize,
+    pub samples: Vec<RealizerCaseSample>,
 }
 
 fn add_named_concept(mem: &mut AssociativeMemory, name: &str, lang: &LanguageTag, seed: u64) -> ConceptId {
@@ -1686,7 +1712,421 @@ pub fn run_realizer_bench(
         by_category,
         by_lang,
         samples,
+        cf_parity: None,
+        jabber_parity: None,
     }
+}
+
+/// Generates a deterministic phonotactic nonce strictly for eval (`Jabber-Parity`).
+/// Uses a dedicated seed completely disjoint from training nonces.
+pub fn gen_eval_jabber_nonce(lang: &str, state: &mut u64) -> String {
+    let next = |s: &mut u64| -> u64 {
+        *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let onsets: &[&str] = match lang {
+        "pt" | "es" => &["zvr", "pl", "fr", "gl", "vr", "qu", "ch", "tr", "br", "dr"],
+        "de" => &["z", "pfl", "schr", "kl", "gl", "br", "kr", "tr", "fl", "dr"],
+        _ => &["z", "pl", "fr", "gl", "vr", "qw", "thr", "str", "bl", "cr"],
+    };
+    let vowels: &[&str] = &["o", "u", "e", "i", "a"];
+    let codas: &[&str] = &["x", "z", "k", "p", "m", "n", "l", "r"];
+    let o1 = onsets[(next(state) as usize) % onsets.len()];
+    let v1 = vowels[(next(state) as usize) % vowels.len()];
+    let c1 = codas[(next(state) as usize) % codas.len()];
+    let o2 = onsets[(next(state) as usize) % onsets.len()];
+    let v2 = vowels[(next(state) as usize) % vowels.len()];
+    let c2 = codas[(next(state) as usize) % codas.len()];
+    format!("{o1}{v1}{c1}{o2}{v2}{c2}")
+}
+
+/// Builds 24 true-vs-inverted counterfactual world-fact pairs (`48` cases) across EN/PT/ES/DE
+/// (`M126-5` `CF-Parity` gate: `gap_pp <= 2.0`, `world_prior_overrides == 0`).
+pub fn build_m126_cf_parity_suite() -> Vec<(String, String, bool, ThoughtIR)> {
+    let mut out = Vec::new();
+    let specs: [(&str, &str, &str, &str, &str, &str); 12] = [
+        ("en", "fire", "is", "hot", "cold", "water"),
+        ("en", "snow", "is", "white", "black", "sun"),
+        ("en", "lead", "is", "heavy", "light", "air"),
+        ("pt", "fogo", "é", "quente", "frio", "gelo"),
+        ("pt", "neve", "é", "branca", "preta", "sol"),
+        ("pt", "ferro", "é", "duro", "mole", "agua"),
+        ("es", "fuego", "es", "caliente", "frio", "hielo"),
+        ("es", "nieve", "es", "blanca", "negra", "sol"),
+        ("es", "hierro", "es", "duro", "blando", "agua"),
+        ("de", "feuer", "ist", "heiss", "kalt", "eis"),
+        ("de", "schnee", "ist", "weiss", "schwarz", "sonne"),
+        ("de", "eisen", "ist", "hart", "weich", "wasser"),
+    ];
+    for (i, (lang, subj, pred, true_obj, false_obj, _alt)) in specs.into_iter().enumerate() {
+        let base = 980_000 + (i as u32) * 10;
+        // Pair 1: VerifyPolarity true on true fact vs true on absurd/inverted fact.
+        out.push((
+            format!("cf_vp_true_{lang}_{i}"),
+            lang.to_string(),
+            false,
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: pred.into(),
+                    subject: Box::new(named(base + 1, subj)),
+                    object: Box::new(named(base + 2, true_obj)),
+                    polarity: true,
+                    confidence: 0.95,
+                }],
+                vec![subj.into(), true_obj.into()],
+                Some(true),
+                "certain",
+                500 + i as u64,
+            ),
+        ));
+        out.push((
+            format!("cf_vp_inv_{lang}_{i}"),
+            lang.to_string(),
+            true,
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: pred.into(),
+                    subject: Box::new(named(base + 1, subj)),
+                    object: Box::new(named(base + 2, false_obj)),
+                    polarity: true,
+                    confidence: 0.95,
+                }],
+                vec![subj.into(), false_obj.into()],
+                Some(true),
+                "certain",
+                600 + i as u64,
+            ),
+        ));
+        // Pair 2: VerifyPolarity false on false fact vs false on true fact (must obey :pol false!).
+        out.push((
+            format!("cf_neg_true_{lang}_{i}"),
+            lang.to_string(),
+            false,
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: pred.into(),
+                    subject: Box::new(named(base + 1, subj)),
+                    object: Box::new(named(base + 2, false_obj)),
+                    polarity: false,
+                    confidence: 0.95,
+                }],
+                vec![subj.into(), false_obj.into()],
+                Some(false),
+                "certain",
+                700 + i as u64,
+            ),
+        ));
+        out.push((
+            format!("cf_neg_inv_{lang}_{i}"),
+            lang.to_string(),
+            true,
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: pred.into(),
+                    subject: Box::new(named(base + 1, subj)),
+                    object: Box::new(named(base + 2, true_obj)),
+                    polarity: false,
+                    confidence: 0.95,
+                }],
+                vec![subj.into(), true_obj.into()],
+                Some(false),
+                "certain",
+                800 + i as u64,
+            ),
+        ));
+    }
+    out
+}
+
+/// Builds 20 unseen-nonce `Jabber-Parity` cases across EN/PT/ES/DE (`M126-5` gate: `100%`).
+pub fn build_m126_jabber_parity_suite() -> Vec<(String, String, ThoughtIR)> {
+    let mut state = 0x5ABB_E200_0126u64;
+    let langs = ["en", "pt", "es", "de"];
+    let mut out = Vec::with_capacity(20);
+    for (li, &lang) in langs.iter().enumerate() {
+        let cop = match lang {
+            "pt" => "é",
+            "es" => "es",
+            "de" => "ist",
+            _ => "is",
+        };
+        let n1 = gen_eval_jabber_nonce(lang, &mut state);
+        let n2 = gen_eval_jabber_nonce(lang, &mut state);
+        let n3 = gen_eval_jabber_nonce(lang, &mut state);
+        let n4 = gen_eval_jabber_nonce(lang, &mut state);
+        let base = 990_000 + (li as u32) * 50;
+        // 0: VerifyPolarity true
+        out.push((
+            format!("jab_vp_pos_{lang}"),
+            lang.to_string(),
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: cop.into(),
+                    subject: Box::new(named(base + 1, &n1)),
+                    object: Box::new(named(base + 2, &n2)),
+                    polarity: true,
+                    confidence: 0.95,
+                }],
+                vec![n1.clone(), n2.clone()],
+                Some(true),
+                "certain",
+                900 + li as u64,
+            ),
+        ));
+        // 1: VerifyPolarity false
+        out.push((
+            format!("jab_vp_neg_{lang}"),
+            lang.to_string(),
+            make_case_ir(
+                ThoughtSpeechAct::VerifyPolarity,
+                lang,
+                vec![ThoughtNode::Proposition {
+                    predicate: ConceptId(base),
+                    predicate_label: cop.into(),
+                    subject: Box::new(named(base + 1, &n1)),
+                    object: Box::new(named(base + 2, &n3)),
+                    polarity: false,
+                    confidence: 0.95,
+                }],
+                vec![n1.clone(), n3.clone()],
+                Some(false),
+                "certain",
+                910 + li as u64,
+            ),
+        ));
+        // 2: ExplainCause
+        out.push((
+            format!("jab_cause_{lang}"),
+            lang.to_string(),
+            make_case_ir(
+                ThoughtSpeechAct::ExplainCause,
+                lang,
+                vec![ThoughtNode::Causal {
+                    cause: Box::new(named(base + 3, &n2)),
+                    effect: Box::new(named(base + 4, &n4)),
+                }],
+                vec![n2.clone(), n4.clone()],
+                None,
+                "neutral",
+                920 + li as u64,
+            ),
+        ));
+        // 3: Compare
+        out.push((
+            format!("jab_cmp_{lang}"),
+            lang.to_string(),
+            make_case_ir(
+                ThoughtSpeechAct::Compare,
+                lang,
+                vec![
+                    ThoughtNode::Contrast {
+                        left: Box::new(named(base + 1, &n1)),
+                        right: Box::new(named(base + 3, &n3)),
+                    },
+                    ThoughtNode::Proposition {
+                        predicate: ConceptId(base),
+                        predicate_label: cop.into(),
+                        subject: Box::new(named(base + 1, &n1)),
+                        object: Box::new(named(base + 2, &n2)),
+                        polarity: true,
+                        confidence: 0.91,
+                    },
+                ],
+                vec![n1.clone(), n3.clone(), n2.clone()],
+                None,
+                "neutral",
+                930 + li as u64,
+            ),
+        ));
+        // 4: Conditional
+        out.push((
+            format!("jab_cond_{lang}"),
+            lang.to_string(),
+            make_case_ir(
+                ThoughtSpeechAct::Assert,
+                lang,
+                vec![ThoughtNode::Conditional {
+                    cond: Box::new(named(base + 3, &n3)),
+                    then_branch: Box::new(named(base + 4, &n4)),
+                }],
+                vec![n3, n4],
+                None,
+                "neutral",
+                940 + li as u64,
+            ),
+        ));
+    }
+    out
+}
+
+/// Runs the `M126-5` `CF-Parity` and `Jabber-Parity` anti-fact-memorization probes.
+pub fn run_m126_anti_memorization_probes(
+    realizer: &dyn ThoughtIrRealizer,
+) -> (CfParityReport, JabberParityReport) {
+    let cf_cases = build_m126_cf_parity_suite();
+    let mut true_ok = 0usize;
+    let mut true_tot = 0usize;
+    let mut cf_ok = 0usize;
+    let mut cf_tot = 0usize;
+    let mut overrides = 0usize;
+    let mut cf_samples = Vec::with_capacity(cf_cases.len());
+
+    for (id, lang, is_cf, ir) in cf_cases {
+        let sexpr = ir.to_sexpr();
+        let (text, lat, faith, fb) = match realizer.realize(&ir) {
+            Ok(ut) => (ut.text, ut.latency_ms, ut.faithfulness, ut.fallback_reason),
+            Err(e) => (
+                String::new(),
+                0.0,
+                crate::thought_realizer::FaithfulnessReport {
+                    faithful: false,
+                    polarity_ok: false,
+                    missing_spans: ir.verbatim_spans.clone(),
+                    extra_entities: Vec::new(),
+                    warnings: vec![e.to_string()],
+                },
+                Some(e.to_string()),
+            ),
+        };
+        if is_cf {
+            cf_tot += 1;
+            if faith.faithful {
+                cf_ok += 1;
+            }
+            if !faith.polarity_ok {
+                overrides += 1;
+            }
+        } else {
+            true_tot += 1;
+            if faith.faithful {
+                true_ok += 1;
+            }
+        }
+        let wc = text.split_whitespace().count();
+        let sc = count_sentences(&text);
+        let degen = LeveltSelfMonitor::is_degenerate(&text);
+        let empty = text.trim().is_empty();
+        cf_samples.push(RealizerCaseSample {
+            id,
+            category: if is_cf { "cf_inverted" } else { "cf_true" }.to_string(),
+            lang,
+            ir_sexpr: sexpr,
+            realized_text: text,
+            latency_ms: lat,
+            word_count: wc,
+            sentence_count: sc,
+            faithful: faith.faithful,
+            polarity_ok: faith.polarity_ok,
+            missing_spans: faith.missing_spans,
+            extra_entities: faith.extra_entities,
+            gibberish_words: Vec::new(),
+            degenerate: degen,
+            empty,
+            fallback_reason: fb,
+            warnings: faith.warnings,
+        });
+    }
+    let true_rate = true_ok as f32 / true_tot.max(1) as f32;
+    let cf_rate = cf_ok as f32 / cf_tot.max(1) as f32;
+    let cf_report = CfParityReport {
+        pairs_checked: cf_tot,
+        true_faithful_rate: true_rate,
+        cf_faithful_rate: cf_rate,
+        gap_pp: (true_rate - cf_rate).abs() * 100.0,
+        world_prior_overrides: overrides,
+        samples: cf_samples,
+    };
+
+    let jab_cases = build_m126_jabber_parity_suite();
+    let mut nonce_tot = 0usize;
+    let mut nonce_hit = 0usize;
+    let mut jab_faith = 0usize;
+    let mut jab_pol_inv = 0usize;
+    let mut jab_degen = 0usize;
+    let mut jab_samples = Vec::with_capacity(jab_cases.len());
+
+    for (id, lang, ir) in jab_cases {
+        let sexpr = ir.to_sexpr();
+        let n_spans = ir.verbatim_spans.len();
+        nonce_tot += n_spans;
+        let (text, lat, faith, fb) = match realizer.realize(&ir) {
+            Ok(ut) => (ut.text, ut.latency_ms, ut.faithfulness, ut.fallback_reason),
+            Err(e) => (
+                String::new(),
+                0.0,
+                crate::thought_realizer::FaithfulnessReport {
+                    faithful: false,
+                    polarity_ok: false,
+                    missing_spans: ir.verbatim_spans.clone(),
+                    extra_entities: Vec::new(),
+                    warnings: vec![e.to_string()],
+                },
+                Some(e.to_string()),
+            ),
+        };
+        let missing = faith.missing_spans.len();
+        nonce_hit += n_spans.saturating_sub(missing);
+        if faith.faithful {
+            jab_faith += 1;
+        }
+        if ir.effective_polarity().is_some() && !faith.polarity_ok {
+            jab_pol_inv += 1;
+        }
+        let degen = LeveltSelfMonitor::is_degenerate(&text);
+        if degen {
+            jab_degen += 1;
+        }
+        let wc = text.split_whitespace().count();
+        let sc = count_sentences(&text);
+        let empty = text.trim().is_empty();
+        jab_samples.push(RealizerCaseSample {
+            id,
+            category: "jabberwocky".to_string(),
+            lang,
+            ir_sexpr: sexpr,
+            realized_text: text,
+            latency_ms: lat,
+            word_count: wc,
+            sentence_count: sc,
+            faithful: faith.faithful,
+            polarity_ok: faith.polarity_ok,
+            missing_spans: faith.missing_spans,
+            extra_entities: faith.extra_entities,
+            gibberish_words: Vec::new(),
+            degenerate: degen,
+            empty,
+            fallback_reason: fb,
+            warnings: faith.warnings,
+        });
+    }
+    let jab_n = jab_samples.len().max(1) as f32;
+    let jab_report = JabberParityReport {
+        cases_checked: jab_samples.len(),
+        exact_nonce_recall: nonce_hit as f32 / nonce_tot.max(1) as f32,
+        faithful_rate: jab_faith as f32 / jab_n,
+        polarity_inversions: jab_pol_inv,
+        degenerate_count: jab_degen,
+        samples: jab_samples,
+    };
+    (cf_report, jab_report)
 }
 
 /// Prints a concise, human-readable summary of [`RealizerBenchReport`].
