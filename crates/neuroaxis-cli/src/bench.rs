@@ -5920,11 +5920,13 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_grounding::BatchedHybridOptimizer;
     use neuroaxis_workspace::dorsal_3d::{
         DORSAL_3D_CKPT_NAME, DORSAL_3D_STAGING_DIR, DORSAL_DEPTH_HW, DORSAL_POSE_DIM,
-        Dorsal3dPhysicsWorldModel, monodepth2_scsfm_reproj_loss, ssi_depth_and_grad_loss,
+        Dorsal3dPhysicsWorldModel, monodepth2_scsfm_reproj_loss, rodrigues_so3_batched,
+        ssi_depth_and_grad_loss,
     };
     use neuroaxis_workspace::m36d_io::{
-        M36D_FLAG_HAS_DEPTH_GT, M36D_FLAG_HAS_POSE_GT, LoadedM36dClip, list_m36d_files,
-        relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm,
+        M36D_FLAG_HAS_DEPTH_GT, M36D_FLAG_HAS_POSE_GT, M36D_FLAG_SYNTH_DISTILLABLE_DEPTH,
+        LoadedM36dClip, list_m36d_files, relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm,
+        rotate_relative_pose_inplane,
     };
     use neuroaxis_workspace::physics_slots::{
         PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM, PHYSICS_WINDOW_FRAMES, PhysicsStaticGrids,
@@ -6006,12 +6008,13 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
         (z ^ (z >> 31)) as usize
     };
 
-    const SEQ_LEN: usize = 10; // W=8 history (0..8) + 2 rollout targets (t=8, t=9)
+    const SEQ_LEN: usize = 12; // W=8 history (0..8) + 4-step autoregressive rollout (t=8..11)
     let t_start = Instant::now();
     let mut order: Vec<usize> = (0..files.len()).collect();
     let out_ckpt = out_dir.join(DORSAL_3D_CKPT_NAME);
     let dpx = DORSAL_DEPTH_HW * DORSAL_DEPTH_HW;
     let img_floats = 3 * 256 * 256;
+    let eye3_template: Vec<f32> = vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     for ep in 0..epochs {
         for i in (1..order.len()).rev() {
@@ -6025,25 +6028,39 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
         let mut ep_roll = 0.0f64;
         let mut ep_cf = 0.0f64;
         let mut ep_steps = 0usize;
+        let mut log_cnt = 0usize;
         let mut ema_loss = 0.0f64;
         let mut best_ema_loss = f64::INFINITY;
 
         let n_batches = (order.len() / batch_size).min(max_batches);
         for bi in 0..n_batches {
             let sl = &order[bi * batch_size..(bi + 1) * batch_size];
-            let clips: Vec<LoadedM36dClip> = sl
-                .iter()
-                .filter_map(|&idx| LoadedM36dClip::load_file(&files[idx]).ok())
-                .filter(|c| c.frames.len() >= SEQ_LEN)
-                .collect();
+            // Parallel `.m36d` clip decoding across worker threads so CPU JPEG decode never stalls Vulkan.
+            let decoded_opts: Vec<Option<LoadedM36dClip>> = std::thread::scope(|s| {
+                let handles: Vec<_> = sl
+                    .iter()
+                    .map(|&idx| {
+                        let fp = &files[idx];
+                        s.spawn(move || {
+                            LoadedM36dClip::load_file(fp)
+                                .ok()
+                                .filter(|c| c.frames.len() >= SEQ_LEN)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            let clips: Vec<LoadedM36dClip> = decoded_opts.into_iter().flatten().collect();
             if clips.len() < 2 {
                 continue;
             }
             let b = clips.len();
             let mut all_chw = Vec::with_capacity(b * SEQ_LEN * img_floats);
-            let mut gt_d_vec = vec![0.1f32; b * dpx];
-            let mut gt_dm_vec = vec![0.0f32; b * dpx];
+            let mut gt_d_frames = vec![vec![0.1f32; b * dpx]; SEQ_LEN];
+            let mut gt_dm_frames = vec![vec![0.0f32; b * dpx]; SEQ_LEN];
+            let mut gt_d_metric_mask = vec![0.0f32; b];
             let mut gt_pose_steps = vec![vec![0.0f32; b * DORSAL_POSE_DIM]; SEQ_LEN];
+            let mut gt_pose_rev_87 = vec![0.0f32; b * DORSAL_POSE_DIM];
             let mut gt_pm_vec = vec![0.0f32; b];
             let mut has_any_depth = false;
             let mut has_any_pose = false;
@@ -6076,38 +6093,53 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     } else {
                         all_chw.extend_from_slice(&rgb_u8_to_chw_norm(&fr.rgb_u8, fr.rgb_hw));
                     }
-                }
-                if (clip.meta.flags & M36D_FLAG_HAS_DEPTH_GT) != 0 {
-                    if let Some(ref d) = clip.frames[start_t + 8].inv_depth {
-                        if d.len() == dpx {
-                            if roll_rad.abs() > 1e-3 {
-                                let (rd, rm) = neuroaxis_workspace::m36d_io::rotate_f32_bilinear_with_mask(
-                                    d,
-                                    DORSAL_DEPTH_HW,
-                                    roll_rad,
-                                );
-                                gt_d_vec[ci * dpx..(ci + 1) * dpx].copy_from_slice(&rd);
-                                gt_dm_vec[ci * dpx..(ci + 1) * dpx].copy_from_slice(&rm);
-                            } else {
-                                gt_d_vec[ci * dpx..(ci + 1) * dpx].copy_from_slice(d);
-                                for v in &mut gt_dm_vec[ci * dpx..(ci + 1) * dpx] {
-                                    *v = 1.0;
+                    if (clip.meta.flags & M36D_FLAG_HAS_DEPTH_GT) != 0 && matches!(t, 4 | 6 | 8 | 10) {
+                        if let Some(ref d) = fr.inv_depth {
+                            if d.len() == dpx {
+                                if roll_rad.abs() > 1e-3 {
+                                    let (rd, rm) = neuroaxis_workspace::m36d_io::rotate_f32_bilinear_with_mask(
+                                        d,
+                                        DORSAL_DEPTH_HW,
+                                        roll_rad,
+                                    );
+                                    gt_d_frames[t][ci * dpx..(ci + 1) * dpx].copy_from_slice(&rd);
+                                    gt_dm_frames[t][ci * dpx..(ci + 1) * dpx].copy_from_slice(&rm);
+                                } else {
+                                    gt_d_frames[t][ci * dpx..(ci + 1) * dpx].copy_from_slice(d);
+                                    for v in &mut gt_dm_frames[t][ci * dpx..(ci + 1) * dpx] {
+                                        *v = 1.0;
+                                    }
                                 }
+                                if (clip.meta.flags & M36D_FLAG_SYNTH_DISTILLABLE_DEPTH) == 0 {
+                                    gt_d_metric_mask[ci] = 1.0;
+                                }
+                                has_any_depth = true;
                             }
-                            has_any_depth = true;
                         }
                     }
                 }
-                if (clip.meta.flags & M36D_FLAG_HAS_POSE_GT) != 0 && roll_rad.abs() <= 1e-3 {
+                if (clip.meta.flags & M36D_FLAG_HAS_POSE_GT) != 0 {
                     let mut ok_all = true;
                     for t in 1..SEQ_LEN {
                         if let (Some(p0), Some(p1)) = (
                             clip.frames[start_t + t - 1].pose_gt.as_ref(),
                             clip.frames[start_t + t].pose_gt.as_ref(),
                         ) {
-                            let rel = relative_pose_t2s_from_c2w(p0, p1);
+                            let rel = rotate_relative_pose_inplane(
+                                relative_pose_t2s_from_c2w(p0, p1),
+                                roll_rad,
+                            );
                             gt_pose_steps[t][ci * DORSAL_POSE_DIM..(ci + 1) * DORSAL_POSE_DIM]
                                 .copy_from_slice(&rel);
+                            if t == 8 {
+                                // Exact SE(3) inverse (`t_inv = -R^T * t`, NEVER `-t`!).
+                                let rev = rotate_relative_pose_inplane(
+                                    relative_pose_t2s_from_c2w(p1, p0),
+                                    roll_rad,
+                                );
+                                gt_pose_rev_87[ci * DORSAL_POSE_DIM..(ci + 1) * DORSAL_POSE_DIM]
+                                    .copy_from_slice(&rev);
+                            }
                         } else {
                             ok_all = false;
                         }
@@ -6160,48 +6192,64 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 depths64.push(d64);
             }
 
-            // 1. Self-supervised Monodepth2 + SC-SfMLearner reprojection on triplet (7, 8, 9).
+            // 1. Multi-triplet self-supervised Monodepth2 + SC-SfMLearner reprojection.
             let step3d_ms = t_s30.elapsed().as_secs_f32() * 1000.0;
             let t_ro0 = Instant::now();
-            let l_reproj = monodepth2_scsfm_reproj_loss(
-                taps[7].spatial_16.clone(),
-                taps[8].spatial_16.clone(),
-                taps[9].spatial_16.clone(),
-                states[8].inv_depth_16.clone(),
-                states[7].inv_depth_16.clone(),
-                states[9].inv_depth_16.clone(),
-                poses[8].clone(),
-                poses[9].clone(),
-            )
-            .mean();
-            let r_val = l_reproj.clone().into_scalar::<f32>() as f64;
-            let mut total_loss = l_reproj * 0.4;
+            let mut l_reproj = Tensor::<1>::zeros([1], &train_dev);
+            for t_mid in [7usize, 8usize, 9usize] {
+                l_reproj = l_reproj
+                    + monodepth2_scsfm_reproj_loss(
+                        taps[t_mid - 1].spatial_16.clone(),
+                        taps[t_mid].spatial_16.clone(),
+                        taps[t_mid + 1].spatial_16.clone(),
+                        states[t_mid].inv_depth_16.clone(),
+                        states[t_mid - 1].inv_depth_16.clone(),
+                        states[t_mid + 1].inv_depth_16.clone(),
+                        poses[t_mid].clone(),
+                        poses[t_mid + 1].clone(),
+                    )
+                    .mean()
+                    .reshape([1]);
+            }
+            let l_reproj = (l_reproj / 3.0).mean();
+            let mut total_loss = l_reproj.clone() * 0.45;
 
-            // 2. Supervised SSI depth + gradient + log-depth loss at t=8.
-            let mut d_val = 0.0f64;
+            // 2. Multi-frame supervised SSI depth + gradient + metric-only log-depth loss.
+            let mut l_depth_opt = None;
             if has_any_depth {
-                let gt_d = Tensor::<4>::from_data(
-                    TensorData::new(gt_d_vec, [b, 1, DORSAL_DEPTH_HW, DORSAL_DEPTH_HW]),
+                let metric_m_base = Tensor::<4>::from_data(
+                    TensorData::new(gt_d_metric_mask, [b, 1, 1, 1]),
                     &train_dev,
-                );
-                let gt_dm = Tensor::<4>::from_data(
-                    TensorData::new(gt_dm_vec, [b, 1, DORSAL_DEPTH_HW, DORSAL_DEPTH_HW]),
-                    &train_dev,
-                );
-                let l_ssi = ssi_depth_and_grad_loss(depths64[8].clone(), gt_d.clone(), gt_dm.clone()).mean();
-                let log_l1 = ((depths64[8].clone().clamp_min(1e-3).log()
-                    - gt_d.clamp_min(1e-3).log())
-                    .abs()
-                    * gt_dm.clone())
-                .sum()
-                    / gt_dm.sum().add_scalar(1e-4);
-                let l_d = l_ssi + log_l1 * 0.35;
-                d_val = l_d.clone().into_scalar::<f32>() as f64;
-                total_loss = total_loss + l_d * 1.5;
+                )
+                .repeat_dim(2, DORSAL_DEPTH_HW)
+                .repeat_dim(3, DORSAL_DEPTH_HW);
+                let mut ld_acc = Tensor::<1>::zeros([1], &train_dev);
+                for &td in &[4usize, 6usize, 8usize, 10usize] {
+                    let gt_d = Tensor::<4>::from_data(
+                        TensorData::new(gt_d_frames[td].clone(), [b, 1, DORSAL_DEPTH_HW, DORSAL_DEPTH_HW]),
+                        &train_dev,
+                    );
+                    let gt_dm = Tensor::<4>::from_data(
+                        TensorData::new(gt_dm_frames[td].clone(), [b, 1, DORSAL_DEPTH_HW, DORSAL_DEPTH_HW]),
+                        &train_dev,
+                    );
+                    let l_ssi = ssi_depth_and_grad_loss(depths64[td].clone(), gt_d.clone(), gt_dm.clone()).mean();
+                    let metric_m = metric_m_base.clone() * gt_dm;
+                    let log_l1 = ((depths64[td].clone().clamp_min(1e-3).log()
+                        - gt_d.clamp_min(1e-3).log())
+                        .abs()
+                        * metric_m.clone())
+                    .sum()
+                        / metric_m.sum().add_scalar(1e-4);
+                    ld_acc = ld_acc + (l_ssi + log_l1 * 0.35).reshape([1]);
+                }
+                let l_d = (ld_acc / 4.0).mean();
+                total_loss = total_loss + l_d.clone() * 1.5;
+                l_depth_opt = Some(l_d);
             }
 
-            // 3. Supervised SE(3) relative pose loss across t=1..10.
-            let mut p_val = 0.0f64;
+            // 3. Supervised SE(3) relative pose + EXACT SE(3) group-composition cycle loss.
+            let mut l_pose_opt = None;
             if has_any_pose {
                 let gpm = Tensor::<2>::from_data(TensorData::new(gt_pm_vec, [b, 1]), &train_dev);
                 let gpm_sum = gpm.clone().sum().add_scalar(1e-4);
@@ -6218,92 +6266,149 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     lp_acc = lp_acc + (et * 2.5 + er * 4.0 + ef).reshape([1]);
                 }
                 let p_rev_87 = model.pose_head.forward_pyramid(&taps[8], &taps[7], use_hr);
-                let mut rev_gt = gt_pose_steps[8].clone();
-                for ci in 0..b {
-                    let o = ci * DORSAL_POSE_DIM;
-                    for k in 0..6 {
-                        rev_gt[o + k] = -rev_gt[o + k];
-                    }
-                }
-                let gpr = Tensor::<2>::from_data(TensorData::new(rev_gt, [b, DORSAL_POSE_DIM]), &train_dev);
-                let dr = (p_rev_87 - gpr).abs();
+                let gpr = Tensor::<2>::from_data(TensorData::new(gt_pose_rev_87, [b, DORSAL_POSE_DIM]), &train_dev);
+                let dr = (p_rev_87.clone() - gpr).abs();
                 let ert = (dr.clone().slice([0..b, 0..3]).mean_dim(1) * gpm.clone()).sum() / gpm_sum.clone();
                 let err = (dr.clone().slice([0..b, 3..6]).mean_dim(1) * gpm.clone()).sum() / gpm_sum.clone();
                 let erf = (dr.slice([0..b, 6..7]).mean_dim(1) * gpm).sum() / gpm_sum;
-                let l_p = (lp_acc / ((SEQ_LEN - 1) as f32) + (ert * 2.5 + err * 4.0 + erf).reshape([1]) * 0.5).mean();
-                p_val = l_p.clone().into_scalar::<f32>() as f64;
-                total_loss = total_loss + l_p * 2.0;
+                // Exact SE(3) composition: `R_8 * R_rev = I` and `R_8 * t_rev + t_8 = 0`.
+                let r_fwd = rodrigues_so3_batched(poses[8].clone().slice([0..b, 3..6]));
+                let r_rev = rodrigues_so3_batched(p_rev_87.clone().slice([0..b, 3..6]));
+                let t_fwd = poses[8].clone().slice([0..b, 0..3]);
+                let t_rev = p_rev_87.slice([0..b, 0..3]).reshape([b, 3, 1]);
+                let eye3 = Tensor::<3>::from_data(
+                    TensorData::new(eye3_template.clone(), [1, 3, 3]),
+                    &train_dev,
+                )
+                .repeat_dim(0, b);
+                let r_cyc_err = (r_fwd.clone().matmul(r_rev) - eye3).abs().mean();
+                let t_cyc_err = (r_fwd.matmul(t_rev).reshape([b, 3]) + t_fwd).abs().mean();
+                let l_cyc = r_cyc_err + t_cyc_err;
+                let l_p = (lp_acc / ((SEQ_LEN - 1) as f32)
+                    + (ert * 2.5 + err * 4.0 + erf).reshape([1]) * 0.5
+                    + l_cyc.reshape([1]) * 0.35)
+                    .mean();
+                total_loss = total_loss + l_p.clone() * 2.2;
+                l_pose_opt = Some(l_p);
             }
 
-            // 4. Full W=8 -> t=8 & t=9 3D slot/patch rollout (trains ALL 5 SlotPhysicsBlocks + patch_dynamics!).
-            let build_win = |start: usize| {
-                let sf: Vec<Tensor<4>> = states[start..start + PHYSICS_WINDOW_FRAMES]
-                    .iter()
-                    .map(|x| x.slots.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]))
-                    .collect();
-                let xf: Vec<Tensor<4>> = states[start..start + PHYSICS_WINDOW_FRAMES]
-                    .iter()
-                    .map(|x| x.xyz.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, 3]))
-                    .collect();
-                let vf: Vec<Tensor<4>> = states[start..start + PHYSICS_WINDOW_FRAMES]
-                    .iter()
-                    .map(|x| x.vel_xyz.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, 3]))
-                    .collect();
-                let pf: Vec<Tensor<3>> = poses[start..start + PHYSICS_WINDOW_FRAMES]
-                    .iter()
-                    .map(|p| p.clone().reshape([b, 1, DORSAL_POSE_DIM]))
-                    .collect();
-                (Tensor::cat(sf, 1), Tensor::cat(xf, 1), Tensor::cat(vf, 1), Tensor::cat(pf, 1))
-            };
-            let (sw8, xw8, vw8, pw8) = build_win(0);
-            let (ps8, px8, pp8, pm8, vm8) = model.predict_next_3d_batched(
-                sw8, xw8, vw8, pw8,
-                poses[8].clone(),
-                states[8].inv_depth_16.clone().detach(),
-                states[8].sigma_16.clone().detach(),
-                states[7].slot_app.clone(),
-                taps[7].spatial_16.clone(),
-                taps[6].spatial_16.clone(),
-                taps[5].spatial_16.clone(),
-                &grids_tr,
-            );
-            let (sw9, xw9, pp_w9, pw9) = build_win(1);
-            let (ps9, px9, pp9, pm9, vm9) = model.predict_next_3d_batched(
-                sw9, xw9, pp_w9, pw9,
-                poses[9].clone(),
-                states[9].inv_depth_16.clone().detach(),
-                states[9].sigma_16.clone().detach(),
-                states[8].slot_app.clone(),
-                taps[8].spatial_16.clone(),
-                taps[7].spatial_16.clone(),
-                taps[6].spatial_16.clone(),
-                &grids_tr,
-            );
+            // 4. Genuine 4-step autoregressive W=8 rollout (`t=8,9,10,11`) feeding predicted
+            //    `(pred_slots, pred_xyz, pred_vel, pred_map)` forward into the rolling window!
+            let mut slot_hist: Vec<Tensor<4>> = (0..PHYSICS_WINDOW_FRAMES)
+                .map(|t| states[t].slots.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]))
+                .collect();
+            let mut xyz_hist: Vec<Tensor<4>> = (0..PHYSICS_WINDOW_FRAMES)
+                .map(|t| states[t].xyz.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, 3]))
+                .collect();
+            let mut vel_hist: Vec<Tensor<4>> = (0..PHYSICS_WINDOW_FRAMES)
+                .map(|t| states[t].vel_xyz.clone().reshape([b, 1, PHYSICS_NUM_SLOTS, 3]))
+                .collect();
+            let mut pose_hist: Vec<Tensor<3>> = (0..PHYSICS_WINDOW_FRAMES)
+                .map(|t| poses[t].clone().reshape([b, 1, DORSAL_POSE_DIM]))
+                .collect();
+            let mut f_prev1 = taps[7].spatial_16.clone();
+            let mut f_prev2 = taps[6].spatial_16.clone();
+            let mut f_prev3 = taps[5].spatial_16.clone();
 
-            let patch_err_map = |pred: &Tensor<4>, tgt: &Tensor<4>, vm: &Tensor<4>, sig: &Tensor<4>| {
-                let w = vm.clone() * sig.clone();
-                let l1 = (pred.clone() - tgt.clone()).abs().mean_dim(1); // [B,1,16,16]
+            let patch_err_map = |pred: &Tensor<4>, tgt: &Tensor<4>, prev: &Tensor<4>, vm: &Tensor<4>, sig: &Tensor<4>| {
+                // Weight moving foreground patches 3.5x over static background.
+                let motion = (tgt.clone() - prev.clone()).abs().mean_dim(1).detach();
+                let fg_w = motion.clamp_min(0.0).mul_scalar(3.5).clamp_max(2.5) + 1.0;
+                let w = vm.clone() * sig.clone() * fg_w;
+                let l1 = (pred.clone() - tgt.clone()).abs().mean_dim(1);
                 (l1 * w.clone()).sum_dims(&[2, 3]) / w.sum_dims(&[2, 3]).add_scalar(1e-4)
             };
-            let e8_pl = patch_err_map(&pm8, &taps[8].spatial_16, &vm8, &states[8].sigma_16);
-            let e9_pl = patch_err_map(&pm9, &taps[9].spatial_16, &vm9, &states[9].sigma_16);
-            let slot_l8 = (((ps8 - states[8].slots.clone().detach()).abs().mean_dim(2)
-                + (px8 - states[8].xyz.clone().detach()).abs().mean_dim(2) * 0.5)
-                * (states[8].occ_score.clone().detach().neg() + 1.0))
-                .mean();
-            let slot_l9 = (((ps9 - states[9].slots.clone().detach()).abs().mean_dim(2)
-                + (px9 - states[9].xyz.clone().detach()).abs().mean_dim(2) * 0.5)
-                * (states[9].occ_score.clone().detach().neg() + 1.0))
-                .mean();
-            let pres_l = (pp8 - states[8].presence.clone().detach()).abs().mean()
-                + (pp9 - states[9].presence.clone().detach()).abs().mean();
-            let l_roll = (e8_pl.clone().mean() + e9_pl.mean()) * 0.5 + (slot_l8 + slot_l9) * 0.5 + pres_l * 0.25;
-            let roll_val = l_roll.clone().into_scalar::<f32>() as f64;
-            total_loss = total_loss + l_roll * 1.25;
 
-            // 5. Contrastive 3D counterfactual VoE margin loss (time-splice `t=1` + cross-batch swap
-            //    + localized `4×4` foreground-block substitution where 84% of room stays identical).
-            let e8_cf_time = patch_err_map(&pm8, &taps[1].spatial_16, &vm8, &states[8].sigma_16);
+            let mut l_roll_acc = Tensor::<1>::zeros([1], &train_dev);
+            let mut e8_pl_saved: Option<Tensor<4>> = None;
+            let mut pm8_saved: Option<Tensor<4>> = None;
+            let mut vm8_saved: Option<Tensor<4>> = None;
+            for step_k in 0..4usize {
+                let t_tgt = 8 + step_k;
+                let sw = Tensor::cat(slot_hist.clone(), 1);
+                let xw = Tensor::cat(xyz_hist.clone(), 1);
+                let vw = Tensor::cat(vel_hist.clone(), 1);
+                let pw = Tensor::cat(pose_hist.clone(), 1);
+                let (ps, px, pp, pm, vm) = model.predict_next_3d_batched(
+                    sw, xw, vw, pw,
+                    poses[t_tgt].clone(),
+                    states[t_tgt - 1].inv_depth_16.clone().detach(),
+                    states[t_tgt].inv_depth_16.clone().detach(),
+                    states[t_tgt].sigma_16.clone().detach(),
+                    states[t_tgt - 1].slot_app.clone(),
+                    f_prev1.clone(),
+                    f_prev2.clone(),
+                    f_prev3.clone(),
+                    &grids_tr,
+                );
+                let e_pl = patch_err_map(&pm, &taps[t_tgt].spatial_16, &taps[t_tgt - 1].spatial_16, &vm, &states[t_tgt].sigma_16);
+                // Acceleration-weighted slot & 3D centroid supervision (`M139-1` Bug #3):
+                // weight high-acceleration collision/rebound frames up to 5x over constant velocity.
+                let accel_mag = ((states[t_tgt].vel_xyz.clone() - states[t_tgt - 1].vel_xyz.clone())
+                    .abs()
+                    .sum_dim(2))
+                .detach();
+                let accel_w = accel_mag.clamp(0.0, 1.0) * 4.0 + 1.0;
+                let unocc_w = (states[t_tgt].occ_score.clone().detach().neg() + 1.0) * accel_w;
+                let slot_l = (((ps.clone() - states[t_tgt].slots.clone().detach()).abs().mean_dim(2)
+                    + (px.clone() - states[t_tgt].obs_xyz.clone().detach()).abs().mean_dim(2) * 0.65)
+                    * unocc_w)
+                    .mean();
+                let pres_l = (pp - states[t_tgt].presence.clone().detach()).abs().mean();
+                let step_w = if step_k == 0 { 1.0_f32 } else { 0.65_f32 };
+                l_roll_acc = l_roll_acc + (e_pl.clone().mean() + slot_l * 0.70 + pres_l * 0.25).reshape([1]) * step_w;
+
+                if step_k == 0 {
+                    // Solidity rebound margin vs linear coasting on high-acceleration contact slots.
+                    let gt_x = states[t_tgt].obs_xyz.clone().detach();
+                    let lin_x = (states[t_tgt - 1].xyz.clone() + states[t_tgt - 1].vel_xyz.clone()).detach();
+                    let contact_mask = (states[t_tgt].vel_xyz.clone() - states[t_tgt - 1].vel_xyz.clone())
+                        .abs()
+                        .sum_dim(2)
+                        .greater_elem(0.08)
+                        .float()
+                        .detach();
+                    let d_pred = (px.clone() - gt_x.clone()).abs().mean_dim(2);
+                    let d_lin = (lin_x - gt_x).abs().mean_dim(2);
+                    let rebound_m = (activation::relu((d_pred - d_lin).add_scalar(0.08)) * contact_mask.clone()).sum()
+                        / contact_mask.sum().clamp_min(1.0);
+                    l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * 0.35;
+                    e8_pl_saved = Some(e_pl);
+                    pm8_saved = Some(pm.clone());
+                    vm8_saved = Some(vm);
+                }
+
+                // Shift rolling window autoregressively using predicted state!
+                let prev_x = xyz_hist[PHYSICS_WINDOW_FRAMES - 1].clone().reshape([b, PHYSICS_NUM_SLOTS, 3]);
+                let pvel = px.clone() - prev_x;
+                slot_hist.remove(0);
+                slot_hist.push(ps.reshape([b, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]));
+                xyz_hist.remove(0);
+                xyz_hist.push(px.reshape([b, 1, PHYSICS_NUM_SLOTS, 3]));
+                vel_hist.remove(0);
+                vel_hist.push(pvel.reshape([b, 1, PHYSICS_NUM_SLOTS, 3]));
+                pose_hist.remove(0);
+                pose_hist.push(poses[t_tgt].clone().reshape([b, 1, DORSAL_POSE_DIM]));
+                f_prev3 = f_prev2;
+                f_prev2 = f_prev1;
+                f_prev1 = pm;
+            }
+            let l_roll = (l_roll_acc / 2.95).mean();
+            total_loss = total_loss + l_roll.clone() * 1.40;
+
+            // 5. Foreground-isolated object-centric counterfactual margin loss (`M139-1`):
+            //    keeps background 100% unchanged while perturbing moving foreground for
+            //    Permanence (vanish), Immutability (cross-batch swap), Continuity (teleport),
+            //    and temporal splice.
+            let (Some(e8_pl), Some(pm8), Some(vm8)) = (e8_pl_saved, pm8_saved, vm8_saved) else {
+                continue;
+            };
+            let mot8 = (taps[8].spatial_16.clone() - taps[7].spatial_16.clone()).abs().mean_dim(1).detach();
+            let mot_thr = mot8.clone().mean_dims(&[2, 3]).add_scalar(0.02);
+            let fg_mask = mot8.greater(mot_thr).float();
+            let bg_mask = fg_mask.clone().neg() + 1.0;
+
+            let e8_cf_time = patch_err_map(&pm8, &taps[1].spatial_16, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
             let mut shuf_idx = Vec::with_capacity(b);
             for bi in 0..b {
                 shuf_idx.push(((bi + 1) % b) as i64);
@@ -6312,82 +6417,85 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 TensorData::new(shuf_idx, [b]),
                 &train_dev,
             );
-            let cf_swap_tgt = taps[8].spatial_16.clone().select(0, idx_t);
-            let e8_cf_swap = patch_err_map(&pm8, &cf_swap_tgt, &vm8, &states[8].sigma_16);
-            let r0 = next_rand(&mut rng_state) % 12;
-            let c0 = next_rand(&mut rng_state) % 12;
-            let mut mask_v = vec![0.0_f32; 16 * 16];
-            for rr in r0..(r0 + 4) {
-                for cc in c0..(c0 + 4) {
-                    mask_v[rr * 16 + cc] = 1.0;
-                }
-            }
-            let m_blk = Tensor::<4>::from_data(TensorData::new(mask_v, [1, 1, 16, 16]), &train_dev);
-            let cf_local_tgt = taps[8].spatial_16.clone() * (m_blk.clone().neg() + 1.0)
-                + cf_swap_tgt * m_blk;
-            let e8_cf_local = patch_err_map(&pm8, &cf_local_tgt, &vm8, &states[8].sigma_16);
+            let cf_swap_raw = taps[8].spatial_16.clone().select(0, idx_t);
+            let cf_swap_fg = cf_swap_raw * fg_mask.clone() + taps[8].spatial_16.clone() * bg_mask.clone();
+            let e8_cf_swap = patch_err_map(&pm8, &cf_swap_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
+            // Foreground vanish (Permanence): replace only moving foreground with static t=0 background.
+            let cf_vanish_fg = taps[0].spatial_16.clone() * fg_mask.clone() + taps[8].spatial_16.clone() * bg_mask.clone();
+            let e8_cf_vanish = patch_err_map(&pm8, &cf_vanish_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
+            // Foreground teleport (Continuity): shift moving foreground laterally onto background.
+            let fg_mask_sh = fg_mask.roll(&[4], &[3]);
+            let bg_mask_sh = fg_mask_sh.clone().neg() + 1.0;
+            let cf_tele_fg = taps[8].spatial_16.clone().roll(&[4], &[3]) * fg_mask_sh
+                + taps[8].spatial_16.clone() * bg_mask_sh;
+            let e8_cf_shift = patch_err_map(&pm8, &cf_tele_fg, &taps[7].spatial_16, &vm8, &states[8].sigma_16);
             let l_cf = (activation::relu((e8_pl.clone() - e8_cf_time).add_scalar(0.35)).mean()
-                + activation::relu((e8_pl.clone() - e8_cf_swap).add_scalar(0.35)).mean()
-                + activation::relu((e8_pl - e8_cf_local).add_scalar(0.20)).mean())
-                / 3.0;
-            let cf_val = l_cf.clone().into_scalar::<f32>() as f64;
-            total_loss = total_loss + l_cf * 1.50;
+                + activation::relu((e8_pl.clone() - e8_cf_swap).add_scalar(0.30)).mean()
+                + activation::relu((e8_pl.clone() - e8_cf_vanish).add_scalar(0.25)).mean()
+                + activation::relu((e8_pl - e8_cf_shift).add_scalar(0.25)).mean())
+                / 4.0;
+            total_loss = total_loss + l_cf.clone() * 1.50;
 
-            let l_val = total_loss.clone().into_scalar::<f32>() as f64;
-            if !l_val.is_finite() {
-                continue;
-            }
+            // Only stall the GPU pipeline for scalar diagnostics on step 1 or every 25 steps!
+            let log_now = ep_steps == 0 || (ep_steps + 1).is_multiple_of(25);
             let rollout_ms = t_ro0.elapsed().as_secs_f32() * 1000.0;
             let t_bwd0 = Instant::now();
-            let grads = total_loss.backward();
+            let grads = total_loss.clone().backward();
             let grads_p = GradientsParams::from_grads(grads, &model);
             let frac = (ep as f64 + (bi as f64 / n_batches.max(1) as f64)) / epochs.max(1) as f64;
             let lr_cur = lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * frac).cos()));
             model = optim.step(lr_cur, model, grads_p);
             let bwd_opt_ms = t_bwd0.elapsed().as_secs_f32() * 1000.0;
 
-            ep_loss += l_val;
-            ep_depth += d_val;
-            ep_pose += p_val;
-            ep_reproj += r_val;
-            ep_roll += roll_val;
-            ep_cf += cf_val;
             ep_steps += 1;
-            if ep == 0 && ep_steps == 1 {
-                println!(
-                    "[timing step 1] vis_enc={vis_enc_ms:.1}ms step3d={step3d_ms:.1}ms rollout={rollout_ms:.1}ms bwd_opt={bwd_opt_ms:.1}ms"
-                );
-            }
-            ema_loss = if ep_steps == 1 { l_val } else { 0.9 * ema_loss + 0.1 * l_val };
-            if ep_steps == 1 || ep_steps.is_multiple_of(25) {
-                use std::io::Write;
-                println!(
-                    "[ep {}/{} step {}/{}] loss={:.4} ema={:.4} depth={:.4} pose={:.4} reproj={:.4} roll={:.4} cf={:.4} t={:.1}s",
-                    ep + 1, epochs, ep_steps, n_batches, l_val, ema_loss, d_val, p_val, r_val, roll_val, cf_val,
-                    t_start.elapsed().as_secs_f32()
-                );
-                if ep_steps >= 50 && ema_loss < best_ema_loss {
-                    best_ema_loss = ema_loss;
-                    model
-                        .save_checkpoint(&out_ckpt)
-                        .map_err(|e| format!("save best checkpoint: {e}"))?;
-                    println!("  -> saved best EMA ckpt (ema={best_ema_loss:.4})");
+            if log_now {
+                let l_val = total_loss.into_scalar::<f32>() as f64;
+                let r_val = l_reproj.into_scalar::<f32>() as f64;
+                let d_val = l_depth_opt.map(|x| x.into_scalar::<f32>() as f64).unwrap_or(0.0);
+                let p_val = l_pose_opt.map(|x| x.into_scalar::<f32>() as f64).unwrap_or(0.0);
+                let roll_val = l_roll.into_scalar::<f32>() as f64;
+                let cf_val = l_cf.into_scalar::<f32>() as f64;
+                if l_val.is_finite() {
+                    ep_loss += l_val;
+                    ep_depth += d_val;
+                    ep_pose += p_val;
+                    ep_reproj += r_val;
+                    ep_roll += roll_val;
+                    ep_cf += cf_val;
+                    log_cnt += 1;
+                    if ep == 0 && ep_steps == 1 {
+                        println!(
+                            "[timing step 1] vis_enc={vis_enc_ms:.1}ms step3d={step3d_ms:.1}ms rollout={rollout_ms:.1}ms bwd_opt={bwd_opt_ms:.1}ms"
+                        );
+                    }
+                    ema_loss = if log_cnt == 1 { l_val } else { 0.85 * ema_loss + 0.15 * l_val };
+                    use std::io::Write;
+                    println!(
+                        "[ep {}/{} step {}/{}] loss={:.4} ema={:.4} depth={:.4} pose={:.4} reproj={:.4} roll={:.4} cf={:.4} t={:.1}s",
+                        ep + 1, epochs, ep_steps, n_batches, l_val, ema_loss, d_val, p_val, r_val, roll_val, cf_val,
+                        t_start.elapsed().as_secs_f32()
+                    );
+                    if ep_steps >= 50 && ema_loss < best_ema_loss {
+                        best_ema_loss = ema_loss;
+                        model
+                            .save_checkpoint(&out_ckpt)
+                            .map_err(|e| format!("save best checkpoint: {e}"))?;
+                        println!("  -> saved best EMA ckpt (ema={best_ema_loss:.4})");
+                    }
+                    let _ = std::io::stdout().flush();
                 }
-                let _ = std::io::stdout().flush();
             }
         }
         if ep_steps > 0 {
-            let inv = 1.0 / ep_steps as f64;
+            let inv = 1.0 / log_cnt.max(1) as f64;
             println!(
-                "=== [M136 ep {}/{}] mean loss={:.4} depth={:.4} pose={:.4} reproj={:.4} roll={:.4} cf={:.4} ({:.1}s) ===",
+                "=== [M139-1 ep {}/{}] steps={ep_steps} mean loss={:.4} depth={:.4} pose={:.4} reproj={:.4} roll={:.4} cf={:.4} ({:.1}s) ===",
                 ep + 1, epochs, ep_loss * inv, ep_depth * inv, ep_pose * inv, ep_reproj * inv,
                 ep_roll * inv, ep_cf * inv, t_start.elapsed().as_secs_f32()
             );
-            if best_ema_loss.is_infinite() {
-                model
-                    .save_checkpoint(&out_ckpt)
-                    .map_err(|e| format!("save checkpoint: {e}"))?;
-            }
+            model
+                .save_checkpoint(&out_ckpt)
+                .map_err(|e| format!("save checkpoint: {e}"))?;
         }
     }
 
@@ -6432,11 +6540,13 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
     let ckpt_path = parse_optional_path_flag(args, "--ckpt")?
         .unwrap_or_else(|| PathBuf::from(DORSAL_3D_STAGING_DIR).join(DORSAL_3D_CKPT_NAME));
     let val_dir = parse_optional_path_flag(args, "--val-dir")?
-        .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m136_shards/val"));
+        .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
+    let voe_dev_dir = parse_optional_path_flag(args, "--voe-dev")?;
+    let lambda_topdown = parse_nonneg_f32_flag(args, "--lambda-topdown", 0.0)?;
     let json_out = parse_optional_path_flag(args, "--json")?;
 
-    if !val_only && !blind_ip2 {
-        return Err("specify --val-only or --intphys2-blind".to_string());
+    if !val_only && !blind_ip2 && voe_dev_dir.is_none() {
+        return Err("specify --val-only, --voe-dev <dir>, or --intphys2-blind".to_string());
     }
 
     let data_root = default_data_root();
@@ -6463,29 +6573,71 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
         .to_device(&infer_dev);
 
     let stride = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
+    // Batched pyramid encoding (chunked by 16 frames) eliminates per-frame Vulkan launch/readback
+    // stalls across `internal_val`, `m139_voe_dev`, and blind `IntPhys 2 Main` (~5x speedup).
     let encode_frames = |chws: &[Vec<f32>]| -> Vec<(DorsalPyramidTap, Vec<f32>)> {
         let mut out = Vec::with_capacity(chws.len());
-        for chw in chws {
-            let img = Tensor::<4>::from_data(TensorData::new(chw.clone(), [1, 3, 256, 256]), &infer_dev);
-            let tap = vis_enc.forward_dorsal_pyramid(img);
-            if let Ok(pv) = tap
+        for chunk in chws.chunks(16) {
+            let m = chunk.len();
+            let mut flat_in = Vec::with_capacity(m * 3 * 256 * 256);
+            for chw in chunk {
+                flat_in.extend_from_slice(chw);
+            }
+            let imgs = Tensor::<4>::from_data(TensorData::new(flat_in, [m, 3, 256, 256]), &infer_dev);
+            let pyr = vis_enc.forward_dorsal_pyramid(imgs);
+            let Ok(all_pv) = pyr
                 .spatial_16
                 .clone()
                 .permute([0, 2, 3, 1])
-                .reshape([stride])
+                .reshape([m * stride])
                 .try_into_data()
                 .ok()
                 .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
                 .ok_or(())
-            {
-                out.push((tap, pv));
+            else {
+                continue;
+            };
+            for i in 0..m {
+                let tap = DorsalPyramidTap {
+                    s1_64: pyr.s1_64.clone().slice([i..i + 1, 0..96, 0..64, 0..64]),
+                    s2_32: pyr.s2_32.clone().slice([i..i + 1, 0..192, 0..32, 0..32]),
+                    spatial_16: pyr.spatial_16.clone().slice([i..i + 1, 0..320, 0..16, 0..16]),
+                };
+                out.push((tap, all_pv[i * stride..(i + 1) * stride].to_vec()));
             }
         }
         out
     };
 
     if val_only {
-        let mut files = list_m36d_files(&val_dir);
+        // Round-robin interleave val files across source prefixes so `--max-val` always covers
+        // ALL held-out domains (clevrer, movi, mujoco, tartanair, pinhole3d) evenly.
+        let raw_files = list_m36d_files(&val_dir);
+        let mut by_src: std::collections::BTreeMap<String, Vec<PathBuf>> =
+            std::collections::BTreeMap::new();
+        for p in raw_files {
+            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("other");
+            let prefix = nm.split('_').next().unwrap_or("other").to_string();
+            by_src.entry(prefix).or_default().push(p);
+        }
+        let mut files = Vec::new();
+        let mut round = 0usize;
+        loop {
+            let mut added = false;
+            for bucket in by_src.values() {
+                if let Some(p) = bucket.get(round) {
+                    files.push(p.clone());
+                    added = true;
+                    if files.len() >= max_val {
+                        break;
+                    }
+                }
+            }
+            if !added || files.len() >= max_val {
+                break;
+            }
+            round += 1;
+        }
         files.truncate(max_val);
         let mut d_spear_sum = 0.0f32;
         let mut d_flat_sum = 0.0f32;
@@ -6625,7 +6777,10 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                         st_opt.as_ref(),
                         &grids,
                     ) {
-                        let pose = acc.integrate(&pd);
+                        let pose = acc.integrate_with_landmark(
+                            &pd,
+                            neuroaxis_workspace::dorsal_3d::compute_roll_invariant_landmark_desc(&encoded[fi].0).as_deref(),
+                        );
                         if step_i == 0 {
                             let _ = canvas.observe(&e0, &pose);
                         } else if step_i == apex_step {
@@ -6745,6 +6900,226 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                 let _ = fs::create_dir_all(parent);
             }
             let _ = fs::write(&out_path, serde_json::to_string_pretty(&report).unwrap_or_default());
+        }
+        return Ok(());
+    }
+
+    if let Some(vdir) = voe_dev_dir {
+        let mpath = vdir.join("manifest.json");
+        let raw = fs::read_to_string(&mpath)
+            .map_err(|e| format!("read {}: {e}", mpath.display()))?;
+        let manifest: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("parse {}: {e}", mpath.display()))?;
+        let pairs = manifest
+            .get("pairs")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "voe_dev manifest missing pairs array".to_string())?;
+        let max_pairs = pairs.len().min(max_scenes);
+
+        let mut by_principle: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut by_cam: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut ok_tot = 0usize;
+        let mut n_tot = 0usize;
+        let t_voe = Instant::now();
+
+        let score_clip = |clip_path: &Path| -> Option<(f32, f32)> {
+            let clip = LoadedM36dClip::load_file(clip_path).ok()?;
+            if clip.frames.len() < 12 {
+                return None;
+            }
+            let chws: Vec<Vec<f32>> = clip
+                .frames
+                .iter()
+                .map(|f| rgb_u8_to_chw_norm(&f.rgb_u8, f.rgb_hw))
+                .collect();
+            let enc = encode_frames(&chws);
+            if enc.len() != clip.frames.len() {
+                return None;
+            }
+            let taps: Vec<DorsalPyramidTap> = enc.iter().map(|x| x.0.clone()).collect();
+            let flats: Vec<Vec<f32>> = enc.iter().map(|x| x.1.clone()).collect();
+            let (base, fwd_states) =
+                neuroaxis_workspace::dorsal_3d::compute_video_voe_3d_with_states_from_taps(
+                    &model, &taps, &flats, true, &infer_dev, &grids,
+                )
+                .ok()?;
+            let td_err = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(
+                0, &fwd_states, 0.85,
+            )
+            .ok()
+            .map(|sc| neuroaxis_workspace::video_concepts::evaluate_video_invariant_violation(&sc))
+            .unwrap_or(0.0);
+            Some((base.voe_3d_pred_err, td_err))
+        };
+
+        let selected_pairs: Vec<&serde_json::Value> = if max_pairs < pairs.len() {
+            let mut buckets: std::collections::BTreeMap<String, std::collections::VecDeque<&serde_json::Value>> =
+                std::collections::BTreeMap::new();
+            for p in pairs {
+                let key = p
+                    .get("principle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                buckets.entry(key).or_default().push_back(p);
+            }
+            let mut out = Vec::with_capacity(max_pairs);
+            while out.len() < max_pairs {
+                let mut progressed = false;
+                for q in buckets.values_mut() {
+                    if out.len() >= max_pairs {
+                        break;
+                    }
+                    if let Some(item) = q.pop_front() {
+                        out.push(item);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            out
+        } else {
+            pairs.iter().collect()
+        };
+
+        let mut pair_scores: Vec<(String, String, f32, f32, f32, f32)> =
+            Vec::with_capacity(selected_pairs.len());
+        for p in selected_pairs {
+            let (Some(prin), Some(cam), Some(pf), Some(imf)) = (
+                p.get("principle").and_then(|v| v.as_str()),
+                p.get("camera_regime").and_then(|v| v.as_str()),
+                p.get("possible_file").and_then(|v| v.as_str()),
+                p.get("impossible_file").and_then(|v| v.as_str()),
+            ) else {
+                continue;
+            };
+            if let (Some((sp_base, sp_td)), Some((si_base, si_td))) =
+                (score_clip(&vdir.join(pf)), score_clip(&vdir.join(imf)))
+            {
+                let hit = (si_base + lambda_topdown * si_td) > (sp_base + lambda_topdown * sp_td);
+                if hit {
+                    ok_tot += 1;
+                }
+                n_tot += 1;
+                let ep = by_principle.entry(prin.to_string()).or_insert((0, 0));
+                ep.0 += usize::from(hit);
+                ep.1 += 1;
+                let ec = by_cam.entry(cam.to_string()).or_insert((0, 0));
+                ec.0 += usize::from(hit);
+                ec.1 += 1;
+                pair_scores.push((
+                    prin.to_string(),
+                    cam.to_string(),
+                    sp_base,
+                    sp_td,
+                    si_base,
+                    si_td,
+                ));
+            }
+        }
+        let all_acc = if n_tot > 0 { ok_tot as f32 / n_tot as f32 * 100.0 } else { 0.0 };
+        println!(
+            "=== M139 VoE Dev Suite (n={n_tot}, lambda_topdown={lambda_topdown:.2}, {:.1}s) ===",
+            t_voe.elapsed().as_secs_f32()
+        );
+        println!("  ALL={ok_tot}/{n_tot} ({all_acc:.1}%)");
+        for (k, (ok, n)) in &by_principle {
+            println!("  principle:{k:<14} {ok}/{n} ({:.1}%)", *ok as f32 / (*n).max(1) as f32 * 100.0);
+        }
+        for (k, (ok, n)) in &by_cam {
+            println!("  camera:{k:<17} {ok}/{n} ({:.1}%)", *ok as f32 / (*n).max(1) as f32 * 100.0);
+        }
+
+        println!("=== M139-4 Top-Down Standalone Diagnostic ===");
+        let mut td_stats: std::collections::BTreeMap<String, (usize, usize, f32, f32, f32, f32)> =
+            std::collections::BTreeMap::new();
+        let mut td_cam: std::collections::BTreeMap<String, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        for (prin, cam, sp_b, sp_t, si_b, si_t) in &pair_scores {
+            let e = td_stats.entry(prin.clone()).or_insert((0, 0, 0.0, 0.0, 0.0, 0.0));
+            e.0 += usize::from(*si_t > *sp_t);
+            e.1 += 1;
+            e.2 += *sp_b;
+            e.3 += *si_b;
+            e.4 += *sp_t;
+            e.5 += *si_t;
+            let ec = td_cam.entry(cam.clone()).or_insert((0, 0));
+            ec.0 += usize::from(*si_t > *sp_t);
+            ec.1 += 1;
+        }
+        for (k, (ok, n, spb_s, sib_s, spt_s, sit_s)) in &td_stats {
+            let dn = (*n).max(1) as f32;
+            println!(
+                "  td_only:{k:<14} {ok}/{n} ({:5.1}%) | base=({:.4},{:.4}) td=({:.4},{:.4})",
+                *ok as f32 / dn * 100.0,
+                *spb_s / dn,
+                *sib_s / dn,
+                *spt_s / dn,
+                *sit_s / dn
+            );
+        }
+        for (k, (ok, n)) in &td_cam {
+            let dn = (*n).max(1) as f32;
+            println!("  td_cam:{k:<15} {ok}/{n} ({:5.1}%)", *ok as f32 / dn * 100.0);
+        }
+
+        let sweep_lambdas = [0.0_f32, 0.15, 0.30, 0.60, 1.0, 2.0, 4.0, 8.0, 25.0, 100.0];
+        let mut lambda_sweep_json = Vec::with_capacity(sweep_lambdas.len());
+        println!("=== M139-4 Top-Down Lambda Calibration Sweep (single pass) ===");
+        for &lam in &sweep_lambdas {
+            let mut s_ok = 0usize;
+            let mut s_prin: std::collections::BTreeMap<String, (usize, usize)> =
+                std::collections::BTreeMap::new();
+            let mut s_cam: std::collections::BTreeMap<String, (usize, usize)> =
+                std::collections::BTreeMap::new();
+            for (prin, cam, sp_b, sp_t, si_b, si_t) in &pair_scores {
+                let hit = (*si_b + lam * *si_t) > (*sp_b + lam * *sp_t);
+                s_ok += usize::from(hit);
+                let ep = s_prin.entry(prin.clone()).or_insert((0, 0));
+                ep.0 += usize::from(hit);
+                ep.1 += 1;
+                let ec = s_cam.entry(cam.clone()).or_insert((0, 0));
+                ec.0 += usize::from(hit);
+                ec.1 += 1;
+            }
+            let s_acc = if n_tot > 0 { s_ok as f32 / n_tot as f32 * 100.0 } else { 0.0 };
+            let pct = |m: &std::collections::BTreeMap<String, (usize, usize)>, key: &str| {
+                m.get(key)
+                    .map(|&(ok, n)| ok as f32 / n.max(1) as f32 * 100.0)
+                    .unwrap_or(0.0)
+            };
+            println!(
+                "  lam={lam:4.2} | ALL={s_acc:5.1}% | cont={:5.1}% imm={:5.1}% perm={:5.1}% sol={:5.1}% | Fix={:5.1}% Mov={:5.1}% Roll={:5.1}%",
+                pct(&s_prin, "continuity"),
+                pct(&s_prin, "immutability"),
+                pct(&s_prin, "permanence"),
+                pct(&s_prin, "solidity"),
+                pct(&s_cam, "Fixed"),
+                pct(&s_cam, "Moving"),
+                pct(&s_cam, "Roll30_45"),
+            );
+            lambda_sweep_json.push(serde_json::json!({
+                "lambda": lam,
+                "all_acc_pct": s_acc,
+                "by_principle": s_prin,
+                "by_camera": s_cam,
+            }));
+        }
+
+        if let Some(out_path) = json_out {
+            let body = serde_json::json!({
+                "pairs": n_tot,
+                "lambda_topdown": lambda_topdown,
+                "all_acc_pct": all_acc,
+                "by_principle": by_principle,
+                "by_camera": by_cam,
+                "lambda_sweep": lambda_sweep_json,
+            });
+            let _ = fs::write(&out_path, serde_json::to_string_pretty(&body).unwrap_or_default());
         }
         return Ok(());
     }
@@ -6886,6 +7261,156 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
     }
     if !report.frozen_checkpoints_unchanged {
         return Err("frozen vision_dual_tower_512d.bpk changed during M136 probe".to_string());
+    }
+    Ok(())
+}
+
+/// `M139-2` (`D-164`): Video Concept Abstraction 4-Column benchmark CLI.
+pub(crate) fn run_video_abstraction_bench_cli(args: &[String]) -> Result<(), String> {
+    let n_eval = parse_usize_flag(args, "--n-eval", 60)?;
+    let seed = parse_usize_flag(args, "--seed", 139)? as u64;
+    let ckpt_opt = parse_optional_path_flag(args, "--ckpt")?;
+    let val_dir_opt = parse_optional_path_flag(args, "--val-dir")?;
+    let clevrer_dir_opt = parse_optional_path_flag(args, "--clevrer-dir")?;
+    let json_out = parse_optional_path_flag(args, "--json")?;
+
+    // Optional real Dorsal-3D extracted trajectories from held-out CLEVRER-val / MuJoCo-val shards.
+    let mut external_scenes: Vec<neuroaxis_workspace::video_concepts::VideoTrajectoryScene> =
+        Vec::new();
+    if let (Some(ckpt_path), Some(val_dir)) = (ckpt_opt.as_ref(), val_dir_opt.as_ref()) {
+        use burn::tensor::{Tensor, TensorData};
+        use neuroaxis_workspace::dorsal_3d::{
+            Dorsal3dPhysicsWorldModel, extract_video_scene_from_states,
+        };
+        use neuroaxis_workspace::m36d_io::{
+            LoadedM36dClip, list_m36d_files, rgb_u8_to_chw_norm,
+        };
+        use neuroaxis_workspace::physics_slots::PhysicsStaticGrids;
+        use neuroaxis_workspace::vision_dual_tower::{
+            VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+        };
+        let data_root = default_data_root();
+        let dim = DEFAULT_CONCEPT_DIM;
+        let dual_vis_ckpt = data_root
+            .join("checkpoints")
+            .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        let (gpu_device, _adapter) = init_gpu_device()?;
+        let infer_dev = gpu_device.without_autodiff();
+        let grids = PhysicsStaticGrids::new(&infer_dev);
+        let vis_enc = VisionDualTowerEncoder::new(dim, &infer_dev)
+            .load_checkpoint(&dual_vis_ckpt)
+            .map_err(|e| format!("load vision dual tower: {e}"))?
+            .valid()
+            .to_device(&infer_dev);
+        let model = Dorsal3dPhysicsWorldModel::new(&infer_dev)
+            .load_checkpoint(ckpt_path)
+            .map_err(|e| format!("load dorsal_3d '{}': {e}", ckpt_path.display()))?
+            .valid()
+            .to_device(&infer_dev);
+        let mut files = list_m36d_files(val_dir);
+        files.retain(|p| {
+            let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            nm.starts_with("clevrer_") || nm.starts_with("mujoco_")
+        });
+        files.truncate(n_eval.min(48));
+        for (si, path) in files.iter().enumerate() {
+            let Ok(clip) = LoadedM36dClip::load_file(path) else { continue };
+            if clip.frames.len() < 12 { continue; }
+            let mut prior = None;
+            let mut prev_tap = None;
+            let mut prev_sp = None;
+            let mut states = Vec::with_capacity(clip.frames.len());
+            let mut taps = Vec::with_capacity(clip.frames.len());
+            for fr in &clip.frames {
+                let chw = rgb_u8_to_chw_norm(&fr.rgb_u8, fr.rgb_hw);
+                let img = Tensor::<4>::from_data(TensorData::new(chw, [1, 3, 256, 256]), &infer_dev);
+                taps.push(vis_enc.forward_dorsal_pyramid(img));
+            }
+            for t in 0..taps.len() {
+                if let Ok((st, _, _, _)) =
+                    model.step_persistent_3d(&taps[t], prev_tap, prev_sp, prior.as_ref(), &grids)
+                {
+                    prev_tap = Some(&taps[t]);
+                    prev_sp = Some(&taps[t].spatial_16);
+                    prior = Some(st.clone());
+                    states.push(st);
+                }
+            }
+            if states.len() >= 10 {
+                if let Ok(sc) = extract_video_scene_from_states(si as u64, &states, 0.02) {
+                    external_scenes.push(sc);
+                }
+            }
+        }
+        println!(
+            "[M139-2] extracted {} real Dorsal-3D held-out val scenes from {}",
+            external_scenes.len(),
+            val_dir.display()
+        );
+    }
+
+    // Optional organic CLEVRER train captions (`video_index < 9500`, zero dictionaries).
+    let mut cap_owned: Vec<String> = Vec::new();
+    if let Some(cdir) = clevrer_dir_opt.as_ref() {
+        let jpath = cdir.join("descriptive_train.jsonl");
+        if let Ok(raw) = fs::read_to_string(&jpath) {
+            for line in raw.lines() {
+                if cap_owned.len() >= 128 {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    let vid = v.get("video_index").and_then(|x| x.as_u64()).unwrap_or(99_999);
+                    if vid < 9500 {
+                        if let Some(q) = v.get("question").and_then(|x| x.as_str()) {
+                            cap_owned.push(q.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cap_refs: Vec<(&str, &str)> = cap_owned.iter().map(|s| ("en", s.as_str())).collect();
+
+    let rep = neuroaxis_workspace::video_concepts::run_video_abstraction_bench_with_scenes(
+        &external_scenes,
+        &cap_refs,
+        n_eval,
+        seed,
+    );
+    println!("=== M139-2 Video Concept Abstraction Bench (n={}) ===", rep.scenes_eval);
+    println!(
+        "Acc: flat={:.1}% subsymbolic={:.1}% no_dream={:.1}% ws_video_concepts={:.1}% (pred={:.1}% cf={:.1}%)",
+        rep.flat_zero_sleep_acc * 100.0,
+        rep.subsymbolic_dorsal_only_acc * 100.0,
+        rep.ws_video_no_dream_acc * 100.0,
+        rep.wake_sleep_video_concepts_acc * 100.0,
+        rep.predictive_acc * 100.0,
+        rep.counterfactual_acc * 100.0,
+    );
+    println!(
+        "Nodes: flat={:.1} ws={:.1} ratio={:.2}x | max_lvl={} | noise={} | leaks={} | ToM_comp={:.1}% | M67={} | CBOR={} | {:.1}ms",
+        rep.flat_mean_nodes,
+        rep.ws_mean_nodes,
+        rep.node_ratio,
+        rep.max_abstraction_level,
+        rep.random_noise_junk,
+        rep.thought_ir_raw_id_leaks,
+        rep.tom_compression_ratio * 100.0,
+        rep.m67_wake_imagination_traces,
+        rep.cbor_roundtrip_ok,
+        rep.elapsed_ms,
+    );
+    for (i, s) in rep.sample_thought_ir.iter().enumerate() {
+        println!("  sample_ir[{i}]: {s}");
+    }
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        let body = serde_json::to_string_pretty(&rep)
+            .map_err(|e| format!("serialize video-abstraction report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("write {}: {e}", out_path.display()))?;
     }
     Ok(())
 }

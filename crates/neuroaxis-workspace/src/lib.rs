@@ -17,6 +17,7 @@ pub mod open_visual_bench;
 pub mod dorsal_3d;
 pub mod m36d_io;
 pub mod physics_slots;
+pub mod video_concepts;
 pub mod visual_micro_kernel;
 pub mod visual_mind;
 pub mod pillar2_bench;

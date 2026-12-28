@@ -18,6 +18,7 @@
 //! - `cargo xtask audit-licenses [--data-root data]`
 
 mod downloaders;
+mod m139_shards;
 mod realizer_data;
 mod trimodal;
 mod vision3d_shards;
@@ -40,7 +41,7 @@ const OWN_PT_URL: &str =
     "https://github.com/own-pt/openWordnet-PT/releases/download/v1.1.0/own-pt-2026.04.07.tar.xz";
 const OWN_PT_XML_MEMBER: &str = "own-pt/own-pt-2026.04.07.xml";
 const COSMOPEDIA_CONFIGS: &[&str] = &["stories", "wikihow", "khanacademy", "openstax"];
-const CLEVRER_QA_CONFIGS: &[&str] = &["descriptive", "counterfactual"];
+const CLEVRER_QA_CONFIGS: &[&str] = &["descriptive", "explanatory", "predictive", "counterfactual"];
 const CLEVRER_VIDEO_ZIP_URL: &str =
     "https://huggingface.co/datasets/pengxiang/clevrer/resolve/main/video_train.zip";
 const COMMITPACKFT_LANGS: &[&str] = &[
@@ -1176,10 +1177,11 @@ fn fetch_cosmopedia(data_root: &Path, rows_per_config: usize) -> Result<(), Xtas
 
 fn fetch_clevrer(data_root: &Path, qa_rows: usize, skip_videos: bool) -> Result<(), XtaskError> {
     let free = free_disk_gib(data_root)?;
-    if free < MIN_FREE_DISK_GIB {
+    let min_gib = if skip_videos { 2.0 } else { MIN_FREE_DISK_GIB };
+    if free < min_gib {
         return Err(XtaskError::LowDisk {
             free_gib: free,
-            min_gib: MIN_FREE_DISK_GIB,
+            min_gib,
         });
     }
     let out_dir = data_root.join("train").join("clevrer_m122");
@@ -2017,6 +2019,152 @@ fn main() -> Result<(), XtaskError> {
                 min_parallax,
                 seed_offset,
             )
+        }
+        "fetch-kubric-m36d" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/train"));
+            let dataset = parse_flag_value(rest, "--dataset")?
+                .unwrap_or_else(|| "movi_e".to_string());
+            let split = parse_flag_value(rest, "--split")?
+                .unwrap_or_else(|| "train".to_string());
+            let num_shards = parse_flag_value(rest, "--num-shards")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(40);
+            let total_shards = parse_flag_value(rest, "--total-shards")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(1024);
+            let min_parallax = parse_flag_value(rest, "--min-parallax")?
+                .map(|s| s.parse::<f32>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0.012);
+            let start_shard = parse_flag_value(rest, "--start-shard")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0);
+            m139_shards::run_fetch_kubric_m36d(
+                &data_root,
+                &out_dir,
+                &dataset,
+                &split,
+                start_shard,
+                num_shards,
+                total_shards,
+                min_parallax,
+            )
+        }
+        "fetch-tartanair-m36d" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/train"));
+            let val_dir = parse_flag_value(rest, "--val-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
+            let max_per_env = parse_flag_value(rest, "--max-per-env")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(600);
+            let min_parallax = parse_flag_value(rest, "--min-parallax")?
+                .map(|s| s.parse::<f32>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0.015);
+            let envs_raw = parse_flag_value(rest, "--envs")?
+                .unwrap_or_else(|| "office,office2,hospital,neighborhood,japanesealley,amusement".to_string());
+            let envs: Vec<&str> = envs_raw.split(',').filter(|s| !s.is_empty()).collect();
+            m139_shards::run_fetch_tartanair_m36d(
+                &data_root,
+                &out_dir,
+                &val_dir,
+                &envs,
+                max_per_env,
+                min_parallax,
+            )
+        }
+        "extract-clevrer-m36d" => {
+            let train_dir = parse_flag_value(rest, "--train-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/train"));
+            let val_dir = parse_flag_value(rest, "--val-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
+            let max_train = parse_flag_value(rest, "--max-train")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(4500);
+            let max_val = parse_flag_value(rest, "--max-val")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(200);
+            let min_parallax = parse_flag_value(rest, "--min-parallax")?
+                .map(|s| s.parse::<f32>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0.008);
+            let second_window = rest.iter().any(|a| a == "--second-window");
+            m139_shards::run_extract_clevrer_m36d(
+                &data_root,
+                &train_dir,
+                &val_dir,
+                max_train,
+                max_val,
+                min_parallax,
+                second_window,
+            )
+        }
+        "fetch-pointodyssey-m36d" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/train"));
+            let val_dir = parse_flag_value(rest, "--val-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
+            let max_clips = parse_flag_value(rest, "--max-clips")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(2000);
+            let min_parallax = parse_flag_value(rest, "--min-parallax")?
+                .map(|s| s.parse::<f32>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0.012);
+            m139_shards::run_fetch_pointodyssey_m36d(
+                &data_root,
+                &out_dir,
+                &val_dir,
+                max_clips,
+                min_parallax,
+            )
+        }
+        "generate-mujoco-m36d" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/train"));
+            let val_dir = parse_flag_value(rest, "--val-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
+            let n_train = parse_flag_value(rest, "--n-train")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(5000);
+            let n_val = parse_flag_value(rest, "--n-val")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(300);
+            let seed_offset = parse_flag_value(rest, "--seed-offset")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(0);
+            m139_shards::run_generate_mujoco_m36d(&out_dir, &val_dir, n_train, n_val, seed_offset)
+        }
+        "build-voe-dev" => {
+            let out_dir = parse_flag_value(rest, "--out-dir")?
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/voe_dev"));
+            let pairs_per = parse_flag_value(rest, "--pairs-per-principle")?
+                .map(|s| s.parse::<usize>().map_err(|e| XtaskError::Cli(e.to_string())))
+                .transpose()?
+                .unwrap_or(100);
+            m139_shards::run_build_voe_dev_suite(&data_root, &out_dir, pairs_per)
         }
         "build-m126-realizer-data" => realizer_data::audit_m126_realizer_staging(&data_root),
         "build-surface-lexicon" => {

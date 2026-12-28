@@ -140,6 +140,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "m88" => bench::run_m88_bench_cli(rest),
         "m91" => bench::run_m91_bench_cli(rest),
         "dorsal-3d" => bench::run_dorsal_3d_bench_cli(rest),
+        "video-abstraction" => bench::run_video_abstraction_bench_cli(rest),
         "m92" => bench::run_m92_bench_cli(rest),
         "m93" => bench::run_m93_bench_cli(rest),
         "m94" => bench::run_m94_bench_cli(rest),

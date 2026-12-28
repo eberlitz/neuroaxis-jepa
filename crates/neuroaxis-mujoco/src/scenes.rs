@@ -906,9 +906,171 @@ const QUADRUPED_WALK_MJCF: &str = r#"
 </mujoco>
 "#;
 
+/// Multi-body 3D rigid-physics playground scenes for Dorsal-3D RGB-D + 6-DoF training (`M139-0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PhysicsSceneKind {
+    /// 2–4 solid spheres with elastic/inelastic impacts on a checkered floor.
+    MultiBallCollision,
+    /// Moving rigid objects passing behind a central solid occluder pillar.
+    PillarOcclusionPass,
+    /// Gravity roll down an inclined ramp onto a horizontal plane toward an obstacle.
+    InclinedRampRoll,
+    /// 2–3 stacked blocks resting under gravity and lateral impulse perturbation.
+    BlockStackSupport,
+    /// Open-top container moving together with an enclosed rigid object.
+    OpenBoxContainment,
+}
+
+impl PhysicsSceneKind {
+    pub const ALL: [Self; 5] = [
+        Self::MultiBallCollision,
+        Self::PillarOcclusionPass,
+        Self::InclinedRampRoll,
+        Self::BlockStackSupport,
+        Self::OpenBoxContainment,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MultiBallCollision => "multi_ball_collision",
+            Self::PillarOcclusionPass => "pillar_occlusion_pass",
+            Self::InclinedRampRoll => "inclined_ramp_roll",
+            Self::BlockStackSupport => "block_stack_support",
+            Self::OpenBoxContainment => "open_box_containment",
+        }
+    }
+
+    pub fn mjcf_xml(self) -> &'static str {
+        match self {
+            Self::MultiBallCollision => MULTI_BALL_COLLISION_MJCF,
+            Self::PillarOcclusionPass => PILLAR_OCCLUSION_PASS_MJCF,
+            Self::InclinedRampRoll => INCLINED_RAMP_ROLL_MJCF,
+            Self::BlockStackSupport => BLOCK_STACK_SUPPORT_MJCF,
+            Self::OpenBoxContainment => OPEN_BOX_CONTAINMENT_MJCF,
+        }
+    }
+}
+
+pub const MULTI_BALL_COLLISION_MJCF: &str = r#"
+<mujoco model="multi_ball_collision">
+  <option timestep="0.005" gravity="0 0 -9.81"/>
+  <visual><global offwidth="256" offheight="256"/></visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.72 0.70 0.66" rgb2="0.46 0.45 0.43"/>
+    <material name="floor_mat" texture="grid" texrepeat="6 6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <light pos="1.5 -2.5 4.0" dir="-0.3 0.5 -1.0" diffuse="0.9 0.9 0.9"/>
+    <camera name="ego_cam" pos="0.0 -3.4 1.35" xyaxes="1 0 0 0 0.32 0.95" fovy="52"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" friction="0.15 0.005 0.0001"/>
+    <geom name="back_wall" type="box" pos="0 2.8 1.2" size="4.0 0.12 1.4" rgba="0.62 0.65 0.68 1"/>
+    <body name="ball_a" pos="-1.1 0.0 0.28"><freejoint/><geom type="sphere" size="0.28" rgba="0.88 0.24 0.20 1" mass="1.0" solref="0.005 0.2"/></body>
+    <body name="ball_b" pos="0.9 0.1 0.25"><freejoint/><geom type="sphere" size="0.25" rgba="0.22 0.52 0.88 1" mass="1.0" solref="0.005 0.2"/></body>
+    <body name="ball_c" pos="0.0 0.6 0.22"><freejoint/><geom type="sphere" size="0.22" rgba="0.25 0.78 0.38 1" mass="0.8" solref="0.005 0.2"/></body>
+    <body name="ball_d" pos="-0.3 -0.5 0.20"><freejoint/><geom type="sphere" size="0.20" rgba="0.90 0.76 0.18 1" mass="0.7" solref="0.005 0.2"/></body>
+  </worldbody>
+</mujoco>
+"#;
+
+pub const PILLAR_OCCLUSION_PASS_MJCF: &str = r#"
+<mujoco model="pillar_occlusion_pass">
+  <option timestep="0.005" gravity="0 0 -9.81"/>
+  <visual><global offwidth="256" offheight="256"/></visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.70 0.72 0.74" rgb2="0.44 0.46 0.48"/>
+    <material name="floor_mat" texture="grid" texrepeat="6 6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <light pos="0.0 -3.0 3.8" dir="0 0.6 -1.0" diffuse="0.9 0.9 0.9"/>
+    <camera name="ego_cam" pos="0.0 -3.5 1.3" xyaxes="1 0 0 0 0.30 0.95" fovy="52"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" friction="0.1 0.005 0.0001"/>
+    <geom name="back_wall" type="box" pos="0 2.9 1.2" size="4.0 0.12 1.4" rgba="0.58 0.60 0.64 1"/>
+    <geom name="occluder" type="box" pos="0.0 -0.65 0.85" size="0.42 0.18 0.85" rgba="0.28 0.32 0.38 1"/>
+    <body name="mover_a" pos="-1.5 0.2 0.28"><freejoint/><geom type="sphere" size="0.28" rgba="0.86 0.30 0.22 1" mass="1.0"/></body>
+    <body name="mover_b" pos="1.4 0.55 0.24"><freejoint/><geom type="box" size="0.24 0.24 0.24" rgba="0.22 0.68 0.80 1" mass="1.0"/></body>
+  </worldbody>
+</mujoco>
+"#;
+
+pub const INCLINED_RAMP_ROLL_MJCF: &str = r#"
+<mujoco model="inclined_ramp_roll">
+  <option timestep="0.005" gravity="0 0 -9.81"/>
+  <visual><global offwidth="256" offheight="256"/></visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.74 0.71 0.66" rgb2="0.48 0.46 0.42"/>
+    <material name="floor_mat" texture="grid" texrepeat="6 6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <light pos="1.2 -2.8 4.0" dir="-0.25 0.55 -1.0" diffuse="0.9 0.9 0.9"/>
+    <camera name="ego_cam" pos="0.0 -3.6 1.4" xyaxes="1 0 0 0 0.34 0.94" fovy="52"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" friction="0.2 0.01 0.0001"/>
+    <geom name="ramp" type="box" pos="-1.0 0.0 0.38" euler="0 0.34 0" size="1.15 0.65 0.06" rgba="0.52 0.44 0.34 1"/>
+    <geom name="bumper" type="box" pos="1.45 0.0 0.35" size="0.22 0.65 0.35" rgba="0.32 0.36 0.42 1"/>
+    <body name="roller" pos="-1.75 0.0 0.95"><freejoint/><geom type="sphere" size="0.22" rgba="0.90 0.36 0.18 1" mass="1.0"/></body>
+  </worldbody>
+</mujoco>
+"#;
+
+pub const BLOCK_STACK_SUPPORT_MJCF: &str = r#"
+<mujoco model="block_stack_support">
+  <option timestep="0.005" gravity="0 0 -9.81"/>
+  <visual><global offwidth="256" offheight="256"/></visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.72 0.72 0.70" rgb2="0.46 0.46 0.44"/>
+    <material name="floor_mat" texture="grid" texrepeat="6 6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <light pos="-1.0 -2.6 4.0" dir="0.2 0.5 -1.0" diffuse="0.9 0.9 0.9"/>
+    <camera name="ego_cam" pos="0.0 -3.4 1.35" xyaxes="1 0 0 0 0.32 0.95" fovy="52"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" friction="0.6 0.01 0.0001"/>
+    <geom name="back_wall" type="box" pos="0 2.8 1.2" size="4.0 0.12 1.4" rgba="0.60 0.62 0.66 1"/>
+    <body name="blk_0" pos="0.0 0.0 0.22"><freejoint/><geom type="box" size="0.30 0.30 0.22" rgba="0.26 0.54 0.86 1" mass="2.0"/></body>
+    <body name="blk_1" pos="0.0 0.0 0.64"><freejoint/><geom type="box" size="0.25 0.25 0.20" rgba="0.88 0.58 0.20 1" mass="1.2"/></body>
+    <body name="blk_2" pos="0.0 0.0 1.02"><freejoint/><geom type="box" size="0.20 0.20 0.18" rgba="0.28 0.80 0.42 1" mass="0.7"/></body>
+    <body name="striker" pos="-1.4 0.0 0.24"><freejoint/><geom type="sphere" size="0.22" rgba="0.88 0.22 0.22 1" mass="1.4"/></body>
+  </worldbody>
+</mujoco>
+"#;
+
+pub const OPEN_BOX_CONTAINMENT_MJCF: &str = r#"
+<mujoco model="open_box_containment">
+  <option timestep="0.005" gravity="0 0 -9.81"/>
+  <visual><global offwidth="256" offheight="256"/></visual>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.71 0.72 0.71" rgb2="0.46 0.47 0.46"/>
+    <material name="floor_mat" texture="grid" texrepeat="6 6" reflectance="0.1"/>
+  </asset>
+  <worldbody>
+    <light pos="0.8 -2.8 4.2" dir="-0.15 0.55 -1.0" diffuse="0.9 0.9 0.9"/>
+    <camera name="ego_cam" pos="0.0 -3.5 1.55" xyaxes="1 0 0 0 0.38 0.92" fovy="52"/>
+    <geom name="floor" type="plane" size="6 6 0.1" material="floor_mat" friction="0.25 0.005 0.0001"/>
+    <body name="tray" pos="-0.6 0.0 0.05">
+      <freejoint/>
+      <geom name="tray_base" type="box" pos="0 0 0" size="0.48 0.42 0.05" rgba="0.34 0.40 0.48 1" mass="2.0"/>
+      <geom name="tray_w1" type="box" pos="-0.43 0 0.20" size="0.05 0.42 0.16" rgba="0.34 0.40 0.48 1" mass="0.3"/>
+      <geom name="tray_w2" type="box" pos="0.43 0 0.20" size="0.05 0.42 0.16" rgba="0.34 0.40 0.48 1" mass="0.3"/>
+      <geom name="tray_w3" type="box" pos="0 -0.37 0.20" size="0.38 0.05 0.16" rgba="0.34 0.40 0.48 1" mass="0.3"/>
+      <geom name="tray_w4" type="box" pos="0 0.37 0.20" size="0.38 0.05 0.16" rgba="0.34 0.40 0.48 1" mass="0.3"/>
+    </body>
+    <body name="payload" pos="-0.6 0.0 0.30"><freejoint/><geom type="sphere" size="0.18" rgba="0.92 0.34 0.24 1" mass="0.5"/></body>
+  </worldbody>
+</mujoco>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m139_0_physics_playground_scenes_valid() {
+        for kind in PhysicsSceneKind::ALL {
+            let xml = kind.mjcf_xml();
+            assert!(xml.contains("offwidth=\"256\""));
+            assert!(xml.contains("offheight=\"256\""));
+            assert!(xml.contains("name=\"ego_cam\""));
+            assert!(!kind.as_str().is_empty());
+        }
+    }
 
     #[test]
     fn all_tasks_have_valid_mjcf_and_electrical_configs() {

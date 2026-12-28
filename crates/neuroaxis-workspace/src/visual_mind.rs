@@ -320,12 +320,18 @@ impl LivePhysicsWorldState {
             .cloned()
             .unwrap_or_else(|| prev1_m.clone());
 
+        let prev_d16 = self
+            .prior_state
+            .as_ref()
+            .map(|p| p.inv_depth_16.clone())
+            .unwrap_or_else(|| cur_state.inv_depth_16.clone());
         let (_ns, _nxyz, _np, pred_map, valid_m) = model.predict_next_3d(
             slot_win,
             xyz_win,
             vel_win,
             pose_win,
             &pose_delta,
+            prev_d16,
             cur_state.inv_depth_16.clone(),
             cur_state.sigma_16.clone(),
             cur_state.slot_app.clone(),
@@ -863,6 +869,13 @@ impl LiveVisualConceptReasoner {
         let mut dream_proposer = None;
         if run_dream_play {
             if let Some(ref mreg) = self.micro_reg {
+                let mut analogy_mem = AssociativeMemory::new(memory.dim());
+                let _ = crate::video_concepts::seed_video_to_grid_cross_domain_analogies(
+                    &mut analogy_mem,
+                    mreg,
+                    dream_seed ^ 0x1393,
+                    epoch,
+                );
                 let (dp, drep) = run_helmholtz_play_dream_phase(memory, mreg, dream_seed, 24);
                 dream_skills_l1 = drep.dream_skills_l1;
                 dream_skills_l2 = drep.dream_skills_l2;

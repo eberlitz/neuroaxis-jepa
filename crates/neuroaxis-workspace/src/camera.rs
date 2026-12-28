@@ -137,13 +137,63 @@ pub fn se3_compose(
     (r, [rt[0] + t_ab[0], rt[1] + t_ab[1], rt[2] + t_ab[2]])
 }
 
+/// Appearance-keyed visual landmark stored for bounded `SE(3)` loop closure (`R-363`, `R-364`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualLandmarkEntry {
+    pub rot: [[f32; 3]; 3],
+    pub pos: [f32; 3],
+    pub descriptor: Vec<f32>,
+    pub step_idx: u64,
+    /// Must become `true` after the camera physically departs from this landmark before
+    /// loop-closure snapping is permitted (prevents outbound frames from snapping back to origin).
+    #[serde(default)]
+    pub has_departed: bool,
+}
+
+const MAX_LOOP_CLOSURE_LANDMARKS: usize = 64;
+
+/// Computes the geodesic rotation angle in radians between two `SO(3)` matrices.
+#[inline]
+pub fn so3_geodesic_angle(a: &[[f32; 3]; 3], b: &[[f32; 3]; 3]) -> f32 {
+    let tr = (a[0][0] * b[0][0] + a[1][0] * b[1][0] + a[2][0] * b[2][0])
+        + (a[0][1] * b[0][1] + a[1][1] * b[1][1] + a[2][1] * b[2][1])
+        + (a[0][2] * b[0][2] + a[1][2] * b[1][2] + a[2][2] * b[2][2]);
+    ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos()
+}
+
+/// Re-orthonormalizes a `3×3` matrix onto `SO(3)` via Gram-Schmidt on rows.
+fn orthonormalize_so3(mut r: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    let n0 = norm(r[0]);
+    r[0] = [r[0][0] / n0, r[0][1] / n0, r[0][2] / n0];
+    let dot01 = r[0][0] * r[1][0] + r[0][1] * r[1][1] + r[0][2] * r[1][2];
+    let r1 = [
+        r[1][0] - dot01 * r[0][0],
+        r[1][1] - dot01 * r[0][1],
+        r[1][2] - dot01 * r[0][2],
+    ];
+    let n1 = norm(r1);
+    r[1] = [r1[0] / n1, r1[1] / n1, r1[2] / n1];
+    r[2] = [
+        r[0][1] * r[1][2] - r[0][2] * r[1][1],
+        r[0][2] * r[1][0] - r[0][0] * r[1][2],
+        r[0][0] * r[1][1] - r[0][1] * r[1][0],
+    ];
+    r
+}
+
 /// Drift-reduced `SE(3)` accumulator turning monocular `Pose6DHead` deltas into world-frame
-/// [`CameraPose`] values for zero-external-sensor [`PoseQueriedCanvas`] (`M136-2`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// [`CameraPose`] values with optional appearance-keyed visual landmark loop closure
+/// (`R-363`, `R-364`) for zero-external-sensor [`PoseQueriedCanvas`] (`M136-2` / `M139-1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CameraPoseAccumulator {
     rot: [[f32; 3]; 3],
     pos: [f32; 3],
     step_count: u64,
+    #[serde(default)]
+    landmarks: Vec<VisualLandmarkEntry>,
+    #[serde(default)]
+    loop_closures: u64,
 }
 
 impl Default for CameraPoseAccumulator {
@@ -152,6 +202,8 @@ impl Default for CameraPoseAccumulator {
             rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
             pos: [0.0; 3],
             step_count: 0,
+            landmarks: Vec::new(),
+            loop_closures: 0,
         }
     }
 }
@@ -161,32 +213,120 @@ impl CameraPoseAccumulator {
         *self = Self::default();
     }
 
+    pub fn loop_closure_count(&self) -> u64 {
+        self.loop_closures
+    }
+
     /// Integrates a relative `T_{prev <- cur}` camera motion delta (`P_prev = R_d * P_cur + t_d`)
     /// into world pose (`T_{world <- cur} = T_{world <- prev} * T_{prev <- cur}`) and periodically
     /// re-orthonormalizes `rot` via Gram-Schmidt so floating-point drift stays bounded.
     pub fn integrate(&mut self, delta: &Pose6DDelta) -> CameraPose {
+        self.integrate_with_landmark(delta, None)
+    }
+
+    /// Integrates `delta` and, when a roll-invariant visual landmark descriptor is supplied,
+    /// performs bounded `SE(3)` loop-closure pose-graph correction against previously visited
+    /// keyframes (`R-363`, `R-364`: high similarity threshold + pose-distance gate).
+    pub fn integrate_with_landmark(
+        &mut self,
+        delta: &Pose6DDelta,
+        visual_desc: Option<&[f32]>,
+    ) -> CameraPose {
         let r_d = rodrigues_so3(delta.rot_axis_angle);
-        let (mut r_new, t_new) = se3_compose(&self.rot, self.pos, &r_d, delta.trans);
+        let (mut r_new, mut t_new) = se3_compose(&self.rot, self.pos, &r_d, delta.trans);
         self.step_count = self.step_count.saturating_add(1);
         if self.step_count.is_multiple_of(16) {
-            // Gram-Schmidt re-orthonormalization on rows of R.
-            let norm = |v: [f32; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
-            let n0 = norm(r_new[0]);
-            r_new[0] = [r_new[0][0] / n0, r_new[0][1] / n0, r_new[0][2] / n0];
-            let dot01 = r_new[0][0] * r_new[1][0] + r_new[0][1] * r_new[1][1] + r_new[0][2] * r_new[1][2];
-            let r1 = [
-                r_new[1][0] - dot01 * r_new[0][0],
-                r_new[1][1] - dot01 * r_new[0][1],
-                r_new[1][2] - dot01 * r_new[0][2],
-            ];
-            let n1 = norm(r1);
-            r_new[1] = [r1[0] / n1, r1[1] / n1, r1[2] / n1];
-            r_new[2] = [
-                r_new[0][1] * r_new[1][2] - r_new[0][2] * r_new[1][1],
-                r_new[0][2] * r_new[1][0] - r_new[0][0] * r_new[1][2],
-                r_new[0][0] * r_new[1][1] - r_new[0][1] * r_new[1][0],
-            ];
+            r_new = orthonormalize_so3(r_new);
         }
+
+        // Mark any previously visited landmark as departed once camera moves away.
+        for lm in &mut self.landmarks {
+            if !lm.has_departed {
+                let dx = t_new[0] - lm.pos[0];
+                let dy = t_new[1] - lm.pos[1];
+                let dz = t_new[2] - lm.pos[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                let ang = so3_geodesic_angle(&r_new, &lm.rot);
+                if dist >= 0.50 || ang >= 0.30 {
+                    lm.has_departed = true;
+                }
+            }
+        }
+
+        if let Some(raw_desc) = visual_desc {
+            if l2_norm(raw_desc) > 1e-6 {
+                let desc = l2_normalize(raw_desc);
+                // Check departed older keyframes for loop closure (must have traveled away in between).
+                let mut best_match: Option<(usize, f32)> = None;
+                for (i, lm) in self.landmarks.iter().enumerate() {
+                    if !lm.has_departed || self.step_count.saturating_sub(lm.step_idx) < 6 {
+                        continue;
+                    }
+                    let cos = cosine_similarity(&desc, &lm.descriptor);
+                    if cos < 0.965 {
+                        continue;
+                    }
+                    let dx = t_new[0] - lm.pos[0];
+                    let dy = t_new[1] - lm.pos[1];
+                    let dz = t_new[2] - lm.pos[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let ang = so3_geodesic_angle(&r_new, &lm.rot);
+                    let in_gate = (cos >= 0.985 && dist <= 4.0 && ang <= 1.25)
+                        || (cos >= 0.965 && dist <= 1.8 && ang <= 0.75);
+                    if in_gate {
+                        if best_match.is_none_or(|(_, bc)| cos > bc) {
+                            best_match = Some((i, cos));
+                        }
+                    }
+                }
+                if let Some((best_i, best_cos)) = best_match {
+                    let lm = &self.landmarks[best_i];
+                    let w_lc = ((best_cos - 0.965) / 0.025).clamp(0.0, 1.0);
+                    t_new = [
+                        t_new[0] * (1.0 - w_lc) + lm.pos[0] * w_lc,
+                        t_new[1] * (1.0 - w_lc) + lm.pos[1] * w_lc,
+                        t_new[2] * (1.0 - w_lc) + lm.pos[2] * w_lc,
+                    ];
+                    let mut r_blend = [[0.0_f32; 3]; 3];
+                    for rr in 0..3 {
+                        for cc in 0..3 {
+                            r_blend[rr][cc] =
+                                r_new[rr][cc] * (1.0 - w_lc) + lm.rot[rr][cc] * w_lc;
+                        }
+                    }
+                    r_new = orthonormalize_so3(r_blend);
+                    self.loop_closures = self.loop_closures.saturating_add(1);
+                } else {
+                    // Add a new keyframe when sufficiently separated in pose or appearance.
+                    let should_add = self.landmarks.is_empty()
+                        || self.landmarks.last().is_some_and(|last| {
+                            let dx = t_new[0] - last.pos[0];
+                            let dy = t_new[1] - last.pos[1];
+                            let dz = t_new[2] - last.pos[2];
+                            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let ang = so3_geodesic_angle(&r_new, &last.rot);
+                            let cos = cosine_similarity(&desc, &last.descriptor);
+                            dist >= 0.15 || ang >= 0.12 || cos < 0.96
+                        });
+                    if should_add {
+                        if self.landmarks.len() >= MAX_LOOP_CLOSURE_LANDMARKS {
+                            // Keep landmark 0 (origin anchor) and evict oldest non-origin entry.
+                            if self.landmarks.len() > 1 {
+                                self.landmarks.remove(1);
+                            }
+                        }
+                        self.landmarks.push(VisualLandmarkEntry {
+                            rot: r_new,
+                            pos: t_new,
+                            descriptor: desc,
+                            step_idx: self.step_count,
+                            has_departed: false,
+                        });
+                    }
+                }
+            }
+        }
+
         self.rot = r_new;
         self.pos = t_new;
         self.current_pose()
@@ -770,5 +910,44 @@ mod tests {
         let ang_err = (end.yaw * end.yaw + end.pitch * end.pitch + end.roll * end.roll).sqrt();
         assert!(pos_err < 1e-4, "expected pos_err < 1e-4, got {pos_err}");
         assert!(ang_err < 1e-4, "expected ang_err < 1e-4, got {ang_err}");
+    }
+
+    #[test]
+    fn m139_1_loop_closure_requires_departure_and_closes_27_step_return() {
+        let mut acc = CameraPoseAccumulator::default();
+        let home_desc = vec![1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0];
+        let away_desc = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0];
+        // Slight outbound motion with identical descriptor must NOT prematurely snap before departure.
+        let tiny_step = Pose6DDelta {
+            trans: [0.05, 0.0, 0.0],
+            rot_axis_angle: [0.0, 0.0, 0.0],
+            focal_norm: 0.85,
+        };
+        let _ = acc.integrate_with_landmark(&tiny_step, Some(&home_desc));
+        for _ in 0..8 {
+            let p = acc.integrate_with_landmark(&tiny_step, Some(&home_desc));
+            assert!(p.tx > 0.08, "must accumulate outbound motion without premature snap, got {}", p.tx);
+        }
+        assert_eq!(acc.loop_closure_count(), 0);
+        // Travel far away with distinct descriptor, then return with small drift + home descriptor.
+        let big_out = Pose6DDelta {
+            trans: [0.10, 0.0, 0.0],
+            rot_axis_angle: [0.0, 0.0, 0.0],
+            focal_norm: 0.85,
+        };
+        for _ in 0..5 {
+            let _ = acc.integrate_with_landmark(&big_out, Some(&away_desc));
+        }
+        let drift_back = Pose6DDelta {
+            trans: [-0.15, 0.0, 0.0],
+            rot_axis_angle: [0.0, 0.0, 0.0],
+            focal_norm: 0.85,
+        };
+        for _ in 0..6 {
+            let _ = acc.integrate_with_landmark(&drift_back, Some(&away_desc));
+        }
+        let last = acc.integrate_with_landmark(&tiny_step, Some(&home_desc));
+        assert!(acc.loop_closure_count() >= 1, "expected loop closure after departure + revisit");
+        assert!((last.tx - 0.05).abs() < 0.05, "expected pose snapped near home landmark, got {}", last.tx);
     }
 }

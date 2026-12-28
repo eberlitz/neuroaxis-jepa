@@ -84,6 +84,26 @@ pub(crate) fn parse_f32_flag(args: &[String], flag: &str, default: f32) -> Resul
     Ok(default)
 }
 
+pub(crate) fn parse_nonneg_f32_flag(args: &[String], flag: &str, default: f32) -> Result<f32, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == flag {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| format!("missing value after {flag}"))?;
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|e| format!("invalid float for {flag}: {e}"))?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err(format!("{flag} must be a non-negative finite number"));
+            }
+            return Ok(parsed);
+        }
+        i += 1;
+    }
+    Ok(default)
+}
+
 
 pub(crate) fn read_sysfs_gib(path: &str) -> Option<f64> {
     let raw = fs::read_to_string(path).ok()?;

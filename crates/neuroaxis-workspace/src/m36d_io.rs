@@ -14,6 +14,9 @@ pub const M36D_MAGIC: &[u8; 4] = b"M36D";
 pub const M36D_VERSION: u16 = 1;
 pub const M36D_FLAG_HAS_DEPTH_GT: u16 = 1 << 0;
 pub const M36D_FLAG_HAS_POSE_GT: u16 = 1 << 1;
+/// Set when `inv_depth` comes from a permissive relative-depth teacher (e.g. `Apache-2.0`
+/// `Depth-Anything-V2-Small`): train with scale-and-shift-invariant loss ONLY, never metric `log_l1`.
+pub const M36D_FLAG_SYNTH_DISTILLABLE_DEPTH: u16 = 1 << 2;
 
 #[inline]
 pub fn f16_bits_to_f32(h: u16) -> f32 {
@@ -355,6 +358,25 @@ pub fn relative_pose_t2s_from_c2w(prev: &[f32; 13], cur: &[f32; 13]) -> [f32; 7]
     ]
 }
 
+/// Conjugates a relative `SE(3)` pose delta `(tx, ty, tz, rx, ry, rz, focal_norm)` by the
+/// in-plane camera roll applied by [`rotate_rgb_u8_bilinear`] (`(x', y') = R_z(roll_rad) * (x, y)`),
+/// keeping pose GT exact under continuous `±45°` roll augmentation (`M139-1`).
+pub fn rotate_relative_pose_inplane(pose: [f32; 7], roll_rad: f32) -> [f32; 7] {
+    if roll_rad.abs() <= 1e-6 {
+        return pose;
+    }
+    let (sa, ca) = roll_rad.sin_cos();
+    [
+        ca * pose[0] - sa * pose[1],
+        sa * pose[0] + ca * pose[1],
+        pose[2],
+        ca * pose[3] - sa * pose[4],
+        sa * pose[3] + ca * pose[4],
+        pose[5],
+        pose[6],
+    ]
+}
+
 /// Computes angular error in degrees between two SO(3) rotation vectors `a` and `b`.
 pub fn rotation_vec_error_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dx = a[0] - b[0];
@@ -366,7 +388,7 @@ pub fn rotation_vec_error_deg(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::camera::rodrigues_so3;
+    use crate::camera::{mat3_vec, rodrigues_so3};
 
     #[test]
     fn m136_3_relative_pose_sign_convention_roundtrip() {
@@ -390,5 +412,34 @@ mod tests {
         let rel = relative_pose_t2s_from_c2w(&prev, &cur);
         let err_deg = rotation_vec_error_deg([rel[3], rel[4], rel[5]], [-0.03, 0.08, -0.15]);
         assert!(err_deg < 0.05, "expected <0.05 deg, got {err_deg}");
+    }
+
+    #[test]
+    fn m139_1_roll_covariant_pose_conjugation_exact() {
+        let rel = [0.12_f32, -0.07, 0.25, 0.04, -0.09, 0.02, 0.90];
+        let roll = 0.65_f32;
+        let rz = rodrigues_so3([0.0, 0.0, roll]);
+        let rel_rot = rotate_relative_pose_inplane(rel, roll);
+        let p_cur = [0.3_f32, -0.2, 2.5];
+        let p_cur_rot = mat3_vec(&rz, p_cur);
+        let r_rel = rodrigues_so3([rel[3], rel[4], rel[5]]);
+        let p_prev = mat3_vec(&r_rel, p_cur);
+        let p_prev = [p_prev[0] + rel[0], p_prev[1] + rel[1], p_prev[2] + rel[2]];
+        let p_prev_expected = mat3_vec(&rz, p_prev);
+        let r_rel_rot = rodrigues_so3([rel_rot[3], rel_rot[4], rel_rot[5]]);
+        let p_prev_got = mat3_vec(&r_rel_rot, p_cur_rot);
+        let p_prev_got = [
+            p_prev_got[0] + rel_rot[0],
+            p_prev_got[1] + rel_rot[1],
+            p_prev_got[2] + rel_rot[2],
+        ];
+        for k in 0..3 {
+            assert!(
+                (p_prev_got[k] - p_prev_expected[k]).abs() < 1e-4,
+                "axis {k}: got {} expected {}",
+                p_prev_got[k],
+                p_prev_expected[k]
+            );
+        }
     }
 }
