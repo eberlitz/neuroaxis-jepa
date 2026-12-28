@@ -163,9 +163,9 @@ pub fn run_m64_bench(
             p.is_file().then_some(p)
         },
         device_mode: DedicatedRealizerDeviceMode::CpuQ8,
-        max_new_tokens: 96,
-        retry_temp: 0.35,
-        retry_rep_penalty: 1.12,
+        max_new_tokens: 160,
+        deterministic: true,
+        ..Default::default()
     })
     .map_err(|e| format!("failed loading DedicatedNeuralRealizer: {e}"))?;
     let text_params = 136_474_368usize;

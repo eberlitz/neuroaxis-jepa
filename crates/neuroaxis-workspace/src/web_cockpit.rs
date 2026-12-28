@@ -1154,6 +1154,8 @@ fn handle_http_connection(
                         "vocoder_source": vocoder_out.as_ref().map(|v| format!("{:?}", v.source)),
                         "thought_ir": tel.thought_ir,
                         "thought_ir_sexpr": tel.thought_ir.as_ref().map(|ir| ir.to_sexpr()),
+                        "turn_speech_plan": tel.turn_speech_plan,
+                        "contrast_correction": tel.contrast_correction,
                         "active_concepts": tel.active_concepts.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "recalled_associations": tel.recalled_associations.iter().take(8).map(|(id, l, w)| (id.0, l, w)).collect::<Vec<_>>(),
                         "surprise": tel.prediction_surprise,

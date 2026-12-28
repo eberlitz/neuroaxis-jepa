@@ -1159,6 +1159,8 @@ mod tests {
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 thought_ir: None,
+                turn_speech_plan: None,
+                contrast_correction: None,
                 actions,
             },
             context_state: ws,

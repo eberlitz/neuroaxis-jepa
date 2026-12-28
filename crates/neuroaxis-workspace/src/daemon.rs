@@ -1700,9 +1700,8 @@ impl NeuroaxisDaemon {
                 lora_dir,
                 surface_lexicon_path: lex_path,
                 device_mode: crate::dedicated_realizer::DedicatedRealizerDeviceMode::CpuQ8,
-                max_new_tokens: 96,
-                retry_temp: 0.35,
-                retry_rep_penalty: 1.12,
+                max_new_tokens: 160,
+                ..Default::default()
             };
             match crate::dedicated_realizer::DedicatedNeuralRealizer::load(&dcfg) {
                 Ok(realizer) => {

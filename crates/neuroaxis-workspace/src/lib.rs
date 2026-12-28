@@ -33,6 +33,7 @@ pub mod declarative_index;
 pub mod deep_sleep;
 pub mod dedicated_realizer;
 pub mod dialogue_bench;
+pub mod dialogue_fluid_bench;
 pub mod discourse;
 pub mod discourse_director;
 pub mod discourse_planner;
@@ -54,6 +55,7 @@ pub mod ipc;
 pub mod jepa1;
 pub mod jepa_geom;
 pub mod l3_immersion;
+pub mod m138_sft_gen;
 pub mod l3_immersion_bench;
 pub mod language_learner;
 pub mod m64_bench;
@@ -87,6 +89,7 @@ pub mod sense_head_train;
 pub mod session;
 pub mod soak;
 pub mod sound_imagination;
+pub mod speak_planner;
 pub mod specialists;
 pub mod speaker_encoder;
 pub mod speech_decoder;
@@ -120,11 +123,16 @@ pub use dedicated_realizer::{
     DedicatedNeuralRealizer, DedicatedRealizerConfig, DedicatedRealizerDeviceMode,
     default_m126_realizer_paths,
 };
+pub use m138_sft_gen::{
+    M138CandidateSpeakRecord, M138DistilledSpeakRecord, M138FilterReport,
+    filter_m138_distilled_pairs, generate_m138_conversational_candidates,
+    write_m138_candidates_jsonl,
+};
 pub use realizer_train::{
     CandidateIrRecord, DistilledPairRecord, M126FilterReport, build_m126_bpe_tokenizer,
-    build_m126_stage1_content_given_pack, build_m126_verified_sft_dataset,
-    filter_m126_distilled_pairs, generate_m126_candidate_irs, import_canonical_fp32_to_bpk,
-    realize_ir_multivariant_natural, train_realizer_lora_pack, write_candidate_irs_jsonl,
+    build_m126_stage1_content_given_pack, filter_m126_distilled_pairs,
+    generate_m126_candidate_irs, import_canonical_fp32_to_bpk, train_realizer_lora_pack,
+    write_candidate_irs_jsonl,
 };
 pub use thought_realizer_bench::{
     BrainIrAudit, CfParityReport, JabberParityReport, M126_REALIZER_SUITE_VERSION,
@@ -188,6 +196,13 @@ pub use dialogue_bench::{
     print_dialogue_bench_report, print_noisy_dialogue_bench_comparison,
     print_noisy_dialogue_bench_report, run_dialogue_bench, run_dialogue_live_session_check,
 };
+pub use dialogue_fluid_bench::{
+    DialogueFluidBenchReport, DialogueFluidBrainMetrics, DialogueFluidCategory,
+    DialogueFluidRealizerMetrics, DialogueFluidScenario, DialogueFluidTurnResult,
+    DialogueFluidTurnSpec, M138_DIALOGUE_FLUID_SUITE_VERSION, build_m138_dialogue_fluid_suite,
+    dialogue_fluid_eval_dedup_texts, print_dialogue_fluid_comparison,
+    print_dialogue_fluid_report, run_dialogue_fluid_bench,
+};
 pub use wernicke::{
     WERNICKE_CHECKPOINT_REL, WERNICKE_META_REL, WernickeConfig, WernickeHead, WernickeMeta,
     WernickePrediction, WernickeSpanRole, WernickeTrainConfig, WernickeTrainReport,
@@ -204,6 +219,15 @@ pub use discourse_director::{
 };
 pub use discourse_planner::{
     PlannedThoughtTrajectory, ThoughtTrajectorySummary, plan_thought_ir_trajectory_for_thought,
+};
+pub use speak_planner::{
+    SpeakerSelfFacts, SpeakerSelfQuery, build_clean_abstain_intent,
+    build_clean_clarification_intent, build_compare_intents, build_correction_intents,
+    build_empathize_intent, build_greet_intent, build_meta_dialogue_recap_intent,
+    build_share_affect_intent, clean_exact_lang_label, detect_affect_query, detect_compare_query,
+    detect_followup_request, detect_greeting_clause, detect_meta_dialogue_recap,
+    detect_personal_statement, detect_speaker_self_query, enforce_non_empty_speak_intent,
+    extract_clean_gap_entity, extract_speaker_self_facts, next_novel_fact_for_subject,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

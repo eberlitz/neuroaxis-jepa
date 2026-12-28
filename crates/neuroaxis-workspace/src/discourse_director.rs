@@ -15,7 +15,9 @@ use burn::nn::{Embedding, EmbeddingConfig, Gelu, LayerNorm, LayerNormConfig, Lin
 use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::activation;
-use neuroaxis_core::{DEFAULT_CONCEPT_DIM, LanguageTag, cosine_similarity, stable_hash};
+use neuroaxis_core::{
+    DEFAULT_CONCEPT_DIM, LanguageTag, SpeakIntent, cosine_similarity, stable_hash,
+};
 use neuroaxis_grounding::{
     ContextualTextConfig, ContextualTextEncoder, load_module_checkpoint_cast,
     save_module_checkpoint_fp32,
@@ -23,7 +25,6 @@ use neuroaxis_grounding::{
 use serde::{Deserialize, Serialize};
 
 use crate::dialogue_bench::dialogue_eval_dedup_terms;
-use crate::discourse_planner::EventPragmaticFrame;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel};
 
 pub const DISCOURSE_DIRECTOR_CHECKPOINT_REL: &str = "data/checkpoints/discourse_director_512d.bpk";
@@ -1651,7 +1652,7 @@ pub struct DiscourseTrajectoryStep {
     pub action_probs: [f32; DISCOURSE_DIRECTOR_NUM_ACTIONS],
     pub z_pred: Vec<f32>,
     pub anchor_cosine: f32,
-    pub frame: Option<EventPragmaticFrame>,
+    pub intent: Option<SpeakIntent>,
     pub reanchored: bool,
 }
 
@@ -1678,7 +1679,7 @@ pub fn run_anchored_discourse_rollout<F>(
     mut ground_fn: F,
 ) -> Result<DiscourseTrajectory, WorkspaceError>
 where
-    F: FnMut(usize, &[f32]) -> Option<(EventPragmaticFrame, Vec<f32>)>,
+    F: FnMut(usize, &[f32]) -> Option<(SpeakIntent, Vec<f32>)>,
 {
     let dim = director.dim();
     let k_slots = director.num_slots();
@@ -1722,7 +1723,7 @@ where
                     action_probs: probs,
                     z_pred,
                     anchor_cosine: anc_c,
-                    frame: None,
+                    intent: None,
                     reanchored: false,
                 });
                 halted_by_yield = true;
@@ -1747,7 +1748,7 @@ where
                     action_probs: probs,
                     z_pred,
                     anchor_cosine: anc_c,
-                    frame: None,
+                    intent: None,
                     reanchored: false,
                 });
             }
@@ -1755,8 +1756,8 @@ where
                 consecutive_think = 0;
                 spoken += 1;
                 let grounded = ground_fn(step, &z_pred);
-                let (frame, next_z, reanchored) = match grounded {
-                    Some((f, zg)) => {
+                let (intent, next_z, reanchored) = match grounded {
+                    Some((it, zg)) => {
                         let zg_n = l2_norm_vec(zg);
                         // Re-anchor top fast slots with hippocampal grounded vector to prevent drift.
                         for s in 0..k_slots.min(8) {
@@ -1765,7 +1766,7 @@ where
                                 slots[off + d] = 0.5 * slots[off + d] + 0.5 * zg_n[d];
                             }
                         }
-                        (Some(f), zg_n, true)
+                        (Some(it), zg_n, true)
                     }
                     None => (None, z_pred.clone(), false),
                 };
@@ -1779,7 +1780,7 @@ where
                     action_probs: probs,
                     z_pred,
                     anchor_cosine: anc_c,
-                    frame,
+                    intent,
                     reanchored,
                 });
             }
@@ -1937,9 +1938,12 @@ mod tests {
             false,
             &dev,
             |step, _z_pred| {
-                let mut f = EventPragmaticFrame::empty("en");
-                f.grounded_answer = Some(format!("clause {step}"));
-                Some((f, z_anc.clone()))
+                let it = SpeakIntent {
+                    target_lang: LanguageTag::en(),
+                    topic: Some(format!("clause {step}")),
+                    ..SpeakIntent::default()
+                };
+                Some((it, z_anc.clone()))
             },
         )
         .expect("rollout");

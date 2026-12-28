@@ -1201,6 +1201,8 @@ mod tests {
                     is_imagination: false,
                     affect: AffectSnapshot::default(),
                     thought_ir: None,
+                    turn_speech_plan: None,
+                    contrast_correction: None,
                     actions,
                 },
             }

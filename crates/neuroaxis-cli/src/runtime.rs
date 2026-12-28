@@ -23,9 +23,9 @@ use neuroaxis_workspace::{
     StudyJobKind, StudyJobSpec, TactilePipeline,
     UdpSensorMotorBridge, VisionFileOrFramePipeline, VisionInputPipeline, VoiceProsodyConfig,
     VoiceSynthesisRequest, WorkspaceConfig, WorkspaceModel, encode_sensor_packet,
-    motor_packet_from_decision, normalize_utterance_for_engine, play_wav_nonblocking,
+    motor_packet_from_decision, play_wav_nonblocking,
     read_metrics_history, rgb_frame_from_packet,
-    run_soak_campaign, save_live_session, segment_clauses, study_jobs_from_curriculum, train_jepa_steps,
+    run_soak_campaign, save_live_session, study_jobs_from_curriculum, train_jepa_steps,
 };
 
 use crate::common::*;
@@ -1140,9 +1140,8 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             } else {
                 neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
             },
-            max_new_tokens: 96,
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            max_new_tokens: 160,
+            ..Default::default()
         };
         let r = neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg)
             .map_err(|e| format!("failed to load DedicatedNeuralRealizer: {e}"))?;
@@ -1301,9 +1300,8 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     } else {
                         neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
                     },
-                    max_new_tokens: 96,
-                    retry_temp: 0.35,
-                    retry_rep_penalty: 1.12,
+                    max_new_tokens: 160,
+                    ..Default::default()
                 };
                 match neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg) {
                     Ok(r) => {
@@ -1823,29 +1821,13 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
         }
 
         let cur_lang = engine.preferred_lang().clone();
-        let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
-        let clauses = segment_clauses(&norm.normalized);
-        let last_tel = if clauses.len() > 1 {
-            let traces = engine
-                .step_paragraph(&cur_lang, trimmed)
-                .map_err(|e| format!("paragraph step failed: {e}"))?;
-            for t in &traces {
-                print_telemetry(t);
-            }
-            traces.into_iter().last()
-        } else {
-            let t = engine
-                .step(SensoryInput::Utterance {
-                    lang: cur_lang,
-                    text: trimmed.to_string(),
-                })
-                .map_err(|e| format!("step failed: {e}"))?;
-            print_telemetry(&t);
-            Some(t)
-        };
-        if let Some(tel) = last_tel {
+        let tel = engine
+            .step_user_turn(&cur_lang, trimmed)
+            .map_err(|e| format!("user turn failed: {e}"))?;
+        print_telemetry(&tel);
+        {
             let mut broca_utterance: Option<neuroaxis_workspace::RealizedUtterance> = None;
-            if show_thought_ir || broca_realizer.is_some() {
+            let plan = tel.turn_speech_plan.clone().unwrap_or_else(|| {
                 let ir = tel.thought_ir.clone().unwrap_or_else(|| {
                     engine.build_thought_ir(
                         &tel,
@@ -1853,44 +1835,25 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                         engine.discourse_memory().current_speaker().map(|(id, _)| *id),
                     )
                 });
-                if show_thought_ir {
-                    println!("  [ThoughtIR] {}", ir.to_sexpr());
-                    if show_thought_ir_json {
-                        if let Ok(j) = ir.to_json_pretty() {
-                            println!("{j}");
-                        }
-                    }
+                neuroaxis_core::TurnSpeechPlan {
+                    steps: vec![
+                        neuroaxis_core::ThoughtStepAction::Speak(
+                            neuroaxis_core::SpeakIntent::from_thought_ir(&ir),
+                        ),
+                        neuroaxis_core::ThoughtStepAction::Yield,
+                    ],
                 }
-                if let Some(ref realizer) = broca_realizer {
-                    match realizer.realize(&ir) {
-                        Ok(ut) => {
-                            let fb = ut
-                                .fallback_reason
-                                .as_deref()
-                                .map(|r| format!(" [fallback: {r}]"))
-                                .unwrap_or_default();
-                            println!(
-                                "  [Broca/{:?} {:.0}ms]{fb}: {}",
-                                ut.backend, ut.latency_ms, ut.text
-                            );
-                            if !ut.faithfulness.faithful {
-                                println!(
-                                    "  [Faithfulness WARN]: {}",
-                                    ut.faithfulness.warnings.join("; ")
-                                );
-                            }
-                            broca_utterance = Some(ut);
-                        }
-                        Err(e) => {
-                            println!("  [Broca ERROR]: {e}");
-                        }
+            });
+            if show_thought_ir {
+                for it in plan.speak_intents() {
+                    println!("  [SpeakIntent] {}", it.to_sexpr());
+                }
+                if show_thought_ir_json {
+                    if let Ok(j) = plan.primary_thought_ir().to_json_pretty() {
+                        println!("{j}");
                     }
                 }
             }
-            // Preserves Option 2 zero-memory-write isolation: never calls
-            // `engine.record_verified_dialogue_turn` for `broca_realizer` utterances.
-            let mut spoken_reply =
-                select_chat_spoken_reply(broca_utterance.as_ref(), &tel.actions);
             let thought = neuroaxis_core::ThoughtState {
                 epoch: tel.epoch,
                 elapsed_ms: 0,
@@ -1899,10 +1862,68 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                 is_idle: false,
                 idle_streak: 0,
                 sleep_cycles: engine.sleep_cycles(),
-                telemetry: tel,
+                telemetry: tel.clone(),
                 context_state: engine.context_state().to_vec(),
                 memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
             };
+            let voice_enabled = enable_voice && !disable_voice;
+            if let Some(ref realizer) = broca_realizer {
+                let mut parts: Vec<String> = Vec::new();
+                let mut last_ut: Option<neuroaxis_workspace::RealizedUtterance> = None;
+                let stream_res = realizer.realize_speak_plan_streaming(
+                    &plan,
+                    &mut |idx, _intent, ut| {
+                        let fb = ut
+                            .fallback_reason
+                            .as_deref()
+                            .map(|r| format!(" [fallback: {r}]"))
+                            .unwrap_or_default();
+                        if idx == 0 {
+                            print!("  [Broca/{:?} {:.0}ms]{fb}: {}", ut.backend, ut.latency_ms, ut.text);
+                        } else {
+                            print!(" {}", ut.text);
+                        }
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        if !ut.faithfulness.faithful {
+                            println!(
+                                "\n  [Faithfulness WARN]: {}",
+                                ut.faithfulness.warnings.join("; ")
+                            );
+                        }
+                        if !ut.text.trim().is_empty() {
+                            parts.push(ut.text.trim().to_string());
+                            if voice_enabled && voice_synth.is_some() {
+                                speak_chat_reply(
+                                    voice_synth.as_ref(),
+                                    &engine,
+                                    &session_dir,
+                                    &thought,
+                                    ut.text.trim(),
+                                    true,
+                                );
+                            }
+                        }
+                        last_ut = Some(ut.clone());
+                    },
+                );
+                match stream_res {
+                    Ok(_) => {
+                        println!();
+                        if let Some(mut u) = last_ut {
+                            u.text = parts.join(" ");
+                            broca_utterance = Some(u);
+                        }
+                    }
+                    Err(e) => {
+                        println!("  [Broca ERROR]: {e}");
+                    }
+                }
+            }
+            // Preserves Option 2 zero-memory-write isolation: never calls
+            // `engine.record_verified_dialogue_turn` for `broca_realizer` utterances.
+            let mut spoken_reply =
+                select_chat_spoken_reply(broca_utterance.as_ref(), &tel.actions);
+            let mut already_voiced = voice_enabled && voice_synth.is_some() && broca_utterance.is_some();
             if let Some(ref mut tb) = talker_bridge {
                 if let Some(out) =
                     tb.verbalize_thought_with_latent(&thought, engine.workspace_summary())
@@ -1918,18 +1939,21 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     );
                     if !out.text.trim().is_empty() {
                         spoken_reply = Some(out.text.clone());
+                        already_voiced = false;
                     }
                 }
             }
-            if let Some(ref reply_txt) = spoken_reply {
-                speak_chat_reply(
-                    voice_synth.as_ref(),
-                    &engine,
-                    &session_dir,
-                    &thought,
-                    reply_txt,
-                    enable_voice && !disable_voice,
-                );
+            if !already_voiced {
+                if let Some(ref reply_txt) = spoken_reply {
+                    speak_chat_reply(
+                        voice_synth.as_ref(),
+                        &engine,
+                        &session_dir,
+                        &thought,
+                        reply_txt,
+                        voice_enabled,
+                    );
+                }
             }
             if let Some(ref mut iv) = inner_voice_loop {
                 iv.output_mut().observe_external_stimulus();
@@ -2537,23 +2561,60 @@ fn run_chat_attached(
             continue;
         }
 
-        let norm = normalize_utterance_for_engine(trimmed, &cur_lang);
-        let clauses = segment_clauses(&norm.normalized);
-        let t = if clauses.len() > 1 {
-            client
-                .step_paragraph_and_wait(cur_lang.clone(), trimmed.to_string())
-                .map_err(|e| format!("paragraph step failed: {e}"))?
-        } else {
-            client
-                .step_and_wait(SensoryInput::Utterance {
-                    lang: cur_lang.clone(),
-                    text: trimmed.to_string(),
-                })
-                .map_err(|e| format!("step failed: {e}"))?
-        };
+        let t = client
+            .step_paragraph_and_wait(cur_lang.clone(), trimmed.to_string())
+            .map_err(|e| format!("step failed: {e}"))?;
         print_telemetry(&t.telemetry);
         if show_thought_ir || broca_realizer.is_some() {
-            if let Some(ref ir) = t.telemetry.thought_ir {
+            if let Some(ref plan) = t.telemetry.turn_speech_plan {
+                if show_thought_ir {
+                    for (idx, intent) in plan.speak_intents().enumerate() {
+                        println!("  [SpeakIntent {idx}] {}", intent.to_sexpr());
+                        if show_thought_ir_json {
+                            if let Ok(j) = serde_json::to_string_pretty(intent) {
+                                println!("{j}");
+                            }
+                        }
+                    }
+                }
+                if let Some(ref realizer) = broca_realizer {
+                    use neuroaxis_workspace::ThoughtIrRealizer;
+                    let mut stream_err = None;
+                    let res = realizer.realize_speak_plan_streaming(
+                        plan,
+                        &mut |idx, _intent, ut| {
+                            let fb = ut
+                                .fallback_reason
+                                .as_deref()
+                                .map(|r| format!(" [fallback: {r}]"))
+                                .unwrap_or_default();
+                            if idx == 0 {
+                                print!(
+                                    "  [Broca/{:?} {:.0}ms]{fb}: {}",
+                                    ut.backend, ut.latency_ms, ut.text
+                                );
+                            } else {
+                                print!(" {}", ut.text);
+                            }
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            if !ut.faithfulness.faithful {
+                                println!(
+                                    "\n  [Faithfulness WARN]: {}",
+                                    ut.faithfulness.warnings.join("; ")
+                                );
+                            }
+                        },
+                    );
+                    if let Err(e) = res {
+                        stream_err = Some(e);
+                    } else {
+                        println!();
+                    }
+                    if let Some(e) = stream_err {
+                        println!("  [Broca ERROR]: {e}");
+                    }
+                }
+            } else if let Some(ref ir) = t.telemetry.thought_ir {
                 if show_thought_ir {
                     println!("  [ThoughtIR] {}", ir.to_sexpr());
                     if show_thought_ir_json {

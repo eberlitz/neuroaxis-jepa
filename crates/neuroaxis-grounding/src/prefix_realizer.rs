@@ -361,6 +361,46 @@ impl RealizerBpeTokenizer {
         out
     }
 
+    /// Encodes an optional read-only `<ctx>...</ctx>` prefix followed by `<ir>...</ir>` (`M138`).
+    /// When `ctx` is `None` or blank, matches [`Self::encode_ir_prefix`] token-for-token so
+    /// context-free `EmitCodeEdit` (`M134`) weights and LoRAs stay 100% compatible.
+    pub fn encode_ctx_and_ir_prefix(&self, ctx: Option<&str>, ir_sexpr: &str) -> Vec<u16> {
+        let clean_ctx = ctx.map(str::trim).filter(|s| !s.is_empty());
+        let Some(c) = clean_ctx else {
+            return self.encode_ir_prefix(ir_sexpr);
+        };
+        let mut out = Vec::with_capacity((c.len() + ir_sexpr.len()) / 2 + 8);
+        out.push(REALIZER_BOS_ID);
+        out.push(REALIZER_CTX_OPEN_ID);
+        for ch in pretokenize_polyglot_text_code(c) {
+            self.encode_chunk(ch, &mut out);
+        }
+        out.push(REALIZER_CTX_CLOSE_ID);
+        out.push(REALIZER_IR_OPEN_ID);
+        for ch in pretokenize_polyglot_text_code(ir_sexpr) {
+            self.encode_chunk(ch, &mut out);
+        }
+        out.push(REALIZER_IR_CLOSE_ID);
+        out
+    }
+
+    /// Encodes `(ctx, ir_sexpr, out_text)` for `M138` Stage-2 SFT training.
+    pub fn encode_ctx_pair(
+        &self,
+        ctx: Option<&str>,
+        ir_sexpr: &str,
+        out_text: &str,
+    ) -> (Vec<u16>, usize) {
+        let mut tokens = self.encode_ctx_and_ir_prefix(ctx, ir_sexpr);
+        let prefix_len = tokens.len();
+        tokens.push(REALIZER_OUT_ID);
+        for ch in pretokenize_polyglot_text_code(out_text) {
+            self.encode_chunk(ch, &mut tokens);
+        }
+        tokens.push(REALIZER_EOS_ID);
+        (tokens, prefix_len)
+    }
+
     /// Encodes `(ir_sexpr, out_text)` as:
     /// `([<bos>, <ir>, ..ir.., </ir>, <out>, ..out.., <eos>], prefix_len)`
     /// where `tokens[0..prefix_len]` is the bidirectional prefix and `tokens[prefix_len] == <out>`.
@@ -4292,5 +4332,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m138_encode_ctx_and_ir_prefix_compat_and_bounds() {
+        let tok = RealizerBpeTokenizer::byte_only(384);
+        let ir = "(thought :v 1 :act emit-code-edit :lang en)";
+        let plain = tok.encode_ir_prefix(ir);
+        assert_eq!(tok.encode_ctx_and_ir_prefix(None, ir), plain);
+        assert_eq!(tok.encode_ctx_and_ir_prefix(Some("   "), ir), plain);
+
+        let with_ctx = tok.encode_ctx_and_ir_prefix(Some("lang=en mood=calm"), ir);
+        assert_eq!(with_ctx[0], REALIZER_BOS_ID);
+        assert_eq!(with_ctx[1], REALIZER_CTX_OPEN_ID);
+        let close_pos = with_ctx
+            .iter()
+            .position(|&id| id == REALIZER_CTX_CLOSE_ID)
+            .expect("ctx close token");
+        assert_eq!(with_ctx[close_pos + 1], REALIZER_IR_OPEN_ID);
+        assert_eq!(*with_ctx.last().expect("ir close"), REALIZER_IR_CLOSE_ID);
+
+        let (pair, prefix_len) = tok.encode_ctx_pair(Some("lang=en"), ir, "Hello there.");
+        assert_eq!(prefix_len, tok.encode_ctx_and_ir_prefix(Some("lang=en"), ir).len());
+        assert_eq!(pair[prefix_len], REALIZER_OUT_ID);
+        assert_eq!(*pair.last().expect("eos"), REALIZER_EOS_ID);
     }
 }

@@ -1083,7 +1083,12 @@ impl RuntimeWorkerState {
             self.execute_one_step(engine, pending_in, pending_src, pending_reply);
         }
         let t0 = Instant::now();
-        match engine.step_paragraph_with_source(&lang, &text, source) {
+        let step_res = if source == RelationSource::HumanDirect {
+            engine.step_user_turn(&lang, &text).map(|tel| vec![tel])
+        } else {
+            engine.step_paragraph_with_source(&lang, &text, source)
+        };
+        match step_res {
             Ok(telemetries) => {
                 if telemetries.is_empty() {
                     self.execute_one_step(

@@ -1376,6 +1376,8 @@ fn verify_zero_memory_writes_via_routed_decoder(
             is_imagination: false,
             affect: neuroaxis_core::AffectSnapshot::default(),
             thought_ir: Some(sample_ir.clone()),
+            turn_speech_plan: None,
+            contrast_correction: None,
             actions: vec![CognitiveAction::EmitConceptualResponse {
                 active_concepts: Vec::new(),
                 summary: "probe".to_string(),

@@ -1363,6 +1363,8 @@ pub fn run_cognitive_eval(
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 thought_ir: None,
+                turn_speech_plan: None,
+                contrast_correction: None,
                 actions: Vec::new(),
             },
             context_state: vec![0.0; dim],

@@ -1253,7 +1253,13 @@ impl LeveltSelfMonitor {
             // Always flag glued copy spans even when no lexicon is attached.
             let is_glued = lower_spans.iter().any(|sp| {
                 if let Some(rest) = w.strip_prefix(sp.as_str()) {
-                    rest.chars().count() >= 2 && rest != "es" && rest != "en"
+                    rest.chars().count() >= 2
+                        && !matches!(
+                            rest,
+                            "es" | "en" | "ing" | "ed" | "er" | "ers" | "ly"
+                                | "ando" | "endo" | "indo" | "ado" | "ada" | "ados" | "adas"
+                                | "ung" | "ten" | "st"
+                        )
                 } else {
                     false
                 }
@@ -1654,6 +1660,8 @@ mod tests {
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 thought_ir: None,
+                turn_speech_plan: None,
+                contrast_correction: None,
                 actions,
             },
             context_state: ws,
@@ -2245,6 +2253,8 @@ mod tests {
                     verbatim_spans: vec!["river".to_string()],
                     ..Default::default()
                 }),
+                turn_speech_plan: None,
+                contrast_correction: None,
                 actions: Vec::new(),
             },
             context_state: river_emb.clone(),

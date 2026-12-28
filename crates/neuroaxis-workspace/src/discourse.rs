@@ -2,7 +2,7 @@
 //! technical/diff hygiene, clause segmentation, rolling working-memory coreference,
 //! and table-driven EN/PT typed relation induction without an LLM or separate code brain.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use neuroaxis_core::{
     CognitiveAction, ConceptId, EpisodeRoles, LanguageTag, PartOfSpeech, SemanticCategory,
@@ -355,6 +355,10 @@ pub struct DiscourseMemory {
     active_topic_vec: Vec<f32>,
     /// Bounded top-12 grounded content concepts with decaying weights (`M102`).
     active_topic_concepts: Vec<(ConceptId, f32)>,
+    /// Spoken `(subject, relation, object)` triples excluded from subsequent follow-ups (`M138`).
+    spoken_triples: HashSet<(ConceptId, SemanticRelationKind, ConceptId)>,
+    /// Recent user-facing spoken surface sentences for cross-turn anaphora (`<prev>`, `M138`).
+    last_spoken_sentences: VecDeque<String>,
 }
 
 impl DiscourseMemory {
@@ -370,6 +374,50 @@ impl DiscourseMemory {
         self.last_topic = None;
         self.active_topic_vec.clear();
         self.active_topic_concepts.clear();
+        self.spoken_triples.clear();
+        self.last_spoken_sentences.clear();
+    }
+
+    /// Records a `(subject, relation, object)` triple already communicated in this conversation
+    /// so `Elaborate` / `"Tell me more"` follow-ups strictly exclude it (`M138`).
+    pub fn record_spoken_triple(
+        &mut self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        object: ConceptId,
+    ) {
+        self.spoken_triples.insert((subject, relation, object));
+    }
+
+    /// Returns `true` when `(subject, relation, object)` was already spoken in this conversation.
+    pub fn was_triple_spoken(
+        &self,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        object: ConceptId,
+    ) -> bool {
+        self.spoken_triples.contains(&(subject, relation, object))
+    }
+
+    /// Clears spoken-triple novelty tracking (e.g. on explicit `/reset`).
+    pub fn clear_spoken_triples(&mut self) {
+        self.spoken_triples.clear();
+    }
+
+    /// Tracks the last 2 spoken sentences for cross-turn `<ctx> prev: "..." </ctx>` (`M138`).
+    pub fn record_spoken_sentence(&mut self, sentence: &str) {
+        let s = sentence.trim();
+        if s.is_empty() {
+            return;
+        }
+        self.last_spoken_sentences.push_back(s.to_string());
+        while self.last_spoken_sentences.len() > 2 {
+            self.last_spoken_sentences.pop_front();
+        }
+    }
+
+    pub fn last_spoken_sentences(&self) -> Vec<String> {
+        self.last_spoken_sentences.iter().cloned().collect()
     }
 
     pub fn active_topic_vec(&self) -> &[f32] {
@@ -1314,13 +1362,17 @@ pub fn try_handle_contrast_repair(
     grammar: &GrammarRuleStore,
 ) -> Option<ContrastRepairResult> {
     let trimmed = text.trim().trim_end_matches(['.', '!']);
-    // Strip conversational correction openers so natural EN/PT phrasing matches cleanly (`M112`).
+    // Strip conversational correction openers so natural EN/PT/ES/DE phrasing matches cleanly (`M112`, `M138`).
     let trimmed_lc = trimmed.to_lowercase();
     let trimmed = if let Some(rest) = trimmed_lc
         .strip_prefix("actually,")
         .or_else(|| trimmed_lc.strip_prefix("actually "))
         .or_else(|| trimmed_lc.strip_prefix("na verdade,"))
         .or_else(|| trimmed_lc.strip_prefix("na verdade "))
+        .or_else(|| trimmed_lc.strip_prefix("en realidad,"))
+        .or_else(|| trimmed_lc.strip_prefix("en realidad "))
+        .or_else(|| trimmed_lc.strip_prefix("eigentlich,"))
+        .or_else(|| trimmed_lc.strip_prefix("eigentlich "))
     {
         let off = trimmed.len().saturating_sub(rest.len());
         trimmed.get(off..).map(str::trim).unwrap_or(trimmed)

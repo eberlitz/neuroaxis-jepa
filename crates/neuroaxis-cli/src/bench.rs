@@ -1670,8 +1670,8 @@ fn run_bench_live_inference(
                 surface_lexicon_path: None,
                 device_mode: neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8,
                 max_new_tokens: 48,
-                retry_temp: 0.35,
-                retry_rep_penalty: 1.12,
+                deterministic: true,
+                ..Default::default()
             },
         )
         .map_err(|e| format!("realizer load: {e}"))?;
@@ -3034,9 +3034,9 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
             lora_dir: realizer_lora_dir,
             surface_lexicon_path: surface_lexicon_path.clone(),
             device_mode,
-            max_new_tokens: max_tokens.min(96),
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            max_new_tokens: max_tokens.min(160),
+            deterministic: true,
+            ..Default::default()
         };
         let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
             .map_err(|e| format!("failed to load DedicatedNeuralRealizer: {e}"))?;
@@ -3133,6 +3133,223 @@ pub(crate) fn run_realizer_bench_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn run_dialogue_fluid_bench_cli(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_optional_path_flag(args, "--session")?
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let realizer_ckpt = parse_optional_path_flag(args, "--realizer-ckpt")?;
+    let realizer_bpe = parse_optional_path_flag(args, "--realizer-bpe")?;
+    let realizer_lora_dir = parse_optional_path_flag(args, "--realizer-lora-dir")?;
+    let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
+    let broca_ep = parse_broca_endpoint_flags_explicit_only(args)?;
+    let brain_only = args.iter().any(|a| a == "--brain-only");
+    let _deterministic = args.iter().any(|a| a == "--deterministic");
+    let show_samples = args.iter().any(|a| a == "--show-samples");
+    let strict_gates = args.iter().any(|a| a == "--strict-gates");
+    let compare_path = parse_optional_path_flag(args, "--compare")?;
+    let out_path = parse_optional_path_flag(args, "--out")?
+        .or(parse_optional_path_flag(args, "--json")?);
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let timeout_ms = parse_usize_flag(args, "--timeout-ms", 30_000)? as u64;
+    let max_tokens = parse_usize_flag(args, "--max-tokens", 160)?;
+
+    let (device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let (mut engine, _) = load_engine_for_session_with_options(
+        &session_dir,
+        false,
+        max_concepts,
+        device,
+        EngineLoadOptions {
+            prefer_core_v3: true,
+            execution_mode: neuroaxis_core::ExecutionMode::Deliberative,
+        },
+    )?;
+
+    let lex_path = data_root.join("checkpoints/surface_lexicon.tsv");
+    let surface_lexicon_path = lex_path.is_file().then_some(lex_path);
+
+    let report = if brain_only {
+        neuroaxis_workspace::run_dialogue_fluid_bench(
+            &mut engine,
+            None,
+            "brain-only",
+            &session_dir.display().to_string(),
+            0.0,
+            0.0,
+            surface_lexicon_path.as_deref(),
+        )?
+    } else if let Some(ep) = broca_ep {
+        let model = match &ep {
+            neuroaxis_workspace::LocalBrocaEndpoint::HttpOpenAiCompat { model, .. } => {
+                model.clone()
+            }
+            neuroaxis_workspace::LocalBrocaEndpoint::UnixSocket(_) => "local-unix".to_string(),
+        };
+        let ep_desc = ep.describe();
+        let bcfg = neuroaxis_workspace::LocalBrocaConfig::for_endpoint(ep)
+            .with_timeout_ms(timeout_ms)
+            .with_max_tokens(max_tokens);
+        let realizer = neuroaxis_workspace::LocalBrocaRealizer::new(bcfg);
+        neuroaxis_workspace::run_dialogue_fluid_bench(
+            &mut engine,
+            Some(&realizer),
+            &model,
+            &ep_desc,
+            0.0,
+            0.0,
+            surface_lexicon_path.as_deref(),
+        )?
+    } else {
+        let (ckpt_path, bpe_path, default_lora) = if let Some(ckpt) = realizer_ckpt {
+            let bpe = realizer_bpe.unwrap_or_else(|| {
+                neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt)
+            });
+            (ckpt, bpe, realizer_lora_dir)
+        } else if let Some((ckpt, bpe, lora)) = neuroaxis_workspace::dedicated_realizer::default_realizer_paths(&data_root) {
+            (ckpt, bpe, realizer_lora_dir.or(lora))
+        } else {
+            return Err("no realizer checkpoint found; pass --realizer-ckpt or --brain-only".to_string());
+        };
+        let device_mode = if realizer_gpu {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+        } else {
+            neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+        };
+        let dcfg = neuroaxis_workspace::DedicatedRealizerConfig {
+            ckpt_path: ckpt_path.clone(),
+            bpe_path,
+            lora_dir: default_lora,
+            surface_lexicon_path: surface_lexicon_path.clone(),
+            device_mode,
+            max_new_tokens: max_tokens,
+            deterministic: _deterministic,
+            ..Default::default()
+        };
+        let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+            .map_err(|e| format!("failed to load DedicatedNeuralRealizer: {e}"))?;
+        let vram_mib = if realizer_gpu { realizer.model_size_mib() } else { 0.0 };
+        neuroaxis_workspace::run_dialogue_fluid_bench(
+            &mut engine,
+            Some(&realizer),
+            realizer.model_id(),
+            &ckpt_path.display().to_string(),
+            realizer.model_size_mib(),
+            vram_mib,
+            surface_lexicon_path.as_deref(),
+        )?
+    };
+
+    neuroaxis_workspace::print_dialogue_fluid_report(&report, show_samples);
+
+    if let Some(base_path) = compare_path {
+        let raw = fs::read_to_string(&base_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", base_path.display()))?;
+        let base: neuroaxis_workspace::DialogueFluidBenchReport = serde_json::from_str(&raw)
+            .map_err(|e| format!("failed to parse baseline {}: {e}", base_path.display()))?;
+        neuroaxis_workspace::print_dialogue_fluid_comparison(&base, &report);
+    }
+
+    if let Some(out) = out_path {
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out, body)
+            .map_err(|e| format!("failed to write {}: {e}", out.display()))?;
+        println!("Wrote M138 dialogue-fluid benchmark JSON to {}", out.display());
+    }
+
+    if strict_gates {
+        let b = &report.brain;
+        let r = &report.realizer;
+        let mut fails = Vec::new();
+        if !report.zero_mem_writes {
+            fails.push("zero_mem_writes=false".to_string());
+        }
+        if b.empty_speak_intents > 0 {
+            fails.push(format!("empty_speak_intents={}", b.empty_speak_intents));
+        }
+        if b.sentence_gaps > 0 {
+            fails.push(format!("sentence_gaps={}", b.sentence_gaps));
+        }
+        if b.raw_id_leaks > 0 {
+            fails.push(format!("raw_id_leaks={}", b.raw_id_leaks));
+        }
+        if b.cross_lang_gloss_leaks > 0 {
+            fails.push(format!("cross_lang_gloss_leaks={}", b.cross_lang_gloss_leaks));
+        }
+        if b.followup_repeat_rate > 0.0 {
+            fails.push(format!("followup_repeat_rate={:.3}", b.followup_repeat_rate));
+        }
+        if b.compound_greeting_affect_pct < 100.0 {
+            fails.push(format!("compound_greeting_affect_pct={:.1}", b.compound_greeting_affect_pct));
+        }
+        if b.contrast_correction_pct < 100.0 {
+            fails.push(format!("contrast_correction_pct={:.1}", b.contrast_correction_pct));
+        }
+        if b.compare_split_pct < 100.0 {
+            fails.push(format!("compare_split_pct={:.1}", b.compare_split_pct));
+        }
+        if b.personal_stmt_pct < 100.0 {
+            fails.push(format!("personal_stmt_pct={:.1}", b.personal_stmt_pct));
+        }
+        if b.meta_dialogue_pct < 100.0 {
+            fails.push(format!("meta_dialogue_pct={:.1}", b.meta_dialogue_pct));
+        }
+        if b.affect_alignment_pct < 100.0 {
+            fails.push(format!("affect_alignment_pct={:.1}", b.affect_alignment_pct));
+        }
+        if !report.brain_only {
+            if r.faithful_pct < 92.0 {
+                fails.push(format!("faithful_pct={:.1}", r.faithful_pct));
+            }
+            if r.fluent_faithful_pct < 90.0 {
+                fails.push(format!("fluent_faithful_pct={:.1}", r.fluent_faithful_pct));
+            }
+            if r.distinct_2 < 0.85 {
+                fails.push(format!("distinct_2={:.3}", r.distinct_2));
+            }
+            if r.repeated_opener_pct > 15.0 {
+                fails.push(format!("repeated_opener_pct={:.1}", r.repeated_opener_pct));
+            }
+            if r.polarity_inversions > 0 {
+                fails.push(format!("polarity_inversions={}", r.polarity_inversions));
+            }
+            if r.extra_entity_cases > 0 {
+                fails.push(format!("extra_entity_cases={}", r.extra_entity_cases));
+            }
+            if r.gibberish_tokens > 0 {
+                fails.push(format!("gibberish_tokens={}", r.gibberish_tokens));
+            }
+            if r.degenerate_cases > 0 {
+                fails.push(format!("degenerate_cases={}", r.degenerate_cases));
+            }
+            if r.tag_leaks > 0 {
+                fails.push(format!("tag_leaks={}", r.tag_leaks));
+            }
+            if r.ttfs_ms >= 120.0 {
+                fails.push(format!("ttfs_ms={:.1}", r.ttfs_ms));
+            }
+            if r.mean_ms_per_sentence >= 150.0 {
+                fails.push(format!("mean_ms_per_sentence={:.1}", r.mean_ms_per_sentence));
+            }
+            if report.model_size_mib > 180.0 || report.vram_mib > 0.0 {
+                fails.push(format!("footprint={:.1}MiB/{:.1}MiB_VRAM", report.model_size_mib, report.vram_mib));
+            }
+        }
+        if !fails.is_empty() {
+            return Err(format!("M138 strict gates FAILED: {}", fails.join(", ")));
+        }
+        println!("M138 strict gates: ALL PASS");
+    }
+    Ok(())
+}
+
 pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
     let seed = parse_usize_flag(args, "--seed", 42)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
@@ -3166,8 +3383,8 @@ pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
             surface_lexicon_path: None,
             device_mode,
             max_new_tokens: 192,
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            deterministic: true,
+            ..Default::default()
         };
         Some(
             neuroaxis_workspace::DedicatedNeuralRealizer::load(&cfg)

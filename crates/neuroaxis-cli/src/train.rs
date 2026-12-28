@@ -5316,25 +5316,48 @@ pub(crate) fn run_train_realizer_cli(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
 
-    if args.iter().any(|a| a == "--build-sft") {
+    if args.iter().any(|a| a == "--build-m138-candidates") {
         let count = realizer_flag(args, "--count")
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(120_000);
+            .unwrap_or(130_000);
         let seed = realizer_flag(args, "--seed")
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(126_2026);
+            .unwrap_or(138_2026);
+        let out_path = PathBuf::from(
+            realizer_flag(args, "--out")
+                .unwrap_or("data/checkpoints_m138_realizer/m138_candidates.jsonl"),
+        );
+        let t0 = Instant::now();
+        let cands =
+            neuroaxis_workspace::generate_m138_conversational_candidates(&data_root, count, seed)
+                .map_err(|e| format!("build-m138-candidates failed: {e}"))?;
+        let cf_n = cands.iter().filter(|c| c.is_counterfactual).count();
+        let jab_n = cands.iter().filter(|c| c.is_jabberwocky).count();
+        let ctx_n = cands.iter().filter(|c| c.ctx_prefix.is_some()).count();
+        neuroaxis_workspace::write_m138_candidates_jsonl(&cands, &out_path)
+            .map_err(|e| format!("write m138 candidates failed: {e}"))?;
+        println!(
+            "Emitted {} M138 SpeakIntent candidates (cf={} jab={} with_ctx={} -> {}) in {:.1}s",
+            cands.len(),
+            cf_n,
+            jab_n,
+            ctx_n,
+            out_path.display(),
+            t0.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    if let Some(raw_in) = realizer_flag(args, "--filter-m138-sft") {
         let out_dir = realizer_flag(args, "--out-dir")
             .map(PathBuf::from)
-            .unwrap_or_else(|| stage_dir.join("dataset"));
-        let extra = realizer_flag(args, "--extra-distilled").map(PathBuf::from);
-        let report = neuroaxis_workspace::build_m126_verified_sft_dataset(
+            .unwrap_or_else(|| PathBuf::from("data/checkpoints_m138_realizer/dataset"));
+        let report = neuroaxis_workspace::filter_m138_distilled_pairs(
+            std::path::Path::new(raw_in),
             &data_root,
             &out_dir,
-            count,
-            seed,
-            extra.as_deref(),
         )
-        .map_err(|e| format!("build-sft failed: {e}"))?;
+        .map_err(|e| format!("filter-m138-sft failed: {e}"))?;
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
@@ -5443,9 +5466,9 @@ pub(crate) fn run_train_realizer_cli(args: &[String]) -> Result<(), String> {
             lora_dir,
             surface_lexicon_path: surface_lexicon_path.clone(),
             device_mode,
-            max_new_tokens: 96,
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            max_new_tokens: 160,
+            deterministic: true,
+            ..Default::default()
         };
         let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
             .map_err(|e| format!("load DedicatedNeuralRealizer failed: {e}"))?;
@@ -5528,7 +5551,7 @@ pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String>
     let lang = realizer_flag(args, "--lang")
         .or(code_lang_arg)
         .ok_or_else(|| "missing --lang <TAG> or --code-lang <TAG>".to_string())?;
-    let promoted_trunk = PathBuf::from("data/checkpoints/thought_realizer_136m_m134.bpk");
+    let promoted_trunk = PathBuf::from("data/checkpoints/thought_realizer_136m_m138.bpk");
     let use_promoted = promoted_trunk.is_file();
     let trunk_ckpt = realizer_flag(args, "--trunk-ckpt")
         .map(PathBuf::from)

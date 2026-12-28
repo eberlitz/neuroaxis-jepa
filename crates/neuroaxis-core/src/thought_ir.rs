@@ -16,8 +16,11 @@ use serde::{Deserialize, Serialize};
 use crate::affect::AffectSnapshot;
 use crate::{ConceptId, LanguageTag};
 
-/// Current `ThoughtIR` wire/schema version.
+/// Current `ThoughtIR` wire/schema version (legacy v1).
 pub const THOUGHT_IR_SCHEMA_VERSION: u16 = 1;
+
+/// Current `SpeakIntent` wire/schema version (`M138`).
+pub const SPEAK_INTENT_SCHEMA_VERSION: u16 = 2;
 
 /// Default recursion guard when unfolding concepts for a listener.
 pub const DEFAULT_UNFOLD_MAX_DEPTH: usize = 8;
@@ -123,6 +126,804 @@ impl AffectToneHint {
             tone: tone.into(),
         }
     }
+}
+
+/// Honest, deterministic mood label derived strictly from public [`AffectSnapshot`] telemetry
+/// (`M138`, Invariant 4: zero access to private affect internals or learning meta-parameters).
+pub fn honest_affect_mood_label(affect: &AffectSnapshot) -> &'static str {
+    if affect.pain >= 0.35
+        || affect.overload_pain >= 0.30
+        || affect.hazard_pain >= 0.35
+        || affect.valence <= -0.25
+    {
+        "strained"
+    } else if affect.fatigue >= 0.55 {
+        "fatigued"
+    } else if affect.learning_progress >= 0.25
+        || (affect.boredom >= 0.35 && affect.valence >= -0.1)
+    {
+        "curious"
+    } else if affect.joy >= 0.45 && affect.valence >= 0.35 {
+        "positive"
+    } else if affect.valence >= 0.15 {
+        "warm"
+    } else {
+        "calm"
+    }
+}
+
+/// Canonical, language-agnostic relation predicate tag used in `SpeakIntent` v2 S-expressions
+/// (`M138` — never emits raw parenthesized UI strings such as `"é um(a)"` or `"faz parte de"`).
+pub const fn canonical_relation_tag(kind: crate::SemanticRelationKind) -> &'static str {
+    use crate::SemanticRelationKind as K;
+    match kind {
+        K::Hypernym => "is-a",
+        K::Hyponym => "includes",
+        K::Meronym | K::PartOf => "part-of",
+        K::Holonym => "contains",
+        K::Similar => "similar-to",
+        K::Associated => "associated-with",
+        K::HasProperty => "has",
+        K::LocatedIn => "located-in",
+        K::Causes => "causes",
+        K::UsedFor => "used-for",
+        K::ActionTarget => "acts-on",
+        K::DependsOn => "depends-on",
+        K::Antonym => "opposite-of",
+    }
+}
+
+/// Normalizes any UI/localized relation label back to a canonical predicate tag (`M138`).
+pub fn canonicalize_predicate_label(label: &str) -> String {
+    let lc = label.trim().to_lowercase();
+    match lc.as_str() {
+        "is a" | "is-a" | "é um(a)" | "é um" | "é uma" | "e um(a)" | "es un" | "es una"
+        | "ist ein" | "ist eine" => "is-a".to_string(),
+        "is part of" | "part of" | "part-of" | "faz parte de" | "parte de" | "teil von" => {
+            "part-of".to_string()
+        }
+        "is located in" | "located in" | "located-in" | "fica em" | "está em" | "está en"
+        | "liegt in" | "wohnt in" => "located-in".to_string(),
+        "is used for" | "used for" | "used-for" | "serve para" | "sirve para" | "dient zu" => {
+            "used-for".to_string()
+        }
+        "is similar to" | "similar to" | "similar-to" | "é semelhante a" | "similar a"
+        | "ähnlich" => "similar-to".to_string(),
+        "is associated with" | "associated with" | "associated-with" | "é associado a" => {
+            "associated-with".to_string()
+        }
+        "is opposite of" | "opposite of" | "opposite-of" | "é o oposto de" => {
+            "opposite-of".to_string()
+        }
+        "depends on" | "depends-on" | "depende de" => "depends-on".to_string(),
+        "acts on" | "acts-on" | "age sobre" => "acts-on".to_string(),
+        "contains" | "contém" | "contiene" | "enthält" => "contains".to_string(),
+        "includes" | "inclui" | "incluye" => "includes".to_string(),
+        "causes" | "causa" | "verursacht" => "causes".to_string(),
+        "has" | "tem" | "tiene" | "hat" => "has".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Returns `true` when `span` belongs in `:strict-verbatim` (`M138`):
+/// proper names, numeric literals, code identifiers/symbols, or synthetic nonces ONLY —
+/// never ordinary common nouns/verbs (so Broca can add articles & natural morphology).
+pub fn is_strict_verbatim_candidate(span: &str) -> bool {
+    let s = span.trim();
+    if s.is_empty() || is_raw_unnamed_id_surface(s) {
+        return false;
+    }
+    // Numbers / versions / codes
+    if s.chars().any(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    // Code identifiers (snake_case, ::, ., ->, camelCase, quotes)
+    if s.contains('_')
+        || s.contains("::")
+        || s.contains("->")
+        || s.contains('(')
+        || s.contains('/')
+        || s.chars().skip(1).any(|c| c.is_ascii_uppercase())
+    {
+        return true;
+    }
+    // Proper names (capitalized single or multi-word tokens)
+    if s.chars().next().is_some_and(|c| c.is_uppercase()) && s.chars().count() >= 2 {
+        return true;
+    }
+    // Rare consonant-cluster / Jabberwocky nonce heuristic (e.g. "glorpvex", "zynthor", "blorx").
+    let lc = s.to_lowercase();
+    if !lc.contains(' ') && lc.chars().count() >= 5 {
+        let has_nonce_cluster = [
+            "xq", "qz", "zx", "zz", "vx", "kv", "zv", "gv", "pv", "bx", "jx", "wx", "thz", "lorp",
+            "zorn", "dril", "flurb", "snorf", "blorf", "wug", "glorp", "zynt", "vext", "quor",
+            "krel", "plox", "zorb", "frib", "brimz", "trax", "vorn", "sklo",
+        ]
+        .iter()
+        .any(|pat| lc.contains(pat));
+        if has_nonce_cluster {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rhetorical link tying a [`SpeakIntent`] to `<prev_spoken>` (`R-360` RST, `M138`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DiscourseLink {
+    #[default]
+    Start,
+    Continue,
+    Elaborate,
+    Contrast,
+    Cause,
+    Restate,
+    Conclude,
+}
+
+impl DiscourseLink {
+    pub fn as_sexpr_tag(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Continue => "continue",
+            Self::Elaborate => "elaborate",
+            Self::Contrast => "contrast",
+            Self::Cause => "cause",
+            Self::Restate => "restate",
+            Self::Conclude => "conclude",
+        }
+    }
+}
+
+/// Target surface register for a [`SpeakIntent`] (`M138`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpeechRegister {
+    #[default]
+    Conversational,
+    Concise,
+    Technical,
+}
+
+impl SpeechRegister {
+    pub fn as_sexpr_tag(self) -> &'static str {
+        match self {
+            Self::Conversational => "conversational",
+            Self::Concise => "concise",
+            Self::Technical => "technical",
+        }
+    }
+}
+
+/// Read-only prefix context passed to Broca (`<ctx>...</ctx>`, `M138`, zero memory writes).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeakContext {
+    #[serde(default)]
+    pub user_cue: Option<String>,
+    #[serde(default)]
+    pub prev_spoken: Vec<String>,
+}
+
+impl SpeakContext {
+    pub fn is_empty(&self) -> bool {
+        self.user_cue.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.prev_spoken.iter().all(|s| s.trim().is_empty())
+    }
+
+    /// Formats the compact sanitized `<ctx>` string (`user: "..." | prev: "..."`).
+    pub fn to_ctx_prefix(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(u) = self.user_cue.as_deref().map(sanitize_ctx_fragment).filter(|s| !s.is_empty()) {
+            let truncated: String = u.chars().take(72).collect();
+            parts.push(format!("user: \"{}\"", truncated.replace('"', "'")));
+        }
+        let prev_clean: Vec<String> = self
+            .prev_spoken
+            .iter()
+            .rev()
+            .map(|s| sanitize_ctx_fragment(s))
+            .filter(|s| !s.is_empty())
+            .take(1)
+            .collect();
+        if !prev_clean.is_empty() {
+            let joined: String = prev_clean[0].chars().take(96).collect();
+            parts.push(format!("prev: \"{}\"", joined.replace('"', "'")));
+        }
+        (!parts.is_empty()).then(|| parts.join(" | "))
+    }
+}
+
+fn sanitize_ctx_fragment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Unified communicative speech act for [`SpeakIntent`] v2 (`M138`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpeakAct {
+    Greet,
+    ShareAffect,
+    #[default]
+    Answer,
+    Elaborate,
+    VerifyPolarity,
+    CompareShared,
+    CompareDifference,
+    ExplainCause,
+    StateConditional,
+    AcknowledgeTeach,
+    AcknowledgeCorrection,
+    AcknowledgeStatement,
+    Empathize,
+    RecallEpisode,
+    DescribePlan,
+    AskClarification,
+    Abstain,
+    EmitCodeEdit,
+}
+
+impl SpeakAct {
+    pub fn as_sexpr_tag(self) -> &'static str {
+        match self {
+            Self::Greet => "greet",
+            Self::ShareAffect => "share-affect",
+            Self::Answer => "answer",
+            Self::Elaborate => "elaborate",
+            Self::VerifyPolarity => "verify-polarity",
+            Self::CompareShared => "compare-shared",
+            Self::CompareDifference => "compare-difference",
+            Self::ExplainCause => "explain-cause",
+            Self::StateConditional => "state-conditional",
+            Self::AcknowledgeTeach => "acknowledge-teach",
+            Self::AcknowledgeCorrection => "acknowledge-correction",
+            Self::AcknowledgeStatement => "acknowledge-statement",
+            Self::Empathize => "empathize",
+            Self::RecallEpisode => "recall-episode",
+            Self::DescribePlan => "describe-plan",
+            Self::AskClarification => "ask-clarification",
+            Self::Abstain => "abstain",
+            Self::EmitCodeEdit => "emit-code-edit",
+        }
+    }
+
+    pub fn to_legacy_speech_act(self) -> ThoughtSpeechAct {
+        match self {
+            Self::Greet => ThoughtSpeechAct::SocialGreeting,
+            Self::ShareAffect => ThoughtSpeechAct::ExpressAffect,
+            Self::Answer | Self::AcknowledgeStatement | Self::Empathize => ThoughtSpeechAct::Answer,
+            Self::Elaborate => ThoughtSpeechAct::Assert,
+            Self::VerifyPolarity => ThoughtSpeechAct::VerifyPolarity,
+            Self::CompareShared | Self::CompareDifference => ThoughtSpeechAct::Compare,
+            Self::ExplainCause | Self::StateConditional => ThoughtSpeechAct::ExplainCause,
+            Self::AcknowledgeTeach => ThoughtSpeechAct::AcknowledgeTeach,
+            Self::AcknowledgeCorrection => ThoughtSpeechAct::ReconcileBelief,
+            Self::RecallEpisode => ThoughtSpeechAct::RecallEpisode,
+            Self::DescribePlan => ThoughtSpeechAct::DescribePlan,
+            Self::AskClarification => ThoughtSpeechAct::AskClarification,
+            Self::Abstain => ThoughtSpeechAct::Abstain,
+            Self::EmitCodeEdit => ThoughtSpeechAct::EmitCodeEdit,
+        }
+    }
+
+    pub fn from_legacy_speech_act(act: ThoughtSpeechAct, nodes: &[ThoughtNode]) -> Self {
+        match act {
+            ThoughtSpeechAct::SocialGreeting => Self::Greet,
+            ThoughtSpeechAct::ExpressAffect => Self::ShareAffect,
+            ThoughtSpeechAct::Assert => Self::Elaborate,
+            ThoughtSpeechAct::Answer => Self::Answer,
+            ThoughtSpeechAct::ExplainCause => {
+                if nodes.iter().any(|n| matches!(n, ThoughtNode::Conditional { .. })) {
+                    Self::StateConditional
+                } else {
+                    Self::ExplainCause
+                }
+            }
+            ThoughtSpeechAct::Compare => {
+                if nodes.iter().any(|n| matches!(n, ThoughtNode::Contrast { .. })) {
+                    Self::CompareDifference
+                } else {
+                    Self::CompareShared
+                }
+            }
+            ThoughtSpeechAct::VerifyPolarity => Self::VerifyPolarity,
+            ThoughtSpeechAct::ReconcileBelief => Self::AcknowledgeCorrection,
+            ThoughtSpeechAct::RecallEpisode => Self::RecallEpisode,
+            ThoughtSpeechAct::DescribePlan => Self::DescribePlan,
+            ThoughtSpeechAct::AskClarification => Self::AskClarification,
+            ThoughtSpeechAct::AcknowledgeTeach => Self::AcknowledgeTeach,
+            ThoughtSpeechAct::Abstain => Self::Abstain,
+            ThoughtSpeechAct::EmitCodeEdit => Self::EmitCodeEdit,
+        }
+    }
+}
+
+/// Structured contrast belief-correction record captured by the cognitive engine (`M138`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContrastCorrectionRecord {
+    pub subject: String,
+    pub retracted_object: String,
+    pub asserted_object: String,
+    pub relation: crate::SemanticRelationKind,
+}
+
+/// One focused, single-sentence communicative move sent from the Brain to Broca (`M138`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeakIntent {
+    #[serde(default = "default_speak_schema_version")]
+    pub schema_version: u16,
+    #[serde(default)]
+    pub act: SpeakAct,
+    #[serde(default)]
+    pub link: DiscourseLink,
+    #[serde(default = "default_lang")]
+    pub target_lang: LanguageTag,
+    #[serde(default)]
+    pub register: SpeechRegister,
+    #[serde(default)]
+    pub listener_id: Option<ConceptId>,
+    #[serde(default)]
+    pub nodes: Vec<ThoughtNode>,
+    /// Proper names, numbers, code identifiers, and nonces ONLY — never ordinary nouns.
+    #[serde(default)]
+    pub strict_verbatim: Vec<String>,
+    #[serde(default)]
+    pub affect_tone_hint: AffectToneHint,
+    #[serde(default)]
+    pub expected_polarity: Option<bool>,
+    #[serde(default)]
+    pub gap_kind: Option<String>,
+    #[serde(default)]
+    pub topic: Option<String>,
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default)]
+    pub context: SpeakContext,
+}
+
+fn default_speak_schema_version() -> u16 {
+    SPEAK_INTENT_SCHEMA_VERSION
+}
+
+impl Default for SpeakIntent {
+    fn default() -> Self {
+        Self {
+            schema_version: SPEAK_INTENT_SCHEMA_VERSION,
+            act: SpeakAct::Answer,
+            link: DiscourseLink::Start,
+            target_lang: LanguageTag::en(),
+            register: SpeechRegister::Conversational,
+            listener_id: None,
+            nodes: Vec::new(),
+            strict_verbatim: Vec::new(),
+            affect_tone_hint: AffectToneHint::default(),
+            expected_polarity: None,
+            gap_kind: None,
+            topic: None,
+            epoch: 0,
+            context: SpeakContext::default(),
+        }
+    }
+}
+
+impl SpeakIntent {
+    /// Serializes this `SpeakIntent` to the canonical v2 S-expression wire format (`M138`).
+    /// For `EmitCodeEdit`, preserves the exact `M134` `(thought :v 1 :act emit-code-edit ...)`
+    /// format so existing code weights and LoRAs stay 100% compatible.
+    pub fn to_sexpr(&self) -> String {
+        if self.act == SpeakAct::EmitCodeEdit {
+            return self.to_thought_ir().to_sexpr();
+        }
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "(speak :v {} :act {} :link {} :lang ",
+            self.schema_version,
+            self.act.as_sexpr_tag(),
+            self.link.as_sexpr_tag(),
+        );
+        write_quoted_sexpr(&mut out, self.target_lang.as_str());
+        out.push_str(" :reg ");
+        write_quoted_sexpr(&mut out, self.register.as_sexpr_tag());
+        out.push_str(" :tone ");
+        write_quoted_sexpr(&mut out, &self.affect_tone_hint.tone);
+        if let Some(pol) = self.expected_polarity {
+            let _ = write!(out, " :pol {}", if pol { "true" } else { "false" });
+        }
+        let clean_strict: Vec<&str> = self
+            .strict_verbatim
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty() && !is_raw_unnamed_id_surface(s))
+            .collect();
+        if !clean_strict.is_empty() {
+            out.push_str(" :strict-verbatim (");
+            for (i, sp) in clean_strict.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_quoted_sexpr(&mut out, sp);
+            }
+            out.push(')');
+        }
+        for node in &self.nodes {
+            out.push(' ');
+            write_speak_node_sexpr(
+                node,
+                &mut out,
+                self.gap_kind.as_deref(),
+                self.topic.as_deref(),
+            );
+        }
+        out.push(')');
+        out
+    }
+
+    /// Collects all grounded surface spans across `strict_verbatim`, `topic`, and AST nodes.
+    pub fn collect_grounding_spans(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for sp in &self.strict_verbatim {
+            let t = sp.trim();
+            if !t.is_empty() && !is_raw_unnamed_id_surface(t) {
+                push_unique_ci(&mut out, t);
+            }
+        }
+        if let Some(topic) = self.topic.as_deref().map(str::trim) {
+            if !topic.is_empty() && !is_raw_unnamed_id_surface(topic) {
+                push_unique_ci(&mut out, topic);
+            }
+        }
+        for node in &self.nodes {
+            node.collect_grounding_spans(&mut out);
+        }
+        out
+    }
+
+    /// Returns `true` if any surface, span, topic, or S-expression leaks an unnamed internal ID.
+    pub fn has_raw_unnamed_id_leak(&self) -> bool {
+        if self.nodes.iter().any(ThoughtNode::has_raw_unnamed_id_leak) {
+            return true;
+        }
+        if self
+            .strict_verbatim
+            .iter()
+            .any(|s| is_raw_unnamed_id_surface(s) || contains_raw_unnamed_id_token(s))
+        {
+            return true;
+        }
+        contains_raw_unnamed_id_token(&self.to_sexpr())
+    }
+
+    /// Effective expected polarity for downstream faithfulness verification.
+    pub fn effective_polarity(&self) -> Option<bool> {
+        if self.expected_polarity.is_some() {
+            return self.expected_polarity;
+        }
+        if self.act == SpeakAct::VerifyPolarity {
+            for node in &self.nodes {
+                if let ThoughtNode::Proposition { polarity, .. } = node {
+                    return Some(*polarity);
+                }
+            }
+        }
+        None
+    }
+
+    /// Converts this `SpeakIntent` into a legacy [`ThoughtIR`] view for interoperability.
+    pub fn to_thought_ir(&self) -> ThoughtIR {
+        ThoughtIR {
+            schema_version: THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: self.act.to_legacy_speech_act(),
+            target_lang: self.target_lang.clone(),
+            listener_id: self.listener_id,
+            nodes: self.nodes.clone(),
+            verbatim_spans: self.strict_verbatim.clone(),
+            affect_tone_hint: self.affect_tone_hint.clone(),
+            expected_polarity: self.expected_polarity,
+            epoch: self.epoch,
+        }
+    }
+
+    /// Converts a [`ThoughtIR`] into a `SpeakIntent`, keeping only proper names, numbers,
+    /// code identifiers, and nonces in `strict_verbatim` and canonicalizing predicate tags.
+    pub fn from_thought_ir(ir: &ThoughtIR) -> Self {
+        let act = SpeakAct::from_legacy_speech_act(ir.speech_act, &ir.nodes);
+        let strict_verbatim: Vec<String> = if act == SpeakAct::EmitCodeEdit {
+            ir.verbatim_spans.clone()
+        } else {
+            ir.verbatim_spans
+                .iter()
+                .filter(|s| is_strict_verbatim_candidate(s))
+                .cloned()
+                .collect()
+        };
+        let register = if act == SpeakAct::EmitCodeEdit {
+            SpeechRegister::Technical
+        } else {
+            SpeechRegister::Conversational
+        };
+        let nodes = if act == SpeakAct::EmitCodeEdit {
+            ir.nodes.clone()
+        } else {
+            ir.nodes.iter().map(canonicalize_node_predicates).collect()
+        };
+        let gap_kind = match act {
+            SpeakAct::ShareAffect => Some("affect-state".to_string()),
+            SpeakAct::AskClarification => Some("unknown-entity".to_string()),
+            SpeakAct::Abstain => Some("missing-fact".to_string()),
+            _ => None,
+        };
+        Self {
+            schema_version: SPEAK_INTENT_SCHEMA_VERSION,
+            act,
+            link: DiscourseLink::Start,
+            target_lang: ir.target_lang.clone(),
+            register,
+            listener_id: ir.listener_id,
+            nodes,
+            strict_verbatim,
+            affect_tone_hint: ir.affect_tone_hint.clone(),
+            expected_polarity: ir.expected_polarity,
+            gap_kind,
+            topic: None,
+            epoch: ir.epoch,
+            context: SpeakContext::default(),
+        }
+    }
+}
+
+fn canonicalize_node_predicates(node: &ThoughtNode) -> ThoughtNode {
+    match node {
+        ThoughtNode::Proposition {
+            predicate,
+            predicate_label,
+            subject,
+            object,
+            polarity,
+            confidence,
+        } => ThoughtNode::Proposition {
+            predicate: *predicate,
+            predicate_label: canonicalize_predicate_label(predicate_label),
+            subject: Box::new(canonicalize_node_predicates(subject)),
+            object: Box::new(canonicalize_node_predicates(object)),
+            polarity: *polarity,
+            confidence: *confidence,
+        },
+        ThoughtNode::Sequence(items) => {
+            ThoughtNode::Sequence(items.iter().map(canonicalize_node_predicates).collect())
+        }
+        ThoughtNode::Causal { cause, effect } => ThoughtNode::Causal {
+            cause: Box::new(canonicalize_node_predicates(cause)),
+            effect: Box::new(canonicalize_node_predicates(effect)),
+        },
+        ThoughtNode::Contrast { left, right } => ThoughtNode::Contrast {
+            left: Box::new(canonicalize_node_predicates(left)),
+            right: Box::new(canonicalize_node_predicates(right)),
+        },
+        ThoughtNode::Conditional { cond, then_branch } => ThoughtNode::Conditional {
+            cond: Box::new(canonicalize_node_predicates(cond)),
+            then_branch: Box::new(canonicalize_node_predicates(then_branch)),
+        },
+        ThoughtNode::Unfold {
+            id,
+            level,
+            args,
+            children,
+        } => ThoughtNode::Unfold {
+            id: *id,
+            level: *level,
+            args: args.iter().map(canonicalize_node_predicates).collect(),
+            children: children.iter().map(canonicalize_node_predicates).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn write_speak_node_sexpr(
+    node: &ThoughtNode,
+    out: &mut String,
+    gap_kind: Option<&str>,
+    topic: Option<&str>,
+) {
+    match node {
+        ThoughtNode::EpistemicState {
+            known,
+            uncertainty,
+            gap,
+        } => {
+            let _ = write!(
+                out,
+                "(epistemic :known {} :uncertainty {:.2}",
+                if *known { "true" } else { "false" },
+                uncertainty.clamp(0.0, 1.0)
+            );
+            if let Some(k) = gap_kind.map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(" :kind ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(k));
+            }
+            if let Some(t) = topic.map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(" :topic ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(t));
+            }
+            if let Some(g) = gap.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(" :gap ");
+                write_quoted_sexpr(out, &sanitize_surface_for_sexpr(g));
+            }
+            out.push(')');
+        }
+        ThoughtNode::Proposition {
+            predicate_label,
+            subject,
+            object,
+            polarity,
+            confidence,
+            ..
+        } => {
+            out.push_str("(prop :pred ");
+            write_quoted_sexpr(out, &canonicalize_predicate_label(predicate_label));
+            out.push_str(" :subj ");
+            write_speak_node_sexpr(subject, out, None, None);
+            out.push_str(" :obj ");
+            write_speak_node_sexpr(object, out, None, None);
+            let _ = write!(
+                out,
+                " :pol {} :conf {:.2})",
+                if *polarity { "true" } else { "false" },
+                confidence.clamp(0.0, 1.0)
+            );
+        }
+        ThoughtNode::Contrast { left, right } => {
+            out.push_str("(contrast :left ");
+            write_speak_node_sexpr(left, out, None, None);
+            out.push_str(" :right ");
+            write_speak_node_sexpr(right, out, None, None);
+            out.push(')');
+        }
+        ThoughtNode::Causal { cause, effect } => {
+            out.push_str("(causal :cause ");
+            write_speak_node_sexpr(cause, out, None, None);
+            out.push_str(" :effect ");
+            write_speak_node_sexpr(effect, out, None, None);
+            out.push(')');
+        }
+        ThoughtNode::Conditional { cond, then_branch } => {
+            out.push_str("(if :cond ");
+            write_speak_node_sexpr(cond, out, None, None);
+            out.push_str(" :then ");
+            write_speak_node_sexpr(then_branch, out, None, None);
+            out.push(')');
+        }
+        ThoughtNode::Sequence(items) => {
+            out.push_str("(seq");
+            for item in items {
+                out.push(' ');
+                write_speak_node_sexpr(item, out, None, None);
+            }
+            out.push(')');
+        }
+        other => other.write_sexpr(out),
+    }
+}
+
+/// One sequential executive step in a turn (`M138`: private thought vs. intentional speech).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ThoughtStepAction {
+    /// Silent, internal deliberation hop (never sent to Broca).
+    ThinkMore {
+        #[serde(default)]
+        focus_concepts: Vec<ConceptId>,
+        #[serde(default)]
+        sketch_accepted: bool,
+    },
+    /// Focused communicative move sent sequentially to Broca.
+    Speak(SpeakIntent),
+    /// End of turn.
+    Yield,
+}
+
+/// Ordered sequential `Think` + `Speak` + `Yield` plan for one user turn (`M138`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnSpeechPlan {
+    #[serde(default)]
+    pub steps: Vec<ThoughtStepAction>,
+}
+
+impl TurnSpeechPlan {
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub fn speak_intents(&self) -> impl Iterator<Item = &SpeakIntent> {
+        self.steps.iter().filter_map(|s| match s {
+            ThoughtStepAction::Speak(intent) => Some(intent),
+            _ => None,
+        })
+    }
+
+    pub fn speak_intents_mut(&mut self) -> impl Iterator<Item = &mut SpeakIntent> {
+        self.steps.iter_mut().filter_map(|s| match s {
+            ThoughtStepAction::Speak(intent) => Some(intent),
+            _ => None,
+        })
+    }
+
+    pub fn speak_count(&self) -> usize {
+        self.speak_intents().count()
+    }
+
+    pub fn has_raw_unnamed_id_leak(&self) -> bool {
+        self.speak_intents().any(SpeakIntent::has_raw_unnamed_id_leak)
+    }
+
+    /// Combines all spoken intents into a single legacy [`ThoughtIR`] view when a caller
+    /// only expects one flattened IR (prefer [`Self::speak_intents`] for streaming).
+    pub fn primary_thought_ir(&self) -> ThoughtIR {
+        let mut iter = self.speak_intents();
+        let Some(first) = iter.next() else {
+            return ThoughtIR::default();
+        };
+        if self.speak_count() == 1 {
+            return first.to_thought_ir();
+        }
+        let mut ir = first.to_thought_ir();
+        for intent in iter {
+            ir.nodes.extend(intent.nodes.iter().cloned());
+            for sp in &intent.strict_verbatim {
+                push_unique_ci(&mut ir.verbatim_spans, sp);
+            }
+        }
+        ir
+    }
+}
+
+/// Unfolds a [`SpeakIntent`] recursively for its target listener (`M62` ToM, zero raw `#id` leaks).
+pub fn unfold_speak_intent_for_listener(
+    intent: &SpeakIntent,
+    resolver: &dyn ConceptUnfoldResolver,
+    max_depth: usize,
+) -> SpeakIntent {
+    let nodes = intent
+        .nodes
+        .iter()
+        .map(|n| unfold_node_inner(n, &intent.target_lang, intent.listener_id, resolver, 0, max_depth))
+        .collect();
+    let strict_verbatim = intent
+        .strict_verbatim
+        .iter()
+        .filter(|s| {
+            !s.trim().is_empty()
+                && !is_raw_unnamed_id_surface(s)
+                && !contains_raw_unnamed_id_token(s)
+        })
+        .cloned()
+        .collect();
+    SpeakIntent {
+        nodes,
+        strict_verbatim,
+        ..intent.clone()
+    }
+}
+
+/// Unfolds every [`SpeakIntent`] inside a [`TurnSpeechPlan`].
+pub fn unfold_turn_speech_plan(
+    plan: &TurnSpeechPlan,
+    resolver: &dyn ConceptUnfoldResolver,
+    max_depth: usize,
+) -> TurnSpeechPlan {
+    let steps = plan
+        .steps
+        .iter()
+        .map(|s| match s {
+            ThoughtStepAction::Speak(intent) => {
+                ThoughtStepAction::Speak(unfold_speak_intent_for_listener(intent, resolver, max_depth))
+            }
+            other => other.clone(),
+        })
+        .collect();
+    TurnSpeechPlan { steps }
 }
 
 /// Recursive conceptual node inside a [`ThoughtIR`] tree.
@@ -1389,8 +2190,8 @@ fn unfold_node_inner(
 ) -> ThoughtNode {
     match node {
         ThoughtNode::NamedConcept { id, surface } => {
-            if resolver.listener_known_surface(*id, lang, listener).is_some()
-                && !is_raw_unnamed_id_surface(surface)
+            if !is_raw_unnamed_id_surface(surface)
+                && (id.0 == 0 || resolver.listener_known_surface(*id, lang, listener).is_some())
             {
                 ThoughtNode::NamedConcept {
                     id: *id,
@@ -2111,5 +2912,118 @@ mod tests {
         };
         let unfolded = unfold_for_listener(&leaked_c123, &resolver, 4);
         assert!(!unfolded.has_raw_unnamed_id_leak());
+    }
+
+    #[test]
+    fn m138_speak_intent_v2_sexpr_strict_verbatim_and_code_compat() {
+        let intent = SpeakIntent {
+            schema_version: SPEAK_INTENT_SCHEMA_VERSION,
+            act: SpeakAct::CompareDifference,
+            link: DiscourseLink::Contrast,
+            target_lang: LanguageTag::en(),
+            register: SpeechRegister::Conversational,
+            listener_id: None,
+            nodes: vec![ThoughtNode::Contrast {
+                left: Box::new(ThoughtNode::Proposition {
+                    predicate: ConceptId(1),
+                    predicate_label: "é um(a)".to_string(),
+                    subject: Box::new(ThoughtNode::NamedConcept {
+                        id: ConceptId(2),
+                        surface: "cat".to_string(),
+                    }),
+                    object: Box::new(ThoughtNode::NamedConcept {
+                        id: ConceptId(3),
+                        surface: "feline".to_string(),
+                    }),
+                    polarity: true,
+                    confidence: 0.9,
+                }),
+                right: Box::new(ThoughtNode::Proposition {
+                    predicate: ConceptId(1),
+                    predicate_label: "is a".to_string(),
+                    subject: Box::new(ThoughtNode::NamedConcept {
+                        id: ConceptId(4),
+                        surface: "dog".to_string(),
+                    }),
+                    object: Box::new(ThoughtNode::NamedConcept {
+                        id: ConceptId(5),
+                        surface: "canine".to_string(),
+                    }),
+                    polarity: true,
+                    confidence: 0.9,
+                }),
+            }],
+            strict_verbatim: vec!["Eduardo".to_string()],
+            affect_tone_hint: AffectToneHint::default(),
+            expected_polarity: None,
+            gap_kind: None,
+            topic: None,
+            epoch: 7,
+            context: SpeakContext {
+                user_cue: Some("Compare a cat and a dog.".to_string()),
+                prev_spoken: vec!["Cats and dogs are both mammals.".to_string()],
+            },
+        };
+        let sexpr = intent.to_sexpr();
+        assert!(sexpr.starts_with("(speak :v 2 :act compare-difference :link contrast"));
+        assert!(sexpr.contains(":pred \"is-a\""));
+        assert!(!sexpr.contains("é um(a)"));
+        assert!(sexpr.contains(":strict-verbatim (\"Eduardo\")"));
+        assert!(!intent.has_raw_unnamed_id_leak());
+        let ctx = intent.context.to_ctx_prefix().expect("ctx prefix");
+        assert!(ctx.contains("user: \"Compare a cat and a dog.\""));
+        assert!(ctx.contains("prev: \"Cats and dogs are both mammals.\""));
+
+        // Strict-verbatim rejects ordinary nouns, keeps proper names/numbers/code/nonces.
+        assert!(!is_strict_verbatim_candidate("water"));
+        assert!(!is_strict_verbatim_candidate("liquid"));
+        assert!(is_strict_verbatim_candidate("Eduardo"));
+        assert!(is_strict_verbatim_candidate("glorpvex"));
+        assert!(is_strict_verbatim_candidate("foo_bar"));
+        assert!(is_strict_verbatim_candidate("42"));
+
+        // Honest affect mood label uses public snapshot only.
+        let mut snap = AffectSnapshot::default();
+        assert_eq!(honest_affect_mood_label(&snap), "calm");
+        snap.pain = 0.6;
+        assert_eq!(honest_affect_mood_label(&snap), "strained");
+        snap.pain = 0.0;
+        snap.fatigue = 0.7;
+        assert_eq!(honest_affect_mood_label(&snap), "fatigued");
+        snap.fatigue = 0.0;
+        snap.joy = 0.8;
+        snap.valence = 0.6;
+        assert_eq!(honest_affect_mood_label(&snap), "positive");
+
+        // EmitCodeEdit preserves M134 (thought :v 1 :act emit-code-edit ...) format.
+        let code_intent = SpeakIntent {
+            act: SpeakAct::EmitCodeEdit,
+            register: SpeechRegister::Technical,
+            nodes: vec![ThoughtNode::CodeEdit {
+                lang: "rust".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                symbol: "add".to_string(),
+                op: "edit".to_string(),
+                contract: "sum".to_string(),
+                local_context: String::new(),
+                verbatim_identifiers: vec!["add".to_string()],
+            }],
+            ..SpeakIntent::default()
+        };
+        assert!(code_intent.to_sexpr().starts_with("(thought :v 1 :act emit-code-edit"));
+
+        // TurnSpeechPlan keeps ThinkMore private and exposes only Speak intents.
+        let plan = TurnSpeechPlan {
+            steps: vec![
+                ThoughtStepAction::ThinkMore {
+                    focus_concepts: vec![ConceptId(2)],
+                    sketch_accepted: false,
+                },
+                ThoughtStepAction::Speak(intent),
+                ThoughtStepAction::Yield,
+            ],
+        };
+        assert_eq!(plan.speak_count(), 1);
+        assert!(!plan.has_raw_unnamed_id_leak());
     }
 }

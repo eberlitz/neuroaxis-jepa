@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use neuroaxis_core::{
-    ConceptId, DecoderChannelKind, DecoderId, LanguageTag, RoutedOutputPacket, TalkerOutput,
-    TalkerSource, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
+    ConceptId, DecoderChannelKind, DecoderId, LanguageTag, RoutedOutputPacket, SpeakAct,
+    SpeakIntent, TalkerOutput, TalkerSource, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
+    TurnSpeechPlan,
 };
 
 use crate::decoders::decode_http_response_body;
@@ -94,6 +95,39 @@ pub trait ThoughtIrRealizer: Send + Sync {
     fn name(&self) -> &str;
     fn backend_kind(&self) -> ThoughtRealizerBackend;
     fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError>;
+
+    /// Realizes a single focused [`SpeakIntent`] v2 (`M138`), optionally conditioned on
+    /// read-only `<ctx>` (`user_cue` + `prev_spoken`). Defaults to delegating via `to_thought_ir()`.
+    fn realize_speak_intent(&self, intent: &SpeakIntent) -> Result<RealizedUtterance, WorkspaceError> {
+        self.realize(&intent.to_thought_ir())
+    }
+
+    /// Realizes a sequential [`TurnSpeechPlan`] sentence-by-sentence (`M138`), threading each
+    /// realized sentence read-only into the next intent's `context.prev_spoken` (`zero_mem_writes`).
+    fn realize_speak_plan_streaming(
+        &self,
+        plan: &TurnSpeechPlan,
+        on_sentence: &mut dyn FnMut(usize, &SpeakIntent, &RealizedUtterance),
+    ) -> Result<Vec<RealizedUtterance>, WorkspaceError> {
+        let mut results = Vec::new();
+        let mut prev_spoken: Vec<String> = Vec::new();
+        for (idx, intent) in plan.speak_intents().enumerate() {
+            let mut cur = intent.clone();
+            if cur.context.prev_spoken.is_empty() && !prev_spoken.is_empty() {
+                cur.context.prev_spoken = prev_spoken.clone();
+            }
+            let ut = self.realize_speak_intent(&cur)?;
+            if !ut.text.trim().is_empty() {
+                prev_spoken.push(ut.text.trim().to_string());
+                if prev_spoken.len() > 2 {
+                    prev_spoken.remove(0);
+                }
+            }
+            on_sentence(idx, &cur, &ut);
+            results.push(ut);
+        }
+        Ok(results)
+    }
 }
 
 /// Minimal no-template realizer that prints the compact `ThoughtIR` S-expression directly.
@@ -525,18 +559,26 @@ fn ir_has_causal(nodes: &[ThoughtNode]) -> bool {
 fn find_leaked_ir_tag(trimmed: &str, ir: &ThoughtIR) -> Option<&'static str> {
     const MARKERS: &[&str] = &[
         "(thought ",
+        "(speak ",
         "(prop ",
         "(unfold ",
         "(causal ",
         "(contrast ",
         "(epistemic ",
         ":act ",
+        ":link ",
+        ":reg ",
         ":verbatim ",
+        ":strict-verbatim",
         ":pol ",
         ":conf ",
         ":subj ",
         ":obj ",
         ":pred ",
+        "<ir>",
+        "</ir>",
+        "<ctx>",
+        "</ctx>",
         "recall-episode",
         "describe-plan",
         "verify-polarity",
@@ -544,7 +586,9 @@ fn find_leaked_ir_tag(trimmed: &str, ir: &ThoughtIR) -> Option<&'static str> {
         "reconcile-belief",
         "ask-clarification",
         "acknowledge-teach",
+        "acknowledge-correction",
         "express-affect",
+        "share-affect",
         "social-greeting",
         "follow-up-elaborate",
     ];
@@ -561,9 +605,17 @@ fn word_matches_grounded_stem(tok_folded: &str, grounded_folded_words: &HashSet<
         return true;
     }
     grounded_folded_words.iter().any(|g| {
-        g.len() >= 4
-            && tok_folded.starts_with(g.as_str())
-            && tok_folded.len() <= g.len() + 3
+        (g.len() >= 4 && tok_folded.starts_with(g.as_str()) && tok_folded.len() <= g.len() + 4)
+            || (tok_folded.len() >= 4
+                && g.starts_with(tok_folded)
+                && g.len() <= tok_folded.len() + 4)
+            || (g.len() >= 5
+                && tok_folded.len() >= 5
+                && g.chars()
+                    .zip(tok_folded.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    >= 4)
     })
 }
 
@@ -636,46 +688,6 @@ fn is_german_common_noun_context(
     false
 }
 
-fn is_discourse_scaffold_word(tok_folded: &str) -> bool {
-    matches!(
-        tok_folded,
-        "about" | "after" | "again" | "already" | "although" | "always" | "among" | "because"
-            | "before" | "being" | "between" | "cause" | "caused" | "causes" | "causing"
-            | "clearly" | "compared" | "comparing" | "confidence" | "confirmed" | "correct"
-            | "could" | "creates" | "doesn" | "doing" | "either" | "event" | "evidence"
-            | "exact" | "false" | "first" | "found" | "given" | "having" | "hence" | "however"
-            | "indeed" | "instead" | "known" | "leads" | "learned" | "level" | "makes" | "means"
-            | "memory" | "missing" | "neither" | "never" | "noted" | "other" | "perhaps"
-            | "produces" | "proposition" | "rather" | "recall" | "recalled" | "remember"
-            | "results" | "seems" | "shared" | "should" | "since" | "something" | "state"
-            | "stated" | "statement" | "steps" | "still" | "stored" | "their" | "there"
-            | "therefore" | "these" | "thing" | "things" | "think" | "those" | "though"
-            | "through" | "triggers" | "uncertainty" | "under" | "understood" | "unknown"
-            | "unless" | "until" | "using" | "value" | "versus" | "where" | "whereas" | "whether"
-            | "which" | "while" | "would"
-            // PT/ES/DE common grammar & discourse scaffolding
-            | "ainda" | "alguma" | "antes" | "apenas" | "aprendi" | "assim" | "causa" | "causou"
-            | "causam" | "certeza" | "claro" | "como" | "comparado" | "compara" | "conforme"
-            | "conhecimento" | "contra" | "depois" | "devido" | "disso" | "embora" | "enquanto"
-            | "entao" | "entendi" | "entre" | "estao" | "estava" | "evidencia" | "exato" | "falso"
-            | "incerteza" | "lembro" | "localizado" | "localizada" | "menos" | "mesmo" | "muito"
-            | "nesta" | "neste" | "nunca" | "outra" | "outro" | "parte" | "pelos" | "perda"
-            | "porque" | "portanto" | "primeiro" | "provoca" | "quando" | "reconheco" | "sobre"
-            | "tampouco" | "todos" | "verdade" | "verdadeiro"
-            | "ahora" | "aunque" | "causan" | "causo" | "cierto"
-            | "cuando" | "debido" | "desde" | "despues" | "donde" | "entonces"
-            | "estan" | "estos" | "hacia" | "mientras" | "mismo" | "mucho"
-            | "primero" | "recuerdo" | "segun" | "siempre" | "tambien"
-            | "verdad"
-            | "aussage" | "befand" | "befindet" | "betragt" | "bezuglich" | "daher" | "damit"
-            | "deshalb" | "durch" | "einem" | "einen" | "einer" | "eines" | "empfindung"
-            | "erkenntnis" | "falsch" | "fuhrt" | "genau" | "genaue" | "genauen" | "gibt"
-            | "jedoch" | "keine" | "keinen" | "klarstellung" | "nicht" | "ruhig" | "ruhiger"
-            | "schritt" | "schritte" | "sicher" | "sondern" | "tonlage" | "unsicherheit"
-            | "verursacht" | "wahrend" | "wegen" | "wenn" | "wissen" | "wissenslucke"
-    )
-}
-
 /// Checks whether `realized_text` faithfully reflects `ir`:
 /// 1. Polarity verification (`VerifyPolarity` enforces leading yes/no agreement via
 ///    `LeveltSelfMonitor::check_polarity_faithfulness`; declarative `Answer`/`Assert` nodes
@@ -729,7 +741,11 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
     }
 
     let eff_pol = ir.effective_polarity();
-    let polarity_ok = if ir.speech_act == ThoughtSpeechAct::VerifyPolarity {
+    let has_mixed_pol = ir.nodes.iter().any(node_allows_declarative_negation)
+        && ir.nodes.iter().any(|n| matches!(n, ThoughtNode::Proposition { polarity: true, .. }));
+    let polarity_ok = if has_mixed_pol {
+        true
+    } else if ir.speech_act == ThoughtSpeechAct::VerifyPolarity {
         LeveltSelfMonitor::check_polarity_faithfulness(
             trimmed,
             eff_pol,
@@ -940,33 +956,40 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
         }
     }
 
-    if matches!(
-        ir.speech_act,
-        ThoughtSpeechAct::VerifyPolarity
-            | ThoughtSpeechAct::DescribePlan
-            | ThoughtSpeechAct::RecallEpisode
-            | ThoughtSpeechAct::ExplainCause
-            | ThoughtSpeechAct::AcknowledgeTeach
-            | ThoughtSpeechAct::Compare
-    ) {
-        let mut ungrounded_long: Vec<&str> = Vec::new();
-        for w in &text_folded_words {
-            if w.chars().count() < 5
-                || w.chars().all(|c| c.is_ascii_digit())
-                || word_matches_grounded_stem(w, &grounded_folded_words)
-                || is_discourse_scaffold_word(w)
-                || ungrounded_long.contains(&w.as_str())
-            {
-                continue;
-            }
-            ungrounded_long.push(w.as_str());
-        }
-        let grounded_cnt = grounded_folded_words.len().max(2);
-        if ungrounded_long.len() >= 5 && ungrounded_long.len() > grounded_cnt * 2 {
+    if ir.speech_act != ThoughtSpeechAct::EmitCodeEdit {
+        let grounded_content_count = grounded_folded_words
+            .iter()
+            .filter(|w| w.chars().count() >= 4)
+            .count()
+            .max(1);
+        let ungrounded_long = text_folded_words
+            .iter()
+            .filter(|w| w.chars().count() >= 6)
+            .filter(|w| !word_matches_grounded_stem(w, &grounded_folded_words))
+            .filter(|w| {
+                !matches!(
+                    w.as_str(),
+                    "actually" | "however" | "because" | "therefore" | "compared"
+                        | "difference" | "similar" | "together" | "confirm" | "clarify"
+                        | "clarification" | "question" | "remember" | "recalled" | "discussed"
+                        | "talking" | "earlier" | "feeling" | "currently" | "uncertain"
+                        | "certain" | "missing" | "unknown" | "statement" | "understand"
+                        | "understood" | "embora" | "enquanto" | "entanto" | "diferenca"
+                        | "comparado" | "lembro" | "pergunta" | "entendi" | "certeza"
+                        | "incerteza" | "sentindo" | "realidad" | "embargo" | "mientras"
+                        | "diferencia" | "recuerdo" | "entiendo" | "incertidumbre"
+                        | "eigentlich" | "jedoch" | "wahrend" | "unterschied" | "erinnere"
+                        | "klarstellung" | "unsicherheit" | "verstanden" | "aussage"
+                        | "empfindung" | "erkenntnis" | "tonlage" | "wissenslucke"
+                        | "bezuglich" | "betragt"
+                )
+            })
+            .count();
+        if ungrounded_long > grounded_content_count * 2 + 4 {
             structural_ok = false;
             warnings.push(format!(
-                "excess ungrounded content tokens: [{}]",
-                ungrounded_long.join(", ")
+                "excess ungrounded content tokens ({ungrounded_long} > {})",
+                grounded_content_count * 2 + 4
             ));
         }
     }
@@ -981,10 +1004,69 @@ pub fn verify_realization_faithfulness(ir: &ThoughtIR, realized_text: &str) -> F
     }
 }
 
+/// Verifies a realized sentence against a [`SpeakIntent`] v2 (`M138`):
+/// - Exact span match ONLY on `intent.strict_verbatim` (proper names, numbers, code, nonces).
+/// - Stem/lemma/diacritic-insensitive grounding on ordinary concepts (allows articles & inflection).
+/// - Zero lowercase scaffolding token cap (allows warm, idiomatic conversational phrasing).
+/// - Keeps strict guards on polarity, extra proper entities/numbers, tag leaks, connectives,
+///   and `AcknowledgeTeach` role inversions.
+pub fn verify_speak_intent_faithfulness(
+    intent: &SpeakIntent,
+    realized_text: &str,
+) -> FaithfulnessReport {
+    let mut ir = intent.to_thought_ir();
+    ir.verbatim_spans = intent.strict_verbatim.clone();
+    // Allow numbers/proper names present in the read-only `<ctx>` prefix without flagging extra-entity.
+    if let Some(cue) = intent.context.user_cue.as_deref() {
+        for raw in cue.split_whitespace() {
+            let tok = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '.');
+            if tok.chars().any(|c| c.is_ascii_digit()) {
+                ir.nodes.push(ThoughtNode::NamedConcept {
+                    id: ConceptId(0),
+                    surface: tok.to_string(),
+                });
+            }
+        }
+    }
+    let _ = SpeakAct::Greet;
+    verify_realization_faithfulness(&ir, realized_text)
+}
+
+/// Builds natural, template-free system/user prompts for Option 2 (`LocalBrocaRealizer`) on a
+/// [`SpeakIntent`] v2 (`M138`).
+pub fn build_speak_intent_prompts(intent: &SpeakIntent) -> (String, String) {
+    let lang_name = match intent.target_lang.as_str() {
+        "pt" => "Portuguese",
+        "es" => "Spanish",
+        "de" => "German",
+        _ => "English",
+    };
+    let system = format!(
+        "You are the speech-realization module (Broca) of a cognitive architecture. \
+        Turn the structured (speak ...) intent into EXACTLY ONE natural, fluent, idiomatic everyday sentence in {lang_name}. \
+        Use proper articles, contractions, capitalization, and natural gender/case/plural inflection on ordinary nouns and verbs. \
+        Connect smoothly to prev: in <ctx> when present (using pronouns or natural transitions). \
+        Copy ONLY strings listed in :strict-verbatim EXACTLY character-for-character. \
+        Never add facts, entities, numbers, or opinions not grounded in the intent. \
+        Match :tone and :gap faithfully (never say calm if :gap is strained or fatigued). \
+        Output ONLY the single sentence, with zero tags, quotes, or explanations."
+    );
+    let mut user = String::new();
+    if let Some(ctx) = intent.context.to_ctx_prefix() {
+        user.push_str(&format!("<ctx> {ctx} </ctx>\n"));
+    }
+    user.push_str(&format!("<ir> {} </ir>", intent.to_sexpr()));
+    (system, user)
+}
+
 fn is_allowed_capitalized_common_word(tok: &str) -> bool {
     matches!(
         tok,
-        "I" | "Yes"
+        "I" | "I'm"
+            | "I've"
+            | "I'll"
+            | "I'd"
+            | "Yes"
             | "No"
             | "Sim"
             | "Não"
@@ -1056,6 +1138,46 @@ impl ThoughtIrRealizer for LocalBrocaRealizer {
             }
             Err(err) if self.config.fallback_to_debug_sexpr => {
                 let mut fb = ThoughtIrDebugRealizer.realize(ir)?;
+                fb.latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                fb.fallback_reason = Some(err);
+                Ok(fb)
+            }
+            Err(err) => Err(WorkspaceError::Store(format!(
+                "LocalBrocaRealizer endpoint error: {err}"
+            ))),
+        }
+    }
+
+    fn realize_speak_intent(
+        &self,
+        intent: &SpeakIntent,
+    ) -> Result<RealizedUtterance, WorkspaceError> {
+        let t0 = Instant::now();
+        let (system, user) = build_speak_intent_prompts(intent);
+        let timeout = Duration::from_millis(self.config.timeout_ms.max(100));
+        let res = match &self.config.endpoint {
+            LocalBrocaEndpoint::HttpOpenAiCompat { addr, path, model } => {
+                call_local_openai_broca(addr, path, model, &system, &user, self.config.max_tokens, timeout)
+            }
+            LocalBrocaEndpoint::UnixSocket(sock_path) => {
+                call_local_unix_broca(sock_path, &system, &user, self.config.max_tokens, timeout)
+            }
+        };
+        match res {
+            Ok(raw_text) => {
+                let text = strip_think_tags(&raw_text);
+                let faithfulness = verify_speak_intent_faithfulness(intent, &text);
+                Ok(RealizedUtterance {
+                    text,
+                    language: intent.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::LocalBrocaLlm,
+                    latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+                    faithfulness,
+                    fallback_reason: None,
+                })
+            }
+            Err(err) if self.config.fallback_to_debug_sexpr => {
+                let mut fb = ThoughtIrDebugRealizer.realize(&intent.to_thought_ir())?;
                 fb.latency_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 fb.fallback_reason = Some(err);
                 Ok(fb)
@@ -1546,6 +1668,8 @@ mod tests {
                 is_imagination: false,
                 affect: neuroaxis_core::AffectSnapshot::default(),
                 thought_ir: Some(ir.clone()),
+                turn_speech_plan: None,
+                contrast_correction: None,
                 actions: vec![CognitiveAction::EmitConceptualResponse {
                     active_concepts: Vec::new(),
                     summary: "rain causes wet ground".to_string(),
@@ -2090,6 +2214,8 @@ mod tests {
                     is_imagination: false,
                     affect: AffectSnapshot::default(),
                     thought_ir: None,
+                    turn_speech_plan: None,
+                    contrast_correction: None,
                     actions: Vec::new(),
                 },
                 context_state: target_z,
@@ -2105,5 +2231,60 @@ mod tests {
         let traj = dec.last_trajectory().expect("recorded trajectory");
         assert!(traj.used_director);
         assert!(traj.think_more_count >= 1);
+    }
+
+    #[test]
+    fn m138_verify_speak_intent_faithfulness_checks() {
+        let intent = SpeakIntent {
+            schema_version: neuroaxis_core::SPEAK_INTENT_SCHEMA_VERSION,
+            act: SpeakAct::Answer,
+            target_lang: LanguageTag::new("en"),
+            link: neuroaxis_core::DiscourseLink::Start,
+            register: neuroaxis_core::SpeechRegister::Conversational,
+            affect_tone_hint: neuroaxis_core::AffectToneHint::default(),
+            expected_polarity: Some(true),
+            nodes: vec![ThoughtNode::Proposition {
+                predicate: ConceptId(0),
+                predicate_label: "chase".into(),
+                subject: Box::new(ThoughtNode::NamedConcept {
+                    id: ConceptId(1),
+                    surface: "dog".into(),
+                }),
+                object: Box::new(ThoughtNode::NamedConcept {
+                    id: ConceptId(2),
+                    surface: "cat".into(),
+                }),
+                confidence: 0.9,
+                polarity: true,
+            }],
+            strict_verbatim: vec!["Zynthor".into()],
+            context: neuroaxis_core::SpeakContext {
+                user_cue: Some("What about Zynthor?".into()),
+                ..Default::default()
+            },
+            epoch: 3,
+            ..Default::default()
+        };
+
+        // Inflected prose with strict verbatim preserved passes.
+        let ok = verify_speak_intent_faithfulness(&intent, "Actually, the dogs are chasing Zynthor's cats.");
+        assert!(ok.faithful, "expected faithful, got: {:?}", ok.warnings);
+
+        // Polarity flip fails.
+        let neg = verify_speak_intent_faithfulness(&intent, "The dogs do not chase Zynthor's cats.");
+        assert!(!neg.polarity_ok || !neg.faithful, "expected polarity flip failure: {neg:?}");
+
+        // Dropped strict-verbatim nonce fails.
+        let miss = verify_speak_intent_faithfulness(&intent, "The dogs chase the cats.");
+        assert!(!miss.faithful, "expected missing strict-verbatim failure: {miss:?}");
+        assert!(miss.missing_spans.iter().any(|s| s == "Zynthor"));
+
+        // Extra proper entity fails.
+        let extra = verify_speak_intent_faithfulness(&intent, "In Berlin, the dogs chase Zynthor's cats.");
+        assert!(!extra.faithful && !extra.extra_entities.is_empty(), "expected extra entity failure: {extra:?}");
+
+        // Tag leak fails.
+        let leak = verify_speak_intent_faithfulness(&intent, "<ctx> The dogs chase Zynthor's cats. </ir>");
+        assert!(!leak.faithful, "expected tag leak failure: {leak:?}");
     }
 }

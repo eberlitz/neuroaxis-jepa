@@ -136,6 +136,10 @@ pub struct EngineEvalSnapshot {
     physics_world: crate::visual_mind::LivePhysicsWorldState,
     recent_active_abstractions: Vec<(ConceptId, u64)>,
     last_jepa1_reflex: Option<crate::concept_runtime::ReflexAttemptResult>,
+    discourse_memory: DiscourseMemory,
+    pending_hazard_contact: f32,
+    pending_goal_progress: f32,
+    pending_empowerment: f32,
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -1683,6 +1687,10 @@ impl CognitiveEngine {
             physics_world: self.physics_world.clone(),
             recent_active_abstractions: self.recent_active_abstractions.clone(),
             last_jepa1_reflex: self.last_jepa1_reflex.clone(),
+            discourse_memory: self.discourse_memory.clone(),
+            pending_hazard_contact: self.pending_hazard_contact,
+            pending_goal_progress: self.pending_goal_progress,
+            pending_empowerment: self.pending_empowerment,
         }
     }
 
@@ -2713,6 +2721,10 @@ impl CognitiveEngine {
         self.physics_world = snap.physics_world;
         self.recent_active_abstractions = snap.recent_active_abstractions;
         self.last_jepa1_reflex = snap.last_jepa1_reflex;
+        self.discourse_memory = snap.discourse_memory;
+        self.pending_hazard_contact = snap.pending_hazard_contact;
+        self.pending_goal_progress = snap.pending_goal_progress;
+        self.pending_empowerment = snap.pending_empowerment;
         self.pending_micro_adapt_pairs.clear();
         self.last_micro_adapt_epoch.clear();
     }
@@ -2846,6 +2858,7 @@ impl CognitiveEngine {
         let affect_snap = self.affect.last_snapshot();
         let dev = self.device.clone();
 
+        let _ = &lang_str;
         // Read-only hippocampal lookup closure: zero mutation to memory or affect.
         let mem = &self.memory;
         let vram = &self.vram_index;
@@ -2864,12 +2877,22 @@ impl CognitiveEngine {
                 let (cid, _sim) = top;
                 let emb = mem.concept_embedding(cid)?.to_vec();
                 let label = mem.label_for(cid, lang);
-                let mut frame = crate::discourse_planner::EventPragmaticFrame::empty(&lang_str);
-                frame.affect_valence = affect_snap.valence;
-                frame.affect_arousal = affect_snap.arousal_load;
-                frame.primary_subject = Some(label.clone());
-                frame.copy_spans.push(label);
-                Some((frame, emb))
+                let mut strict = Vec::new();
+                if neuroaxis_core::is_strict_verbatim_candidate(&label) {
+                    strict.push(label.clone());
+                }
+                let intent = neuroaxis_core::SpeakIntent {
+                    target_lang: lang.clone(),
+                    strict_verbatim: strict,
+                    affect_tone_hint: neuroaxis_core::AffectToneHint::from_public_affect(
+                        &affect_snap,
+                        0.5,
+                        neuroaxis_core::honest_affect_mood_label(&affect_snap),
+                    ),
+                    topic: Some(label),
+                    ..neuroaxis_core::SpeakIntent::default()
+                };
+                Some((intent, emb))
             },
         )
     }
@@ -3539,12 +3562,6 @@ impl CognitiveEngine {
         obj_surface: &str,
         relation: SemanticRelationKind,
     ) -> QuarantineAdmissionResult {
-        use crate::construction_bank::ClauseRole;
-        let role = match relation {
-            SemanticRelationKind::Hypernym => ClauseRole::Definition,
-            SemanticRelationKind::HasProperty => ClauseRole::DistinguishingProperty,
-            _ => ClauseRole::RelationDetail,
-        };
         let spans = vec![subj_surface.trim().to_string(), obj_surface.trim().to_string()];
         self.construction_bank.quarantine_user_taught_construction(
             &self.conversational_consolidation_config,
@@ -3556,7 +3573,6 @@ impl CognitiveEngine {
             ConfidenceBucket::High,
             text,
             &spans,
-            Some(role),
             Some(relation),
         )
     }
@@ -3724,6 +3740,7 @@ impl CognitiveEngine {
         let input_summary: String;
         let mut visual_part: Option<Vec<f32>> = None;
         let mut extra_perceptual_slots: Vec<Vec<f32>> = Vec::new();
+        let mut contrast_correction_record: Option<neuroaxis_core::ContrastCorrectionRecord> = None;
         let mut qa_answer: Option<MemoryQaResult> = None;
         let mut negation_summary: Option<String> = None;
         let mut latest_episode_roles: Option<neuroaxis_core::EpisodeRoles> = None;
@@ -4138,6 +4155,22 @@ impl CognitiveEngine {
                 } else if let Some(repair) = m97_repair {
                     m97_parsed_act = repair.act;
                     m97_claim = repair.learned_relation;
+                    if let (Some((subj_c, rel_k, obj_c)), Some(rej)) =
+                        (repair.learned_relation, repair.rejected_surface.clone())
+                    {
+                        let subj_lbl = self.memory.label_for(subj_c, lang).replace('_', " ");
+                        let obj_lbl = repair
+                            .preferred_surface
+                            .clone()
+                            .unwrap_or_else(|| self.memory.label_for(obj_c, lang).replace('_', " "));
+                        contrast_correction_record =
+                            Some(neuroaxis_core::ContrastCorrectionRecord {
+                                subject: subj_lbl,
+                                retracted_object: rej,
+                                asserted_object: obj_lbl,
+                                relation: rel_k,
+                            });
+                    }
                     direct_active.extend(repair.active_concepts.clone());
                     let mut vec_parts: Vec<(&[f32], f32)> = Vec::new();
                     for &(cid, w) in &repair.active_concepts {
@@ -6912,14 +6945,16 @@ impl CognitiveEngine {
             is_imagination: is_imagination_tick,
             affect: affect_snap,
             thought_ir: None,
+            turn_speech_plan: None,
+            contrast_correction: contrast_correction_record.clone(),
             actions,
         };
-        // Emit explicit, ToM-unfolded `ThoughtIR` strictly on active non-idle/non-sleep/non-internal
-        // spoken or Q&A ticks (`M125-1`, zero overhead on idle/sleep/imagination soak ticks).
+        // Emit explicit, ToM-unfolded `TurnSpeechPlan` & `ThoughtIR` strictly on active
+        // non-idle/non-sleep/non-internal spoken or Q&A ticks (`M125-1`, `M138`).
         if !is_idle
             && !did_sleep
             && !is_internal_provenance
-            && (has_spoken_action || qa_answer.is_some())
+            && (has_spoken_action || qa_answer.is_some() || contrast_correction_record.is_some())
         {
             let raw_text = match &input {
                 SensoryInput::Utterance { text, .. } => text.as_str(),
@@ -6928,6 +6963,7 @@ impl CognitiveEngine {
             let listener_id = self.discourse_memory.current_speaker().map(|(id, _)| *id);
             let planned = self.build_thought_ir_trajectory(&telemetry, raw_text, listener_id);
             telemetry.thought_ir = Some(planned.ir);
+            telemetry.turn_speech_plan = Some(planned.plan);
         }
         Ok(telemetry)
     }
@@ -6969,6 +7005,369 @@ impl CognitiveEngine {
             )?);
         }
         Ok(traces)
+    }
+
+    /// Processes a complete multi-clause user turn (`M138`), ingesting every clause, binding
+    /// first-person speaker self-facts (`HumanDirect`), aggregating compound triggers (e.g.
+    /// `Greet` + `ShareAffect`) into ONE sequential [`neuroaxis_core::TurnSpeechPlan`], and
+    /// recording spoken `(subj, rel, obj)` triples for hard follow-up novelty exclusion.
+    pub fn step_user_turn(
+        &mut self,
+        lang: &LanguageTag,
+        raw_text: &str,
+    ) -> Result<EpochTelemetry, WorkspaceError> {
+        let trimmed = raw_text.trim();
+        let src = self.relation_source();
+
+        // 1. Bind first-person speaker self-facts cleanly before clause ingestion so unknown
+        //    proper names (e.g. "Eduardo") never abort the turn with an AskClarification sentence.
+        let self_facts = crate::speak_planner::extract_speaker_self_facts(lang, trimmed);
+        if !self_facts.is_empty() {
+            self.ensure_dialogue_agents();
+            if let Some((speaker_cid, _)) = self.discourse_memory.current_speaker().cloned() {
+                let dim = self.memory.dim().max(1);
+                let scid = self.memory.canonical_id(speaker_cid);
+                let ensure_entity = |mem: &mut AssociativeMemory, label: &str, seed_tag: &str| -> Option<ConceptId> {
+                    if let Some(&(existing, _)) = mem.resolve_lexeme(lang, label).first() {
+                        return Some(mem.canonical_id(existing));
+                    }
+                    let cid = mem
+                        .insert_concept(
+                            neuroaxis_core::SemanticCategory::Unknown,
+                            PartOfSpeech::Noun,
+                            None,
+                            neuroaxis_core::deterministic_unit_vec(
+                                neuroaxis_core::stable_hash(format!("{seed_tag}:{label}").as_bytes()),
+                                dim,
+                            ),
+                            None,
+                            self.epoch,
+                        )
+                        .ok()?;
+                    mem.bind_lexeme_hebbian(label, lang.clone(), cid, 0.98);
+                    mem.set_canonical_label(cid, lang.clone(), label);
+                    Some(cid)
+                };
+                if let Some(ref name) = self_facts.name {
+                    if let Some(ncid) = ensure_entity(&mut self.memory, name, "speaker_name") {
+                        self.memory.learn_relation_with_source(
+                            scid,
+                            SemanticRelationKind::Associated,
+                            ncid,
+                            0.95,
+                            self.epoch,
+                            RelationSource::HumanDirect,
+                        );
+                    }
+                }
+                if let Some(ref loc) = self_facts.location {
+                    if let Some(lcid) = ensure_entity(&mut self.memory, loc, "speaker_loc") {
+                        let _ = self.memory.supersede_relation_with_source(
+                            scid,
+                            SemanticRelationKind::LocatedIn,
+                            lcid,
+                            0.95,
+                            self.epoch,
+                            RelationSource::HumanDirect,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Ingest every clause while keeping rolling discourse context intact.
+        let norm = normalize_discourse_text_with_grammar(trimmed, lang, false, &self.grammar_rules);
+        let mut clauses = segment_clauses_with_grammar(&norm.normalized, lang, &self.grammar_rules);
+        if clauses.is_empty() && !trimmed.is_empty() {
+            clauses.push(trimmed.to_string());
+        }
+        let mut traces = Vec::with_capacity(clauses.len().max(1));
+        for cl in &clauses {
+            traces.push(self.step_with_source(
+                SensoryInput::Utterance {
+                    lang: lang.clone(),
+                    text: cl.clone(),
+                },
+                src,
+            )?);
+        }
+        let Some(mut last_tel) = traces.pop() else {
+            return Err(WorkspaceError::Store("empty user turn".to_string()));
+        };
+        // Preserve peak public affect strain/fatigue across multi-clause turns (e.g. "Hi! How are you?").
+        for t in &traces {
+            if t.affect.pain > last_tel.affect.pain
+                || t.affect.overload_pain > last_tel.affect.overload_pain
+                || t.affect.hazard_pain > last_tel.affect.hazard_pain
+                || t.affect.valence < last_tel.affect.valence - 0.15
+            {
+                last_tel.affect = t.affect;
+            }
+        }
+
+        // 3. Aggregate compound triggers (e.g. Greet + ShareAffect) and contrast corrections across clauses.
+        let any_greet = clauses
+            .iter()
+            .any(|c| crate::speak_planner::detect_greeting_clause(lang, c))
+            || crate::speak_planner::detect_greeting_clause(lang, trimmed);
+        let any_affect_q = clauses
+            .iter()
+            .any(|c| crate::speak_planner::detect_affect_query(lang, c))
+            || crate::speak_planner::detect_affect_query(lang, trimmed);
+        let corr_from_turn = last_tel
+            .contrast_correction
+            .clone()
+            .or_else(|| traces.iter().rev().find_map(|t| t.contrast_correction.clone()))
+            .or_else(|| {
+                // Multilingual fallback for contrast belief corrections when terms are novel in
+                // target_lang (e.g. ES "En realidad, una ballena es un mamífero, no un pez.").
+                let cleaned = trimmed.trim_end_matches(['.', '!']);
+                let lc = cleaned.to_lowercase();
+                let stripped = if let Some(rest) = lc
+                    .strip_prefix("actually,")
+                    .or_else(|| lc.strip_prefix("actually "))
+                    .or_else(|| lc.strip_prefix("na verdade,"))
+                    .or_else(|| lc.strip_prefix("na verdade "))
+                    .or_else(|| lc.strip_prefix("en realidad,"))
+                    .or_else(|| lc.strip_prefix("en realidad "))
+                    .or_else(|| lc.strip_prefix("eigentlich,"))
+                    .or_else(|| lc.strip_prefix("eigentlich "))
+                {
+                    let off = cleaned.len().saturating_sub(rest.len());
+                    cleaned.get(off..).map(str::trim).unwrap_or(cleaned)
+                } else {
+                    cleaned
+                };
+                let (left, right) = stripped.split_once(',').or_else(|| stripped.split_once(';'))?;
+                let neg_cues = ["not ", "não ", "nao ", "no ", "nicht "];
+                let r_lc = right.trim().to_lowercase();
+                let rej_raw = neg_cues.iter().find_map(|c| r_lc.strip_prefix(c))?.trim();
+                let copulas = [" is ", " é ", " es ", " ist "];
+                let l_lc = left.trim().to_lowercase();
+                let (subj_raw, obj_raw) = copulas.iter().find_map(|c| l_lc.split_once(c))?;
+                let strip_art = |s: &str| {
+                    let t = s.trim();
+                    for a in ["ein ", "eine ", "einen ", "der ", "die ", "das ", "una ", "un ", "el ", "la ", "uma ", "um ", "the ", "an ", "a "] {
+                        if let Some(rest) = t.strip_prefix(a) {
+                            return rest.trim().to_string();
+                        }
+                    }
+                    t.to_string()
+                };
+                let subj = strip_art(subj_raw);
+                let asserted = strip_art(obj_raw);
+                let retracted = strip_art(rej_raw);
+                if subj.is_empty() || asserted.is_empty() || retracted.is_empty() || asserted == retracted {
+                    return None;
+                }
+                let dim = self.memory.dim().max(1);
+                let ensure = |mem: &mut AssociativeMemory, label: &str| -> Option<ConceptId> {
+                    if let Some(&(cid, _)) = mem.resolve_lexeme(lang, label).first() {
+                        return Some(mem.canonical_id(cid));
+                    }
+                    let cid = mem
+                        .insert_concept(
+                            neuroaxis_core::SemanticCategory::Unknown,
+                            PartOfSpeech::Noun,
+                            None,
+                            neuroaxis_core::deterministic_unit_vec(
+                                neuroaxis_core::stable_hash(format!("corr:{}:{label}", lang.as_str()).as_bytes()),
+                                dim,
+                            ),
+                            None,
+                            self.epoch,
+                        )
+                        .ok()?;
+                    mem.bind_lexeme_hebbian(label, lang.clone(), cid, 0.95);
+                    mem.set_canonical_label(cid, lang.clone(), label);
+                    Some(cid)
+                };
+                let (sc, ac, rc) = (
+                    ensure(&mut self.memory, &subj)?,
+                    ensure(&mut self.memory, &asserted)?,
+                    ensure(&mut self.memory, &retracted)?,
+                );
+                self.memory.retract_relation_target_with_source(
+                    sc,
+                    SemanticRelationKind::Hypernym,
+                    rc,
+                    self.epoch,
+                    RelationSource::HumanDirect,
+                );
+                self.memory.learn_relation_with_source(
+                    sc,
+                    SemanticRelationKind::Hypernym,
+                    ac,
+                    0.95,
+                    self.epoch,
+                    RelationSource::HumanDirect,
+                );
+                Some(neuroaxis_core::ContrastCorrectionRecord {
+                    subject: subj,
+                    retracted_object: retracted,
+                    asserted_object: asserted,
+                    relation: SemanticRelationKind::Hypernym,
+                })
+            });
+        if corr_from_turn.is_some() {
+            last_tel.contrast_correction = corr_from_turn;
+        }
+        let listener_id = self.discourse_memory.current_speaker().map(|(id, _)| *id);
+
+        // If speaker just shared self-facts (e.g. "My name is Eduardo and I live in Germany."),
+        // acknowledge warmly with structured facts instead of failing on unknown proper name.
+        let plan = if !self_facts.is_empty() && !trimmed.ends_with('?') {
+            let mut steps = Vec::new();
+            let mut first = true;
+            if let Some(ref name) = self_facts.name {
+                steps.push(neuroaxis_core::ThoughtStepAction::Speak(
+                    neuroaxis_core::SpeakIntent {
+                        act: neuroaxis_core::SpeakAct::AcknowledgeTeach,
+                        link: neuroaxis_core::DiscourseLink::Start,
+                        target_lang: lang.clone(),
+                        register: neuroaxis_core::SpeechRegister::Conversational,
+                        listener_id,
+                        nodes: vec![neuroaxis_core::ThoughtNode::Proposition {
+                            predicate: ConceptId(0xFFFF_0009),
+                            predicate_label: "name-is".to_string(),
+                            subject: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                                id: ConceptId(0),
+                                surface: "you".to_string(),
+                            }),
+                            object: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                                id: ConceptId(0),
+                                surface: name.clone(),
+                            }),
+                            polarity: true,
+                            confidence: 0.98,
+                        }],
+                        strict_verbatim: vec![name.clone()],
+                        affect_tone_hint: neuroaxis_core::AffectToneHint::from_public_affect(
+                            &last_tel.affect,
+                            0.95,
+                            "warm",
+                        ),
+                        epoch: last_tel.epoch,
+                        context: neuroaxis_core::SpeakContext {
+                            user_cue: Some(trimmed.to_string()),
+                            prev_spoken: Vec::new(),
+                        },
+                        ..neuroaxis_core::SpeakIntent::default()
+                    },
+                ));
+                first = false;
+            }
+            if let Some(ref loc) = self_facts.location {
+                steps.push(neuroaxis_core::ThoughtStepAction::Speak(
+                    neuroaxis_core::SpeakIntent {
+                        act: neuroaxis_core::SpeakAct::AcknowledgeTeach,
+                        link: if first {
+                            neuroaxis_core::DiscourseLink::Start
+                        } else {
+                            neuroaxis_core::DiscourseLink::Continue
+                        },
+                        target_lang: lang.clone(),
+                        register: neuroaxis_core::SpeechRegister::Conversational,
+                        listener_id,
+                        nodes: vec![neuroaxis_core::ThoughtNode::Proposition {
+                            predicate: ConceptId(0xFFFF_0003),
+                            predicate_label: "located-in".to_string(),
+                            subject: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                                id: ConceptId(0),
+                                surface: "you".to_string(),
+                            }),
+                            object: Box::new(neuroaxis_core::ThoughtNode::NamedConcept {
+                                id: ConceptId(0),
+                                surface: loc.clone(),
+                            }),
+                            polarity: true,
+                            confidence: 0.98,
+                        }],
+                        strict_verbatim: vec![loc.clone()],
+                        affect_tone_hint: neuroaxis_core::AffectToneHint::from_public_affect(
+                            &last_tel.affect,
+                            0.95,
+                            "warm",
+                        ),
+                        epoch: last_tel.epoch,
+                        context: neuroaxis_core::SpeakContext {
+                            user_cue: Some(trimmed.to_string()),
+                            prev_spoken: Vec::new(),
+                        },
+                        ..neuroaxis_core::SpeakIntent::default()
+                    },
+                ));
+            }
+            steps.push(neuroaxis_core::ThoughtStepAction::Yield);
+            neuroaxis_core::TurnSpeechPlan { steps }
+        } else if any_greet && any_affect_q {
+            let g = crate::speak_planner::build_greet_intent(lang, &last_tel.affect, trimmed, last_tel.epoch);
+            let a = crate::speak_planner::build_share_affect_intent(
+                lang,
+                &last_tel.affect,
+                neuroaxis_core::DiscourseLink::Continue,
+                trimmed,
+                last_tel.epoch,
+            );
+            neuroaxis_core::TurnSpeechPlan {
+                steps: vec![
+                    neuroaxis_core::ThoughtStepAction::Speak(g),
+                    neuroaxis_core::ThoughtStepAction::Speak(a),
+                    neuroaxis_core::ThoughtStepAction::Yield,
+                ],
+            }
+        } else {
+            self.build_thought_ir_trajectory(&last_tel, trimmed, listener_id)
+                .plan
+        };
+
+        // 4. Record all spoken `(subj, rel, obj)` triples into DiscourseMemory so future
+        //    "Tell me more" follow-ups strictly exclude already-spoken facts!
+        let triples_to_record: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = plan
+            .speak_intents()
+            .flat_map(|it| it.nodes.iter())
+            .filter_map(|n| match n {
+                neuroaxis_core::ThoughtNode::Proposition {
+                    predicate,
+                    subject,
+                    object,
+                    ..
+                } => {
+                    let subj_id = match subject.as_ref() {
+                        neuroaxis_core::ThoughtNode::NamedConcept { id, .. } if id.0 != 0 => *id,
+                        _ => return None,
+                    };
+                    let obj_id = match object.as_ref() {
+                        neuroaxis_core::ThoughtNode::NamedConcept { id, .. } if id.0 != 0 => *id,
+                        _ => return None,
+                    };
+                    let rel = match predicate.0 {
+                        0xFFFF_0001 => SemanticRelationKind::Hypernym,
+                        0xFFFF_0002 => SemanticRelationKind::HasProperty,
+                        0xFFFF_0003 => SemanticRelationKind::LocatedIn,
+                        0xFFFF_0004 => SemanticRelationKind::UsedFor,
+                        0xFFFF_0005 => SemanticRelationKind::PartOf,
+                        0xFFFF_0006 => SemanticRelationKind::Causes,
+                        0xFFFF_0007 => SemanticRelationKind::DependsOn,
+                        0xFFFF_0008 => SemanticRelationKind::Holonym,
+                        _ => return None,
+                    };
+                    Some((
+                        self.memory.canonical_id(subj_id),
+                        rel,
+                        self.memory.canonical_id(obj_id),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        for (s, r, o) in triples_to_record {
+            self.discourse_memory.record_spoken_triple(s, r, o);
+        }
+
+        last_tel.thought_ir = Some(plan.primary_thought_ir());
+        last_tel.turn_speech_plan = Some(plan);
+        Ok(last_tel)
     }
 
     /// Runs `1..=4` (typically `2..=4`) internal latent JEPA reasoning steps starting from `seed`

@@ -3728,6 +3728,24 @@ impl AssociativeMemory {
         format!("{cid}")
     }
 
+    /// Returns a surface label strictly verified in `lang` (primed → canonical → reverse lexicon),
+    /// with **zero** cross-language fallback to English or other languages (`M138`).
+    pub fn label_exact_lang(&self, id: ConceptId, lang: &LanguageTag) -> Option<&str> {
+        let cid = self.canonical_id(id);
+        if let Some(primed) = self.primed_label(cid, lang) {
+            return Some(primed);
+        }
+        if let Some(canon) = self.canonical_labels.get(&(cid, lang.clone())) {
+            return Some(canon.as_str());
+        }
+        if let Some(entries) = self.reverse_lexicon.get(&(cid, lang.clone())) {
+            if let Some((word, _)) = entries.first() {
+                return Some(word.as_str());
+            }
+        }
+        None
+    }
+
     /// Binds or strengthens `(lang, surface) -> concept` online without retraining neural weights.
     pub fn bind_lexeme_hebbian(
         &mut self,

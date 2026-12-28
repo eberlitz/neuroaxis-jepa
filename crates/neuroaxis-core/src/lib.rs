@@ -31,10 +31,14 @@ pub use concept_program::{
     rewrite_expr_with_concept, stitch_compress_traces, synthesize_discriminating_predicate,
 };
 pub use thought_ir::{
-    AffectToneHint, ConceptUnfoldDefinition, ConceptUnfoldResolver, DEFAULT_UNFOLD_MAX_DEPTH,
-    THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct, is_raw_unnamed_id_surface,
-    unfold_concept_expr_for_listener, unfold_concept_for_listener,
-    unfold_concept_program_for_listener, unfold_for_listener,
+    AffectToneHint, ConceptUnfoldDefinition, ConceptUnfoldResolver, ContrastCorrectionRecord,
+    DEFAULT_UNFOLD_MAX_DEPTH, DiscourseLink, SPEAK_INTENT_SCHEMA_VERSION, SpeakAct, SpeakContext,
+    SpeakIntent, SpeechRegister, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode,
+    ThoughtSpeechAct, ThoughtStepAction, TurnSpeechPlan, canonical_relation_tag,
+    canonicalize_predicate_label, honest_affect_mood_label, is_raw_unnamed_id_surface,
+    is_strict_verbatim_candidate, unfold_concept_expr_for_listener, unfold_concept_for_listener,
+    unfold_concept_program_for_listener, unfold_for_listener, unfold_speak_intent_for_listener,
+    unfold_turn_speech_plan,
 };
 pub use affect::{
     AffectConfig, AffectModule, AffectSignals, AffectSnapshot, AffectState,
@@ -914,6 +918,12 @@ pub struct EpochTelemetry {
     /// Optional explicit, ToM-unfolded `ThoughtIR` emitted on active speech/Q&A ticks (`M125-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_ir: Option<ThoughtIR>,
+    /// Optional sequential `Think` + `Speak(SpeakIntent)` + `Yield` plan for this turn (`M138`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_speech_plan: Option<TurnSpeechPlan>,
+    /// Optional structured contrast belief-correction emitted on this tick (`M138`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast_correction: Option<ContrastCorrectionRecord>,
     pub actions: Vec<CognitiveAction>,
 }
 

@@ -41,21 +41,17 @@ pub enum DedicatedRealizerDeviceMode {
     CpuQ8,
 }
 
-/// Resolves default `M134`/`M126` `DedicatedNeuralRealizer` artifact paths under `data_root`.
+/// Resolves default `M138` `DedicatedNeuralRealizer` artifact paths under `data_root`.
 ///
 /// Priority order:
-/// 1. `<data_root>/checkpoints/thought_realizer_136m_m134.bpk`
-/// 2. `<data_root>/checkpoints_m134_realizer/thought_realizer_136m_m134.bpk`
-/// 3. `<data_root>/checkpoints/thought_realizer_136m.bpk`
-/// 4. `<data_root>/checkpoints_m126_realizer/thought_realizer_136m.bpk`
+/// 1. `<data_root>/checkpoints/thought_realizer_136m_m138.bpk`
+/// 2. `<data_root>/checkpoints_m138_realizer/thought_realizer_136m_m138.bpk`
 ///
 /// Returns `(ckpt_path, bpe_path, optional_lora_dir)`.
 pub fn default_realizer_paths(data_root: &Path) -> Option<(PathBuf, PathBuf, Option<PathBuf>)> {
     let ckpt_candidates = [
-        data_root.join("checkpoints/thought_realizer_136m_m134.bpk"),
-        data_root.join("checkpoints_m134_realizer/thought_realizer_136m_m134.bpk"),
-        data_root.join("checkpoints/thought_realizer_136m.bpk"),
-        data_root.join("checkpoints_m126_realizer/thought_realizer_136m.bpk"),
+        data_root.join("checkpoints/thought_realizer_136m_m138.bpk"),
+        data_root.join("checkpoints_m138_realizer/thought_realizer_136m_m138.bpk"),
     ];
     let ckpt_path = ckpt_candidates.into_iter().find(|p| p.is_file())?;
     let ckpt_dir = ckpt_path.parent().unwrap_or_else(|| Path::new("."));
@@ -63,7 +59,7 @@ pub fn default_realizer_paths(data_root: &Path) -> Option<(PathBuf, PathBuf, Opt
     let lora_candidates = [
         ckpt_dir.join("loras"),
         data_root.join("checkpoints/loras"),
-        data_root.join("checkpoints_m134_realizer/loras"),
+        data_root.join("checkpoints_m138_realizer/loras"),
     ];
     let lora_dir = lora_candidates.into_iter().find(|p| p.is_dir());
     Some((ckpt_path, bpe_path, lora_dir))
@@ -79,13 +75,9 @@ pub fn default_realizer_bpe_for_ckpt(data_root: &Path, ckpt_path: &Path) -> Path
     if promoted.is_file() {
         return promoted;
     }
-    let m126 = data_root.join("checkpoints_m126_realizer/thought_realizer_bpe.json");
-    if m126.is_file() {
-        return m126;
-    }
-    let m134 = data_root.join("checkpoints_m134_realizer/thought_realizer_bpe.json");
-    if m134.is_file() {
-        return m134;
+    let m138 = data_root.join("checkpoints_m138_realizer/thought_realizer_bpe.json");
+    if m138.is_file() {
+        return m138;
     }
     promoted
 }
@@ -97,7 +89,7 @@ pub struct SharedDedicatedRealizer(pub Arc<std::sync::Mutex<DedicatedNeuralReali
 
 impl ThoughtIrRealizer for SharedDedicatedRealizer {
     fn name(&self) -> &str {
-        "dedicated_neural_realizer_m134"
+        "dedicated_neural_realizer_m138"
     }
 
     fn backend_kind(&self) -> ThoughtRealizerBackend {
@@ -111,6 +103,17 @@ impl ThoughtIrRealizer for SharedDedicatedRealizer {
             .map_err(|_| WorkspaceError::Store("realizer mutex poisoned".to_string()))?;
         guard.realize(ir)
     }
+
+    fn realize_speak_intent(
+        &self,
+        intent: &neuroaxis_core::SpeakIntent,
+    ) -> Result<RealizedUtterance, WorkspaceError> {
+        let guard = self
+            .0
+            .lock()
+            .map_err(|_| WorkspaceError::Store("realizer mutex poisoned".to_string()))?;
+        guard.realize_speak_intent(intent)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +124,10 @@ pub struct DedicatedRealizerConfig {
     pub surface_lexicon_path: Option<PathBuf>,
     pub device_mode: DedicatedRealizerDeviceMode,
     pub max_new_tokens: usize,
+    pub prose_temp: f32,
+    pub prose_top_p: f32,
+    pub prose_rep_penalty: f32,
+    pub deterministic: bool,
     pub retry_temp: f32,
     pub retry_rep_penalty: f32,
 }
@@ -131,7 +138,7 @@ impl Default for DedicatedRealizerConfig {
             default_realizer_paths(Path::new("data")).unwrap_or_else(|| {
                 let base = PathBuf::from("data/checkpoints");
                 (
-                    base.join("thought_realizer_136m_m134.bpk"),
+                    base.join("thought_realizer_136m_m138.bpk"),
                     base.join("thought_realizer_bpe.json"),
                     None,
                 )
@@ -143,9 +150,13 @@ impl Default for DedicatedRealizerConfig {
             lora_dir,
             surface_lexicon_path: lex.is_file().then_some(lex),
             device_mode: DedicatedRealizerDeviceMode::CpuQ8,
-            max_new_tokens: 96,
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            max_new_tokens: 160,
+            prose_temp: 0.25,
+            prose_top_p: 0.88,
+            prose_rep_penalty: 1.06,
+            deterministic: false,
+            retry_temp: 0.25,
+            retry_rep_penalty: 1.08,
         }
     }
 }
@@ -184,6 +195,10 @@ pub struct DedicatedNeuralRealizer {
     surface_lexicon: Option<SurfaceLexicon>,
     model_config: ThoughtRealizerConfig,
     max_new_tokens: usize,
+    prose_temp: f32,
+    prose_top_p: f32,
+    prose_rep_penalty: f32,
+    deterministic: bool,
     retry_temp: f32,
     retry_rep_penalty: f32,
     model_id: String,
@@ -291,6 +306,10 @@ impl DedicatedNeuralRealizer {
             surface_lexicon,
             model_config: meta.config,
             max_new_tokens: cfg.max_new_tokens.max(8),
+            prose_temp: cfg.prose_temp,
+            prose_top_p: cfg.prose_top_p,
+            prose_rep_penalty: cfg.prose_rep_penalty,
+            deterministic: cfg.deterministic,
             retry_temp: cfg.retry_temp,
             retry_rep_penalty: cfg.retry_rep_penalty,
             model_id: format!("thought_realizer_{}", meta.profile),
@@ -336,9 +355,13 @@ impl DedicatedNeuralRealizer {
             bpe,
             surface_lexicon,
             model_config,
-            max_new_tokens: 96,
-            retry_temp: 0.35,
-            retry_rep_penalty: 1.12,
+            max_new_tokens: 160,
+            prose_temp: 0.25,
+            prose_top_p: 0.88,
+            prose_rep_penalty: 1.06,
+            deterministic: false,
+            retry_temp: 0.25,
+            retry_rep_penalty: 1.08,
             model_id: "thought_realizer_inmem".to_string(),
         })
     }
@@ -385,10 +408,14 @@ impl DedicatedNeuralRealizer {
         prefix_ids: &[u16],
         lang_tag: &str,
         temperature: f32,
+        top_p: f32,
         rep_penalty: f32,
         seed: u64,
         protected_tok_ids: &HashSet<u16>,
         banned_tok_ids: &HashSet<u16>,
+        prev_opener_toks: &HashSet<u16>,
+        copy_targets: &[VerbatimCopyTarget],
+        first_tok_bias: f32,
         max_tokens_override: Option<usize>,
         prefilled_burn: Option<&mut Option<RealizerKvCache>>,
         prefilled_q8: Option<&mut Option<Q8KvCache>>,
@@ -439,8 +466,11 @@ impl DedicatedNeuralRealizer {
                     );
                     model.prefill_prefix_cached(p_t, rope_cache, lora_ref)
                 };
-                let use_gpu_greedy =
-                    temperature <= 1e-4 && rep_penalty <= 1.0 && banned_tok_ids.is_empty();
+                let use_gpu_greedy = temperature <= 1e-4
+                    && rep_penalty <= 1.0
+                    && banned_tok_ids.is_empty()
+                    && prev_opener_toks.is_empty()
+                    && copy_targets.is_empty();
                 let mut cur_tok = REALIZER_OUT_ID;
                 for step in 0..budget {
                     let pos = prefix_ids.len() + step;
@@ -476,7 +506,11 @@ impl DedicatedNeuralRealizer {
                             &generated,
                             protected_tok_ids,
                             banned_tok_ids,
+                            prev_opener_toks,
+                            copy_targets,
+                            first_tok_bias,
                             temperature,
+                            top_p,
                             rep_penalty,
                             &mut rng,
                         )
@@ -510,7 +544,11 @@ impl DedicatedNeuralRealizer {
                         &generated,
                         protected_tok_ids,
                         banned_tok_ids,
+                        prev_opener_toks,
+                        copy_targets,
+                        first_tok_bias,
                         temperature,
+                        top_p,
                         rep_penalty,
                         &mut rng,
                     );
@@ -603,6 +641,40 @@ fn is_code_degenerate(text: &str) -> bool {
     false
 }
 
+fn collect_protected_span_tokens<'a>(
+    bpe: &RealizerBpeTokenizer,
+    spans: impl IntoIterator<Item = &'a str>,
+) -> HashSet<u16> {
+    let mut protected: HashSet<u16> = HashSet::new();
+    for raw in spans {
+        let sp = raw.trim();
+        if sp.is_empty() {
+            continue;
+        }
+        let lower = sp.to_lowercase();
+        let mut chars = lower.chars();
+        let title = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        for form in [
+            sp.to_string(),
+            format!(" {sp}"),
+            lower.clone(),
+            format!(" {lower}"),
+            title.clone(),
+            format!(" {title}"),
+        ] {
+            if !form.is_empty() {
+                for id in bpe.encode(&form) {
+                    protected.insert(id);
+                }
+            }
+        }
+    }
+    protected
+}
+
 fn next_rand_f32(state: &mut u64) -> f32 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -612,12 +684,129 @@ fn next_rand_f32(state: &mut u64) -> f32 {
     ((z >> 40) as f32) / ((1u32 << 24) as f32)
 }
 
+/// Language-agnostic pointer-copy target built from `:strict-verbatim` spans (See et al.,
+/// ACL 2017): tracks exact/title/lower BPE token sequences so multi-subword proper names and
+/// Jabberwocky nonces finish intact without corrupting tied-embedding logits.
+#[derive(Debug, Clone)]
+struct VerbatimCopyTarget {
+    seqs: Vec<Vec<u16>>,
+}
+
+fn build_verbatim_copy_targets<'a>(
+    bpe: &RealizerBpeTokenizer,
+    spans: impl IntoIterator<Item = &'a str>,
+) -> Vec<VerbatimCopyTarget> {
+    let mut out = Vec::new();
+    let mut seen_lc: HashSet<String> = HashSet::new();
+    for raw in spans {
+        let sp = raw.trim();
+        if sp.is_empty() {
+            continue;
+        }
+        let lower = sp.to_lowercase();
+        if !seen_lc.insert(lower.clone()) {
+            continue;
+        }
+        let mut chars = lower.chars();
+        let title = match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        };
+        let mut seqs: Vec<Vec<u16>> = Vec::new();
+        for form in [sp.to_string(), title, lower] {
+            if form.is_empty() {
+                continue;
+            }
+            let enc = bpe.encode(&form);
+            if !enc.is_empty() && !seqs.contains(&enc) {
+                seqs.push(enc);
+            }
+        }
+        if !seqs.is_empty() {
+            out.push(VerbatimCopyTarget { seqs });
+        }
+    }
+    out
+}
+
+fn contains_subslice(haystack: &[u16], needle: &[u16]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn apply_pointer_copy_bias(
+    logits: &mut [f32],
+    generated: &[u16],
+    copy_targets: &[VerbatimCopyTarget],
+    first_tok_bias: f32,
+) {
+    if copy_targets.is_empty() {
+        return;
+    }
+    let mut unemitted_first_toks: Vec<u16> = Vec::new();
+    let mut mid_copy = false;
+    for target in copy_targets {
+        if target
+            .seqs
+            .iter()
+            .any(|seq| contains_subslice(generated, seq))
+        {
+            continue;
+        }
+        let mut best_k = 0usize;
+        let mut best_next: Option<u16> = None;
+        for seq in &target.seqs {
+            let max_k = (seq.len().saturating_sub(1)).min(generated.len());
+            for k in (1..=max_k).rev() {
+                if generated.ends_with(&seq[..k]) && k > best_k {
+                    best_k = k;
+                    best_next = Some(seq[k]);
+                    break;
+                }
+            }
+        }
+        if let Some(next_id) = best_next {
+            mid_copy = true;
+            if next_id >= 16 {
+                if let Some(v) = logits.get_mut(next_id as usize) {
+                    if v.is_finite() {
+                        *v += 14.0;
+                    }
+                }
+            }
+        } else {
+            for seq in &target.seqs {
+                if let Some(&t0) = seq.first() {
+                    if t0 >= 16 && !unemitted_first_toks.contains(&t0) {
+                        unemitted_first_toks.push(t0);
+                    }
+                }
+            }
+        }
+    }
+    if !mid_copy && first_tok_bias > 0.0 {
+        for t0 in unemitted_first_toks {
+            if let Some(v) = logits.get_mut(t0 as usize) {
+                if v.is_finite() {
+                    *v += first_tok_bias;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sample_next_token(
     logits: &mut [f32],
     generated: &[u16],
     protected: &HashSet<u16>,
     banned: &HashSet<u16>,
+    prev_opener_toks: &HashSet<u16>,
+    copy_targets: &[VerbatimCopyTarget],
+    first_tok_bias: f32,
     temperature: f32,
+    top_p: f32,
     rep_penalty: f32,
     rng: &mut u64,
 ) -> u16 {
@@ -635,6 +824,21 @@ fn sample_next_token(
             }
         }
     }
+    // Conversational opener diversity penalty: discourage repeating the opening 2 words of the
+    // immediately preceding spoken sentence (language-agnostic, disabled on code/legacy v1).
+    if generated.len() < 2 && !prev_opener_toks.is_empty() {
+        for &oid in prev_opener_toks {
+            if oid >= 16 && !protected.contains(&oid) {
+                if let Some(v) = logits.get_mut(oid as usize) {
+                    if *v > 0.0 {
+                        *v /= 1.65;
+                    } else {
+                        *v *= 1.65;
+                    }
+                }
+            }
+        }
+    }
     if rep_penalty > 1.0 && !generated.is_empty() {
         for &prev in generated {
             if protected.contains(&prev) {
@@ -649,6 +853,7 @@ fn sample_next_token(
             }
         }
     }
+    apply_pointer_copy_bias(logits, generated, copy_targets, first_tok_bias);
     if temperature <= 1e-4 {
         let mut best_id = REALIZER_EOS_ID;
         let mut best_v = f32::NEG_INFINITY;
@@ -661,7 +866,7 @@ fn sample_next_token(
         return best_id;
     }
 
-    // Nucleus/top-k (k=16) temperature sampling for deterministic k=1 retry.
+    // Low-temperature nucleus (top-p) sampling (`R-361`, Holtzman et al. ICLR 2020).
     let mut ranked: Vec<(usize, f32)> = logits
         .iter()
         .enumerate()
@@ -669,7 +874,7 @@ fn sample_next_token(
         .map(|(i, &v)| (i, v / temperature))
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    ranked.truncate(16);
+    ranked.truncate(64);
     if ranked.is_empty() {
         return REALIZER_EOS_ID;
     }
@@ -681,7 +886,19 @@ fn sample_next_token(
         sum += p;
         probs.push((id as u16, p));
     }
-    let draw = next_rand_f32(rng) * sum.max(1e-12);
+    let total_sum = sum.max(1e-12);
+    let p_cap = top_p.clamp(0.05, 1.0);
+    let mut keep_sum = 0.0f32;
+    let mut keep_len = 0usize;
+    for &(_, p) in &probs {
+        keep_sum += p;
+        keep_len += 1;
+        if (keep_sum / total_sum) >= p_cap {
+            break;
+        }
+    }
+    probs.truncate(keep_len.max(1));
+    let draw = next_rand_f32(rng) * keep_sum.max(1e-12);
     let mut acc = 0.0f32;
     for (id, p) in &probs {
         acc += *p;
@@ -702,36 +919,291 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
     }
 
     fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
+        if ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit {
+            return self.realize_with_prefix(ir, None);
+        }
+        let mut intent = neuroaxis_core::SpeakIntent::from_thought_ir(ir);
+        // Preserve any non-dictionary (Jabberwocky nonce) span from legacy ThoughtIR verbatim_spans.
+        for sp in &ir.verbatim_spans {
+            let clean = sp.trim();
+            if clean.is_empty()
+                || intent
+                    .strict_verbatim
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(clean))
+            {
+                continue;
+            }
+            let unknown_in_lex = self.surface_lexicon.as_ref().is_some_and(|lex| {
+                !lex.contains(ir.target_lang.as_str(), clean)
+            });
+            if unknown_in_lex {
+                intent.strict_verbatim.push(clean.to_string());
+            }
+        }
+        self.realize_speak_internal(&intent, ir, None, &intent.to_sexpr(), true)
+    }
+
+    fn realize_speak_intent(
+        &self,
+        intent: &neuroaxis_core::SpeakIntent,
+    ) -> Result<RealizedUtterance, WorkspaceError> {
+        let ir = intent.to_thought_ir();
+        if intent.act == neuroaxis_core::SpeakAct::EmitCodeEdit {
+            return self.realize_with_prefix(&ir, None);
+        }
+        let sexpr = intent.to_sexpr();
+        let ctx = intent.context.to_ctx_prefix();
+        self.realize_speak_internal(intent, &ir, ctx.as_deref(), &sexpr, false)
+    }
+}
+
+impl DedicatedNeuralRealizer {
+    fn realize_speak_internal(
+        &self,
+        intent: &neuroaxis_core::SpeakIntent,
+        ir: &ThoughtIR,
+        ctx: Option<&str>,
+        sexpr: &str,
+        force_greedy: bool,
+    ) -> Result<RealizedUtterance, WorkspaceError> {
+        let t0 = Instant::now();
+        let prefix_ids = self.bpe.encode_ctx_and_ir_prefix(ctx, sexpr);
+        let lang = intent.target_lang.as_str();
+        let copy_spans = intent.collect_grounding_spans();
+        let protected = collect_protected_span_tokens(
+            &self.bpe,
+            intent
+                .strict_verbatim
+                .iter()
+                .chain(copy_spans.iter())
+                .map(String::as_str),
+        );
+        let empty_banned: HashSet<u16> = HashSet::new();
+        let mut prev_opener_toks: HashSet<u16> = HashSet::new();
+        if !force_greedy {
+            for prev in &intent.context.prev_spoken {
+                for word in prev.split_whitespace().take(2) {
+                    let clean = word.trim_matches(|c: char| !c.is_alphanumeric());
+                    if !clean.is_empty() {
+                        for id in self.bpe.encode(clean) {
+                            if id >= 16 && !protected.contains(&id) {
+                                prev_opener_toks.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let max_tok_override = if !force_greedy && intent.act != neuroaxis_core::SpeakAct::DescribePlan {
+            Some(self.max_new_tokens.min(36))
+        } else {
+            None
+        };
+        let copy_targets0 = build_verbatim_copy_targets(
+            &self.bpe,
+            intent.strict_verbatim.iter().map(String::as_str),
+        );
+        let mut burn_prefill: Option<RealizerKvCache> = None;
+        let mut q8_prefill: Option<Q8KvCache> = None;
+        let (t0_temp, t0_top_p, t0_rp) = if self.deterministic || force_greedy {
+            (0.0, 1.0, 1.0)
+        } else {
+            (self.prose_temp, self.prose_top_p, self.prose_rep_penalty)
+        };
+        let seed = stable_hash(sexpr.as_bytes()) ^ intent.epoch.wrapping_mul(0x9e37_79b9);
+        let text0 = self.decode_once(
+            &prefix_ids,
+            lang,
+            t0_temp,
+            t0_top_p,
+            t0_rp,
+            seed,
+            &protected,
+            &empty_banned,
+            &prev_opener_toks,
+            &copy_targets0,
+            3.2,
+            max_tok_override,
+            Some(&mut burn_prefill),
+            Some(&mut q8_prefill),
+        )?;
+        let faith0 = crate::thought_realizer::verify_speak_intent_faithfulness(intent, &text0);
+        let (score0, issues0) = self.score_candidate(ir, &text0, &faith0);
+        let (best_text, best_faith) = if issues0 == 0 {
+            (text0, faith0)
+        } else {
+            let max_retries = if !faith0.extra_entities.is_empty() { 2 } else { 1 };
+            let mut best_t = text0.clone();
+            let mut best_f = faith0.clone();
+            let mut last_t = text0;
+            let mut last_f = faith0;
+            let mut best_sc = score0;
+            let mut best_iss = issues0;
+            let mut banned: HashSet<u16> = HashSet::new();
+
+            for attempt in 0..max_retries {
+                if best_iss == 0 {
+                    break;
+                }
+                let gib_prev = LeveltSelfMonitor::unknown_gibberish_words(
+                    &last_t,
+                    lang,
+                    &copy_spans,
+                    &intent.strict_verbatim,
+                    self.surface_lexicon.as_ref(),
+                    None,
+                );
+                for word in &gib_prev {
+                    if let Some(&first_id) = self.bpe.encode(word).first() {
+                        if first_id >= 16 && !protected.contains(&first_id) {
+                            banned.insert(first_id);
+                        }
+                    }
+                }
+                for ent in &last_f.extra_entities {
+                    if let Some(&first_id) = self.bpe.encode(ent).first() {
+                        if first_id >= 16 && !protected.contains(&first_id) {
+                            banned.insert(first_id);
+                        }
+                    }
+                }
+                if !last_f.missing_spans.is_empty() {
+                    let emitted_words: Vec<&str> = last_t
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .filter(|w| w.len() >= 3)
+                        .collect();
+                    for miss in &last_f.missing_spans {
+                        let miss_lc = miss.to_lowercase();
+                        let miss_b = miss_lc.as_bytes();
+                        let miss_toks = self.bpe.encode(&miss_lc);
+                        for emitted in &emitted_words {
+                            let em_lc = emitted.to_lowercase();
+                            if em_lc == miss_lc {
+                                continue;
+                            }
+                            let em_b = em_lc.as_bytes();
+                            let common = miss_b
+                                .iter()
+                                .zip(em_b.iter())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            if common >= 2 && common < em_b.len() {
+                                let em_toks = self.bpe.encode(emitted);
+                                let div_idx = miss_toks
+                                    .iter()
+                                    .zip(em_toks.iter())
+                                    .take_while(|(a, b)| a == b)
+                                    .count();
+                                if let Some(&div_id) = em_toks.get(div_idx) {
+                                    if div_id >= 16 && !protected.contains(&div_id) {
+                                        banned.insert(div_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (t_k, top_p_k, rp_k) = if !banned.is_empty() && last_f.faithful {
+                    (0.0, 1.0, 1.0)
+                } else {
+                    (self.retry_temp, 0.90, 1.08)
+                };
+                let copy_targets_k = build_verbatim_copy_targets(
+                    &self.bpe,
+                    intent
+                        .strict_verbatim
+                        .iter()
+                        .chain(last_f.missing_spans.iter())
+                        .map(String::as_str),
+                );
+                let first_bias_k = if !last_f.missing_spans.is_empty() { 7.5 } else { 3.2 };
+                let text_k = self.decode_once(
+                    &prefix_ids,
+                    lang,
+                    t_k,
+                    top_p_k,
+                    rp_k,
+                    seed.wrapping_add(attempt as u64 + 1),
+                    &protected,
+                    &banned,
+                    &prev_opener_toks,
+                    &copy_targets_k,
+                    first_bias_k,
+                    max_tok_override,
+                    Some(&mut burn_prefill),
+                    Some(&mut q8_prefill),
+                )?;
+                let faith_k =
+                    crate::thought_realizer::verify_speak_intent_faithfulness(intent, &text_k);
+                let (score_k, issues_k) = self.score_candidate(ir, &text_k, &faith_k);
+                if score_k > best_sc || (score_k == best_sc && issues_k < best_iss) {
+                    best_t = text_k.clone();
+                    best_f = faith_k.clone();
+                    best_sc = score_k;
+                    best_iss = issues_k;
+                }
+                last_t = text_k;
+                last_f = faith_k;
+            }
+            (best_t, best_f)
+        };
+        Ok(RealizedUtterance {
+            text: best_text,
+            language: intent.target_lang.clone(),
+            backend: ThoughtRealizerBackend::DedicatedNeuralRealizer,
+            latency_ms: t0.elapsed().as_secs_f32() * 1000.0,
+            faithfulness: best_faith,
+            fallback_reason: None,
+        })
+    }
+
+    fn realize_with_prefix(
+        &self,
+        ir: &ThoughtIR,
+        ctx: Option<&str>,
+    ) -> Result<RealizedUtterance, WorkspaceError> {
         let t0 = Instant::now();
         let sexpr = ir.to_sexpr();
-        let prefix_ids = self.bpe.encode_ir_prefix(&sexpr);
+        let prefix_ids = self.bpe.encode_ctx_and_ir_prefix(ctx, &sexpr);
         let lang = ir.target_lang.as_str();
 
         // Protect verbatim + semantic grounding span subwords (incl. :gap and nonces) from
-        // repetition penalty and Levelt k=1 suppression.
+        // repetition penalty and Levelt k=1 suppression across leading-space/case variants.
         let copy_spans = ir.collect_grounding_spans();
-        let mut protected: HashSet<u16> = HashSet::new();
-        for sp in ir.verbatim_spans.iter().chain(copy_spans.iter()) {
-            for id in self.bpe.encode(sp) {
-                protected.insert(id);
-            }
-        }
+        let protected = collect_protected_span_tokens(
+            &self.bpe,
+            ir.verbatim_spans
+                .iter()
+                .chain(copy_spans.iter())
+                .map(String::as_str),
+        );
 
         let is_code = ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit;
         let max_tok_override = is_code.then_some(self.max_new_tokens.max(192));
 
-        // k = 0: deterministic greedy decode (cache prefix KV on Burn & Q8 to reuse on retries).
+        // k = 0: greedy T=0.0 for code or deterministic mode; low-temp nucleus for natural prose.
+        let (init_temp, init_top_p, init_rp) = if is_code || self.deterministic {
+            (0.0, 1.0, 1.0)
+        } else {
+            (self.prose_temp, self.prose_top_p, self.prose_rep_penalty)
+        };
         let empty_banned: HashSet<u16> = HashSet::new();
         let mut burn_prefill: Option<RealizerKvCache> = None;
         let mut q8_prefill: Option<Q8KvCache> = None;
+        let empty_opener: HashSet<u16> = HashSet::new();
         let text0 = self.decode_once(
             &prefix_ids,
             lang,
-            0.0,
-            1.0,
+            init_temp,
+            init_top_p,
+            init_rp,
             0,
             &protected,
             &empty_banned,
+            &empty_opener,
+            &[],
+            0.0,
             max_tok_override,
             Some(&mut burn_prefill),
             Some(&mut q8_prefill),
@@ -834,10 +1306,14 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
                     &prefix_ids,
                     lang,
                     t_k,
+                    1.0,
                     rp_k,
                     seed.wrapping_add(attempt as u64),
                     &protected,
                     &banned,
+                    &empty_opener,
+                    &[],
+                    0.0,
                     max_tok_override,
                     Some(&mut burn_prefill),
                     Some(&mut q8_prefill),
@@ -936,5 +1412,29 @@ mod tests {
         assert!(realizer.detach_lora("en"));
         let out2 = realizer.realize(&ir).unwrap();
         assert_eq!(out1.text, out2.text, "detached LoRA must match trunk bit-for-bit");
+    }
+
+    #[test]
+    fn m138_pointer_copy_target_continuation_and_suppression() {
+        let targets = vec![VerbatimCopyTarget {
+            seqs: vec![vec![100, 101, 102], vec![200, 101, 102]],
+        }];
+        // Before emitting target: first_tok_bias boosts seq[0].
+        let mut logits = vec![0.0f32; 256];
+        apply_pointer_copy_bias(&mut logits, &[50], &targets, 2.2);
+        assert!((logits[100] - 2.2).abs() < 1e-5);
+        assert!((logits[200] - 2.2).abs() < 1e-5);
+        assert!((logits[101] - 0.0).abs() < 1e-5);
+
+        // Mid-copy after [100]: continuation gate boosts 101 strongly (+14.0) and disables first_tok_bias.
+        let mut logits2 = vec![0.0f32; 256];
+        apply_pointer_copy_bias(&mut logits2, &[50, 100], &targets, 2.2);
+        assert!((logits2[101] - 14.0).abs() < 1e-5);
+        assert!((logits2[200] - 0.0).abs() < 1e-5);
+
+        // Once emitted contiguously: zero bias applied.
+        let mut logits3 = vec![0.0f32; 256];
+        apply_pointer_copy_bias(&mut logits3, &[50, 100, 101, 102, 51], &targets, 2.2);
+        assert!(logits3.iter().all(|&v| v == 0.0));
     }
 }

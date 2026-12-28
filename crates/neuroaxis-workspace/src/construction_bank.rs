@@ -23,15 +23,6 @@ pub const DEFAULT_CONSTRUCTION_SOURCE: &str = "m105_default";
 pub const LEARNED_CONSTRUCTION_SOURCE: &str = "m100_online_consolidated";
 pub const USER_TAUGHT_CONSTRUCTION_SOURCE: &str = "m106_user_taught";
 
-/// Discourse role of a clause inside a multi-proposition reply (`M103`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ClauseRole {
-    Definition,
-    DistinguishingProperty,
-    RelationDetail,
-    FollowUp,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AffectBucket {
     Negative,
@@ -84,8 +75,6 @@ pub struct ConstructionEntry {
     #[serde(default)]
     pub source: String,
     #[serde(default)]
-    pub clause_role: Option<ClauseRole>,
-    #[serde(default)]
     pub relation_hint: Option<SemanticRelationKind>,
 }
 
@@ -128,8 +117,6 @@ pub struct QuarantinedConstruction {
     pub last_epoch: u64,
     pub sleep_age: u32,
     pub provenance: String,
-    #[serde(default)]
-    pub clause_role: Option<ClauseRole>,
     #[serde(default)]
     pub relation_hint: Option<SemanticRelationKind>,
 }
@@ -213,18 +200,15 @@ impl EpisodicConstructionBank {
                 template: template.to_string(),
                 prototype_key: None,
                 source: DEFAULT_CONSTRUCTION_SOURCE.to_string(),
-                clause_role: matches!(act, DialogueAct::Query | DialogueAct::Assert)
-                    .then_some(ClauseRole::Definition),
                 relation_hint: None,
             });
         };
-        let push_role_entry = |entries: &mut Vec<ConstructionEntry>,
-                               id: &str,
-                               act: DialogueAct,
-                               role: ClauseRole,
-                               rel_hint: Option<SemanticRelationKind>,
-                               lang: &str,
-                               template: &str| {
+        let push_rel_entry = |entries: &mut Vec<ConstructionEntry>,
+                              id: &str,
+                              act: DialogueAct,
+                              rel_hint: Option<SemanticRelationKind>,
+                              lang: &str,
+                              template: &str| {
             entries.push(ConstructionEntry {
                 id: id.to_string(),
                 act,
@@ -234,7 +218,6 @@ impl EpisodicConstructionBank {
                 template: template.to_string(),
                 prototype_key: None,
                 source: DEFAULT_CONSTRUCTION_SOURCE.to_string(),
-                clause_role: Some(role),
                 relation_hint: rel_hint,
             });
         };
@@ -243,9 +226,9 @@ impl EpisodicConstructionBank {
                 push_entry(&mut entries, $id, $act, $aff, $conf, $lang, $tpl)
             };
         }
-        macro_rules! push_role {
-            ($id:expr, $act:expr, $role:expr, $rel:expr, $lang:expr, $tpl:expr) => {
-                push_role_entry(&mut entries, $id, $act, $role, $rel, $lang, $tpl)
+        macro_rules! push_rel {
+            ($id:expr, $act:expr, $rel:expr, $lang:expr, $tpl:expr) => {
+                push_rel_entry(&mut entries, $id, $act, $rel, $lang, $tpl)
             };
         }
 
@@ -437,85 +420,85 @@ impl EpisodicConstructionBank {
         push!("de_ak_2", DialogueAct::Acknowledge, AffectBucket::Neutral, ConfidenceBucket::High, "de",
             "Gespeichert: {SLOT_0} ist [MASK] {SLOT_1}.");
 
-        // ---- M103/M105 CLAUSE-ROLE SKELETONS (clean, zero forced `[MASK]` before adj/objects) ----
+        // ---- M103/M105 RELATION SKELETONS ----
         // English (en)
-        push_role!("en_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
+        push_rel!("en_prop_1", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "en",
             "Also, {SLOT_0} is {SLOT_1}.");
-        push_role!("en_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "en",
+        push_rel!("en_prop_2", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "en",
             "It is notably {SLOT_1}.");
-        push_role!("en_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "en",
+        push_rel!("en_prop_3", DialogueAct::Query, None, "en",
             "Notably, {SLOT_0} is {SLOT_1}.");
-        push_role!("en_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
+        push_rel!("en_rel_loc_1", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "en",
             "It is found in {SLOT_1}.");
-        push_role!("en_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "en",
+        push_rel!("en_rel_loc_2", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "en",
             "In habitat, it lives in {SLOT_1}.");
-        push_role!("en_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
+        push_rel!("en_rel_use_1", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "en",
             "Also, {SLOT_0} is used for {SLOT_1}.");
-        push_role!("en_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "en",
+        push_rel!("en_rel_use_2", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "en",
             "It is useful for {SLOT_1}.");
-        push_role!("en_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "en",
+        push_rel!("en_rel_part_1", DialogueAct::Query, Some(SemanticRelationKind::PartOf), "en",
             "It is part of {SLOT_1}.");
-        push_role!("en_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "en",
+        push_rel!("en_rel_mero_1", DialogueAct::Query, Some(SemanticRelationKind::Meronym), "en",
             "It includes {SLOT_1}.");
-        push_role!("en_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "en",
+        push_rel!("en_rel_holo_1", DialogueAct::Query, Some(SemanticRelationKind::Holonym), "en",
             "It belongs to {SLOT_1}.");
-        push_role!("en_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "en",
+        push_rel!("en_rel_cause_1", DialogueAct::Query, Some(SemanticRelationKind::Causes), "en",
             "Furthermore, it leads to {SLOT_1}.");
-        push_role!("en_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "en",
+        push_rel!("en_rel_gen_1", DialogueAct::Query, None, "en",
             "Furthermore, {SLOT_0} relates to {SLOT_1}.");
 
         // Portuguese (pt)
-        push_role!("pt_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
+        push_rel!("pt_prop_1", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "pt",
             "Além disso, {SLOT_0} é {SLOT_1}.");
-        push_role!("pt_prop_2", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "pt",
+        push_rel!("pt_prop_2", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "pt",
             "Também se destaca como {SLOT_1}.");
-        push_role!("pt_prop_3", DialogueAct::Query, ClauseRole::DistinguishingProperty, None, "pt",
+        push_rel!("pt_prop_3", DialogueAct::Query, None, "pt",
             "Em especial, {SLOT_0} é {SLOT_1}.");
-        push_role!("pt_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
+        push_rel!("pt_rel_loc_1", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "pt",
             "É encontrado em {SLOT_1}.");
-        push_role!("pt_rel_loc_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "pt",
+        push_rel!("pt_rel_loc_2", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "pt",
             "Costuma ficar em {SLOT_1}.");
-        push_role!("pt_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
+        push_rel!("pt_rel_use_1", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "pt",
             "Também, {SLOT_0} serve para {SLOT_1}.");
-        push_role!("pt_rel_use_2", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "pt",
+        push_rel!("pt_rel_use_2", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "pt",
             "É útil para {SLOT_1}.");
-        push_role!("pt_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "pt",
+        push_rel!("pt_rel_part_1", DialogueAct::Query, Some(SemanticRelationKind::PartOf), "pt",
             "Faz parte de {SLOT_1}.");
-        push_role!("pt_rel_mero_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Meronym), "pt",
+        push_rel!("pt_rel_mero_1", DialogueAct::Query, Some(SemanticRelationKind::Meronym), "pt",
             "Inclui {SLOT_1}.");
-        push_role!("pt_rel_holo_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Holonym), "pt",
+        push_rel!("pt_rel_holo_1", DialogueAct::Query, Some(SemanticRelationKind::Holonym), "pt",
             "Pertence a {SLOT_1}.");
-        push_role!("pt_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "pt",
+        push_rel!("pt_rel_cause_1", DialogueAct::Query, Some(SemanticRelationKind::Causes), "pt",
             "Além disso, causa {SLOT_1}.");
-        push_role!("pt_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "pt",
+        push_rel!("pt_rel_gen_1", DialogueAct::Query, None, "pt",
             "Além disso, {SLOT_0} se liga a {SLOT_1}.");
 
         // Spanish (es)
-        push_role!("es_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "es",
+        push_rel!("es_prop_1", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "es",
             "Además, {SLOT_0} es {SLOT_1}.");
-        push_role!("es_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "es",
+        push_rel!("es_rel_loc_1", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "es",
             "Se encuentra en {SLOT_1}.");
-        push_role!("es_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "es",
+        push_rel!("es_rel_use_1", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "es",
             "También sirve para {SLOT_1}.");
-        push_role!("es_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "es",
+        push_rel!("es_rel_part_1", DialogueAct::Query, Some(SemanticRelationKind::PartOf), "es",
             "Forma parte de {SLOT_1}.");
-        push_role!("es_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "es",
+        push_rel!("es_rel_cause_1", DialogueAct::Query, Some(SemanticRelationKind::Causes), "es",
             "Además, produce {SLOT_1}.");
-        push_role!("es_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "es",
+        push_rel!("es_rel_gen_1", DialogueAct::Query, None, "es",
             "Además, {SLOT_0} se relaciona con {SLOT_1}.");
 
         // German (de)
-        push_role!("de_prop_1", DialogueAct::Query, ClauseRole::DistinguishingProperty, Some(SemanticRelationKind::HasProperty), "de",
+        push_rel!("de_prop_1", DialogueAct::Query, Some(SemanticRelationKind::HasProperty), "de",
             "Außerdem ist {SLOT_0} {SLOT_1}.");
-        push_role!("de_rel_loc_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::LocatedIn), "de",
+        push_rel!("de_rel_loc_1", DialogueAct::Query, Some(SemanticRelationKind::LocatedIn), "de",
             "Es befindet sich in {SLOT_1}.");
-        push_role!("de_rel_use_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::UsedFor), "de",
+        push_rel!("de_rel_use_1", DialogueAct::Query, Some(SemanticRelationKind::UsedFor), "de",
             "Es wird für {SLOT_1} genutzt.");
-        push_role!("de_rel_part_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::PartOf), "de",
+        push_rel!("de_rel_part_1", DialogueAct::Query, Some(SemanticRelationKind::PartOf), "de",
             "Es ist Teil von {SLOT_1}.");
-        push_role!("de_rel_cause_1", DialogueAct::Query, ClauseRole::RelationDetail, Some(SemanticRelationKind::Causes), "de",
+        push_rel!("de_rel_cause_1", DialogueAct::Query, Some(SemanticRelationKind::Causes), "de",
             "Außerdem führt es zu {SLOT_1}.");
-        push_role!("de_rel_gen_1", DialogueAct::Query, ClauseRole::RelationDetail, None, "de",
+        push_rel!("de_rel_gen_1", DialogueAct::Query, None, "de",
             "Außerdem hängt {SLOT_0} mit {SLOT_1} zusammen.");
 
         Self {
@@ -772,7 +755,6 @@ impl EpisodicConstructionBank {
             last_epoch: epoch,
             sleep_age: 0,
             provenance: provenance.to_string(),
-            clause_role: None,
             relation_hint: None,
         });
         QuarantineAdmissionResult::Admitted { corroborations: 1 }
@@ -794,7 +776,6 @@ impl EpisodicConstructionBank {
         confidence: ConfidenceBucket,
         raw_user_text: &str,
         copy_spans: &[String],
-        clause_role: Option<ClauseRole>,
         relation_hint: Option<SemanticRelationKind>,
     ) -> QuarantineAdmissionResult {
         if !is_external_human {
@@ -828,9 +809,6 @@ impl EpisodicConstructionBank {
                 existing.last_epoch = epoch;
                 existing.sleep_age = 0;
             }
-            if existing.clause_role.is_none() {
-                existing.clause_role = clause_role;
-            }
             if existing.relation_hint.is_none() {
                 existing.relation_hint = relation_hint;
             }
@@ -862,7 +840,6 @@ impl EpisodicConstructionBank {
             last_epoch: epoch,
             sleep_age: 0,
             provenance: USER_TAUGHT_CONSTRUCTION_SOURCE.to_string(),
-            clause_role,
             relation_hint,
         });
         QuarantineAdmissionResult::Admitted { corroborations: 1 }
@@ -887,7 +864,6 @@ impl EpisodicConstructionBank {
                     template: q.template.clone(),
                     prototype_key: None,
                     source: USER_TAUGHT_CONSTRUCTION_SOURCE.to_string(),
-                    clause_role: q.clause_role,
                     relation_hint: q.relation_hint,
                 }
             })
@@ -1088,7 +1064,6 @@ impl EpisodicConstructionBank {
                     } else {
                         LEARNED_CONSTRUCTION_SOURCE.to_string()
                     },
-                    clause_role: q.clause_role,
                     relation_hint: q.relation_hint,
                 });
                 promoted += 1;
@@ -1141,11 +1116,8 @@ impl EpisodicConstructionBank {
                 continue;
             }
             let mut s = act_match_score(act, e.act) * 3.0;
-            if matches!(
-                e.clause_role,
-                Some(ClauseRole::DistinguishingProperty | ClauseRole::RelationDetail)
-            ) {
-                s -= 1.5;
+            if e.relation_hint.is_some() {
+                s -= 1.0;
             }
             if e.affect == affect {
                 s += 0.6;
@@ -1192,77 +1164,6 @@ impl EpisodicConstructionBank {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn retrieve_for_clause_role_readonly(
-        &self,
-        act: DialogueAct,
-        role: ClauseRole,
-        relation_hint: Option<SemanticRelationKind>,
-        affect: AffectBucket,
-        confidence: ConfidenceBucket,
-        lang: &str,
-        query_vec: Option<&[f32]>,
-        k: usize,
-        recent_ids: &[String],
-    ) -> Vec<ConstructionEntry> {
-        let short = normalize_lang(lang);
-        let mut scored: Vec<(f32, usize)> = Vec::new();
-        for (idx, e) in self.entries.iter().enumerate() {
-            if normalize_lang(&e.lang) != short {
-                continue;
-            }
-            let mut s = act_match_score(act, e.act) * 2.0;
-            let role_score = match (role, e.clause_role) {
-                (ClauseRole::Definition, Some(ClauseRole::Definition)) => 4.0,
-                (ClauseRole::Definition, None) => 3.2,
-                (r, Some(er)) if r == er => 4.0,
-                _ => -2.5,
-            };
-            s += role_score;
-            if let Some(rh) = relation_hint {
-                if e.relation_hint == Some(rh) {
-                    s += 3.0;
-                } else if e.relation_hint.is_none() && e.clause_role == Some(role) {
-                    s += 0.8;
-                } else if e.relation_hint.is_some() {
-                    s -= 1.5;
-                }
-            }
-            if e.affect == affect {
-                s += 0.4;
-            }
-            if e.confidence == confidence {
-                s += 0.4;
-            }
-            if let (Some(qv), Some(pk)) = (query_vec, e.prototype_key.as_deref()) {
-                if qv.len() == pk.len() && !qv.is_empty() {
-                    s += cosine_similarity(qv, pk).clamp(-1.0, 1.0) * 1.0;
-                }
-            }
-            if let Some(pos) = recent_ids.iter().rev().position(|id| id == &e.id) {
-                s -= 1.2 / ((pos + 1) as f32);
-            }
-            scored.push((s, idx));
-        }
-        if scored.is_empty() {
-            return self.retrieve_top_k_readonly(
-                act,
-                affect,
-                confidence,
-                lang,
-                query_vec,
-                k,
-                recent_ids,
-            );
-        }
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-        scored
-            .into_iter()
-            .take(k.max(1))
-            .map(|(_, idx)| self.entries[idx].clone())
-            .collect()
-    }
-
     pub fn insert(&mut self, entry: ConstructionEntry) {
         if !self.entries.iter().any(|e| e.id == entry.id) {
             self.entries.push(entry);
@@ -1287,11 +1188,8 @@ impl EpisodicConstructionBank {
                 continue;
             }
             let mut s = act_match_score(act, e.act) * 3.0;
-            if matches!(
-                e.clause_role,
-                Some(ClauseRole::DistinguishingProperty | ClauseRole::RelationDetail)
-            ) {
-                s -= 1.5;
+            if e.relation_hint.is_some() {
+                s -= 1.0;
             }
             if e.affect == affect {
                 s += 0.6;
@@ -1565,7 +1463,6 @@ mod tests {
             template: "{SLOT_0} is [MASK] {SLOT_1}.".into(),
             prototype_key: None,
             source: "test".into(),
-            clause_role: None,
             relation_hint: None,
         };
         let (ids, holes) = EpisodicConstructionBank::compile_to_canvas(&entry, &bpe, 16, 2);
@@ -1781,7 +1678,6 @@ mod tests {
             template: "Remember: {SLOT_0} is {SLOT_1}.".to_string(),
             prototype_key: None,
             source: LEARNED_CONSTRUCTION_SOURCE.to_string(),
-            clause_role: None,
             relation_hint: None,
         });
         legacy.save_json(&tmp).expect("save legacy");
@@ -1796,43 +1692,6 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.id == "pt_q_2" && e.template.contains(" é ")));
-    }
-
-    #[test]
-    fn m103_clause_role_retrieval_and_upgrade_preserves_learned() {
-        let bank = EpisodicConstructionBank::default_multilingual();
-        let loc = bank.retrieve_for_clause_role_readonly(
-            DialogueAct::Query,
-            ClauseRole::RelationDetail,
-            Some(SemanticRelationKind::LocatedIn),
-            AffectBucket::Neutral,
-            ConfidenceBucket::High,
-            "en",
-            None,
-            2,
-            &[],
-        );
-        assert!(!loc.is_empty());
-        assert_eq!(loc[0].clause_role, Some(ClauseRole::RelationDetail));
-        assert_eq!(loc[0].relation_hint, Some(SemanticRelationKind::LocatedIn));
-
-        let prop_pt = bank.retrieve_for_clause_role_readonly(
-            DialogueAct::Query,
-            ClauseRole::DistinguishingProperty,
-            Some(SemanticRelationKind::HasProperty),
-            AffectBucket::Neutral,
-            ConfidenceBucket::High,
-            "pt",
-            None,
-            2,
-            &[],
-        );
-        assert!(!prop_pt.is_empty());
-        assert_eq!(
-            prop_pt[0].clause_role,
-            Some(ClauseRole::DistinguishingProperty)
-        );
-        assert!(prop_pt[0].template.contains(" é ") || prop_pt[0].template.contains("destaca"));
     }
 
     #[test]
@@ -1851,7 +1710,6 @@ mod tests {
             ConfidenceBucket::High,
             "Un chat est un félin.",
             &["chat".to_string(), "félin".to_string()],
-            Some(ClauseRole::Definition),
             Some(SemanticRelationKind::Hypernym),
         );
         assert_eq!(r_fr1, QuarantineAdmissionResult::Admitted { corroborations: 1 });
@@ -1888,7 +1746,6 @@ mod tests {
             ConfidenceBucket::High,
             "猫は動物です。",
             &["猫".to_string(), "動物".to_string()],
-            Some(ClauseRole::Definition),
             Some(SemanticRelationKind::Hypernym),
         );
         assert_eq!(r_ja1, QuarantineAdmissionResult::Admitted { corroborations: 1 });
@@ -1910,7 +1767,6 @@ mod tests {
             ConfidenceBucket::High,
             "Un chat est un félin.",
             &["chat".to_string(), "félin".to_string()],
-            Some(ClauseRole::Definition),
             Some(SemanticRelationKind::Hypernym),
         );
         assert_eq!(r_fr2, QuarantineAdmissionResult::Admitted { corroborations: 2 });
@@ -1924,7 +1780,6 @@ mod tests {
             ConfidenceBucket::High,
             "猫は動物です。",
             &["猫".to_string(), "動物".to_string()],
-            Some(ClauseRole::Definition),
             Some(SemanticRelationKind::Hypernym),
         );
         assert_eq!(r_ja2, QuarantineAdmissionResult::Admitted { corroborations: 2 });
