@@ -1775,12 +1775,12 @@ pub fn compute_video_voe_3d_from_taps(
         device,
         grids,
     )
-    .map(|(v, _)| v)
+    .map(|(v, _, _)| v)
 }
 
-/// Same as [`compute_video_voe_3d_from_taps`], also returning the forward-pass
-/// [`PersistentSlotState3D`] trajectory so top-down `VideoTrajectoryProgramHost` invariants
-/// can be evaluated in a single GPU pass with zero duplicate `step_persistent_3d` calls.
+/// Same as [`compute_video_voe_3d_from_taps`], also returning both forward- and backward-pass
+/// [`PersistentSlotState3D`] trajectories so top-down `VideoTrajectoryProgramHost` invariants
+/// can be evaluated bidirectionally in a single GPU pass with zero duplicate compute.
 pub fn compute_video_voe_3d_with_states_from_taps(
     model: &Dorsal3dPhysicsWorldModel,
     taps: &[DorsalPyramidTap],
@@ -1788,7 +1788,7 @@ pub fn compute_video_voe_3d_with_states_from_taps(
     use_highres_pose: bool,
     device: &Device,
     grids: &PhysicsStaticGrids,
-) -> Result<(Dorsal3dVideoVoe, Vec<PersistentSlotState3D>), WorkspaceError> {
+) -> Result<(Dorsal3dVideoVoe, Vec<PersistentSlotState3D>, Vec<PersistentSlotState3D>), WorkspaceError> {
     let nf = taps.len();
     let stride = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
     let w = PHYSICS_WINDOW_FRAMES;
@@ -2007,26 +2007,23 @@ pub fn compute_video_voe_3d_with_states_from_taps(
             ctrl_series.push(c_err);
         }
 
-        let fwd_states = if reverse {
-            Vec::new()
-        } else {
-            states.into_iter().map(|x| x.0).collect()
-        };
+        let dir_states = states.into_iter().map(|x| x.0).collect();
         Ok((
             baseline_normalized_peak(&voe_series),
             baseline_normalized_peak(&ctrl_series),
-            fwd_states,
+            dir_states,
         ))
     };
 
     let (fwd_v, fwd_c, fwd_states) = score_dir(false)?;
-    let (bwd_v, bwd_c, _) = score_dir(true)?;
+    let (bwd_v, bwd_c, bwd_states) = score_dir(true)?;
     Ok((
         Dorsal3dVideoVoe {
             voe_3d_pred_err: 0.5 * (fwd_v + bwd_v),
             ctrl_6d_depth_warped_copy_last: 0.5 * (fwd_c + bwd_c),
         },
         fwd_states,
+        bwd_states,
     ))
 }
 

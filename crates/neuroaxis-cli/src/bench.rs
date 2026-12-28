@@ -6940,17 +6940,24 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
             }
             let taps: Vec<DorsalPyramidTap> = enc.iter().map(|x| x.0.clone()).collect();
             let flats: Vec<Vec<f32>> = enc.iter().map(|x| x.1.clone()).collect();
-            let (base, fwd_states) =
+            let (base, fwd_states, bwd_states) =
                 neuroaxis_workspace::dorsal_3d::compute_video_voe_3d_with_states_from_taps(
                     &model, &taps, &flats, true, &infer_dev, &grids,
                 )
                 .ok()?;
-            let td_err = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(
+            let td_fwd = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(
                 0, &fwd_states, 0.85,
             )
             .ok()
             .map(|sc| neuroaxis_workspace::video_concepts::evaluate_video_invariant_violation(&sc))
             .unwrap_or(0.0);
+            let td_bwd = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(
+                1, &bwd_states, 0.85,
+            )
+            .ok()
+            .map(|sc| neuroaxis_workspace::video_concepts::evaluate_video_invariant_violation(&sc))
+            .unwrap_or(0.0);
+            let td_err = 0.5 * (td_fwd + td_bwd);
             Some((base.voe_3d_pred_err, td_err))
         };
 
@@ -7170,9 +7177,35 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
         }
         let taps: Vec<DorsalPyramidTap> = encoded.iter().map(|x| x.0.clone()).collect();
         let flat_patches: Vec<Vec<f32>> = encoded.iter().map(|x| x.1.clone()).collect();
-        if let Ok(r) = compute_video_voe_3d_from_taps(&model, &taps, &flat_patches, true, &infer_dev, &grids) {
-            if r.voe_3d_pred_err.is_finite() {
-                surprise_voe[vi] = Some(r.voe_3d_pred_err);
+        let td_score = |fwd_s: &[neuroaxis_workspace::dorsal_3d::PersistentSlotState3D],
+                        bwd_s: &[neuroaxis_workspace::dorsal_3d::PersistentSlotState3D]|
+         -> f32 {
+            if lambda_topdown <= 0.0 {
+                return 0.0;
+            }
+            let tf = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(0, fwd_s, 0.85)
+                .ok()
+                .map(|sc| neuroaxis_workspace::video_concepts::evaluate_video_invariant_violation(&sc))
+                .unwrap_or(0.0);
+            let tb = neuroaxis_workspace::dorsal_3d::extract_video_scene_from_states(1, bwd_s, 0.85)
+                .ok()
+                .map(|sc| neuroaxis_workspace::video_concepts::evaluate_video_invariant_violation(&sc))
+                .unwrap_or(0.0);
+            0.5 * (tf + tb)
+        };
+        if let Ok((r, fwd_s, bwd_s)) =
+            neuroaxis_workspace::dorsal_3d::compute_video_voe_3d_with_states_from_taps(
+                &model,
+                &taps,
+                &flat_patches,
+                true,
+                &infer_dev,
+                &grids,
+            )
+        {
+            let combined = r.voe_3d_pred_err + lambda_topdown * td_score(&fwd_s, &bwd_s);
+            if combined.is_finite() {
+                surprise_voe[vi] = Some(combined);
             }
             if r.ctrl_6d_depth_warped_copy_last.is_finite() {
                 surprise_ctrl[vi] = Some(r.ctrl_6d_depth_warped_copy_last);
@@ -7193,9 +7226,15 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
             if r_enc.len() == frames.len() {
                 let rt: Vec<DorsalPyramidTap> = r_enc.iter().map(|x| x.0.clone()).collect();
                 let rf: Vec<Vec<f32>> = r_enc.iter().map(|x| x.1.clone()).collect();
-                if let Ok(rr) = compute_video_voe_3d_from_taps(&model, &rt, &rf, true, &infer_dev, &grids) {
-                    if rr.voe_3d_pred_err.is_finite() {
-                        surprise_roll[vi] = Some(rr.voe_3d_pred_err);
+                if let Ok((rr, rfwd_s, rbwd_s)) =
+                    neuroaxis_workspace::dorsal_3d::compute_video_voe_3d_with_states_from_taps(
+                        &model, &rt, &rf, true, &infer_dev, &grids,
+                    )
+                {
+                    let combined_r =
+                        rr.voe_3d_pred_err + lambda_topdown * td_score(&rfwd_s, &rbwd_s);
+                    if combined_r.is_finite() {
+                        surprise_roll[vi] = Some(combined_r);
                     }
                 }
             }

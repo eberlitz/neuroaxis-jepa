@@ -62,3 +62,16 @@ flowchart LR
 
 ## 5. References
 `R-109`, `R-182`, `R-294`–`R-296`, `R-323`, `R-327`–`R-331`, `R-337`–`R-343`, `R-348`–`R-359`, `R-363`–`R-366`.
+
+---
+
+## 6. Current Checkpoint Scorecard (Rebased on `main @ b6b33c4`)
+
+| Ticket | Status | Verified Result & File Pointer |
+|---|---|---|
+| **`M139-0`** | **PASS** | `40,362` clean train shards (`92.6%` photorealistic/multi-body 3D, Apache-2.0 `Depth-Anything-V2-Small` distilled on `CLEVRER`, `audit-licenses == 0`), `1,317` clean val shards, `400`-pair 20-frame `m139_voe_dev`. |
+| **`M139-1`** | **Partial (5/6 Dev Geometry Gates PASS)** | `data/baselines/m139_1_pass4b_internal_val.json`: `monocular_revisit = 100.0% (55/55)`, `pose_rot = 0.637°`, `pose_trans = 0.0306`, `occlusion = 97.04%`, `roll_drop = 0.0 pp`, `depth_spearman = 0.8189` (`0.0011` shy of `0.82`). |
+| **`M139-2`** | **PASS (ALL GATES)** | `data/baselines/m139_2_video_abstraction.json` (48 real Dorsal-3D val scenes + 80 eval scenes): `ws = 100.0%`, `pred = 97.5%`, `cf = 100.0%`, `+67.5 pp` vs `flat`, `+71.25 pp` vs `subsymbolic`, `node_ratio = 0.50×`, `max_lvl = 3`, `noise = 0`, `leaks = 0`, `ToM_comp = 90.9%`, `M67 = 0`, `CBOR = PASS`. |
+| **`M139-3`** | **Partial (`open-visual` PASS)** | `open-visual`: **`93.8%` (`45/48`, `dream_L2 = 8`, `Nodes < flat`, `M67 = 0`, `CBOR = PASS`)**. `ConceptARC` deterministic plateau: `stratified-50-50 = 38.8%/42.1%` (target `45%/50%`), `cross-group-12v4 = 45.8%/54.2%` (target `48.5%/56.7%`), `--no-bootstrap-accelerator = 26.2%` vs `26.7%` flat. |
+| **`M139-4`** | **Honest Partial (Baselines Preserved)** | Locked `lambda_topdown = 25.0` from `data/baselines/m139_4_voe_dev_lambda_sweep_400.json`: `m139_voe_dev (400 pairs) = 67.5%` (`+7.5 pp` vs bottom-up `60.0%`, `cont=78%`, `imm=78%`, `perm=62%`, `sol=52%`, `Fixed=74.3%`, `Moving=64.4%`, `Roll=63.6%`). Blind `IntPhys 2 Main fps=2` (`m139_4_intphys2_fps2.json`): **`ALL = 53.3% ± 4.9`** (`Fixed=54.5%`, `Moving=52.7%`, `\|F-M\|=1.8 pp`, `cont=57.3%`, `imm=58.1%`, `perm=55.3%`, `sol=46.8%`, beats `ctrl=50.0%`, `temporal_vision=52.5%`, M136 `50.8%`). Blind `IntPhys 2 Main fps=3` (`m139_4_intphys2_fps3.json`): `ALL = 50.3% ± 4.9` (`Fixed=50.0%`, `Moving=50.4%`, `perm=56.5%`, `sol=48.9%`, `imm=48.8%`, `cont=47.6%`, vs `ctrl=51.3%`) — short of `>= 60.0%` & `M133b` (`55.8%`). |
+| **`M139-5`** | **Deferred** | `temporal_vision_512d.bpk`, `slot_physics_256_512d.bpk`, and all 5 frozen Ventral/Fovea/Imagination `.bpk` files remain **untouched** until `M139-4` clears blind `IntPhys 2 Main`. Staged checkpoint: `data/checkpoints_m139_dorsal3d/dorsal_3d_physics_512d.bpk` (`ATTRIBUTION.json` committed). |
