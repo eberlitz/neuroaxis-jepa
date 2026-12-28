@@ -6067,8 +6067,10 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
 
             for (ci, clip) in clips.iter().enumerate() {
                 let nf = clip.frames.len();
-                let start_t = if nf > SEQ_LEN {
-                    next_rand(&mut rng_state) % (nf - SEQ_LEN + 1)
+                let stride_t = 1usize;
+                let span_t = SEQ_LEN;
+                let start_t = if nf > span_t {
+                    next_rand(&mut rng_state) % (nf - span_t + 1)
                 } else {
                     0
                 };
@@ -6082,7 +6084,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 };
                 let roll_rad = roll_deg.to_radians();
                 for t in 0..SEQ_LEN {
-                    let fr = &clip.frames[start_t + t];
+                    let fr = &clip.frames[start_t + t * stride_t];
                     if roll_rad.abs() > 1e-3 {
                         let rot_u8 = neuroaxis_workspace::m36d_io::rotate_rgb_u8_bilinear(
                             &fr.rgb_u8,
@@ -6122,8 +6124,8 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     let mut ok_all = true;
                     for t in 1..SEQ_LEN {
                         if let (Some(p0), Some(p1)) = (
-                            clip.frames[start_t + t - 1].pose_gt.as_ref(),
-                            clip.frames[start_t + t].pose_gt.as_ref(),
+                            clip.frames[start_t + (t - 1) * stride_t].pose_gt.as_ref(),
+                            clip.frames[start_t + t * stride_t].pose_gt.as_ref(),
                         ) {
                             let rel = rotate_relative_pose_inplane(
                                 relative_pose_t2s_from_c2w(p0, p1),
@@ -6365,14 +6367,14 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                     let contact_mask = (states[t_tgt].vel_xyz.clone() - states[t_tgt - 1].vel_xyz.clone())
                         .abs()
                         .sum_dim(2)
-                        .greater_elem(0.08)
+                        .greater_elem(0.05)
                         .float()
                         .detach();
                     let d_pred = (px.clone() - gt_x.clone()).abs().mean_dim(2);
                     let d_lin = (lin_x - gt_x).abs().mean_dim(2);
                     let rebound_m = (activation::relu((d_pred - d_lin).add_scalar(0.08)) * contact_mask.clone()).sum()
                         / contact_mask.sum().clamp_min(1.0);
-                    l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * 0.35;
+                    l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * 0.85;
                     e8_pl_saved = Some(e_pl);
                     pm8_saved = Some(pm.clone());
                     vm8_saved = Some(vm);
