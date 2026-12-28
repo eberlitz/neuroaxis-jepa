@@ -1797,6 +1797,81 @@ where
     })
 }
 
+/// Callback invoked inside `DirectorAction::ThinkMore` (`M124-6`) to run a read-only
+/// visual/auditory mental sketch via shared imagination decoders (`0` extra VRAM).
+pub type ThinkMoreSketchRenderer = Box<
+    dyn FnMut(
+            crate::multimodal_monitor::SketchModality,
+            &[f32],
+            &[f32],
+            u64,
+        ) -> crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>
+        + Send,
+>;
+
+/// Advances inter-clause workspace slots via 1 quarantined read-only `Core v3` forward step
+/// (`M123-6`, zero weight or memory mutation) so slot differentiation is preserved across clauses.
+/// Falls back to linear blending only when detached without an engine.
+pub fn advance_clause_slots_quarantined(
+    live_slots: &mut [Vec<f32>],
+    zen: &[f32],
+    ws_model: Option<&crate::model::WorkspaceModel>,
+    device: &Device,
+) {
+    if let Some(model) = ws_model {
+        let ws_slots = model.num_slots();
+        let ws_dim = model.dim();
+        if ws_slots > 0 && ws_dim > 0 && zen.len() == ws_dim {
+            let mut flat = vec![0.0f32; ws_slots * ws_dim];
+            for (s_idx, s_vec) in live_slots.iter().enumerate().take(ws_slots) {
+                let copy_n = s_vec.len().min(ws_dim);
+                flat[s_idx * ws_dim..s_idx * ws_dim + copy_n].copy_from_slice(&s_vec[..copy_n]);
+            }
+            let cur_slots =
+                Tensor::<3>::from_data(TensorData::new(flat, [1, ws_slots, ws_dim]), device);
+            let ent =
+                Tensor::<3>::from_data(TensorData::new(zen.to_vec(), [1, 1, ws_dim]), device);
+            let mask = Tensor::<2>::ones([1, 1], device);
+            let mem = Tensor::<2>::from_data(TensorData::new(zen.to_vec(), [1, ws_dim]), device);
+            let out = model.forward_step_batched_entities_with_think_steps(
+                cur_slots,
+                ent,
+                Some(mask),
+                mem,
+                None,
+                None,
+                None,
+                1,
+                0,
+            );
+            if let Ok(next_vec) = out
+                .next_slots
+                .try_into_data()
+                .ok()
+                .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
+                .ok_or(())
+            {
+                if next_vec.len() == ws_slots * ws_dim && next_vec.iter().all(|v| v.is_finite()) {
+                    for (s_idx, s_vec) in live_slots.iter_mut().enumerate().take(ws_slots) {
+                        let off = s_idx * ws_dim;
+                        if s_vec.len() == ws_dim {
+                            s_vec.copy_from_slice(&next_vec[off..off + ws_dim]);
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    for s in live_slots.iter_mut().take(8) {
+        for (d, x) in s.iter_mut().enumerate() {
+            if let Some(&zv) = zen.get(d) {
+                *x = 0.5 * *x + 0.5 * zv;
+            }
+        }
+    }
+}
+
 pub fn default_director_checkpoint_path(data_root: &Path) -> PathBufProxy {
     PathBufProxy(data_root.join("checkpoints/discourse_director_512d.bpk"))
 }

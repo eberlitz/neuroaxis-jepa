@@ -130,6 +130,7 @@ pub struct EngineEvalSnapshot {
     rim_activation_counts: [u64; NUM_SPECIALISTS],
     online_immersion_buffer: HashMap<LanguageTag, Vec<String>>,
     last_thought_episode: Option<u64>,
+    last_thought_trajectory: Option<crate::discourse_planner::ThoughtTrajectorySummary>,
     concept_runtime: crate::concept_runtime::ConceptRuntimeState,
     visual_reasoner: crate::visual_mind::LiveVisualConceptReasoner,
     physics_world: crate::visual_mind::LivePhysicsWorldState,
@@ -210,6 +211,10 @@ pub struct CognitiveEngine {
     wernicke: Option<crate::wernicke::WernickeHead>,
     discourse_director: Option<std::sync::Arc<crate::discourse_director::DiscourseDirector>>,
     mental_sketchpad: crate::multimodal_monitor::MentalSketchpad,
+    think_more_sketch_renderer: Option<
+        std::sync::Arc<std::sync::Mutex<crate::discourse_director::ThinkMoreSketchRenderer>>,
+    >,
+    last_thought_trajectory: Option<crate::discourse_planner::ThoughtTrajectorySummary>,
     construction_bank: EpisodicConstructionBank,
     conversational_consolidation_config: ConversationalConsolidationConfig,
     style_recast_state: crate::style_consolidation::StyleRecastState,
@@ -442,6 +447,8 @@ impl CognitiveEngine {
             wernicke: None,
             discourse_director: None,
             mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
+            think_more_sketch_renderer: None,
+            last_thought_trajectory: None,
             construction_bank: {
                 let mut bank = EpisodicConstructionBank::default_multilingual();
                 bank.load_default_eval_exclusions();
@@ -1662,6 +1669,7 @@ impl CognitiveEngine {
             rim_activation_counts: self.rim_activation_counts,
             online_immersion_buffer: self.online_immersion_buffer.clone(),
             last_thought_episode: self.last_thought_episode,
+            last_thought_trajectory: self.last_thought_trajectory,
             concept_runtime: self.concept_runtime.clone(),
             visual_reasoner: self.visual_reasoner.clone(),
             physics_world: self.physics_world.clone(),
@@ -2666,6 +2674,7 @@ impl CognitiveEngine {
         self.rim_activation_counts = snap.rim_activation_counts;
         self.online_immersion_buffer = snap.online_immersion_buffer;
         self.last_thought_episode = snap.last_thought_episode;
+        self.last_thought_trajectory = snap.last_thought_trajectory;
         self.concept_runtime = snap.concept_runtime;
         self.visual_reasoner = snap.visual_reasoner;
         self.physics_world = snap.physics_world;
@@ -2728,6 +2737,44 @@ impl CognitiveEngine {
         &self,
     ) -> Option<&std::sync::Arc<crate::discourse_director::DiscourseDirector>> {
         self.discourse_director.as_ref()
+    }
+
+    pub fn with_think_more_sketch_renderer(
+        mut self,
+        renderer: crate::discourse_director::ThinkMoreSketchRenderer,
+    ) -> Self {
+        self.think_more_sketch_renderer = Some(std::sync::Arc::new(std::sync::Mutex::new(renderer)));
+        self
+    }
+
+    pub fn set_think_more_sketch_renderer(
+        &mut self,
+        renderer: Option<crate::discourse_director::ThinkMoreSketchRenderer>,
+    ) {
+        self.think_more_sketch_renderer =
+            renderer.map(|r| std::sync::Arc::new(std::sync::Mutex::new(r)));
+    }
+
+    pub fn has_think_more_sketch_renderer(&self) -> bool {
+        self.think_more_sketch_renderer.is_some()
+    }
+
+    pub(crate) fn invoke_think_more_sketch_renderer(
+        &self,
+        modality: crate::multimodal_monitor::SketchModality,
+        slots_flat: &[f32],
+        target_z: &[f32],
+        seed: u64,
+    ) -> Option<crate::multimodal_monitor::MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>> {
+        let arc = self.think_more_sketch_renderer.as_ref()?;
+        let mut guard = arc.lock().ok()?;
+        Some(guard(modality, slots_flat, target_z, seed))
+    }
+
+    pub fn last_thought_trajectory(
+        &self,
+    ) -> Option<crate::discourse_planner::ThoughtTrajectorySummary> {
+        self.last_thought_trajectory
     }
 
     /// Runs a bounded (`K <= 6`), **silent and quarantined** (`is_imagination = true`, `M67`)
@@ -3039,7 +3086,8 @@ impl CognitiveEngine {
     }
 
     /// Builds an explicit, ToM-unfolded [`neuroaxis_core::ThoughtIR`] read-only from the
-    /// finalized telemetry of a turn (`M125-1`). Zero mutations to memory or workspace state.
+    /// finalized telemetry of a turn (`M125-1` / `M109` trajectory). Zero mutations to memory or
+    /// workspace state; runs an ephemeral `MentalSketchpad` only if a sketch renderer is attached.
     pub fn build_thought_ir(
         &self,
         telemetry: &EpochTelemetry,
@@ -3058,12 +3106,56 @@ impl CognitiveEngine {
             context_state: self.cached_context_state.clone(),
             memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
         };
-        crate::discourse_planner::build_thought_ir_for_thought(
+        let mut ephemeral_pad = self
+            .has_think_more_sketch_renderer()
+            .then(crate::multimodal_monitor::MentalSketchpad::default);
+        crate::discourse_planner::plan_thought_ir_trajectory_for_thought(
             self,
             &thought,
             raw_user_text,
             listener_id,
+            ephemeral_pad.as_mut(),
+            None,
         )
+        .ir
+    }
+
+    /// Runs the full `M109` `DiscourseDirector` ↔ Hippocampus + `M124-6` persistent
+    /// `MentalSketchpad` trajectory using compile-time read-only `&CognitiveEngine`, recording
+    /// [`Self::last_thought_trajectory`] for inspection and downstream realizers.
+    pub fn build_thought_ir_trajectory(
+        &mut self,
+        telemetry: &EpochTelemetry,
+        raw_user_text: &str,
+        listener_id: Option<ConceptId>,
+    ) -> crate::discourse_planner::PlannedThoughtTrajectory {
+        let thought = neuroaxis_core::ThoughtState {
+            epoch: telemetry.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: self.preferred_lang.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: self.sleep_cycles,
+            telemetry: telemetry.clone(),
+            context_state: self.cached_context_state.clone(),
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+        let mut pad = std::mem::replace(
+            &mut self.mental_sketchpad,
+            crate::multimodal_monitor::MentalSketchpad::new(Default::default()),
+        );
+        let planned = crate::discourse_planner::plan_thought_ir_trajectory_for_thought(
+            self,
+            &thought,
+            raw_user_text,
+            listener_id,
+            Some(&mut pad),
+            None,
+        );
+        self.mental_sketchpad = pad;
+        self.last_thought_trajectory = Some(planned.summary);
+        planned
     }
 
     #[cfg(test)]
@@ -3163,6 +3255,7 @@ impl CognitiveEngine {
         self.cached_prev_pred.fill(0.0);
         self.cached_prev_pred_branches.clear();
         self.last_epistemic_dispersion = 0.0;
+        self.last_thought_trajectory = None;
         self.physics_world.reset_trajectory();
         self.cached_prev_sensory.fill(0.0);
         self.cached_slots_flat.fill(0.0);
@@ -4801,6 +4894,23 @@ impl CognitiveEngine {
                                 }
                                 unk_sum += syn.unknown_ratio;
                                 text_cnt += 1;
+                            }
+                            // Strictly read-only concept-latent priming on re-entered inner voice
+                            // (`M134`): never mints concepts or writes relations/synapses.
+                            if f.embedding.len() == dim && l2_norm(&f.embedding) > 1e-5 {
+                                if let Ok(hits) =
+                                    self.vram_index.search_semantic_topk(&f.embedding, 3, 0.25)
+                                {
+                                    for (cid, sim) in hits {
+                                        let canon = self.memory.canonical_id(cid);
+                                        if !direct_active.iter().any(|&(existing, _)| {
+                                            self.memory.canonical_id(existing) == canon
+                                        }) {
+                                            direct_active.push((canon, (sim * 0.40).clamp(0.10, 0.45)));
+                                        }
+                                    }
+                                }
+                                syn_vecs.push(f.embedding.iter().map(|&v| v * 0.45).collect());
                             }
                             continue;
                         }
@@ -6671,8 +6781,8 @@ impl CognitiveEngine {
                 _ => "",
             };
             let listener_id = self.discourse_memory.current_speaker().map(|(id, _)| *id);
-            let ir = self.build_thought_ir(&telemetry, raw_text, listener_id);
-            telemetry.thought_ir = Some(ir);
+            let planned = self.build_thought_ir_trajectory(&telemetry, raw_text, listener_id);
+            telemetry.thought_ir = Some(planned.ir);
         }
         Ok(telemetry)
     }

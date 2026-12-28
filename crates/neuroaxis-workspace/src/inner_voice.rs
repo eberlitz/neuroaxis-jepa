@@ -1,10 +1,11 @@
-//! Milestone 24: Source-tagged, hallucination-guarded linguistic "Inner Voice" feedback loop
-//! (`ModalityId("inner_voice")`).
+//! Milestone 24 / `M134`: Source-tagged, hallucination-guarded linguistic "Inner Voice" feedback
+//! loop (`ModalityId("inner_voice")`).
 //!
-//! Lets an external LLM Talker (or native Broca v2 fallback) briefly verbalize a latent
-//! [`ThoughtState`] and re-inject those words at reduced salience (`~0.45`) to prime
-//! associative recall and Hopfield retrieval, while strictly blocking permanent relation writes,
-//! concept inductions, sense fission, quarantine promotions, Hebbian strengthening, and
+//! Emits structured [`ThoughtIR`] + concept-latent signatures (optionally realized via a
+//! pluggable [`ThoughtIrRealizer`] — decoupled from legacy `BD3-LM` `TextVocoderPipeline` so
+//! `M134-4` deletion leaves `InnerVoice` intact) and re-injects them at reduced salience (`~0.45`)
+//! to prime associative recall and Hopfield retrieval, while strictly blocking permanent relation
+//! writes, concept inductions, sense fission, quarantine promotions, Hebbian strengthening, and
 //! self-chatter during `Idle` or `ConsolidateSleep`.
 
 use std::collections::VecDeque;
@@ -13,15 +14,15 @@ use std::path::Path;
 use burn::prelude::Device;
 use neuroaxis_core::{
     CognitiveAction, DecoderChannelKind, DecoderId, EpochTelemetry, LanguageTag, ModalityId,
-    RoutedOutputPacket, SensoryFrame, SensoryInput, TalkerSource, ThoughtState, cosine_similarity,
-    l2_norm,
+    RoutedOutputPacket, SensoryFrame, SensoryInput, TalkerSource, ThoughtIR, ThoughtNode,
+    ThoughtState, cosine_similarity, is_raw_unnamed_id_surface, l2_norm,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::engine::CognitiveEngine;
 use crate::model::WorkspaceError;
 use crate::output_pipeline::{OutputPipeline, RoutedDecoder};
-use crate::vocoder_pipeline::{TextVocoderPipeline, TextVocoderPipelineConfig};
+use crate::thought_realizer::{ThoughtIrRealizer, ThoughtRealizerBackend};
 
 fn default_max_deliberative_chain() -> u32 {
     3
@@ -82,6 +83,8 @@ pub struct InnerVoiceUtterance {
     pub gate_prob: f32,
     pub epistemic_dispersion: f32,
     pub latent_signature: Vec<f32>,
+    #[serde(default)]
+    pub thought_ir: Option<ThoughtIR>,
 }
 
 /// Telemetry counters tracking inner-voice emissions and every safety inhibition reason.
@@ -135,12 +138,91 @@ fn router_gate_for_inner_voice(thought: &ThoughtState) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// Guarded output pipeline that decides whether a [`ThoughtState`] should trigger a brief
-/// 100% LLM-free inner-voice verbalization via native [`TextVocoderPipeline`] (`BD3-LM` `B=8`
-/// with automatic Broca v2 failover).
+fn collect_thought_node_surfaces(node: &ThoughtNode, out: &mut Vec<String>) {
+    let push_clean = |s: &str, out: &mut Vec<String>| {
+        let t = s.trim();
+        if t.is_empty() || is_raw_unnamed_id_surface(t) {
+            return;
+        }
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    };
+    match node {
+        ThoughtNode::NamedConcept { surface, .. } => push_clean(surface, out),
+        ThoughtNode::Unfold { args, children, .. } => {
+            for a in args {
+                collect_thought_node_surfaces(a, out);
+            }
+            for c in children {
+                collect_thought_node_surfaces(c, out);
+            }
+        }
+        ThoughtNode::Proposition {
+            subject, object, ..
+        } => {
+            collect_thought_node_surfaces(subject, out);
+            collect_thought_node_surfaces(object, out);
+        }
+        ThoughtNode::Sequence(items) => {
+            for it in items {
+                collect_thought_node_surfaces(it, out);
+            }
+        }
+        ThoughtNode::Causal { cause, effect } => {
+            collect_thought_node_surfaces(cause, out);
+            collect_thought_node_surfaces(effect, out);
+        }
+        ThoughtNode::Contrast { left, right } => {
+            collect_thought_node_surfaces(left, out);
+            collect_thought_node_surfaces(right, out);
+        }
+        ThoughtNode::Conditional { cond, then_branch } => {
+            collect_thought_node_surfaces(cond, out);
+            collect_thought_node_surfaces(then_branch, out);
+        }
+        ThoughtNode::EpistemicState { gap, .. } => {
+            if let Some(g) = gap.as_deref() {
+                push_clean(g, out);
+            }
+        }
+    }
+}
+
+/// Extracts a concise, deduplicated, leak-free concept surface sequence directly from a
+/// structured [`ThoughtIR`] for `InnerVoice` re-entry without requiring `TextVocoderPipeline`.
+pub fn inner_voice_surface_from_thought_ir(ir: &ThoughtIR) -> String {
+    let mut surfaces: Vec<String> = Vec::new();
+    for sp in &ir.verbatim_spans {
+        let t = sp.trim();
+        if !t.is_empty()
+            && !is_raw_unnamed_id_surface(t)
+            && !surfaces.iter().any(|s| s.eq_ignore_ascii_case(t))
+        {
+            surfaces.push(t.to_string());
+        }
+    }
+    for node in &ir.nodes {
+        collect_thought_node_surfaces(node, &mut surfaces);
+    }
+    surfaces.join(" ")
+}
+
+fn l2_normalize_vec(v: &[f32]) -> Vec<f32> {
+    let n = l2_norm(v);
+    if n <= 1e-6 {
+        vec![0.0; v.len()]
+    } else {
+        v.iter().map(|&x| x / n).collect()
+    }
+}
+
+/// Guarded output pipeline that emits structured [`ThoughtIR`] + concept latents for
+/// `InnerVoice` re-entry, optionally realized via any pluggable [`ThoughtIrRealizer`]
+/// (zero dependency on legacy `BD3-LM` `TextVocoderPipeline`, ready for `M126` / `M134-4`).
 pub struct InnerVoiceOutputPipeline {
     config: InnerVoiceConfig,
-    vocoder: TextVocoderPipeline,
+    realizer: Option<Box<dyn ThoughtIrRealizer + Send>>,
     last_emit_epoch: Option<u64>,
     consecutive_emits: u32,
     recent_signatures: VecDeque<Vec<f32>>,
@@ -149,11 +231,11 @@ pub struct InnerVoiceOutputPipeline {
 }
 
 impl InnerVoiceOutputPipeline {
-    pub fn new(config: InnerVoiceConfig, vocoder: TextVocoderPipeline) -> Self {
+    pub fn new(config: InnerVoiceConfig) -> Self {
         let cap = config.echo_history_len.max(1);
         Self {
             config,
-            vocoder,
+            realizer: None,
             last_emit_epoch: None,
             consecutive_emits: 0,
             recent_signatures: VecDeque::with_capacity(cap),
@@ -162,30 +244,26 @@ impl InnerVoiceOutputPipeline {
         }
     }
 
-    /// Loads the native `TextVocoder` from `ckpt_dir`, falling back cleanly to disconnected
-    /// native Broca v2 failover if the checkpoint files are absent.
-    pub fn from_ckpt_dir(
-        config: InnerVoiceConfig,
-        ckpt_dir: &Path,
-        dim: usize,
-        device: Device,
-    ) -> Self {
-        let voc_cfg = TextVocoderPipelineConfig {
-            decoder_id: config.decoder_id.clone(),
-            ..TextVocoderPipelineConfig::default()
-        };
-        let vocoder = TextVocoderPipeline::load_from_dir(voc_cfg.clone(), ckpt_dir, dim, device.clone())
-            .unwrap_or_else(|_| TextVocoderPipeline::disconnected(voc_cfg, device));
-        Self::new(config, vocoder)
+    pub fn with_realizer(mut self, realizer: Box<dyn ThoughtIrRealizer + Send>) -> Self {
+        self.realizer = Some(realizer);
+        self
     }
 
-    /// Creates a pipeline backed by native Broca v2 failover (100% LLM-free, no `.bpk` required).
+    /// Initializes the `InnerVoice` output pipeline from `ckpt_dir` without loading the legacy
+    /// `BD3-LM` `text_vocoder_512d.bpk` (`M134-4`-ready; plug in `M126` realizer via
+    /// [`Self::with_realizer`] when available).
+    pub fn from_ckpt_dir(
+        config: InnerVoiceConfig,
+        _ckpt_dir: &Path,
+        _dim: usize,
+        _device: Device,
+    ) -> Self {
+        Self::new(config)
+    }
+
+    /// Creates a pipeline operating purely on structured `ThoughtIR` / concept latents (zero `.bpk`).
     pub fn with_native_fallback(config: InnerVoiceConfig) -> Self {
-        let voc_cfg = TextVocoderPipelineConfig {
-            decoder_id: config.decoder_id.clone(),
-            ..TextVocoderPipelineConfig::default()
-        };
-        Self::new(config, TextVocoderPipeline::disconnected(voc_cfg, Device::flex()))
+        Self::new(config)
     }
 
     pub fn config(&self) -> &InnerVoiceConfig {
@@ -196,12 +274,8 @@ impl InnerVoiceOutputPipeline {
         self.stats
     }
 
-    pub fn vocoder(&self) -> &TextVocoderPipeline {
-        &self.vocoder
-    }
-
-    pub fn vocoder_mut(&mut self) -> &mut TextVocoderPipeline {
-        &mut self.vocoder
+    pub fn has_realizer(&self) -> bool {
+        self.realizer.is_some()
     }
 
     pub fn last_utterance(&self) -> Option<&InnerVoiceUtterance> {
@@ -222,7 +296,7 @@ impl InnerVoiceOutputPipeline {
         self.evaluate_thought_inner(thought, latent_signature, None)
     }
 
-    /// Engine-aware variant enabling full `M111` re-entrant `BD3-LM` clause generation.
+    /// Engine-aware variant building a ToM-unfolded `ThoughtIR` trajectory read-only when absent.
     pub fn evaluate_thought_with_engine(
         &mut self,
         thought: &ThoughtState,
@@ -297,15 +371,79 @@ impl InnerVoiceOutputPipeline {
             }
         }
 
-        let Some(talker_out) = (match engine_opt {
-            Some(eng) => self.vocoder.synthesize_thought_with_engine(thought, eng),
-            None => self.vocoder.process_thought(thought),
-        }) else {
-            self.stats.inhibited_empty = self.stats.inhibited_empty.saturating_add(1);
-            return None;
+        let thought_ir = thought.telemetry.thought_ir.clone().or_else(|| {
+            engine_opt.map(|eng| eng.build_thought_ir(&thought.telemetry, "", None))
+        });
+
+        let mut realized: Option<(String, TalkerSource, LanguageTag)> = None;
+        if let (Some(realizer), Some(ir)) = (self.realizer.as_ref(), thought_ir.as_ref()) {
+            if let Ok(ut) = realizer.realize(ir) {
+                if !ut.text.trim().is_empty() {
+                    let src = match ut.backend {
+                        ThoughtRealizerBackend::LocalBrocaLlm => TalkerSource::ExternalLlm,
+                        ThoughtRealizerBackend::DedicatedNeuralRealizer => {
+                            TalkerSource::NativeVocoder
+                        }
+                        ThoughtRealizerBackend::DebugSexpr => TalkerSource::BrocaFallback,
+                    };
+                    realized = Some((ut.text, src, ut.language));
+                }
+            }
+        }
+        let (raw_text, source, language) = if let Some(pair) = realized {
+            pair
+        } else if let Some(ir_text) = thought_ir
+            .as_ref()
+            .map(inner_voice_surface_from_thought_ir)
+            .filter(|s| !s.is_empty())
+        {
+            (
+                ir_text,
+                TalkerSource::BrocaFallback,
+                thought.preferred_lang.clone(),
+            )
+        } else if let Some(summary) = thought.telemetry.actions.iter().find_map(|a| match a {
+            CognitiveAction::EmitConceptualResponse { summary, .. }
+                if !summary.trim().is_empty() =>
+            {
+                Some(summary.trim().to_string())
+            }
+            _ => None,
+        }) {
+            (
+                summary,
+                TalkerSource::BrocaFallback,
+                thought.preferred_lang.clone(),
+            )
+        } else {
+            let mut labels: Vec<String> = Vec::new();
+            for (_, lbl, _) in thought
+                .telemetry
+                .active_concepts
+                .iter()
+                .chain(thought.telemetry.recalled_associations.iter())
+                .take(8)
+            {
+                let clean = lbl.replace('_', " ").trim().to_string();
+                if !clean.is_empty()
+                    && !is_raw_unnamed_id_surface(&clean)
+                    && !labels.iter().any(|s| s.eq_ignore_ascii_case(&clean))
+                {
+                    labels.push(clean);
+                }
+            }
+            if labels.is_empty() {
+                self.stats.inhibited_empty = self.stats.inhibited_empty.saturating_add(1);
+                return None;
+            }
+            (
+                labels.join(" "),
+                TalkerSource::BrocaFallback,
+                thought.preferred_lang.clone(),
+            )
         };
         let bounded_text =
-            clamp_inner_voice_text(&talker_out.text, self.config.max_tokens, self.config.max_chars);
+            clamp_inner_voice_text(&raw_text, self.config.max_tokens, self.config.max_chars);
         if bounded_text.is_empty() {
             self.stats.inhibited_empty = self.stats.inhibited_empty.saturating_add(1);
             return None;
@@ -324,12 +462,13 @@ impl InnerVoiceOutputPipeline {
 
         let utt = InnerVoiceUtterance {
             epoch: thought.epoch,
-            language: talker_out.language,
+            language,
             text: bounded_text,
-            source: talker_out.source,
+            source,
             gate_prob,
             epistemic_dispersion: dispersion,
             latent_signature: latent_signature.to_vec(),
+            thought_ir,
         };
         self.last_utterance = Some(utt.clone());
         Some(utt)
@@ -373,7 +512,24 @@ impl InnerVoiceInputPipeline {
     }
 
     pub fn encode_utterance(&self, utt: &InnerVoiceUtterance, dim: usize) -> SensoryInput {
-        self.encode_text(utt.language.clone(), utt.text.clone(), dim)
+        let embedding = if utt.latent_signature.len() == dim && l2_norm(&utt.latent_signature) > 1e-5
+        {
+            l2_normalize_vec(&utt.latent_signature)
+        } else {
+            vec![0.0; dim]
+        };
+        let preview: String = utt.text.chars().take(48).collect();
+        SensoryInput::PerceptualFrame(SensoryFrame {
+            modality: ModalityId::inner_voice(),
+            embedding,
+            raw_features: None,
+            text: Some((utt.language.clone(), utt.text.clone())),
+            salience: 0.45,
+            source_summary: Some(preview),
+            is_imagination: false,
+            slots: Vec::new(),
+            slot_boxes: Vec::new(),
+        })
     }
 
     pub fn encode_text(&self, lang: LanguageTag, text: String, dim: usize) -> SensoryInput {
@@ -421,9 +577,19 @@ pub struct InnerVoiceLoop {
 }
 
 impl InnerVoiceLoop {
-    pub fn new(config: InnerVoiceConfig, vocoder: TextVocoderPipeline) -> Self {
+    pub fn new(config: InnerVoiceConfig) -> Self {
         Self {
-            output: InnerVoiceOutputPipeline::new(config, vocoder),
+            output: InnerVoiceOutputPipeline::new(config),
+            input: InnerVoiceInputPipeline::new(),
+        }
+    }
+
+    pub fn with_realizer(
+        config: InnerVoiceConfig,
+        realizer: Box<dyn ThoughtIrRealizer + Send>,
+    ) -> Self {
+        Self {
+            output: InnerVoiceOutputPipeline::new(config).with_realizer(realizer),
             input: InnerVoiceInputPipeline::new(),
         }
     }
@@ -1989,5 +2155,118 @@ mod tests {
                 "degenerate text was not rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn m134_inner_voice_reenters_thought_ir_and_concept_latents_without_text_vocoder() {
+        let mut engine = build_test_engine();
+        let dim = engine.memory().dim();
+        let river = engine
+            .memory()
+            .resolve_lexeme(&LanguageTag::en(), "river")
+            .first()
+            .map(|&(c, _)| c)
+            .expect("river concept");
+        let river_emb = engine
+            .memory()
+            .concept_embedding(river)
+            .expect("river emb")
+            .to_vec();
+
+        // Nonexistent checkpoint dir proves zero `text_vocoder_512d.bpk` dependency.
+        let mut iv = InnerVoiceLoop::from_ckpt_dir(
+            InnerVoiceConfig {
+                cooldown_epochs: 1,
+                max_consecutive: 2,
+                ..InnerVoiceConfig::default()
+            },
+            Path::new("/nonexistent/m134_no_vocoder_ckpt_dir"),
+            dim,
+            Device::flex(),
+        );
+        assert!(!iv.output().has_realizer());
+
+        let concepts_before = engine.memory().concept_count();
+        let rels_before = engine.memory().relations().len();
+        let syn_before = engine.memory().total_synapse_count();
+
+        let thought = ThoughtState {
+            epoch: 4,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: LanguageTag::en(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            telemetry: EpochTelemetry {
+                epoch: 4,
+                input_summary: "river".to_string(),
+                active_concepts: vec![(river, "river".to_string(), 0.9)],
+                recalled_associations: Vec::new(),
+                workspace_energy: 0.5,
+                slot_energies: Vec::new(),
+                prediction_surprise: 0.1,
+                active_specialists: Vec::new(),
+                active_dynamic_specialists: Vec::new(),
+                policy_probs: [
+                    (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.1),
+                    (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.1),
+                    (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.1),
+                    (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.7),
+                ],
+                free_energy: 0.0,
+                epistemic_dispersion: 0.5,
+                elapsed_dt_secs: 0.1,
+                subjective_time_density: 1.0,
+                timestamp_unix_secs: 0,
+                router_gates: Vec::new(),
+                is_inner_voice: false,
+                is_imagination: false,
+                affect: neuroaxis_core::AffectSnapshot::default(),
+                thought_ir: Some(ThoughtIR {
+                    speech_act: neuroaxis_core::ThoughtSpeechAct::Answer,
+                    target_lang: LanguageTag::en(),
+                    nodes: vec![ThoughtNode::NamedConcept {
+                        id: river,
+                        surface: "river".to_string(),
+                    }],
+                    verbatim_spans: vec!["river".to_string()],
+                    ..Default::default()
+                }),
+                actions: Vec::new(),
+            },
+            context_state: river_emb.clone(),
+            memory_stats: RuntimeMemoryStats::default(),
+        };
+
+        let utt = iv
+            .output_mut()
+            .evaluate_thought_with_engine(&thought, &river_emb, &engine)
+            .expect("inner voice utterance");
+        assert!(utt.thought_ir.is_some());
+        assert!(utt.text.to_ascii_lowercase().contains("river"));
+        assert_eq!(utt.latent_signature.len(), dim);
+
+        let frame = iv.input().encode_utterance(&utt, dim);
+        match &frame {
+            SensoryInput::PerceptualFrame(sf) => {
+                assert_eq!(sf.modality, ModalityId::inner_voice());
+                assert!(l2_norm(&sf.embedding) > 0.99);
+            }
+            _ => panic!("expected PerceptualFrame"),
+        }
+        let tel_iv = engine.step(frame).expect("re-enter inner voice");
+        assert!(tel_iv.is_inner_voice);
+        assert!(
+            tel_iv
+                .recalled_associations
+                .iter()
+                .any(|(_, lbl, _)| lbl == "water"),
+            "expected inner voice latent+ThoughtIR to prime 'water': {:?}",
+            tel_iv.recalled_associations
+        );
+        assert_eq!(engine.memory().concept_count(), concepts_before);
+        assert_eq!(engine.memory().relations().len(), rels_before);
+        assert_eq!(engine.memory().total_synapse_count(), syn_before);
     }
 }

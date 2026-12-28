@@ -2421,26 +2421,836 @@ fn infer_dialogue_act_for_thought(
     }
 }
 
+/// Telemetry summarizing one pure-latent `M109` `DiscourseDirector` trajectory (`ThoughtIR`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ThoughtTrajectorySummary {
+    pub steps_taken: usize,
+    pub think_more_count: usize,
+    pub speak_clause_count: usize,
+    pub dynamic_elaborations: usize,
+    pub reanchored_count: usize,
+    pub sketches_accepted: usize,
+    pub halted_by_yield: bool,
+    pub used_director: bool,
+}
+
+/// Output of [`plan_thought_ir_trajectory_for_thought`]: ToM-unfolded [`ThoughtIR`] plus
+/// trajectory metadata and any accepted quarantined `M124-6` mental sketch.
+#[derive(Debug, Clone)]
+pub struct PlannedThoughtTrajectory {
+    pub ir: ThoughtIR,
+    pub summary: ThoughtTrajectorySummary,
+    pub last_sketch: Option<(crate::multimodal_monitor::SketchModality, neuroaxis_core::SensoryFrame)>,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedThoughtClause {
+    nodes: Vec<ThoughtNode>,
+    copy_spans: Vec<String>,
+    anchor_vec: Option<Vec<f32>>,
+}
+
+fn push_unique_span_ci(spans: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || is_raw_unnamed_id_surface(trimmed) {
+        return;
+    }
+    if !spans.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+        spans.push(trimmed.to_string());
+    }
+}
+
+fn blend_clause_anchor(
+    engine: &CognitiveEngine,
+    ids: &[ConceptId],
+    spans: &[String],
+    dim: usize,
+) -> Option<Vec<f32>> {
+    let mem = engine.memory();
+    let mut acc = vec![0.0f32; dim];
+    let mut count = 0usize;
+    for &cid in ids {
+        let canon = mem.canonical_id(cid);
+        if let Some(emb) = mem.concept_embedding(canon) {
+            if emb.len() == dim && l2_norm(emb) > 1e-6 {
+                let n = l2_normalize(emb);
+                for (a, v) in acc.iter_mut().zip(n.iter()) {
+                    *a += *v;
+                }
+                count += 1;
+            }
+        }
+    }
+    if count > 0 && l2_norm(&acc) > 1e-6 {
+        return Some(l2_normalize(&acc));
+    }
+    if !spans.is_empty() {
+        if let Some(enc) = engine.contextual_text_encoder() {
+            let q = spans.join(" ");
+            if let Ok(mut vs) = enc.encode_sentences(&[q], engine.device()) {
+                if let Some(v) = vs.pop() {
+                    if v.len() == dim && l2_norm(&v) > 1e-6 {
+                        return Some(l2_normalize(&v));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_proposition_clause(
+    engine: &CognitiveEngine,
+    lang: &LanguageTag,
+    subj: (ConceptId, &str),
+    rel: SemanticRelationKind,
+    obj: (ConceptId, &str),
+    confidence: f32,
+) -> PlannedThoughtClause {
+    let (subj_id, subj_span) = subj;
+    let (obj_id, obj_span) = obj;
+    let dim = engine.workspace_config().dim.max(1);
+    let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+        rel.label_pt()
+    } else {
+        rel.label_en()
+    };
+    let mut copy_spans = Vec::new();
+    push_unique_span_ci(&mut copy_spans, subj_span);
+    push_unique_span_ci(&mut copy_spans, obj_span);
+    let node = ThoughtNode::Proposition {
+        predicate: synthetic_relation_concept_id(rel),
+        predicate_label: pred_lbl.to_string(),
+        subject: Box::new(ThoughtNode::NamedConcept {
+            id: subj_id,
+            surface: subj_span.to_string(),
+        }),
+        object: Box::new(ThoughtNode::NamedConcept {
+            id: obj_id,
+            surface: obj_span.to_string(),
+        }),
+        polarity: true,
+        confidence: confidence.clamp(0.0, 1.0),
+    };
+    let anchor_vec = blend_clause_anchor(engine, &[subj_id, obj_id], &copy_spans, dim);
+    PlannedThoughtClause {
+        nodes: vec![node],
+        copy_spans,
+        anchor_vec,
+    }
+}
+
+fn decompose_frame_into_clauses(
+    engine: &CognitiveEngine,
+    frame: &EventPragmaticFrame,
+    listener_id: Option<ConceptId>,
+    epoch: u64,
+) -> (
+    ThoughtSpeechAct,
+    Option<bool>,
+    AffectToneHint,
+    Vec<PlannedThoughtClause>,
+    bool,
+) {
+    let mem = engine.memory();
+    let lang = LanguageTag::new(&frame.lang);
+    let dim = engine.workspace_config().dim.max(1);
+    let tone_hint = AffectToneHint {
+        valence: frame.affect_valence,
+        arousal: frame.affect_arousal,
+        certainty: frame.certainty,
+        tone: tone_label_from_stance(frame.stance, frame.certainty).to_string(),
+    };
+    let can_elaborate = matches!(
+        frame.move_kind,
+        CommunicativeMove::ExplainConcept
+            | CommunicativeMove::FollowUpElaborate
+            | CommunicativeMove::CompareEntities
+            | CommunicativeMove::ExplainCause
+    );
+
+    if matches!(
+        frame.move_kind,
+        CommunicativeMove::ExplainConcept | CommunicativeMove::FollowUpElaborate
+    ) && !frame.propositions.is_empty()
+    {
+        let mut clauses = Vec::with_capacity(frame.propositions.len());
+        for prop in &frame.propositions {
+            let rel = prop.relation.unwrap_or(SemanticRelationKind::HasProperty);
+            let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+                rel.label_pt()
+            } else {
+                rel.label_en()
+            };
+            let mut copy_spans = Vec::new();
+            let mut ids = vec![prop.subject_id];
+            push_unique_span_ci(&mut copy_spans, &prop.subject_span);
+            let obj_node = if let (Some(oid), Some(ospan)) =
+                (prop.object_id, prop.object_span.as_deref())
+            {
+                ids.push(oid);
+                push_unique_span_ci(&mut copy_spans, ospan);
+                ThoughtNode::NamedConcept {
+                    id: oid,
+                    surface: ospan.to_string(),
+                }
+            } else {
+                ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.2,
+                    gap: None,
+                }
+            };
+            let node = ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(rel),
+                predicate_label: pred_lbl.to_string(),
+                subject: Box::new(ThoughtNode::NamedConcept {
+                    id: prop.subject_id,
+                    surface: prop.subject_span.clone(),
+                }),
+                object: Box::new(obj_node),
+                polarity: true,
+                confidence: prop.relevance_score.clamp(0.0, 1.0),
+            };
+            let anchor_vec = blend_clause_anchor(engine, &ids, &copy_spans, dim);
+            clauses.push(PlannedThoughtClause {
+                nodes: vec![node],
+                copy_spans,
+                anchor_vec,
+            });
+        }
+        let act = if frame.move_kind == CommunicativeMove::ExplainConcept {
+            ThoughtSpeechAct::Answer
+        } else {
+            ThoughtSpeechAct::Assert
+        };
+        return (act, frame.polarity, tone_hint, clauses, can_elaborate);
+    }
+
+    if matches!(frame.move_kind, CommunicativeMove::CompareEntities)
+        && (frame.shared_features.len() > 1 || !frame.contrasting_features.is_empty())
+    {
+        let a_lbl = frame.primary_subject.as_deref().unwrap_or("").trim();
+        let b_lbl = frame.secondary_subject.as_deref().unwrap_or("").trim();
+        let mut c0_spans = Vec::new();
+        push_unique_span_ci(&mut c0_spans, a_lbl);
+        push_unique_span_ci(&mut c0_spans, b_lbl);
+        let mut c0_nodes = vec![ThoughtNode::Contrast {
+            left: Box::new(node_from_surface(mem, &lang, a_lbl)),
+            right: Box::new(node_from_surface(mem, &lang, b_lbl)),
+        }];
+        if let Some(shared0) = frame.shared_features.first() {
+            push_unique_span_ci(&mut c0_spans, shared0);
+            c0_nodes.push(ThoughtNode::Proposition {
+                predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                predicate_label: "shared".to_string(),
+                subject: Box::new(node_from_surface(mem, &lang, a_lbl)),
+                object: Box::new(node_from_surface(mem, &lang, shared0)),
+                polarity: true,
+                confidence: frame.certainty,
+            });
+        }
+        let mut clauses = vec![PlannedThoughtClause {
+            nodes: c0_nodes,
+            anchor_vec: blend_clause_anchor(engine, &[], &c0_spans, dim),
+            copy_spans: c0_spans,
+        }];
+        for shared in frame.shared_features.iter().skip(1) {
+            let mut spans = Vec::new();
+            push_unique_span_ci(&mut spans, a_lbl);
+            push_unique_span_ci(&mut spans, b_lbl);
+            push_unique_span_ci(&mut spans, shared);
+            clauses.push(PlannedThoughtClause {
+                nodes: vec![ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                    predicate_label: "shared".to_string(),
+                    subject: Box::new(node_from_surface(mem, &lang, a_lbl)),
+                    object: Box::new(node_from_surface(mem, &lang, shared)),
+                    polarity: true,
+                    confidence: frame.certainty,
+                }],
+                anchor_vec: blend_clause_anchor(engine, &[], &spans, dim),
+                copy_spans: spans,
+            });
+        }
+        for entry in frame.contrasting_features.iter().take(2) {
+            let (subj, feat) = entry
+                .split_once(": ")
+                .map(|(s, f)| (s.trim(), f.trim()))
+                .unwrap_or((a_lbl, entry.trim()));
+            if subj.is_empty() || feat.is_empty() {
+                continue;
+            }
+            let mut spans = Vec::new();
+            push_unique_span_ci(&mut spans, subj);
+            push_unique_span_ci(&mut spans, feat);
+            clauses.push(PlannedThoughtClause {
+                nodes: vec![ThoughtNode::Proposition {
+                    predicate: synthetic_relation_concept_id(SemanticRelationKind::HasProperty),
+                    predicate_label: "contrast".to_string(),
+                    subject: Box::new(node_from_surface(mem, &lang, subj)),
+                    object: Box::new(node_from_surface(mem, &lang, feat)),
+                    polarity: true,
+                    confidence: frame.certainty,
+                }],
+                anchor_vec: blend_clause_anchor(engine, &[], &spans, dim),
+                copy_spans: spans,
+            });
+        }
+        return (
+            ThoughtSpeechAct::Compare,
+            frame.polarity,
+            tone_hint,
+            clauses,
+            can_elaborate,
+        );
+    }
+
+    let single = build_thought_ir_from_frame(engine, frame, listener_id, epoch);
+    let anchor_vec = blend_clause_anchor(engine, &[], &single.verbatim_spans, dim);
+    let clause = PlannedThoughtClause {
+        nodes: single.nodes,
+        copy_spans: single.verbatim_spans,
+        anchor_vec,
+    };
+    (
+        single.speech_act,
+        single.expected_polarity,
+        single.affect_tone_hint,
+        vec![clause],
+        can_elaborate,
+    )
+}
+
+fn try_recall_novel_elaboration_clause(
+    engine: &CognitiveEngine,
+    lang: &LanguageTag,
+    preferred_subj: Option<ConceptId>,
+    recalled_cid: ConceptId,
+    used_spans: &[String],
+) -> Option<PlannedThoughtClause> {
+    let mem = engine.memory();
+    let subj_cid = preferred_subj
+        .map(|c| mem.canonical_id(c))
+        .unwrap_or_else(|| mem.canonical_id(recalled_cid));
+    let subj_lbl = mem
+        .label_for(subj_cid, lang)
+        .replace('_', " ")
+        .trim()
+        .to_string();
+    if subj_lbl.is_empty() || is_raw_unnamed_id_surface(&subj_lbl) {
+        return None;
+    }
+    for r in mem.all_relations_for(subj_cid) {
+        if !r.is_confirmed()
+            || mem.canonical_id(r.subject) != subj_cid
+            || !matches!(
+                r.relation,
+                SemanticRelationKind::Hypernym
+                    | SemanticRelationKind::HasProperty
+                    | SemanticRelationKind::LocatedIn
+                    | SemanticRelationKind::UsedFor
+                    | SemanticRelationKind::PartOf
+                    | SemanticRelationKind::Causes
+            )
+        {
+            continue;
+        }
+        let tid = mem.canonical_id(r.target);
+        if tid == subj_cid {
+            continue;
+        }
+        let tgt_lbl = mem
+            .label_for(tid, lang)
+            .replace('_', " ")
+            .trim()
+            .to_string();
+        if tgt_lbl.is_empty()
+            || is_raw_unnamed_id_surface(&tgt_lbl)
+            || is_closed_class_or_modal_span(&tgt_lbl)
+        {
+            continue;
+        }
+        if used_spans.iter().any(|s| s.eq_ignore_ascii_case(&tgt_lbl)) {
+            continue;
+        }
+        return Some(build_proposition_clause(
+            engine,
+            lang,
+            (subj_cid, &subj_lbl),
+            r.relation,
+            (tid, &tgt_lbl),
+            r.weight.clamp(0.3, 1.0),
+        ));
+    }
+    None
+}
+
+/// Runs the pure-latent `M109` bounded Cortex (`JEPA-2` + `DiscourseDirector`) ↔ Hippocampus
+/// trajectory (`ThinkMore` + optional `M124-6` `MentalSketchpad` → `SpeakClause` re-anchoring
+/// all `16` slots via [`crate::discourse_director::advance_clause_slots_quarantined`] → `Yield`),
+/// steered by `M112` `halting_prefs`, and builds a multi-clause ToM-unfolded [`ThoughtIR`].
+///
+/// Strictly read-only on `engine` (zero memory or weight mutations; sketches remain quarantined
+/// with `is_imagination == true`). Independent of `TextVocoderPipeline` (`M134-4`).
+pub fn plan_thought_ir_trajectory_for_thought(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    raw_user_text: &str,
+    listener_id: Option<ConceptId>,
+    mut sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
+    mut sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
+) -> PlannedThoughtTrajectory {
+    let lang = thought.preferred_lang.clone();
+    let lang_str = lang.as_str();
+    let dim = engine.workspace_config().dim.max(1);
+    let num_slots = engine.workspace_config().num_slots.max(1);
+    let halting_prefs = engine.halting_prefs();
+    let has_director = engine.discourse_director().is_some();
+
+    let (speech_act, expected_polarity, affect_tone_hint, mut active_clauses, can_elaborate, primary_subj_cid) =
+        if let Some(qa) = engine.last_qa_result() {
+            let base_ir = build_thought_ir_from_qa(
+                engine,
+                qa,
+                &lang,
+                listener_id,
+                &thought.telemetry.affect,
+                thought.telemetry.epistemic_dispersion,
+                thought.epoch,
+            );
+            let is_elaborative_qa = qa.grounded
+                && matches!(
+                    qa.kind,
+                    crate::qa::MemoryQueryKind::DefineConcept { .. }
+                        | crate::qa::MemoryQueryKind::ConnectConcepts { .. }
+                );
+            if !is_elaborative_qa || !has_director || engine.is_corpus_study_mode() {
+                return PlannedThoughtTrajectory {
+                    summary: ThoughtTrajectorySummary {
+                        steps_taken: 1,
+                        speak_clause_count: usize::from(!base_ir.nodes.is_empty()),
+                        ..ThoughtTrajectorySummary::default()
+                    },
+                    ir: base_ir,
+                    last_sketch: None,
+                };
+            }
+            let anchor_vec = blend_clause_anchor(
+                engine,
+                &qa.target_concept.into_iter().collect::<Vec<_>>(),
+                &base_ir.verbatim_spans,
+                dim,
+            );
+            let c0 = PlannedThoughtClause {
+                nodes: base_ir.nodes,
+                copy_spans: base_ir.verbatim_spans,
+                anchor_vec,
+            };
+            (
+                base_ir.speech_act,
+                base_ir.expected_polarity,
+                base_ir.affect_tone_hint,
+                vec![c0],
+                true,
+                qa.target_concept,
+            )
+        } else {
+            let act = infer_dialogue_act_for_thought(engine, thought, raw_user_text);
+            let frame = plan_event_pragmatic_frame(engine, thought, act, raw_user_text, 3);
+            let subj_cid = frame
+                .primary_subject
+                .as_deref()
+                .and_then(|s| engine.memory().resolve_lexeme(&lang, s).first().map(|&(c, _)| c))
+                .or_else(|| frame.propositions.first().map(|p| p.subject_id));
+            let (s_act, exp_pol, tone, clauses, elab) =
+                decompose_frame_into_clauses(engine, &frame, listener_id, thought.epoch);
+            (s_act, exp_pol, tone, clauses, elab, subj_cid)
+        };
+
+    let effective_clause_cap = halting_prefs
+        .effective_max_clauses(lang_str, 3.max(active_clauses.len()))
+        .max(1);
+
+    // Fast path for bare engines (no DiscourseDirector, single clause, non-ThinkMore steering).
+    if !has_director && active_clauses.len() <= 1 {
+        let mut nodes = Vec::new();
+        let mut verbatim_spans = Vec::new();
+        if let Some(c0) = active_clauses.into_iter().next() {
+            nodes.extend(c0.nodes);
+            for sp in c0.copy_spans {
+                push_unique_span_ci(&mut verbatim_spans, &sp);
+            }
+        }
+        let raw_ir = ThoughtIR {
+            schema_version: THOUGHT_IR_SCHEMA_VERSION,
+            speech_act,
+            target_lang: lang,
+            listener_id,
+            nodes,
+            verbatim_spans,
+            affect_tone_hint,
+            expected_polarity,
+            epoch: thought.epoch,
+        };
+        let ir = unfold_for_listener(
+            &raw_ir,
+            &MemoryTomUnfoldResolver::new(engine.memory()),
+            DEFAULT_UNFOLD_MAX_DEPTH,
+        );
+        return PlannedThoughtTrajectory {
+            summary: ThoughtTrajectorySummary {
+                steps_taken: 1,
+                speak_clause_count: usize::from(!ir.nodes.is_empty()),
+                ..ThoughtTrajectorySummary::default()
+            },
+            ir,
+            last_sketch: None,
+        };
+    }
+
+    let cached_flat = engine.cached_slots_flat();
+    let mut live_slots: Vec<Vec<f32>> = (0..num_slots)
+        .map(|i| {
+            let start = i * dim;
+            let end = start + dim;
+            if end <= cached_flat.len() {
+                cached_flat[start..end].to_vec()
+            } else {
+                vec![0.0f32; dim]
+            }
+        })
+        .collect();
+    let z_anchor = active_clauses
+        .first()
+        .and_then(|c| c.anchor_vec.clone())
+        .or_else(|| {
+            let ws = engine.workspace_summary();
+            (ws.len() == dim && l2_norm(ws) > 1e-6).then(|| l2_normalize(ws))
+        })
+        .or_else(|| {
+            live_slots
+                .first()
+                .filter(|v| v.len() == dim && l2_norm(v) > 1e-6)
+                .map(|v| l2_normalize(v))
+        })
+        .unwrap_or_else(|| vec![0.0f32; dim]);
+    let mut z_curr = l2_normalize(&z_anchor);
+
+    let mut summary = ThoughtTrajectorySummary {
+        used_director: has_director,
+        ..ThoughtTrajectorySummary::default()
+    };
+    let mut last_sketch: Option<(
+        crate::multimodal_monitor::SketchModality,
+        neuroaxis_core::SensoryFrame,
+    )> = None;
+    let mut emitted_nodes: Vec<ThoughtNode> = Vec::new();
+    let mut emitted_spans: Vec<String> = Vec::new();
+    let mut emitted_clauses = 0usize;
+    let mut clause_idx = 0usize;
+    let mut consecutive_think = 0usize;
+
+    for step in 0..crate::discourse_director::DISCOURSE_DIRECTOR_MAX_HORIZON {
+        if clause_idx >= active_clauses.len()
+            && !(has_director && can_elaborate && emitted_clauses < effective_clause_cap)
+        {
+            break;
+        }
+        if emitted_clauses >= effective_clause_cap {
+            summary.halted_by_yield = true;
+            break;
+        }
+        summary.steps_taken = summary.steps_taken.saturating_add(1);
+
+        let (z_pred, mut action) = if let Some(dir) = engine.discourse_director() {
+            let dir_slots = dir.num_slots();
+            let dir_dim = dir.dim();
+            let mut flat = vec![0.0f32; dir_slots * dir_dim];
+            for s in 0..dir_slots.min(live_slots.len()) {
+                let n = dir_dim.min(live_slots[s].len());
+                flat[s * dir_dim..s * dir_dim + n].copy_from_slice(&live_slots[s][..n]);
+            }
+            let zc = if z_curr.len() == dir_dim {
+                z_curr.clone()
+            } else {
+                vec![0.0f32; dir_dim]
+            };
+            let za = if z_anchor.len() == dir_dim {
+                z_anchor.clone()
+            } else {
+                vec![0.0f32; dir_dim]
+            };
+            dir.predict_step(&flat, &zc, &za, step, engine.device())
+                .map(|(zp, _, probs)| {
+                    let steered = halting_prefs.apply_to_action_probs(
+                        lang_str,
+                        step,
+                        emitted_clauses,
+                        probs,
+                    );
+                    (zp, steered)
+                })
+                .unwrap_or((z_curr.clone(), crate::discourse_director::DirectorAction::SpeakClause))
+        } else {
+            let probs = [0.05, 0.70, 0.25];
+            let steered =
+                halting_prefs.apply_to_action_probs(lang_str, step, emitted_clauses, probs);
+            (z_curr.clone(), steered)
+        };
+
+        if action == crate::discourse_director::DirectorAction::ThinkMore
+            && consecutive_think >= crate::discourse_director::DISCOURSE_DIRECTOR_MAX_THINK_CONSECUTIVE
+        {
+            action = crate::discourse_director::DirectorAction::SpeakClause;
+        }
+        if action == crate::discourse_director::DirectorAction::Yield && emitted_clauses == 0 {
+            action = crate::discourse_director::DirectorAction::SpeakClause;
+        }
+
+        match action {
+            crate::discourse_director::DirectorAction::ThinkMore => {
+                consecutive_think += 1;
+                summary.think_more_count = summary.think_more_count.saturating_add(1);
+                for s in live_slots.iter_mut().take(2) {
+                    for (d, x) in s.iter_mut().enumerate() {
+                        if let Some(&zp) = z_pred.get(d) {
+                            *x = 0.85 * *x + 0.15 * zp;
+                        }
+                    }
+                }
+                // Read-only Cortex <-> Hippocampus recall around `z_pred` (`M109`).
+                let mut recalled_emb: Option<Vec<f32>> = None;
+                let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
+                if let Some(&(cid, _sim)) = hits.first() {
+                    let canon = engine.memory().canonical_id(cid);
+                    if let Some(emb) = engine.memory().concept_embedding(canon) {
+                        if l2_norm(emb) > 1e-6 {
+                            recalled_emb = Some(l2_normalize(emb));
+                        }
+                    }
+                    if can_elaborate
+                        && active_clauses.len() < effective_clause_cap
+                        && clause_idx + 1 >= active_clauses.len()
+                    {
+                        let mut used_spans = emitted_spans.clone();
+                        for c in &active_clauses {
+                            for sp in &c.copy_spans {
+                                push_unique_span_ci(&mut used_spans, sp);
+                            }
+                        }
+                        if let Some(extra) = try_recall_novel_elaboration_clause(
+                            engine,
+                            &lang,
+                            primary_subj_cid,
+                            canon,
+                            &used_spans,
+                        ) {
+                            active_clauses.push(extra);
+                            summary.dynamic_elaborations =
+                                summary.dynamic_elaborations.saturating_add(1);
+                        }
+                    }
+                }
+                // M124-6: Read-only deliberative mental sketch inside `ThinkMore`.
+                // Hard-blocked in latent rollouts (`false` here), cooldown-gated, OutputRouter-gated,
+                // and strictly quarantined (`is_imagination == true`) with compile-time `&CognitiveEngine`.
+                if let Some(pad) = sketchpad_opt.as_deref_mut() {
+                    let has_local = sketch_renderer_opt.is_some();
+                    let has_engine = engine.has_think_more_sketch_renderer();
+                    if has_local || has_engine {
+                        let slots_flat: Vec<f32> = live_slots.iter().flatten().copied().collect();
+                        let empty_decision = || {
+                            crate::multimodal_monitor::MultimodalMonitorDecision {
+                                winner: None,
+                                scores: Vec::new(),
+                                candidates_evaluated: 0,
+                                rejected: true,
+                                elapsed_ms: 0.0,
+                            }
+                        };
+                        let sketch_res = engine.maybe_deliberative_mental_sketch_readonly(
+                            pad,
+                            thought.epoch,
+                            thought.telemetry.epistemic_dispersion,
+                            false,
+                            &z_pred,
+                            |modality| {
+                                if let Some(renderer) = sketch_renderer_opt.as_deref_mut() {
+                                    renderer(modality, &slots_flat, &z_pred, thought.epoch)
+                                } else {
+                                    engine
+                                        .invoke_think_more_sketch_renderer(
+                                            modality,
+                                            &slots_flat,
+                                            &z_pred,
+                                            thought.epoch,
+                                        )
+                                        .unwrap_or_else(empty_decision)
+                                }
+                            },
+                        );
+                        if let Some((
+                            modality,
+                            crate::multimodal_monitor::MentalSketchOutcome::Recalled {
+                                frame,
+                                hits,
+                                ..
+                            },
+                        )) = sketch_res
+                        {
+                            if frame.is_imagination {
+                                summary.sketches_accepted =
+                                    summary.sketches_accepted.saturating_add(1);
+                                last_sketch = Some((modality, frame.clone()));
+                                let sketch_vec = hits
+                                    .first()
+                                    .and_then(|(cid, _, _)| {
+                                        engine
+                                            .memory()
+                                            .concept_embedding(engine.memory().canonical_id(*cid))
+                                    })
+                                    .filter(|v| l2_norm(v) > 1e-6)
+                                    .map(l2_normalize)
+                                    .or_else(|| {
+                                        (l2_norm(&frame.embedding) > 1e-6)
+                                            .then(|| l2_normalize(&frame.embedding))
+                                    });
+                                if let Some(sv) = sketch_vec {
+                                    recalled_emb = Some(match recalled_emb {
+                                        Some(prev) if prev.len() == sv.len() => {
+                                            let blended: Vec<f32> = prev
+                                                .iter()
+                                                .zip(sv.iter())
+                                                .map(|(&a, &b)| 0.5 * a + 0.5 * b)
+                                                .collect();
+                                            l2_normalize(&blended)
+                                        }
+                                        _ => sv,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref remb) = recalled_emb {
+                    for s in live_slots.iter_mut().skip(2).take(2) {
+                        for (d, x) in s.iter_mut().enumerate() {
+                            if let Some(&rv) = remb.get(d) {
+                                *x = 0.5 * *x + 0.5 * rv;
+                            }
+                        }
+                    }
+                } else {
+                    for s in live_slots.iter_mut().skip(2).take(2) {
+                        for (d, x) in s.iter_mut().enumerate() {
+                            if let Some(&zp) = z_pred.get(d) {
+                                *x = 0.85 * *x + 0.15 * zp;
+                            }
+                        }
+                    }
+                }
+                if l2_norm(&z_pred) > 1e-6 {
+                    z_curr = l2_normalize(&z_pred);
+                }
+            }
+            crate::discourse_director::DirectorAction::SpeakClause => {
+                consecutive_think = 0;
+                if clause_idx >= active_clauses.len()
+                    && can_elaborate
+                    && emitted_clauses < effective_clause_cap
+                {
+                    let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
+                    if let Some(&(cid, _)) = hits.first() {
+                        let canon = engine.memory().canonical_id(cid);
+                        let mut used_spans = emitted_spans.clone();
+                        for c in &active_clauses {
+                            for sp in &c.copy_spans {
+                                push_unique_span_ci(&mut used_spans, sp);
+                            }
+                        }
+                        if let Some(extra) = try_recall_novel_elaboration_clause(
+                            engine,
+                            &lang,
+                            primary_subj_cid,
+                            canon,
+                            &used_spans,
+                        ) {
+                            active_clauses.push(extra);
+                            summary.dynamic_elaborations =
+                                summary.dynamic_elaborations.saturating_add(1);
+                        }
+                    }
+                }
+                if clause_idx >= active_clauses.len() {
+                    break;
+                }
+                let cl = active_clauses[clause_idx].clone();
+                emitted_nodes.extend(cl.nodes);
+                for sp in cl.copy_spans {
+                    push_unique_span_ci(&mut emitted_spans, &sp);
+                }
+                let zen = cl
+                    .anchor_vec
+                    .filter(|v| v.len() == dim && l2_norm(v) > 1e-6)
+                    .map(|v| l2_normalize(&v))
+                    .unwrap_or_else(|| {
+                        if z_pred.len() == dim && l2_norm(&z_pred) > 1e-6 {
+                            l2_normalize(&z_pred)
+                        } else {
+                            z_curr.clone()
+                        }
+                    });
+                crate::discourse_director::advance_clause_slots_quarantined(
+                    &mut live_slots,
+                    &zen,
+                    Some(engine.model()),
+                    engine.device(),
+                );
+                z_curr = zen;
+                summary.reanchored_count = summary.reanchored_count.saturating_add(1);
+                summary.speak_clause_count = summary.speak_clause_count.saturating_add(1);
+                emitted_clauses += 1;
+                clause_idx += 1;
+            }
+            crate::discourse_director::DirectorAction::Yield => {
+                summary.halted_by_yield = true;
+                break;
+            }
+        }
+    }
+
+    let raw_ir = ThoughtIR {
+        schema_version: THOUGHT_IR_SCHEMA_VERSION,
+        speech_act,
+        target_lang: lang,
+        listener_id,
+        nodes: emitted_nodes,
+        verbatim_spans: emitted_spans,
+        affect_tone_hint,
+        expected_polarity,
+        epoch: thought.epoch,
+    };
+    let ir = unfold_for_listener(
+        &raw_ir,
+        &MemoryTomUnfoldResolver::new(engine.memory()),
+        DEFAULT_UNFOLD_MAX_DEPTH,
+    );
+    PlannedThoughtTrajectory {
+        ir,
+        summary,
+        last_sketch,
+    }
+}
+
 pub fn build_thought_ir_for_thought(
     engine: &CognitiveEngine,
     thought: &ThoughtState,
     raw_user_text: &str,
     listener_id: Option<ConceptId>,
 ) -> ThoughtIR {
-    if let Some(qa) = engine.last_qa_result() {
-        return build_thought_ir_from_qa(
-            engine,
-            qa,
-            &thought.preferred_lang,
-            listener_id,
-            &thought.telemetry.affect,
-            thought.telemetry.epistemic_dispersion,
-            thought.epoch,
-        );
-    }
-    let act = infer_dialogue_act_for_thought(engine, thought, raw_user_text);
-    let frame = plan_event_pragmatic_frame(engine, thought, act, raw_user_text, 3);
-    build_thought_ir_from_frame(engine, &frame, listener_id, thought.epoch)
+    plan_thought_ir_trajectory_for_thought(engine, thought, raw_user_text, listener_id, None, None)
+        .ir
 }
 
 #[cfg(test)]
@@ -3250,5 +4060,261 @@ mod tests {
             infer_dialogue_act_for_thought(&engine, &make_thought(3), "tell me more"),
             DialogueAct::FollowUp
         );
+    }
+
+    #[test]
+    fn m109_thought_ir_trajectory_runs_director_think_more_sketchpad_reanchor_and_yield() {
+        use crate::discourse_director::{DiscourseDirector, DiscourseDirectorConfig};
+        use crate::multimodal_monitor::{
+            MultimodalCandidateScore, MultimodalMonitorDecision, SketchModality,
+        };
+        use crate::output_router::{HostOutputRouterCache, OutputRouterConfig, OutputRouterModule};
+        use neuroaxis_core::DecoderChannelKind;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dev = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add = |mem: &mut AssociativeMemory, word: &str, seed: u64| -> ConceptId {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(seed, dim),
+                    None,
+                    0,
+                )
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, lang.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, lang.clone(), word);
+            cid
+        };
+        let granite = add(&mut mem, "granite", 501);
+        let rock = add(&mut mem, "rock", 502);
+        let hard = add(&mut mem, "hard", 503);
+        let quarry = add(&mut mem, "quarry", 504);
+        mem.learn_relation_with_source(
+            granite,
+            SemanticRelationKind::Hypernym,
+            rock,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            granite,
+            SemanticRelationKind::HasProperty,
+            hard,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            granite,
+            SemanticRelationKind::LocatedIn,
+            quarry,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let target_z = mem.concept_embedding(granite).expect("granite emb").to_vec();
+
+        let wcfg = WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
+        let mut engine = CognitiveEngine::new(model, mem, wcfg, dev.clone());
+
+        let r_cfg = OutputRouterConfig::for_dim(dim);
+        let r_mod = OutputRouterModule::new(&r_cfg, &dev);
+        let mut vis_router =
+            HostOutputRouterCache::from_module(&r_mod, r_cfg).expect("vis router");
+        let mut vis_bias = [0.0f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        vis_bias[DecoderChannelKind::VisualImagination.index()] = 12.0;
+        vis_router.head_b_mut_for_test().copy_from_slice(&vis_bias);
+        engine.set_output_router(Some(vis_router));
+
+        let mut dir = DiscourseDirector::new(
+            &DiscourseDirectorConfig {
+                dim,
+                num_slots: 4,
+                hidden_dim: 32,
+                max_horizon: 6,
+                num_actions: 3,
+            },
+            &dev,
+        );
+        dir.force_action_for_test(0, &dev); // ThinkMore -> hits consecutive cap -> SpeakClause
+        engine = engine.with_discourse_director(dir);
+
+        let sketch_calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&sketch_calls);
+        let tz_cb = target_z.clone();
+        engine = engine.with_think_more_sketch_renderer(Box::new(move |modality, _slots, _tz, seed| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(modality, SketchModality::Visual);
+            MultimodalMonitorDecision {
+                winner: Some((
+                    (vec![0.1, 0.2, 0.3], tz_cb.clone()),
+                    MultimodalCandidateScore {
+                        index: 0,
+                        seed,
+                        cycle_cosine: 0.90,
+                        signal_quality_ok: true,
+                        rejected_reason: None,
+                    },
+                )),
+                scores: Vec::new(),
+                candidates_evaluated: 1,
+                rejected: false,
+                elapsed_ms: 0.1,
+            }
+        }));
+
+        let concepts_before = engine.memory().concept_count();
+        let synapses_before = engine.memory().total_synapse_count();
+        let episodes_before = engine.memory().episode_count();
+
+        let telemetry = neuroaxis_core::EpochTelemetry {
+            epoch: 12,
+            input_summary: "granite".to_string(),
+            active_concepts: vec![(granite, "granite".to_string(), 1.0)],
+            recalled_associations: Vec::new(),
+            workspace_energy: 0.5,
+            slot_energies: Vec::new(),
+            prediction_surprise: 0.2,
+            active_specialists: Vec::new(),
+            active_dynamic_specialists: Vec::new(),
+            policy_probs: [
+                (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.1),
+                (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.1),
+                (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.1),
+                (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.7),
+            ],
+            free_energy: 0.0,
+            epistemic_dispersion: 0.75,
+            elapsed_dt_secs: 0.1,
+            subjective_time_density: 1.0,
+            timestamp_unix_secs: 0,
+            router_gates: Vec::new(),
+            is_inner_voice: false,
+            is_imagination: false,
+            affect: AffectSnapshot::default(),
+            thought_ir: None,
+            actions: Vec::new(),
+        };
+
+        let planned = engine.build_thought_ir_trajectory(&telemetry, "tell me about granite", None);
+        assert!(planned.summary.used_director);
+        assert!(planned.summary.think_more_count >= 1);
+        assert!(planned.summary.speak_clause_count >= 1);
+        assert!(planned.summary.reanchored_count >= 1);
+        assert_eq!(planned.summary.sketches_accepted, 1);
+        assert_eq!(sketch_calls.load(Ordering::SeqCst), 1);
+        let (sk_mod, sk_frame) = planned.last_sketch.expect("accepted sketch");
+        assert_eq!(sk_mod, SketchModality::Visual);
+        assert!(sk_frame.is_imagination);
+        assert!(!planned.ir.has_raw_unnamed_id_leak());
+        assert_eq!(engine.last_thought_trajectory(), Some(planned.summary));
+        assert_eq!(engine.memory().concept_count(), concepts_before);
+        assert_eq!(engine.memory().total_synapse_count(), synapses_before);
+        assert_eq!(engine.memory().episode_count(), episodes_before);
+    }
+
+    #[test]
+    fn m109_thought_ir_halting_prefs_caps_clauses_and_steers_yield() {
+        let dev = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add = |mem: &mut AssociativeMemory, word: &str, seed: u64| -> ConceptId {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(seed, dim),
+                    None,
+                    0,
+                )
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, lang.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, lang.clone(), word);
+            cid
+        };
+        let basalt = add(&mut mem, "basalt", 601);
+        let rock = add(&mut mem, "rock", 602);
+        let dark = add(&mut mem, "dark", 603);
+        let dense = add(&mut mem, "dense", 604);
+        for (rel, tgt) in [
+            (SemanticRelationKind::Hypernym, rock),
+            (SemanticRelationKind::HasProperty, dark),
+            (SemanticRelationKind::HasProperty, dense),
+        ] {
+            mem.learn_relation_with_source(basalt, rel, tgt, 0.0, 0, RelationSource::HumanDirect);
+        }
+        let wcfg = WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
+        let mut engine = CognitiveEngine::new(model, mem, wcfg, dev);
+        engine
+            .style_recast_state_mut()
+            .halting_prefs
+            .apply_mode("en", crate::style_consolidation::HaltingStyleMode::Detailed);
+
+        let telemetry = neuroaxis_core::EpochTelemetry {
+            epoch: 20,
+            input_summary: "basalt".to_string(),
+            active_concepts: vec![(basalt, "basalt".to_string(), 1.0)],
+            recalled_associations: Vec::new(),
+            workspace_energy: 0.5,
+            slot_energies: Vec::new(),
+            prediction_surprise: 0.1,
+            active_specialists: Vec::new(),
+            active_dynamic_specialists: Vec::new(),
+            policy_probs: [
+                (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.1),
+                (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.1),
+                (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.1),
+                (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.7),
+            ],
+            free_energy: 0.0,
+            epistemic_dispersion: 0.1,
+            elapsed_dt_secs: 0.1,
+            subjective_time_density: 1.0,
+            timestamp_unix_secs: 0,
+            router_gates: Vec::new(),
+            is_inner_voice: false,
+            is_imagination: false,
+            affect: AffectSnapshot::default(),
+            thought_ir: None,
+            actions: Vec::new(),
+        };
+        let detailed = engine.build_thought_ir_trajectory(&telemetry, "tell me about basalt", None);
+        assert!(
+            detailed.summary.speak_clause_count >= 2,
+            "expected Detailed mode to emit >=2 clauses, got {:?}",
+            detailed.summary
+        );
+        assert!(detailed.ir.nodes.len() >= 2);
+        assert!(!detailed.ir.has_raw_unnamed_id_leak());
+
+        engine
+            .style_recast_state_mut()
+            .halting_prefs
+            .apply_mode("en", crate::style_consolidation::HaltingStyleMode::Concise);
+        let concise = engine.build_thought_ir_trajectory(&telemetry, "tell me about basalt", None);
+        assert_eq!(concise.summary.speak_clause_count, 1);
+        assert!(concise.summary.halted_by_yield);
+        assert_eq!(concise.ir.nodes.len(), 1);
+        assert!(!concise.ir.has_raw_unnamed_id_leak());
     }
 }

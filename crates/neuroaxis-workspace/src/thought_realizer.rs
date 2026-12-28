@@ -1159,6 +1159,8 @@ pub struct ThoughtIrDecoderStats {
     pub silent_skips: u64,
     pub faithfulness_warnings: u64,
     pub error_count: u64,
+    pub multi_step_trajectories: u64,
+    pub think_more_sketches_accepted: u64,
 }
 
 /// Adapter registering any [`ThoughtIrRealizer`] behind `DecoderRegistry`
@@ -1169,6 +1171,9 @@ pub struct ThoughtIrRoutedDecoder {
     listener_id: Option<ConceptId>,
     latest_slot: Option<Arc<Mutex<Option<RealizedUtterance>>>>,
     vocoder_slot: Option<Arc<Mutex<Option<TalkerOutput>>>>,
+    mental_sketchpad: crate::multimodal_monitor::MentalSketchpad,
+    sketch_renderer: Option<crate::discourse_director::ThinkMoreSketchRenderer>,
+    last_trajectory: Option<crate::discourse_planner::ThoughtTrajectorySummary>,
     stats: ThoughtIrDecoderStats,
 }
 
@@ -1180,6 +1185,9 @@ impl ThoughtIrRoutedDecoder {
             listener_id: None,
             latest_slot: None,
             vocoder_slot: None,
+            mental_sketchpad: crate::multimodal_monitor::MentalSketchpad::default(),
+            sketch_renderer: None,
+            last_trajectory: None,
             stats: ThoughtIrDecoderStats::default(),
         }
     }
@@ -1197,6 +1205,20 @@ impl ThoughtIrRoutedDecoder {
     pub fn with_vocoder_slot(mut self, slot: Arc<Mutex<Option<TalkerOutput>>>) -> Self {
         self.vocoder_slot = Some(slot);
         self
+    }
+
+    pub fn with_sketch_renderer(
+        mut self,
+        renderer: crate::discourse_director::ThinkMoreSketchRenderer,
+    ) -> Self {
+        self.sketch_renderer = Some(renderer);
+        self
+    }
+
+    pub fn last_trajectory(
+        &self,
+    ) -> Option<crate::discourse_planner::ThoughtTrajectorySummary> {
+        self.last_trajectory
     }
 
     pub fn stats(&self) -> &ThoughtIrDecoderStats {
@@ -1221,14 +1243,39 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return;
         }
-        let ir = packet
-            .thought
-            .telemetry
-            .thought_ir
-            .clone()
-            .unwrap_or_else(|| {
-                engine.build_thought_ir(&packet.thought.telemetry, "", self.listener_id)
-            });
+        let ir = if let Some(ref prebuilt) = packet.thought.telemetry.thought_ir {
+            if let Some(summary) = engine.last_thought_trajectory() {
+                if summary.steps_taken > 1 || summary.think_more_count > 0 {
+                    self.stats.multi_step_trajectories =
+                        self.stats.multi_step_trajectories.saturating_add(1);
+                }
+                self.stats.think_more_sketches_accepted = self
+                    .stats
+                    .think_more_sketches_accepted
+                    .saturating_add(summary.sketches_accepted as u64);
+                self.last_trajectory = Some(summary);
+            }
+            prebuilt.clone()
+        } else {
+            let planned = crate::discourse_planner::plan_thought_ir_trajectory_for_thought(
+                engine,
+                &packet.thought,
+                "",
+                self.listener_id,
+                Some(&mut self.mental_sketchpad),
+                self.sketch_renderer.as_mut(),
+            );
+            if planned.summary.steps_taken > 1 || planned.summary.think_more_count > 0 {
+                self.stats.multi_step_trajectories =
+                    self.stats.multi_step_trajectories.saturating_add(1);
+            }
+            self.stats.think_more_sketches_accepted = self
+                .stats
+                .think_more_sketches_accepted
+                .saturating_add(planned.summary.sketches_accepted as u64);
+            self.last_trajectory = Some(planned.summary);
+            planned.ir
+        };
         match self.realizer.realize(&ir) {
             Ok(ut) => {
                 self.stats.realized_count = self.stats.realized_count.saturating_add(1);
@@ -1839,5 +1886,176 @@ mod tests {
             &vp_en,
             "No, pyrite is not gold because ancient medieval merchants forged shimmering counterfeit trinkets inside volcanic caverns.",
         ).faithful);
+    }
+
+    #[test]
+    fn m109_thought_ir_routed_decoder_runs_trajectory_and_sketchpad_without_vocoder() {
+        use crate::discourse_director::{DiscourseDirector, DiscourseDirectorConfig};
+        use crate::multimodal_monitor::{
+            MultimodalCandidateScore, MultimodalMonitorDecision, SketchModality,
+        };
+        use crate::output_router::{HostOutputRouterCache, OutputRouterConfig, OutputRouterModule};
+        use neuroaxis_core::{
+            AffectSnapshot, EpochTelemetry, LanguageTag, PartOfSpeech, PolicyActionKind,
+            RuntimeMemoryStats, SemanticCategory, SemanticRelationKind, ThoughtState,
+            deterministic_unit_vec,
+        };
+        use neuroaxis_memory::{AssociativeMemory, RelationSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dev = burn::prelude::Device::flex();
+        let dim = 64;
+        let lang = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let water = mem
+            .insert_concept(
+                SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(701, dim),
+                None,
+                0,
+            )
+            .expect("water");
+        mem.bind_lexeme_hebbian("water", lang.clone(), water, 0.95);
+        mem.set_canonical_label(water, lang.clone(), "water");
+        let liquid = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                None,
+                deterministic_unit_vec(702, dim),
+                None,
+                0,
+            )
+            .expect("liquid");
+        mem.bind_lexeme_hebbian("liquid", lang.clone(), liquid, 0.95);
+        mem.set_canonical_label(liquid, lang.clone(), "liquid");
+        mem.learn_relation_with_source(
+            water,
+            SemanticRelationKind::Hypernym,
+            liquid,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let target_z = mem.concept_embedding(water).expect("water emb").to_vec();
+
+        let wcfg = crate::model::WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..crate::model::WorkspaceConfig::default()
+        };
+        let model = crate::model::WorkspaceModel::new(&wcfg, &dev);
+        let mut engine = CognitiveEngine::new(model, mem, wcfg, dev.clone());
+
+        let r_cfg = OutputRouterConfig::for_dim(dim);
+        let r_mod = OutputRouterModule::new(&r_cfg, &dev);
+        let mut vis_router =
+            HostOutputRouterCache::from_module(&r_mod, r_cfg).expect("vis router");
+        let mut vis_bias = [0.0f32; neuroaxis_core::NUM_DECODER_CHANNELS];
+        vis_bias[DecoderChannelKind::VisualImagination.index()] = 12.0;
+        vis_router.head_b_mut_for_test().copy_from_slice(&vis_bias);
+        engine.set_output_router(Some(vis_router));
+
+        let mut dir = DiscourseDirector::new(
+            &DiscourseDirectorConfig {
+                dim,
+                num_slots: 4,
+                hidden_dim: 32,
+                max_horizon: 6,
+                num_actions: 3,
+            },
+            &dev,
+        );
+        dir.force_action_for_test(0, &dev);
+        engine = engine.with_discourse_director(dir);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let tz_cb = target_z.clone();
+        let mut dec = ThoughtIrRoutedDecoder::new(
+            "test_debug_realizer",
+            Box::new(ThoughtIrDebugRealizer),
+        )
+        .with_sketch_renderer(Box::new(move |modality, _slots, _tz, seed| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(modality, SketchModality::Visual);
+            MultimodalMonitorDecision {
+                winner: Some((
+                    (vec![0.1, 0.2, 0.3], tz_cb.clone()),
+                    MultimodalCandidateScore {
+                        index: 0,
+                        seed,
+                        cycle_cosine: 0.92,
+                        signal_quality_ok: true,
+                        rejected_reason: None,
+                    },
+                )),
+                scores: Vec::new(),
+                candidates_evaluated: 1,
+                rejected: false,
+                elapsed_ms: 0.1,
+            }
+        }));
+
+        let packet = RoutedOutputPacket {
+            epoch: 5,
+            decoder_id: DecoderId::new("test_debug_realizer"),
+            channel: DecoderChannelKind::TextVocoder,
+            gate_prob: 0.9,
+            workspace_summary: target_z.clone(),
+            context_state: target_z.clone(),
+            active_concepts: vec![(water, "water".to_string(), 1.0)],
+            recalled_associations: Vec::new(),
+            thought: ThoughtState {
+                epoch: 5,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: lang,
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: 0,
+                telemetry: EpochTelemetry {
+                    epoch: 5,
+                    input_summary: "water".to_string(),
+                    active_concepts: vec![(water, "water".to_string(), 1.0)],
+                    recalled_associations: Vec::new(),
+                    workspace_energy: 0.5,
+                    slot_energies: Vec::new(),
+                    prediction_surprise: 0.1,
+                    active_specialists: Vec::new(),
+                    active_dynamic_specialists: Vec::new(),
+                    policy_probs: [
+                        (PolicyActionKind::InternalRuminate, 0.1),
+                        (PolicyActionKind::FocusAssociation, 0.1),
+                        (PolicyActionKind::StoreEpisode, 0.1),
+                        (PolicyActionKind::EmitConceptualResponse, 0.7),
+                    ],
+                    free_energy: 0.0,
+                    epistemic_dispersion: 0.75,
+                    elapsed_dt_secs: 0.1,
+                    subjective_time_density: 1.0,
+                    timestamp_unix_secs: 0,
+                    router_gates: Vec::new(),
+                    is_inner_voice: false,
+                    is_imagination: false,
+                    affect: AffectSnapshot::default(),
+                    thought_ir: None,
+                    actions: Vec::new(),
+                },
+                context_state: target_z,
+                memory_stats: RuntimeMemoryStats::default(),
+            },
+        };
+
+        dec.on_routed(&packet, &engine);
+        assert_eq!(dec.stats().realized_count, 1);
+        assert_eq!(dec.stats().multi_step_trajectories, 1);
+        assert_eq!(dec.stats().think_more_sketches_accepted, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let traj = dec.last_trajectory().expect("recorded trajectory");
+        assert!(traj.used_director);
+        assert!(traj.think_more_count >= 1);
     }
 }

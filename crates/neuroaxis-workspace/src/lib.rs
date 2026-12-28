@@ -184,9 +184,12 @@ pub use discourse_director::{
     DISCOURSE_DIRECTOR_META_REL, DirectorAction, DirectorBenchReport, DiscourseDirector,
     DiscourseDirectorConfig, DiscourseDirectorMeta, DiscourseDirectorTrainConfig,
     DiscourseDirectorTrainReport, DiscourseTrajectory, DiscourseTrajectoryStep,
-    evaluate_discourse_director_bench, load_discourse_director_from_path,
+    ThinkMoreSketchRenderer, evaluate_discourse_director_bench, load_discourse_director_from_path,
     print_director_bench_comparison, print_director_bench_report,
     run_anchored_discourse_rollout, train_discourse_director,
+};
+pub use discourse_planner::{
+    PlannedThoughtTrajectory, ThoughtTrajectorySummary, plan_thought_ir_trajectory_for_thought,
 };
 pub use embodied::{
     ActiveInferenceMotorController, AgentBody, EmbodiedGoal, EmbodiedObservation,

@@ -385,6 +385,23 @@ fn encode_chat_sense_frame(kind: &str, vals: &[f32], dim: usize) -> Result<neuro
     }
 }
 
+fn select_chat_spoken_reply(
+    broca_ut: Option<&neuroaxis_workspace::RealizedUtterance>,
+    actions: &[CognitiveAction],
+) -> Option<String> {
+    if let Some(ut) = broca_ut {
+        let txt = ut.text.trim();
+        if !txt.is_empty() && ut.backend != neuroaxis_workspace::ThoughtRealizerBackend::DebugSexpr
+        {
+            return Some(txt.to_string());
+        }
+    }
+    actions.iter().find_map(|a| match a {
+        CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
+        _ => None,
+    })
+}
+
 fn speak_chat_reply(
     voice_synth: Option<&NeuralVoiceSynthesizer>,
     engine: &neuroaxis_workspace::CognitiveEngine,
@@ -1794,6 +1811,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             Some(t)
         };
         if let Some(tel) = last_tel {
+            let mut broca_utterance: Option<neuroaxis_workspace::RealizedUtterance> = None;
             if show_thought_ir || broca_realizer.is_some() {
                 let ir = tel.thought_ir.clone().unwrap_or_else(|| {
                     engine.build_thought_ir(
@@ -1829,6 +1847,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                                     ut.faithfulness.warnings.join("; ")
                                 );
                             }
+                            broca_utterance = Some(ut);
                         }
                         Err(e) => {
                             println!("  [Broca ERROR]: {e}");
@@ -1836,13 +1855,10 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            let mut spoken_reply = tel
-                .actions
-                .iter()
-                .find_map(|a| match a {
-                    CognitiveAction::EmitConceptualResponse { summary, .. } => Some(summary.clone()),
-                    _ => None,
-                });
+            // Preserves Option 2 zero-memory-write isolation: never calls
+            // `engine.record_verified_dialogue_turn` for `broca_realizer` utterances.
+            let mut spoken_reply =
+                select_chat_spoken_reply(broca_utterance.as_ref(), &tel.actions);
             let thought = neuroaxis_core::ThoughtState {
                 epoch: tel.epoch,
                 elapsed_ms: 0,
@@ -3548,4 +3564,56 @@ pub(crate) fn run_reactive(args: &[String]) -> Result<(), String> {
         return Err("weights changed during a reactive run (read-only invariant broken)".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_chat_spoken_reply;
+    use neuroaxis_core::{CognitiveAction, LanguageTag};
+    use neuroaxis_workspace::{FaithfulnessReport, RealizedUtterance, ThoughtRealizerBackend};
+
+    #[test]
+    fn m126_chat_spoken_reply_prefers_broca_realizer_and_skips_debug_sexpr() {
+        let ok_report = FaithfulnessReport {
+            faithful: true,
+            polarity_ok: true,
+            missing_spans: Vec::new(),
+            extra_entities: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let actions = vec![CognitiveAction::EmitConceptualResponse {
+            summary: "RAW_SUMMARY_FALLBACK".to_string(),
+            active_concepts: Vec::new(),
+        }];
+        let broca_ok = RealizedUtterance {
+            text: "  Granite is a hard rock.  ".to_string(),
+            language: LanguageTag::en(),
+            backend: ThoughtRealizerBackend::LocalBrocaLlm,
+            latency_ms: 12.0,
+            faithfulness: ok_report.clone(),
+            fallback_reason: None,
+        };
+        assert_eq!(
+            select_chat_spoken_reply(Some(&broca_ok), &actions).as_deref(),
+            Some("Granite is a hard rock.")
+        );
+
+        let broca_debug = RealizedUtterance {
+            text: "(answer (concept granite))".to_string(),
+            language: LanguageTag::en(),
+            backend: ThoughtRealizerBackend::DebugSexpr,
+            latency_ms: 0.1,
+            faithfulness: ok_report,
+            fallback_reason: Some("local_broca_offline".to_string()),
+        };
+        assert_eq!(
+            select_chat_spoken_reply(Some(&broca_debug), &actions).as_deref(),
+            Some("RAW_SUMMARY_FALLBACK")
+        );
+
+        assert_eq!(
+            select_chat_spoken_reply(None, &actions).as_deref(),
+            Some("RAW_SUMMARY_FALLBACK")
+        );
+    }
 }

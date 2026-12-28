@@ -1600,18 +1600,66 @@ impl NeuroaxisDaemon {
                     .and_then(|mut g| g.render_mental_sketch(modality, slots_flat, target_z, seed))
             }
         }
+        let build_shared_sketch_renderer =
+            |vis: &Option<Arc<Mutex<crate::imagination_renderer::ImaginationRoutedDecoder>>>,
+             snd: &Option<Arc<Mutex<crate::sound_imagination::SoundImaginationRoutedDecoder>>>|
+             -> Option<crate::discourse_director::ThinkMoreSketchRenderer> {
+                if vis.is_none() && snd.is_none() {
+                    return None;
+                }
+                let vis_arc = vis.clone();
+                let snd_arc = snd.clone();
+                Some(Box::new(move |modality, slots_flat, target_z, seed| {
+                    let empty = crate::multimodal_monitor::MultimodalMonitorDecision {
+                        winner: None,
+                        scores: Vec::new(),
+                        candidates_evaluated: 0,
+                        rejected: true,
+                        elapsed_ms: 0.0,
+                    };
+                    match modality {
+                        crate::multimodal_monitor::SketchModality::Visual => vis_arc
+                            .as_ref()
+                            .and_then(|a| a.lock().ok())
+                            .and_then(|mut g| {
+                                use crate::output_pipeline::RoutedDecoder;
+                                g.render_mental_sketch(modality, slots_flat, target_z, seed)
+                            })
+                            .unwrap_or(empty),
+                        crate::multimodal_monitor::SketchModality::Audio => snd_arc
+                            .as_ref()
+                            .and_then(|a| a.lock().ok())
+                            .and_then(|mut g| {
+                                use crate::output_pipeline::RoutedDecoder;
+                                g.render_mental_sketch(modality, slots_flat, target_z, seed)
+                            })
+                            .unwrap_or(empty),
+                    }
+                }))
+            };
+        // Wire M124-6 read-only mental sketching directly onto CognitiveEngine so `step_internal`
+        // & `build_thought_ir_trajectory` work even when `TextVocoderPipeline` is off or deleted.
+        if let Some(renderer) =
+            build_shared_sketch_renderer(&shared_visual_imagination, &shared_sound_imagination)
+        {
+            engine.set_think_more_sketch_renderer(Some(renderer));
+        }
         let mut text_vocoder_loaded = false;
         if let Some(broca_ep) = cfg.broca_realizer_endpoint.clone() {
             let realizer = crate::thought_realizer::LocalBrocaRealizer::new(
                 crate::thought_realizer::LocalBrocaConfig::for_endpoint(broca_ep.clone()),
             );
-            reg.register(Box::new(
-                crate::thought_realizer::ThoughtIrRoutedDecoder::new(
-                    "thought_ir_local_broca",
-                    Box::new(realizer),
-                )
-                .with_vocoder_slot(Arc::clone(&latest_vocoder_slot)),
-            ));
+            let mut dec = crate::thought_realizer::ThoughtIrRoutedDecoder::new(
+                "thought_ir_local_broca",
+                Box::new(realizer),
+            )
+            .with_vocoder_slot(Arc::clone(&latest_vocoder_slot));
+            if let Some(renderer) =
+                build_shared_sketch_renderer(&shared_visual_imagination, &shared_sound_imagination)
+            {
+                dec = dec.with_sketch_renderer(renderer);
+            }
+            reg.register(Box::new(dec));
             text_vocoder_loaded = true;
             eprintln!(
                 "[daemon] Option 2 LocalBrocaRealizer active on {}",
@@ -1631,45 +1679,11 @@ impl NeuroaxisDaemon {
                         pipe.set_halting_prefs(engine.halting_prefs().clone());
                         pipe = pipe
                             .with_style_reload_generation(Arc::clone(&style_reload_generation));
-                        if shared_visual_imagination.is_some()
-                            || shared_sound_imagination.is_some()
-                        {
-                            let vis_arc = shared_visual_imagination.clone();
-                            let snd_arc = shared_sound_imagination.clone();
-                            pipe = pipe.with_sketch_renderer(Box::new(
-                                move |modality, slots_flat, target_z, seed| {
-                                    let empty =
-                                        crate::multimodal_monitor::MultimodalMonitorDecision {
-                                            winner: None,
-                                            scores: Vec::new(),
-                                            candidates_evaluated: 0,
-                                            rejected: true,
-                                            elapsed_ms: 0.0,
-                                        };
-                                    match modality {
-                                        crate::multimodal_monitor::SketchModality::Visual => vis_arc
-                                            .as_ref()
-                                            .and_then(|a| a.lock().ok())
-                                            .and_then(|mut g| {
-                                                use crate::output_pipeline::RoutedDecoder;
-                                                g.render_mental_sketch(
-                                                    modality, slots_flat, target_z, seed,
-                                                )
-                                            })
-                                            .unwrap_or(empty),
-                                        crate::multimodal_monitor::SketchModality::Audio => snd_arc
-                                            .as_ref()
-                                            .and_then(|a| a.lock().ok())
-                                            .and_then(|mut g| {
-                                                use crate::output_pipeline::RoutedDecoder;
-                                                g.render_mental_sketch(
-                                                    modality, slots_flat, target_z, seed,
-                                                )
-                                            })
-                                            .unwrap_or(empty),
-                                    }
-                                },
-                            ));
+                        if let Some(renderer) = build_shared_sketch_renderer(
+                            &shared_visual_imagination,
+                            &shared_sound_imagination,
+                        ) {
+                            pipe = pipe.with_sketch_renderer(renderer);
                         }
                         pipe.warmup();
                         reg.register(Box::new(
