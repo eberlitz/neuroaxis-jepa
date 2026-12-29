@@ -762,6 +762,183 @@ mod f32_le_bytes {
     }
 }
 
+mod i8_packed_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(vals: &[i8], s: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = vals.iter().map(|&v| v as u8).collect();
+        s.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<i8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<i8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("packed i8 byte string or sequence")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.iter().map(|&b| b as i8).collect())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v.into_iter().map(|b| b as i8).collect())
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<i8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+/// Non-parametric Modern Hopfield step-transition bank, quantized operator prototype slab,
+/// CSLS anti-hubness cohort radii, and directed Hebbian transition graph (`M129k-2`,
+/// `R-363`–`R-366`).
+///
+/// Strictly segregated from `episodes` and factual `relations` so `M67`-quarantined Dream/Play
+/// exemplars (`is_imagination = true`) never leak into factual QA or Wake traces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct HopfieldStepBank {
+    #[serde(default)]
+    pub dim: usize,
+    /// Packed symmetric `i8`-quantized step-query vectors `(N * dim)` (`M44` `dot_i16_i8`).
+    #[serde(default, with = "i8_packed_bytes")]
+    pub keys_i8: Vec<i8>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub scales: Vec<f32>,
+    /// Optional preceding operator (`0` denotes root / `None`).
+    #[serde(default)]
+    pub prev_ops: Vec<u32>,
+    #[serde(default)]
+    pub next_ops: Vec<u32>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub weights: Vec<f32>,
+    #[serde(default)]
+    pub is_imagination: Vec<bool>,
+    #[serde(default)]
+    pub concept_counts: Vec<(ConceptId, u32)>,
+    #[serde(default)]
+    pub total_steps: u64,
+    /// Quantized empirical `512d` operator/skill prototypes (mirrors `set_concept_embedding`).
+    #[serde(default)]
+    pub proto_cids: Vec<ConceptId>,
+    #[serde(default, with = "i8_packed_bytes")]
+    pub proto_rows_i8: Vec<i8>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub proto_scales: Vec<f32>,
+    /// CSLS mean top-K background similarity `r_K(c)` per grounded operator prototype (`R-366`).
+    #[serde(default)]
+    pub csls_concept_rk: Vec<(ConceptId, f32)>,
+    /// CSLS mean top-K background similarity `r_K(e)` per stored exemplar (`R-366`).
+    #[serde(default, with = "f32_le_bytes")]
+    pub csls_exemplar_rk: Vec<f32>,
+    /// Directed Hebbian `op_A -> op_B` synapse weights (sorted deterministically by `(a, b)`).
+    #[serde(default)]
+    pub hebbian_transitions: Vec<(ConceptId, ConceptId, f32)>,
+    /// Transient unnormalized running prototype sums during batch Wake/Dream seeding.
+    #[serde(skip)]
+    proto_acc: Vec<(ConceptId, Vec<f32>, f32)>,
+}
+
+const HOPFIELD_MAX_DREAM_EXEMPLARS: usize = 6_000;
+const HOPFIELD_MAX_WAKE_EXEMPLARS: usize = 2_000;
+
+impl HopfieldStepBank {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.scales.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.scales.is_empty() && self.proto_cids.is_empty() && self.hebbian_transitions.is_empty()
+    }
+
+    #[inline]
+    pub fn exemplar_count(&self) -> usize {
+        self.scales.len()
+    }
+
+    #[inline]
+    pub fn dream_exemplar_count(&self) -> usize {
+        self.is_imagination.iter().filter(|&&b| b).count()
+    }
+
+    fn concept_count_of(&self, cid: ConceptId) -> u32 {
+        self.concept_counts
+            .binary_search_by_key(&cid, |&(c, _)| c)
+            .ok()
+            .map(|i| self.concept_counts[i].1)
+            .unwrap_or(0)
+    }
+
+    fn inc_concept_count(&mut self, cid: ConceptId) {
+        match self.concept_counts.binary_search_by_key(&cid, |&(c, _)| c) {
+            Ok(i) => self.concept_counts[i].1 = self.concept_counts[i].1.saturating_add(1),
+            Err(i) => self.concept_counts.insert(i, (cid, 1)),
+        }
+        self.total_steps = self.total_steps.saturating_add(1);
+    }
+
+    fn concept_rk_of(&self, cid: ConceptId) -> f32 {
+        self.csls_concept_rk
+            .binary_search_by_key(&cid, |&(c, _)| c)
+            .ok()
+            .map(|i| self.csls_concept_rk[i].1)
+            .unwrap_or(0.0)
+    }
+
+    fn add_transition(&mut self, prev_op: ConceptId, next_op: ConceptId, weight: f32) {
+        if !weight.is_finite() || weight <= 0.0 || prev_op == next_op {
+            return;
+        }
+        let key = (prev_op, next_op);
+        match self
+            .hebbian_transitions
+            .binary_search_by_key(&key, |&(a, b, _)| (a, b))
+        {
+            Ok(i) => {
+                self.hebbian_transitions[i].2 =
+                    (self.hebbian_transitions[i].2 + weight).clamp(0.0, 100.0);
+            }
+            Err(i) => {
+                self.hebbian_transitions
+                    .insert(i, (prev_op, next_op, weight.clamp(0.0, 100.0)));
+            }
+        }
+    }
+
+    /// Outgoing directed Hebbian transitions from `src`.
+    pub fn outgoing_transitions(&self, src: ConceptId) -> &[(ConceptId, ConceptId, f32)] {
+        let lo = self
+            .hebbian_transitions
+            .partition_point(|&(a, _, _)| a < src);
+        let hi = self
+            .hebbian_transitions
+            .partition_point(|&(a, _, _)| a <= src);
+        &self.hebbian_transitions[lo..hi]
+    }
+}
+
+/// Fused non-parametric retrieval result from [`AssociativeMemory::retrieve_hopfield_operators`].
+#[derive(Debug, Clone, Default)]
+pub struct HopfieldRetrievalResult {
+    pub scores: HashMap<ConceptId, f32>,
+    pub top_skills: Vec<(ConceptId, f32)>,
+    pub confidence: f32,
+    pub hopfield_scores: HashMap<ConceptId, f32>,
+    pub slab_scores: HashMap<ConceptId, f32>,
+    pub hebbian_scores: HashMap<ConceptId, f32>,
+}
+
 type SerializedLexiconEntry = (LanguageTag, String, Vec<(ConceptId, f32)>);
 type PendingSenseClusterMap =
     HashMap<(LanguageTag, String), Vec<(Vec<f32>, PartOfSpeech, u32, u64)>>;
@@ -830,6 +1007,8 @@ struct AssociativeMemorySnapshot {
     concept_programs: Option<ConceptProgramLibrary>,
     #[serde(default)]
     cross_lingual_suffix_bridges: Vec<CrossLingualSuffixBridge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hopfield_step_bank: Option<HopfieldStepBank>,
 }
 
 #[derive(Debug, Clone)]
@@ -1171,6 +1350,8 @@ pub struct AssociativeMemory {
     concept_programs: ConceptProgramLibrary,
     /// Declarative & sleep-induced cross-lingual derivational suffix bridges (`M137`).
     cross_lingual_suffix_bridges: Vec<CrossLingualSuffixBridge>,
+    /// Non-parametric Modern Hopfield step bank + CSLS cohort + Hebbian transition graph (`M129k-2`).
+    hopfield_step_bank: HopfieldStepBank,
 }
 
 impl AssociativeMemory {
@@ -1229,6 +1410,10 @@ impl AssociativeMemory {
             relational_abstractions: Vec::new(),
             concept_programs: ConceptProgramLibrary::default(),
             cross_lingual_suffix_bridges: default_cross_lingual_suffix_bridges(),
+            hopfield_step_bank: HopfieldStepBank {
+                dim,
+                ..HopfieldStepBank::default()
+            },
         }
     }
 
@@ -1599,6 +1784,772 @@ impl AssociativeMemory {
     pub fn set_relational_abstractions(&mut self, abs: Vec<RelationalAbstraction>) {
         self.relational_abstractions = abs;
         self.change_tracker.relational_abstractions_dirty = true;
+    }
+
+    /// Read-only view of the `M129k-2` Modern Hopfield step bank & Hebbian operator graph.
+    pub fn hopfield_step_bank(&self) -> &HopfieldStepBank {
+        &self.hopfield_step_bank
+    }
+
+    /// Removes `M67`-quarantined Dream exemplars while keeping verified Wake exemplars intact.
+    pub fn clear_hopfield_dream_exemplars(&mut self) {
+        let bank = &mut self.hopfield_step_bank;
+        let dim = bank.dim;
+        if dim == 0 || bank.scales.is_empty() {
+            return;
+        }
+        let n = bank.scales.len();
+        let mut new_keys = Vec::new();
+        let mut new_scales = Vec::new();
+        let mut new_prev = Vec::new();
+        let mut new_next = Vec::new();
+        let mut new_w = Vec::new();
+        let mut new_img = Vec::new();
+        let mut new_rk = Vec::new();
+        let mut counts: HashMap<ConceptId, u32> = HashMap::new();
+        let mut total = 0u64;
+        for i in 0..n {
+            if bank.is_imagination.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let s = i * dim;
+            let e = s + dim;
+            if e <= bank.keys_i8.len() {
+                new_keys.extend_from_slice(&bank.keys_i8[s..e]);
+                new_scales.push(bank.scales[i]);
+                new_prev.push(bank.prev_ops[i]);
+                let nx = bank.next_ops[i];
+                new_next.push(nx);
+                new_w.push(bank.weights[i]);
+                new_img.push(false);
+                if let Some(&rk) = bank.csls_exemplar_rk.get(i) {
+                    new_rk.push(rk);
+                }
+                *counts.entry(ConceptId(nx)).or_insert(0) += 1;
+                total = total.saturating_add(1);
+            }
+        }
+        bank.keys_i8 = new_keys;
+        bank.scales = new_scales;
+        bank.prev_ops = new_prev;
+        bank.next_ops = new_next;
+        bank.weights = new_w;
+        bank.is_imagination = new_img;
+        bank.csls_exemplar_rk = new_rk;
+        let mut cc: Vec<(ConceptId, u32)> = counts.into_iter().collect();
+        cc.sort_by_key(|&(c, _)| c);
+        bank.concept_counts = cc;
+        bank.total_steps = total;
+    }
+
+    /// Accumulates an empirical `dim`-vector effect-delta prototype for operator/skill `cid`,
+    /// replacing dummy seeded embeddings via `set_concept_embedding` and caching its symmetric
+    /// `i8` row inside [`HopfieldStepBank`] for fast `dot_i16_i8` CSLS slab scoring.
+    pub fn update_operator_prototype(
+        &mut self,
+        cid: ConceptId,
+        effect_vec: &[f32],
+        weight: f32,
+    ) {
+        let dim = self.dim;
+        if dim == 0 || effect_vec.len() != dim || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let norm_eff = l2_normalize(effect_vec);
+        if l2_norm(&norm_eff) <= 1e-6 {
+            return;
+        }
+        self.hopfield_step_bank.dim = dim;
+
+        let proto_pos = self
+            .hopfield_step_bank
+            .proto_cids
+            .iter()
+            .position(|&c| c == cid);
+        let acc_pos = self
+            .hopfield_step_bank
+            .proto_acc
+            .iter()
+            .position(|(c, _, _)| *c == cid);
+        let proto_f32 = match acc_pos {
+            Some(i) => {
+                let entry = &mut self.hopfield_step_bank.proto_acc[i];
+                for (dst, &src) in entry.1.iter_mut().zip(norm_eff.iter()) {
+                    *dst += weight * src;
+                }
+                entry.2 += weight;
+                l2_normalize(&entry.1)
+            }
+            None => {
+                let mut init = vec![0.0f32; dim];
+                if let Some(pi) = proto_pos {
+                    let s = pi * dim;
+                    let e = s + dim;
+                    if e <= self.hopfield_step_bank.proto_rows_i8.len() {
+                        let scale = self.hopfield_step_bank.proto_scales[pi];
+                        dequantize_row_i8(
+                            &self.hopfield_step_bank.proto_rows_i8[s..e],
+                            scale,
+                            &mut init,
+                        );
+                    }
+                }
+                for (dst, &src) in init.iter_mut().zip(norm_eff.iter()) {
+                    *dst += weight * src;
+                }
+                let out = l2_normalize(&init);
+                self.hopfield_step_bank.proto_acc.push((cid, init, weight));
+                out
+            }
+        };
+        if l2_norm(&proto_f32) <= 1e-6 {
+            return;
+        }
+        let _ = self.set_concept_embedding(cid, proto_f32.clone());
+        match proto_pos {
+            Some(pi) => {
+                let s = pi * dim;
+                let e = s + dim;
+                if e <= self.hopfield_step_bank.proto_rows_i8.len() {
+                    let scale = quantize_row_i8(
+                        &proto_f32,
+                        &mut self.hopfield_step_bank.proto_rows_i8[s..e],
+                    );
+                    self.hopfield_step_bank.proto_scales[pi] = scale;
+                }
+            }
+            None => {
+                let mut qrow = vec![0i8; dim];
+                let scale = quantize_row_i8(&proto_f32, &mut qrow);
+                self.hopfield_step_bank.proto_cids.push(cid);
+                self.hopfield_step_bank
+                    .proto_rows_i8
+                    .extend_from_slice(&qrow);
+                self.hopfield_step_bank.proto_scales.push(scale);
+            }
+        }
+    }
+
+    /// Directly sets a concept's quantized operator prototype vector (overwriting any prior
+    /// accumulator). Used by unit tests and deterministic prototype resets.
+    pub fn set_operator_prototype(&mut self, cid: ConceptId, effect_vec: &[f32]) {
+        let dim = self.dim;
+        if dim == 0 || effect_vec.len() != dim {
+            return;
+        }
+        let proto_f32 = l2_normalize(effect_vec);
+        if l2_norm(&proto_f32) <= 1e-6 {
+            return;
+        }
+        self.hopfield_step_bank.dim = dim;
+        if let Some(i) = self
+            .hopfield_step_bank
+            .proto_acc
+            .iter()
+            .position(|(c, _, _)| *c == cid)
+        {
+            self.hopfield_step_bank.proto_acc[i].1 = proto_f32.clone();
+            self.hopfield_step_bank.proto_acc[i].2 = 1.0;
+        } else {
+            self.hopfield_step_bank
+                .proto_acc
+                .push((cid, proto_f32.clone(), 1.0));
+        }
+        let _ = self.set_concept_embedding(cid, proto_f32.clone());
+        match self
+            .hopfield_step_bank
+            .proto_cids
+            .iter()
+            .position(|&c| c == cid)
+        {
+            Some(pi) => {
+                let s = pi * dim;
+                let e = s + dim;
+                if e <= self.hopfield_step_bank.proto_rows_i8.len() {
+                    let scale = quantize_row_i8(
+                        &proto_f32,
+                        &mut self.hopfield_step_bank.proto_rows_i8[s..e],
+                    );
+                    self.hopfield_step_bank.proto_scales[pi] = scale;
+                }
+            }
+            None => {
+                let mut qrow = vec![0i8; dim];
+                let scale = quantize_row_i8(&proto_f32, &mut qrow);
+                self.hopfield_step_bank.proto_cids.push(cid);
+                self.hopfield_step_bank
+                    .proto_rows_i8
+                    .extend_from_slice(&qrow);
+                self.hopfield_step_bank.proto_scales.push(scale);
+            }
+        }
+    }
+
+    /// Stores a verified Wake or `M67`-quarantined Dream step transition exemplar
+    /// `(q_512d(S_t -> Goal), prev_op, next_op)` in [`HopfieldStepBank`].
+    ///
+    /// **M67 Invariant:** `is_imagination == true` NEVER touches `episodes`, `relations`,
+    /// `synapses`, or `concept_programs.wake_traces`.
+    pub fn record_hopfield_step(
+        &mut self,
+        query_vec: &[f32],
+        prev_op: Option<ConceptId>,
+        next_op: ConceptId,
+        weight: f32,
+        is_imagination: bool,
+    ) {
+        let dim = self.dim;
+        if dim == 0 || query_vec.len() != dim || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let qn = l2_normalize(query_vec);
+        if l2_norm(&qn) <= 1e-6 {
+            return;
+        }
+        let bank = &mut self.hopfield_step_bank;
+        bank.dim = dim;
+
+        // Separate deterministic capacity caps so Dream exemplars can never evict Wake exemplars.
+        let current_kind = bank
+            .is_imagination
+            .iter()
+            .filter(|&&b| b == is_imagination)
+            .count();
+        let cap = if is_imagination {
+            HOPFIELD_MAX_DREAM_EXEMPLARS
+        } else {
+            HOPFIELD_MAX_WAKE_EXEMPLARS
+        };
+        if current_kind >= cap {
+            if let Some(evict_idx) = bank.is_imagination.iter().position(|&b| b == is_imagination) {
+                let s = evict_idx * dim;
+                let e = s + dim;
+                if e <= bank.keys_i8.len() {
+                    bank.keys_i8.drain(s..e);
+                }
+                bank.scales.remove(evict_idx);
+                bank.prev_ops.remove(evict_idx);
+                let evicted_next = ConceptId(bank.next_ops.remove(evict_idx));
+                bank.weights.remove(evict_idx);
+                bank.is_imagination.remove(evict_idx);
+                if evict_idx < bank.csls_exemplar_rk.len() {
+                    bank.csls_exemplar_rk.remove(evict_idx);
+                }
+                if let Ok(ci) = bank
+                    .concept_counts
+                    .binary_search_by_key(&evicted_next, |&(c, _)| c)
+                {
+                    bank.concept_counts[ci].1 = bank.concept_counts[ci].1.saturating_sub(1);
+                }
+                bank.total_steps = bank.total_steps.saturating_sub(1);
+            }
+        }
+
+        let mut qrow = vec![0i8; dim];
+        let scale = quantize_row_i8(&qn, &mut qrow);
+        bank.keys_i8.extend_from_slice(&qrow);
+        bank.scales.push(scale);
+        bank.prev_ops.push(prev_op.map(|c| c.0).unwrap_or(0));
+        bank.next_ops.push(next_op.0);
+        bank.weights.push(weight);
+        bank.is_imagination.push(is_imagination);
+        bank.csls_exemplar_rk.push(0.0);
+        bank.inc_concept_count(next_op);
+    }
+
+    /// Strengthens directed Hebbian transition `prev_op -> next_op`. When `!is_imagination`,
+    /// also strengthens the main associative synapse and records a typed
+    /// [`SemanticRelationKind::Precedes`] relation (`M129k-2`, `R-365`, `M67` quarantine).
+    pub fn strengthen_operator_transition(
+        &mut self,
+        prev_op: ConceptId,
+        next_op: ConceptId,
+        weight: f32,
+        epoch: u64,
+        is_imagination: bool,
+    ) {
+        if prev_op == next_op || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        self.hopfield_step_bank
+            .add_transition(prev_op, next_op, weight);
+        if !is_imagination {
+            self.strengthen_hebbian(&[(prev_op, 1.0), (next_op, 1.0)], 0.15, 0.0);
+            let _ = self.learn_relation_with_source(
+                prev_op,
+                SemanticRelationKind::Precedes,
+                next_op,
+                0.85,
+                epoch,
+                RelationSource::HumanDirect,
+            );
+        }
+    }
+
+    /// Recomputes deterministic CSLS local cohort radii `r_K(c)` and `r_K(e)` (`R-366`, `R-142`,
+    /// `R-228`) over up to `B = 128` evenly strided reference queries using `dot_i16_i8`.
+    pub fn rebuild_hopfield_csls_cohorts(&mut self, k: usize) {
+        let bank = &mut self.hopfield_step_bank;
+        let dim = bank.dim;
+        let k_eff = k.max(1);
+        if dim == 0 {
+            return;
+        }
+        let n_ex = bank.scales.len();
+        let n_pr = bank.proto_cids.len();
+
+        let max_refs = 128usize;
+        let mut ref_q: Vec<(Vec<i16>, f32, Option<ConceptId>)> = Vec::new();
+        let mut fbuf = vec![0.0f32; dim];
+        if n_ex > 0 {
+            let n_refs = n_ex.min(max_refs);
+            for ri in 0..n_refs {
+                let idx = (ri * n_ex) / n_refs;
+                let s = idx * dim;
+                let e = s + dim;
+                if e <= bank.keys_i8.len() {
+                    dequantize_row_i8(&bank.keys_i8[s..e], bank.scales[idx], &mut fbuf);
+                    let mut q16 = vec![0i16; dim];
+                    let qs = quantize_row_i16(&fbuf, &mut q16);
+                    let rcid = bank.next_ops.get(idx).copied().map(ConceptId);
+                    ref_q.push((q16, qs, rcid));
+                }
+            }
+        } else if n_pr > 0 {
+            let n_refs = n_pr.min(max_refs);
+            for ri in 0..n_refs {
+                let idx = (ri * n_pr) / n_refs;
+                let s = idx * dim;
+                let e = s + dim;
+                if e <= bank.proto_rows_i8.len() {
+                    dequantize_row_i8(&bank.proto_rows_i8[s..e], bank.proto_scales[idx], &mut fbuf);
+                    let mut q16 = vec![0i16; dim];
+                    let qs = quantize_row_i16(&fbuf, &mut q16);
+                    let rcid = bank.proto_cids.get(idx).copied();
+                    ref_q.push((q16, qs, rcid));
+                }
+            }
+        }
+
+        let topk_mean = |vals: &mut Vec<f32>| -> f32 {
+            if vals.is_empty() {
+                return 0.0;
+            }
+            let take = k_eff.min(vals.len());
+            vals.sort_by(|a, b| b.total_cmp(a));
+            let sum: f32 = vals[..take].iter().sum();
+            sum / take as f32
+        };
+
+        let mut sims = Vec::with_capacity(ref_q.len());
+        let mut concept_rk: Vec<(ConceptId, f32)> = Vec::with_capacity(n_pr);
+        for pi in 0..n_pr {
+            let s = pi * dim;
+            let e = s + dim;
+            if e > bank.proto_rows_i8.len() {
+                break;
+            }
+            let cid = bank.proto_cids[pi];
+            sims.clear();
+            let row = &bank.proto_rows_i8[s..e];
+            let ps = bank.proto_scales[pi];
+            for (q16, qs, rcid) in &ref_q {
+                if *rcid == Some(cid) {
+                    continue;
+                }
+                let sim = dot_i16_i8(q16, *qs, row, ps);
+                if n_ex == 0 && sim > 0.9999 {
+                    continue;
+                }
+                sims.push(sim);
+            }
+            if sims.is_empty() {
+                for (q16, qs, _) in &ref_q {
+                    sims.push(dot_i16_i8(q16, *qs, row, ps));
+                }
+            }
+            concept_rk.push((cid, topk_mean(&mut sims)));
+        }
+        concept_rk.sort_by_key(|&(c, _)| c);
+        bank.csls_concept_rk = concept_rk;
+
+        let mut exemplar_rk = vec![0.0f32; n_ex];
+        for (ei, rk_out) in exemplar_rk.iter_mut().enumerate() {
+            let s = ei * dim;
+            let e = s + dim;
+            if e > bank.keys_i8.len() {
+                break;
+            }
+            let ecid = bank.next_ops.get(ei).copied().map(ConceptId);
+            sims.clear();
+            let row = &bank.keys_i8[s..e];
+            let es = bank.scales[ei];
+            for (q16, qs, rcid) in &ref_q {
+                if ecid.is_some() && *rcid == ecid {
+                    continue;
+                }
+                sims.push(dot_i16_i8(q16, *qs, row, es));
+            }
+            if sims.is_empty() {
+                for (q16, qs, _) in &ref_q {
+                    sims.push(dot_i16_i8(q16, *qs, row, es));
+                }
+            }
+            *rk_out = topk_mean(&mut sims);
+        }
+        bank.csls_exemplar_rk = exemplar_rk;
+    }
+
+    /// Retrieves context-relevant operators and `Top-K` skills via fused:
+    /// 1. `β`-sharpened Modern Hopfield 1-shot step-exemplar attention (`R-363`, `R-364`)
+    ///    with `R-334` empirical base-rate log-odds lift,
+    /// 2. CSLS-debiased quantized `512d` operator prototype slab similarity (`R-366`, `R-142`),
+    /// 3. 2-hop decaying Hebbian + `Precedes` spreading activation from `prev_op` (`R-365`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn retrieve_hopfield_operators(
+        &self,
+        query_vec: &[f32],
+        prev_op: Option<ConceptId>,
+        beta: f32,
+        use_csls: bool,
+        use_hebbian: bool,
+        skill_ids: Option<&HashSet<ConceptId>>,
+        top_k_skills: usize,
+    ) -> HopfieldRetrievalResult {
+        let bank = &self.hopfield_step_bank;
+        let dim = self.dim;
+        if dim == 0 || query_vec.len() != dim || bank.is_empty() {
+            return HopfieldRetrievalResult::default();
+        }
+        let qn = l2_normalize(query_vec);
+        if l2_norm(&qn) <= 1e-6 {
+            return HopfieldRetrievalResult::default();
+        }
+
+        let mut q16_stack = [0i16; 512];
+        let mut q16_heap: Vec<i16>;
+        let (q16, q_scale): (&[i16], f32) = if dim <= 512 {
+            let qs = quantize_row_i16(&qn, &mut q16_stack[..dim]);
+            (&q16_stack[..dim], qs)
+        } else {
+            q16_heap = vec![0i16; dim];
+            let qs = quantize_row_i16(&qn, &mut q16_heap);
+            (&q16_heap[..dim], qs)
+        };
+
+        let sigmoid = |x: f32| -> f32 { 1.0 / (1.0 + (-x.clamp(-20.0, 20.0)).exp()) };
+        let logit = |p: f32| -> f32 {
+            let c = p.clamp(1e-4, 1.0 - 1e-4);
+            (c / (1.0 - c)).ln()
+        };
+
+        // 1. Exemplar scan (`dot_i16_i8`) with top-K `r_K(q)` and Modern Hopfield β-softmax.
+        let n_ex = bank.scales.len();
+        let has_ex = n_ex > 0;
+        let mut hopfield_scores: HashMap<ConceptId, f32> = HashMap::new();
+        let mut ex_top1_raw = 0.0f32;
+        let mut ex_top1_csls = 0.0f32;
+        let mut all_cids: HashSet<ConceptId> = HashSet::new();
+
+        if has_ex {
+            let prev_raw = prev_op.map(|c| c.0).unwrap_or(0);
+            let mut top_rk_q: Vec<f32> = Vec::with_capacity(11);
+            let mut top_m: Vec<(f32, f32, f32, usize)> = Vec::with_capacity(65);
+            for i in 0..n_ex {
+                let s = i * dim;
+                let e = s + dim;
+                if e > bank.keys_i8.len() {
+                    break;
+                }
+                let raw_sim = dot_i16_i8(q16, q_scale, &bank.keys_i8[s..e], bank.scales[i]);
+                if top_rk_q.len() < 10 || raw_sim > top_rk_q[top_rk_q.len() - 1] {
+                    let pos = top_rk_q.partition_point(|&v| v > raw_sim);
+                    top_rk_q.insert(pos, raw_sim);
+                    if top_rk_q.len() > 10 {
+                        top_rk_q.pop();
+                    }
+                }
+                let rk_e = if use_csls {
+                    bank.csls_exemplar_rk.get(i).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let ctx_bonus = if prev_raw != 0 && bank.prev_ops.get(i).copied() == Some(prev_raw) {
+                    0.06
+                } else {
+                    0.0
+                };
+                let tilde = if use_csls {
+                    raw_sim - 0.5 * rk_e + ctx_bonus
+                } else {
+                    raw_sim + ctx_bonus
+                };
+                if top_m.len() < 64 || tilde > top_m[top_m.len() - 1].0 {
+                    let pos = top_m.partition_point(|x| x.0 > tilde);
+                    top_m.insert(pos, (tilde, raw_sim, rk_e, i));
+                    if top_m.len() > 64 {
+                        top_m.pop();
+                    }
+                }
+            }
+            let rk_q = if top_rk_q.is_empty() {
+                0.0
+            } else {
+                top_rk_q.iter().sum::<f32>() / top_rk_q.len() as f32
+            };
+            if let Some(&(_, r1, rk1, _)) = top_m.first() {
+                ex_top1_raw = r1;
+                ex_top1_csls = 2.0 * r1 - rk_q - rk1;
+            }
+            if !top_m.is_empty() {
+                let b_eff = beta.clamp(0.5, 40.0);
+                let mut max_logit = f32::NEG_INFINITY;
+                let mut logits = Vec::with_capacity(top_m.len());
+                for &(tilde, _, _, idx) in &top_m {
+                    let w = bank.weights.get(idx).copied().unwrap_or(1.0).max(1e-4);
+                    let l = b_eff * tilde + w.ln();
+                    if l > max_logit {
+                        max_logit = l;
+                    }
+                    logits.push((l, idx));
+                }
+                let mut sum_w = 0.0f32;
+                let mut p_mass: HashMap<ConceptId, f32> = HashMap::new();
+                for (l, idx) in logits {
+                    let ew = (l - max_logit).exp();
+                    sum_w += ew;
+                    let cid = ConceptId(bank.next_ops[idx]);
+                    *p_mass.entry(cid).or_insert(0.0) += ew;
+                    all_cids.insert(cid);
+                }
+                if sum_w > 1e-8 && sum_w.is_finite() {
+                    let n_unique = bank.concept_counts.len().max(1) as f32;
+                    let tot = bank.total_steps.max(1) as f32;
+                    for (cid, raw_m) in p_mass {
+                        let p_hop = raw_m / sum_w;
+                        let q0 = ((bank.concept_count_of(cid) as f32 + 1.0) / (tot + n_unique))
+                            .clamp(1e-4, 1.0 - 1e-4);
+                        let p_smooth = 0.95 * p_hop + 0.05 * q0;
+                        let lift = logit(p_smooth) - logit(q0);
+                        hopfield_scores.insert(cid, sigmoid(0.60 * lift));
+                    }
+                }
+            }
+        }
+
+        // 2. CSLS 512d quantized prototype slab scan (`dot_i16_i8`).
+        let n_pr = bank.proto_cids.len();
+        let has_pr = n_pr > 0;
+        let mut slab_scores: HashMap<ConceptId, f32> = HashMap::new();
+        let mut slab_top1_raw = 0.0f32;
+        let mut slab_top1_csls = 0.0f32;
+        if has_pr {
+            let mut raw_sims: Vec<(ConceptId, f32)> = Vec::with_capacity(n_pr);
+            let mut top_rk_prim: Vec<f32> = Vec::with_capacity(11);
+            let mut top_rk_skill: Vec<f32> = Vec::with_capacity(11);
+            for pi in 0..n_pr {
+                let s = pi * dim;
+                let e = s + dim;
+                if e > bank.proto_rows_i8.len() {
+                    break;
+                }
+                let cid = bank.proto_cids[pi];
+                let sim = dot_i16_i8(
+                    q16,
+                    q_scale,
+                    &bank.proto_rows_i8[s..e],
+                    bank.proto_scales[pi],
+                );
+                raw_sims.push((cid, sim));
+                all_cids.insert(cid);
+                let target_rk = if skill_ids.is_some_and(|ss| ss.contains(&cid)) {
+                    &mut top_rk_skill
+                } else {
+                    &mut top_rk_prim
+                };
+                if target_rk.len() < 10 || sim > target_rk[target_rk.len() - 1] {
+                    let pos = target_rk.partition_point(|&v| v > sim);
+                    target_rk.insert(pos, sim);
+                    if target_rk.len() > 10 {
+                        target_rk.pop();
+                    }
+                }
+            }
+            let global_mean = if raw_sims.is_empty() {
+                0.0
+            } else {
+                raw_sims.iter().map(|&(_, s)| s).sum::<f32>() / raw_sims.len() as f32
+            };
+            let rk_q_prim = if top_rk_prim.is_empty() {
+                global_mean
+            } else {
+                top_rk_prim.iter().sum::<f32>() / top_rk_prim.len() as f32
+            };
+            let rk_q_skill = if top_rk_skill.len() < 2 {
+                rk_q_prim
+            } else {
+                top_rk_skill.iter().sum::<f32>() / top_rk_skill.len() as f32
+            };
+            let mut best_csls = f32::NEG_INFINITY;
+            let mut best_raw = f32::NEG_INFINITY;
+            for (cid, sim) in raw_sims {
+                let rk_c = if use_csls { bank.concept_rk_of(cid) } else { 0.0 };
+                let rk_q_use = if skill_ids.is_some_and(|ss| ss.contains(&cid)) {
+                    rk_q_skill
+                } else {
+                    rk_q_prim
+                };
+                let csls = if use_csls {
+                    2.0 * sim - rk_q_use - rk_c
+                } else {
+                    sim
+                };
+                if sim > best_raw {
+                    best_raw = sim;
+                }
+                if csls > best_csls {
+                    best_csls = csls;
+                }
+                slab_scores.insert(cid, sigmoid(4.0 * csls));
+            }
+            if best_raw.is_finite() {
+                slab_top1_raw = best_raw;
+            }
+            if best_csls.is_finite() {
+                slab_top1_csls = best_csls;
+            }
+        }
+
+        // 3. 2-hop row-normalized decaying Hebbian + `Precedes` spreading activation (`R-365`).
+        let mut hebbian_scores: HashMap<ConceptId, f32> = HashMap::new();
+        if use_hebbian {
+            if let Some(p_cid) = prev_op {
+                let collect_nbrs = |src: ConceptId| -> Vec<(ConceptId, f32)> {
+                    let mut out: HashMap<ConceptId, f32> = HashMap::new();
+                    for &(_, tgt, w) in bank.outgoing_transitions(src) {
+                        if tgt != src && w > 0.0 {
+                            *out.entry(tgt).or_insert(0.0) += w;
+                        }
+                    }
+                    for &(rk, tgt, w) in &self.relations_for(src) {
+                        if rk == SemanticRelationKind::Precedes && tgt != src && w > 0.0 {
+                            *out.entry(tgt).or_insert(0.0) += w;
+                        }
+                    }
+                    out.into_iter().collect()
+                };
+                let nbrs1 = collect_nbrs(p_cid);
+                let w1_sum: f32 = nbrs1.iter().map(|&(_, w)| w).sum();
+                if w1_sum > 1e-6 {
+                    let mut frontier: Vec<(ConceptId, f32)> = Vec::with_capacity(nbrs1.len());
+                    for (t1, w1) in nbrs1 {
+                        let a1 = w1 / w1_sum;
+                        *hebbian_scores.entry(t1).or_insert(0.0) += a1;
+                        frontier.push((t1, a1));
+                        all_cids.insert(t1);
+                    }
+                    for (t1, mass) in frontier {
+                        let nbrs2 = collect_nbrs(t1);
+                        let w2_sum: f32 = nbrs2.iter().map(|&(_, w)| w).sum();
+                        if w2_sum > 1e-6 {
+                            for (t2, w2) in nbrs2 {
+                                if t2 == p_cid {
+                                    continue;
+                                }
+                                let a2 = 0.45 * mass * (w2 / w2_sum);
+                                *hebbian_scores.entry(t2).or_insert(0.0) += a2;
+                                all_cids.insert(t2);
+                            }
+                        }
+                    }
+                    for v in hebbian_scores.values_mut() {
+                        *v = v.clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+
+        // 4. Cue intersection (`R-365`) & calibrated confidence.
+        if let Some(sids) = skill_ids {
+            for &sid in sids {
+                all_cids.insert(sid);
+            }
+        }
+        let mut scores: HashMap<ConceptId, f32> = HashMap::with_capacity(all_cids.len());
+        let mut cids_sorted: Vec<ConceptId> = all_cids.into_iter().collect();
+        cids_sorted.sort();
+        for cid in cids_sorted {
+            let p_hop = hopfield_scores.get(&cid).copied();
+            let p_slab = slab_scores.get(&cid).copied();
+            let vis = match (has_ex, has_pr, p_hop, p_slab) {
+                (true, true, Some(ph), Some(ps)) => 0.55 * ph + 0.45 * ps,
+                (true, true, Some(ph), None) => ph,
+                (true, true, None, Some(ps)) => 0.85 * ps + 0.15 * 0.45,
+                (true, true, None, None) => 0.40,
+                (true, false, ph, _) => ph.unwrap_or(0.40),
+                (false, true, _, ps) => ps.unwrap_or(0.40),
+                _ => 0.50,
+            };
+            let sc = if prev_op.is_some() && use_hebbian {
+                let a = hebbian_scores.get(&cid).copied().unwrap_or(0.0);
+                (vis * (0.75 + 0.50 * a) + 0.15 * a).clamp(0.0, 1.0)
+            } else {
+                vis.clamp(0.0, 1.0)
+            };
+            scores.insert(cid, sc);
+        }
+
+        let confidence = if has_ex {
+            let margin = if use_csls {
+                ex_top1_csls
+            } else {
+                ex_top1_raw - 0.25
+            };
+            ((margin + 0.15) / 0.55).clamp(0.0, 1.0)
+        } else if has_pr {
+            let margin = if use_csls {
+                slab_top1_csls
+            } else {
+                slab_top1_raw - 0.25
+            };
+            ((margin + 0.15) / 0.55).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let mut top_skills: Vec<(ConceptId, f32)> = Vec::new();
+        if top_k_skills > 0 {
+            if let Some(sids) = skill_ids {
+                let thresh = 0.50f32;
+                for &sid in sids {
+                    let sc = scores.get(&sid).copied().unwrap_or(0.0);
+                    if sc > thresh {
+                        top_skills.push((sid, sc));
+                    }
+                }
+                top_skills.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if top_skills.is_empty() && sids.len() <= 6 {
+                    let mut fallback: Vec<(ConceptId, f32)> = sids
+                        .iter()
+                        .map(|&sid| (sid, scores.get(&sid).copied().unwrap_or(0.0)))
+                        .collect();
+                    fallback.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    fallback.truncate(2.min(top_k_skills));
+                    top_skills = fallback;
+                } else {
+                    top_skills.truncate(top_k_skills);
+                }
+            }
+        }
+
+        HopfieldRetrievalResult {
+            scores,
+            top_skills,
+            confidence,
+            hopfield_scores,
+            slab_scores,
+            hebbian_scores,
+        }
     }
 
     /// Returns a read-only reference to the unified [`ConceptProgramLibrary`] (`M128-1`).
@@ -7042,6 +7993,15 @@ impl AssociativeMemory {
             }
         } else if let Some(dst) = self.embedding_data.get_mut(start..end) {
             dst.copy_from_slice(&norm);
+            let mut guard = self.quantized_slab.write();
+            if !guard.rows_i8.is_empty() {
+                if let Some(qdst) = guard.rows_i8.get_mut(start..end) {
+                    let scale = quantize_row_i8(&norm, qdst);
+                    if let Some(s) = guard.scales.get_mut(row) {
+                        *s = scale;
+                    }
+                }
+            }
             true
         } else {
             false
@@ -8992,6 +9952,11 @@ impl AssociativeMemory {
                 Some(self.concept_programs.clone())
             },
             cross_lingual_suffix_bridges: self.cross_lingual_suffix_bridges.clone(),
+            hopfield_step_bank: if self.hopfield_step_bank.is_empty() {
+                None
+            } else {
+                Some(self.hopfield_step_bank.clone())
+            },
         };
 
         let tmp_path = path.with_extension("cbor.part");
@@ -9225,6 +10190,10 @@ impl AssociativeMemory {
             } else {
                 snap.cross_lingual_suffix_bridges
             },
+            hopfield_step_bank: snap.hopfield_step_bank.unwrap_or(HopfieldStepBank {
+                dim: snap.dim,
+                ..HopfieldStepBank::default()
+            }),
         };
         mem.rebuild_relations_index();
         mem.rebuild_any_label_index();
@@ -16522,5 +17491,198 @@ mod m97_priming_tests {
         assert_eq!(hits.first().map(|&(c, _)| c), Some(exact_cid));
         let hits_hint = mem.resolve_lexeme_with_hint(&en, "dolphin", Some(PartOfSpeech::Noun));
         assert_eq!(hits_hint.first().map(|&(c, _)| c), Some(exact_cid));
+    }
+
+    #[test]
+    fn m129k_2_csls_suppresses_high_dim_hub_operator() {
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let rng_vec = |seed: u64, bias: f32| -> Vec<f32> {
+            let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+            let mut v = Vec::with_capacity(dim);
+            for _ in 0..dim {
+                s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = s;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let u = ((z >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0;
+                v.push(u + bias);
+            }
+            l2_normalize(&v)
+        };
+        let hub_op = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(1, dim),
+                None,
+                1,
+            )
+            .expect("hub_op");
+        let spec_op = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(2, dim),
+                None,
+                1,
+            )
+            .expect("spec_op");
+
+        let hub_vec = l2_normalize(&vec![1.0f32; dim]);
+        let mut spec_vec = vec![0.0f32; dim];
+        spec_vec[0] = 1.0;
+        spec_vec[1] = -1.0;
+        let spec_vec = l2_normalize(&spec_vec);
+        let mut query = spec_vec.clone();
+        for (i, q) in query.iter_mut().enumerate() {
+            *q = *q * 0.48 + hub_vec[i] * 0.60;
+        }
+        let query = l2_normalize(&query);
+
+        mem.set_operator_prototype(hub_op, &hub_vec);
+        mem.set_operator_prototype(spec_op, &spec_vec);
+        for i in 0..32u64 {
+            let bg_q = rng_vec(100 + i, 0.9);
+            mem.record_hopfield_step(&bg_q, None, hub_op, 1.0, true);
+        }
+        mem.rebuild_hopfield_csls_cohorts(10);
+
+        let raw_res = mem.retrieve_hopfield_operators(&query, None, 10.0, false, false, None, 0);
+        let csls_res = mem.retrieve_hopfield_operators(&query, None, 10.0, true, false, None, 0);
+        let raw_hub = raw_res.slab_scores.get(&hub_op).copied().unwrap_or(0.0);
+        let raw_spec = raw_res.slab_scores.get(&spec_op).copied().unwrap_or(0.0);
+        let csls_hub = csls_res.slab_scores.get(&hub_op).copied().unwrap_or(0.0);
+        let csls_spec = csls_res.slab_scores.get(&spec_op).copied().unwrap_or(0.0);
+        assert!(
+            raw_hub > raw_spec,
+            "raw cosine must rank hub above specific ({raw_hub} <= {raw_spec})"
+        );
+        assert!(
+            csls_spec > csls_hub,
+            "CSLS must suppress hub and rank specific #1 ({csls_spec} <= {csls_hub})"
+        );
+    }
+
+    #[test]
+    fn m129k_2_hopfield_preserves_multimodal_opposite_sign_exemplars() {
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let op_a = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(10, dim),
+                None,
+                1,
+            )
+            .expect("op_a");
+        let op_b = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(11, dim),
+                None,
+                1,
+            )
+            .expect("op_b");
+
+        let mut v_pos = vec![0.0f32; dim];
+        v_pos[0] = 1.0;
+        let v_neg: Vec<f32> = v_pos.iter().map(|&x| -x).collect();
+        let mut w_orth = vec![0.0f32; dim];
+        w_orth[1] = 1.0;
+
+        mem.record_hopfield_step(&v_pos, None, op_a, 1.0, false);
+        mem.record_hopfield_step(&v_neg, None, op_a, 1.0, false);
+        mem.record_hopfield_step(&w_orth, None, op_b, 1.0, false);
+        mem.rebuild_hopfield_csls_cohorts(2);
+
+        for (label, q) in [("+v", &v_pos), ("-v", &v_neg)] {
+            let res = mem.retrieve_hopfield_operators(q, None, 12.0, true, false, None, 0);
+            let sa = res.hopfield_scores.get(&op_a).copied().unwrap_or(0.0);
+            let sb = res.hopfield_scores.get(&op_b).copied().unwrap_or(0.0);
+            assert!(
+                sa > sb + 0.15,
+                "Hopfield must retrieve multi-modal op_a on {label} (sa={sa:.3}, sb={sb:.3})"
+            );
+        }
+    }
+
+    #[test]
+    fn m129k_2_m67_dream_exemplars_zero_factual_qa_leak_and_cbor_roundtrip() {
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+        let op_a = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(20, dim),
+                None,
+                1,
+            )
+            .expect("op_a");
+        let op_b = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(21, dim),
+                None,
+                1,
+            )
+            .expect("op_b");
+        mem.bind_lexeme_hebbian("alpha", en.clone(), op_a, 0.95);
+        mem.bind_lexeme_hebbian("beta", en.clone(), op_b, 0.95);
+
+        let q = deterministic_unit_vec(30, dim);
+        mem.set_operator_prototype(op_a, &q);
+        for i in 0..50u64 {
+            let qi = deterministic_unit_vec(1000 + i, dim);
+            mem.record_hopfield_step(&qi, Some(op_a), op_b, 1.0, true);
+            mem.strengthen_operator_transition(op_a, op_b, 1.0, 1, true);
+        }
+        mem.rebuild_hopfield_csls_cohorts(8);
+
+        assert!(
+            mem.episodes.is_empty(),
+            "M67: Dream exemplars must not populate episodes"
+        );
+        assert!(
+            mem.relations_for(op_a).is_empty(),
+            "M67: Dream transitions must not leak into relations"
+        );
+        assert!(
+            mem.concept_programs().wake_traces.is_empty(),
+            "M67: Dream must not leak into wake_traces"
+        );
+
+        let before = mem.retrieve_hopfield_operators(&q, Some(op_a), 12.0, true, true, None, 0);
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_m129k2_cbor_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&tmp).expect("save_cbor");
+        let reloaded = AssociativeMemory::load_cbor(&tmp).expect("load_cbor");
+        let _ = std::fs::remove_file(&tmp);
+        let after = reloaded.retrieve_hopfield_operators(&q, Some(op_a), 12.0, true, true, None, 0);
+
+        assert_eq!(before.scores.len(), after.scores.len());
+        for (cid, &s1) in &before.scores {
+            let s2 = after.scores.get(cid).copied().unwrap_or(f32::NAN);
+            assert!(
+                (s1 - s2).abs() == 0.0,
+                "CBOR round-trip mismatch for {cid:?}: {s1} vs {s2}"
+            );
+        }
+        assert!(reloaded.episodes.is_empty());
+        assert!(reloaded.relations_for(op_a).is_empty());
     }
 }

@@ -1,13 +1,19 @@
 # `M129k`: Pure-CPU Associative-Memory, Modern-Hopfield & Hebbian Spreading-Activation Search for `ConceptExpr` (`ConceptARC` Closure)
 
-> **Status (`2026-12-29`):** **Planned — Pure-CPU Brain Track (`$0` GPU, `0` `.bpk` writes, `--offline`, zero `data/eval/concept_arc/` inspection)**  
-> **Depends on:** `M125`, `M129j` (`D-156`), `AssociativeMemory` (`M44` `i8` slab / `M61` Hopfield + chapters). Decoupled from `M136b` and `M76c` (can run before or after `M76c`).
+> **Status (`2026-12-29`):** **Completed — Honest Charter Partial (`D-168`, Pure-CPU Brain Track, `0%` GPU, `0` `.bpk` writes, `0` `data/` changes, zero `data/eval/concept_arc/` inspection)**  
+> **Depends on:** `M125`, `M129j` (`D-156`), `AssociativeMemory` (`M44` `i8` slab / `M61` Hopfield + chapters). Decoupled from `M136b` and `M76c`.
+> **Preserved Verified `b6873f9` Fixes:** `allow_p0_skills = false` on hybrid `ms_probe` (`visual_micro_kernel.rs`) and `ms_deep` moved after Sections 3 & 4 (`object_graph_synth.rs`).
 >
-> **Verified `M129j-v3` (`e7d3507`, `D-156`) Step-0 Baseline (`eval_nodes=250`, `wake_nodes=500`, `max_depth=5`, `seed=127`):**
-> - `ConceptARC stratified-50-50` (`10.7 s`): `flat 38.3% / 41.7%` (`92/100`, `TrainFit=40/80`, `163.7n`) · `ws_jepa_full 38.3% / 42.9%` (`92/103`, `Task@2=21/80`, `TrainFit=40/80`, `164.1n`, `SkillUse=0.15`, `skills=27`, `max_lvl=3`).
-> - `ConceptARC --no-bootstrap-accelerator` (`0.83 s`): `flat 25.8% / 25.8%` (`62/62`, `173.4n`) · `ws_jepa_full 25.4% / 25.8%` (`61/62`, `176.4n`, `SkillUse=0.05`, `skills=29`, `max_lvl=3`).
-> - `ConceptARC cross-group-12v4` (`15.5 s`): `flat 48.3% / 55.0%` (`58/66`, `142.3n`) · `ws_jepa_full 45.8% / 52.5%` (`55/63`, `143.1n`, `SkillUse=0.12`, `skills=30`, `max_lvl=3`).
-> - `bench open-visual` (`408.4 ms`): `micro_kernel_flat 87.5% (42/48, 37.0n, T2=72.2n)` · `micro_kernel_dream_play 91.7% (44/48, 37.6n, T2=70.3n)`.
+> **Final Pass-5 Scorecard (`eval_nodes=250`, `wake_nodes=500`, `max_depth=5`, `seed=127`, `4/4 BIT_FOR_BIT_IDENTICAL` across 2× runs, `0%` GPU):**
+> - **`bench open-visual` (FULL PASS, `585.1 ms`):** `micro_kernel_flat 87.5% (42/48, 37.0n, T2=72.2n)` · **`micro_kernel_dream_play 91.7% (44/48, T1=24/24, T2=20/24, 35.3n < flat, T2=68.2n < flat, SkillUse=0.08)`** · `hybrid_mixture_dream_play 91.7% (44/48, 35.3n)` (`dreams=1279`, `L1=10`, `L2=8`, `wake=4`, `max_lvl=3`, `M67=0`, `noise=0`, `ToM_raw_leaks=0`, `CBOR_v4=PASS`).
+> - **`ConceptARC stratified-50-50` (`10.66 s`, `hopfield=6192`, `assoc_dreams=3110`, `skills=27`, `max_lvl=3`):** `flat 38.3%/41.7% (92/100, TF=42/80, 166.5n)` · `ws_mlp_only 38.3%/43.8% (92/105, TF=41/80, 167.6n, SkillUse=0.10)` · `ws_assoc_no_csls 36.7%/40.8% (88/98, TF=42/80, 166.5n, SkillUse=0.10)` · **`ws_assoc_full 37.5%/41.7% (90/100, TF=42/80, 166.4n < flat, SkillUse=0.03)`** *(CSLS `+0.8 pp / +0.9 pp` vs `no_csls`; `Count 6/7 -> 7/9`; `MoveToBoundary 4 -> 5 @2`; `ExtendToBoundary 6/15 -> 3/15`; `M67=0`, `noise=0/20`, `ToM_raw_leaks=0`, `ToM_comp=95.7%`, `CBOR_v4=PASS`)*.
+> - **`ConceptARC cross-group-12v4` (`8.77 s`, `hopfield=6256`, `assoc_dreams=3082`, `skills=33`, `max_lvl=3`):** `flat 48.3%/55.0% (58/66, TF=26/40, 146.3n)` · `ws_mlp_only 48.3%/55.0% (58/66, TF=25/40, 146.8n, SkillUse=0.03)` · `ws_assoc_no_csls 48.3%/55.0% (58/66, TF=25/40, 146.4n, SkillUse=0.03)` · **`ws_assoc_full 48.3%/55.0% (58/66, TF=26/40, 146.8n, SkillUse=0.03)`** *(eliminates `D-156`'s `45.8%/52.5%` `-2.5 pp` crowding regression; `M67=0`, `noise=0/20`, `ToM_raw_leaks=0`, `ToM_comp=96.8%`, `CBOR_v4=PASS`)*.
+> - **`ConceptARC --no-bootstrap-accelerator` (`1.33 s`, `hopfield=6186`, `assoc_dreams=2425`, `skills=29`, `max_lvl=3`):** `flat 25.8%/25.8% (62/62, TF=26/80, 173.4n)` · `ws_mlp_only 25.4%/25.8% (61/62, TF=26/80, 176.4n, SkillUse=0.05)` · `ws_assoc_no_csls 24.6%/25.0% (59/60, TF=27/80, 175.6n, SkillUse=0.11)` · **`ws_assoc_full 25.0%/25.4% (60/61, TF=27/80, 174.2n, SkillUse=0.17)`** *(CSLS `+0.4 pp / +0.4 pp` vs `no_csls`; `M67=0`, `noise=0/20`, `ToM_raw_leaks=0`, `ToM_comp=95.7%`, `CBOR_v4=PASS`)*.
+>
+> **3 Code-Verified Root Causes Queued for `M129k-fix` / `M129l` (`TrainFit 40->42/80` vs `Grid@2 43.8%->41.7%`):**
+> 1. **Uncentered scene-appearance dims (`128..396`) pollute `512d` Hopfield cosine (`object_graph.rs:4981` vs `5315`):** Use pure-delta-only Hopfield keys (`0..128` + `396..512`, `R-329`) so `β=12` retrieves by transformation delta rather than grid appearance.
+> 2. **Dream-inflated `HopfieldStepBank` confidence + `2.4×` stronger depth nudge (`neuroaxis-memory/src/lib.rs:2505`, `object_graph_synth.rs:3561`):** Gate `confidence` strictly on real Wake exemplars (`R-342`) and align `score_node` nudge to `w = 0.025` (not `0.06` vs `0.09` AST depth cost).
+> 3. **Unpartitioned `top_k_skills = 6` (`neuroaxis-memory/src/lib.rs:2524`, `object_graph_synth.rs:3412,3472`):** Split Wake `OgOp` vs Dream `MicroKernel` top-K skill quotas so `4,000`-dream skills never evict low-support (`2–3` Wake tasks) parameterized `OgOp` `Map`/`Filter` schemas.
 
 ---
 

@@ -506,6 +506,8 @@ pub enum SemanticRelationKind {
     ActionTarget,
     DependsOn,
     Antonym,
+    /// Directed procedural/operator ordering (`op_A` precedes `op_B`, `M129k-2`, `R-365`).
+    Precedes,
 }
 
 impl SemanticRelationKind {
@@ -525,6 +527,7 @@ impl SemanticRelationKind {
             Self::ActionTarget => "acts on",
             Self::DependsOn => "depends on",
             Self::Antonym => "is opposite of",
+            Self::Precedes => "precedes",
         }
     }
 
@@ -544,6 +547,7 @@ impl SemanticRelationKind {
             Self::ActionTarget => "age sobre",
             Self::DependsOn => "depende de",
             Self::Antonym => "é o oposto de",
+            Self::Precedes => "precede",
         }
     }
 }

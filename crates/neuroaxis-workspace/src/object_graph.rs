@@ -4342,54 +4342,974 @@ pub fn encode_object_list_512d(objs: &[VisualObject], base_grid: &Grid, bg: u8) 
     }
 }
 
+struct GridTopoSummary {
+    z120: [f32; 120],
+    euler_proxy: f32,
+    enclosed_bg_frac: f32,
+    enclosed_obj_frac: f32,
+    boundary_fg_frac: f32,
+    interior_fg_frac: f32,
+    outline_fg_frac: f32,
+    isolated_fg_frac: f32,
+    endpoint_fg_frac: f32,
+    junction_fg_frac: f32,
+    cc4_cc8_gap: f32,
+    sym_h: f32,
+    sym_v: f32,
+    sym_d1: f32,
+    sym_d2: f32,
+    sym_rot180: f32,
+    bbox_sym_h: f32,
+    bbox_sym_v: f32,
+    ray_gap: [f32; 4],
+    fg_run_len: [f32; 4],
+    row_periods: [f32; 6],
+    col_periods: [f32; 6],
+    best_pr: usize,
+    best_pc: usize,
+    tile_ac: f32,
+    n_objs: usize,
+    area_stats: [f32; 4],
+    row_q: [f32; 3],
+    col_q: [f32; 3],
+    centroid_r: f32,
+    centroid_c: f32,
+    bbox_hr: f32,
+    bbox_wr: f32,
+    row_occ8: [f32; 8],
+    col_occ8: [f32; 8],
+    occ4x4: [f32; 16],
+    color_mask: u16,
+    distinct_fg: usize,
+    dom_fg: u8,
+    shape_sigs: Vec<u64>,
+    has_divider: bool,
+    has_hollow: bool,
+    is_tile_h2: bool,
+    is_tile_v2: bool,
+}
+
+fn encode_grid_topo_summary(grid: &Grid, bg: u8) -> GridTopoSummary {
+    let h = grid.height;
+    let w = grid.width;
+    let h_f = h.max(1) as f32;
+    let w_f = w.max(1) as f32;
+    let total = grid.cell_count().max(1);
+    let total_f = total as f32;
+    let fg = grid.fg_count(bg);
+    let fg_f = fg as f32;
+    let counts = grid.color_counts();
+    let mut distinct_fg = 0usize;
+    let mut dom_fg = bg;
+    let mut dom_cnt = 0usize;
+    let mut color_mask = 0u16;
+    for (c, &n) in counts.iter().enumerate() {
+        if c as u8 != bg && n > 0 {
+            distinct_fg += 1;
+            if c < 16 {
+                color_mask |= 1u16 << c;
+            }
+            if n > dom_cnt {
+                dom_cnt = n;
+                dom_fg = c as u8;
+            }
+        }
+    }
+
+    let mut z120 = [0.0f32; 120];
+    z120[0] = (h_f / 30.0).clamp(0.0, 1.0);
+    z120[1] = (w_f / 30.0).clamp(0.0, 1.0);
+    z120[2] = (h_f / w_f).min(4.0) / 4.0;
+    z120[3] = fg_f / total_f;
+    z120[4] = distinct_fg as f32 / 9.0;
+    for (c, &n) in counts.iter().enumerate() {
+        if 5 + c < 21 {
+            z120[5 + c] = n as f32 / total_f;
+        }
+    }
+
+    // Symmetries (H, V, D1, D2, Rot180)
+    let mut sym_h_n = 0usize;
+    let mut sym_v_n = 0usize;
+    let mut sym_rot_n = 0usize;
+    let mut sym_d1_n = 0usize;
+    let mut sym_d2_n = 0usize;
+    let mut d_tot = 0usize;
+    for r in 0..h {
+        let rr = h - 1 - r;
+        for c in 0..w {
+            let cc = w - 1 - c;
+            let cur = grid.cells[r * w + c];
+            if cur == grid.cells[r * w + cc] {
+                sym_h_n += 1;
+            }
+            if cur == grid.cells[rr * w + c] {
+                sym_v_n += 1;
+            }
+            if cur == grid.cells[rr * w + cc] {
+                sym_rot_n += 1;
+            }
+            if h == w {
+                d_tot += 1;
+                if cur == grid.cells[c * w + r] {
+                    sym_d1_n += 1;
+                }
+                if cur == grid.cells[(w - 1 - c) * w + (h - 1 - r)] {
+                    sym_d2_n += 1;
+                }
+            }
+        }
+    }
+    let sym_h = sym_h_n as f32 / total_f;
+    let sym_v = sym_v_n as f32 / total_f;
+    let sym_rot180 = sym_rot_n as f32 / total_f;
+    let sym_d1 = if d_tot > 0 { sym_d1_n as f32 / d_tot as f32 } else { 0.0 };
+    let sym_d2 = if d_tot > 0 { sym_d2_n as f32 / d_tot as f32 } else { 0.0 };
+    z120[21] = sym_h;
+    z120[22] = sym_v;
+
+    // BBox & bbox-local H/V symmetries
+    let mut bbox_hr = 0.0f32;
+    let mut bbox_wr = 0.0f32;
+    let mut bbox_sym_h = 0.0f32;
+    let mut bbox_sym_v = 0.0f32;
+    if let Some((min_r, max_r, min_c, max_c)) = grid.fg_bbox(bg) {
+        let bh = max_r - min_r + 1;
+        let bw = max_c - min_c + 1;
+        bbox_hr = bh as f32 / h_f;
+        bbox_wr = bw as f32 / w_f;
+        z120[23] = bbox_hr;
+        z120[24] = bbox_wr;
+        z120[25] = fg_f / (bh * bw).max(1) as f32;
+        z120[26] = ((min_r + max_r) as f32 * 0.5) / h_f;
+        z120[27] = ((min_c + max_c) as f32 * 0.5) / w_f;
+        let mut bsh = 0usize;
+        let mut bsv = 0usize;
+        for r in min_r..=max_r {
+            for c in min_c..=max_c {
+                let cur = grid.cells[r * w + c];
+                if cur == grid.cells[r * w + (max_c - (c - min_c))] {
+                    bsh += 1;
+                }
+                if cur == grid.cells[(max_r - (r - min_r)) * w + c] {
+                    bsv += 1;
+                }
+            }
+        }
+        let bt = (bh * bw).max(1) as f32;
+        bbox_sym_h = bsh as f32 / bt;
+        bbox_sym_v = bsv as f32 / bt;
+    }
+
+    // Coarse 8x8 foreground occupancy (32..96) + 4x4 occupancy + 8-bin row/col occ
+    let mut occ4x4 = [0.0f32; 16];
+    let mut row_occ8 = [0.0f32; 8];
+    let mut col_occ8 = [0.0f32; 8];
+    for br in 0..8usize {
+        let r0 = (br * h) / 8;
+        let r1 = (((br + 1) * h) / 8).max(r0 + 1).min(h);
+        for bc in 0..8usize {
+            let c0 = (bc * w) / 8;
+            let c1 = (((bc + 1) * w) / 8).max(c0 + 1).min(w);
+            let mut hit = 0usize;
+            let mut cells = 0usize;
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    cells += 1;
+                    if grid.cells[r * w + c] != bg {
+                        hit += 1;
+                    }
+                }
+            }
+            let frac = hit as f32 / cells.max(1) as f32;
+            z120[32 + br * 8 + bc] = frac;
+            row_occ8[br] += frac * 0.125;
+            col_occ8[bc] += frac * 0.125;
+            occ4x4[(br / 2) * 4 + (bc / 2)] += frac * 0.25;
+        }
+    }
+
+    // Global fg centroid, neighbor topology, and border flood enclosure
+    let mut cr_sum = 0.0f32;
+    let mut cc_sum = 0.0f32;
+    let mut boundary_fg = 0usize;
+    let mut interior_fg = 0usize;
+    let mut outline_fg = 0usize;
+    let mut isolated_fg = 0usize;
+    let mut endpoint_fg = 0usize;
+    let mut junction_fg = 0usize;
+    for r in 0..h {
+        for c in 0..w {
+            if grid.cells[r * w + c] == bg {
+                continue;
+            }
+            cr_sum += (r as f32 + 0.5) / h_f;
+            cc_sum += (c as f32 + 0.5) / w_f;
+            if r == 0 || r + 1 == h || c == 0 || c + 1 == w {
+                boundary_fg += 1;
+            }
+            let mut n4 = 0u8;
+            if r > 0 && grid.cells[(r - 1) * w + c] != bg {
+                n4 += 1;
+            }
+            if r + 1 < h && grid.cells[(r + 1) * w + c] != bg {
+                n4 += 1;
+            }
+            if c > 0 && grid.cells[r * w + (c - 1)] != bg {
+                n4 += 1;
+            }
+            if c + 1 < w && grid.cells[r * w + (c + 1)] != bg {
+                n4 += 1;
+            }
+            if n4 == 4 {
+                interior_fg += 1;
+            } else {
+                outline_fg += 1;
+            }
+            if n4 == 0 {
+                isolated_fg += 1;
+            } else if n4 == 1 {
+                endpoint_fg += 1;
+            } else if n4 >= 3 {
+                junction_fg += 1;
+            }
+        }
+    }
+    let fg_den = fg_f.max(1.0);
+    let centroid_r = if fg > 0 { cr_sum / fg_f } else { 0.5 };
+    let centroid_c = if fg > 0 { cc_sum / fg_f } else { 0.5 };
+    let boundary_fg_frac = boundary_fg as f32 / fg_den;
+    let interior_fg_frac = interior_fg as f32 / fg_den;
+    let outline_fg_frac = outline_fg as f32 / fg_den;
+    let isolated_fg_frac = isolated_fg as f32 / fg_den;
+    let endpoint_fg_frac = endpoint_fg as f32 / fg_den;
+    let junction_fg_frac = junction_fg as f32 / fg_den;
+
+    // 4-conn flood from border bg cells to count enclosed bg cells and hole components
+    let mut visited_out = vec![false; total];
+    let mut queue = Vec::with_capacity(total / 2 + 1);
+    for c in 0..w {
+        for r in [0usize, h.saturating_sub(1)] {
+            if h > 0 && grid.cells[r * w + c] == bg && !visited_out[r * w + c] {
+                visited_out[r * w + c] = true;
+                queue.push((r, c));
+            }
+        }
+    }
+    for r in 0..h {
+        for c in [0usize, w.saturating_sub(1)] {
+            if w > 0 && grid.cells[r * w + c] == bg && !visited_out[r * w + c] {
+                visited_out[r * w + c] = true;
+                queue.push((r, c));
+            }
+        }
+    }
+    let mut qhead = 0usize;
+    while qhead < queue.len() {
+        let (r, c) = queue[qhead];
+        qhead += 1;
+        if r > 0 && grid.cells[(r - 1) * w + c] == bg && !visited_out[(r - 1) * w + c] {
+            visited_out[(r - 1) * w + c] = true;
+            queue.push((r - 1, c));
+        }
+        if r + 1 < h && grid.cells[(r + 1) * w + c] == bg && !visited_out[(r + 1) * w + c] {
+            visited_out[(r + 1) * w + c] = true;
+            queue.push((r + 1, c));
+        }
+        if c > 0 && grid.cells[r * w + (c - 1)] == bg && !visited_out[r * w + (c - 1)] {
+            visited_out[r * w + (c - 1)] = true;
+            queue.push((r, c - 1));
+        }
+        if c + 1 < w && grid.cells[r * w + (c + 1)] == bg && !visited_out[r * w + (c + 1)] {
+            visited_out[r * w + (c + 1)] = true;
+            queue.push((r, c + 1));
+        }
+    }
+    let mut enclosed_bg = 0usize;
+    let mut hole_comps = 0usize;
+    for idx in 0..total {
+        if grid.cells[idx] == bg && !visited_out[idx] {
+            enclosed_bg += 1;
+            hole_comps += 1;
+            visited_out[idx] = true;
+            let mut hq = vec![idx];
+            while let Some(cur) = hq.pop() {
+                let r = cur / w;
+                let c = cur % w;
+                for (nr, nc) in [
+                    (r.wrapping_sub(1), c),
+                    (r + 1, c),
+                    (r, c.wrapping_sub(1)),
+                    (r, c + 1),
+                ] {
+                    if nr < h && nc < w {
+                        let ni = nr * w + nc;
+                        if grid.cells[ni] == bg && !visited_out[ni] {
+                            visited_out[ni] = true;
+                            enclosed_bg += 1;
+                            hq.push(ni);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let enclosed_bg_frac = enclosed_bg as f32 / total_f;
+
+    // Collinear ray-gap density & mean contiguous fg run length along (H, V, D1, D2)
+    let line_stats = |dr: isize, dc: isize| -> (f32, f32) {
+        let mut gaps = 0usize;
+        let mut runs = 0usize;
+        let mut run_len_sum = 0usize;
+        let mut line_cells = 0usize;
+        let max_dim = h.max(w).max(1) as f32;
+        for r0 in 0..h {
+            for c0 in 0..w {
+                let pr = r0 as isize - dr;
+                let pc = c0 as isize - dc;
+                if pr >= 0 && pr < h as isize && pc >= 0 && pc < w as isize {
+                    continue;
+                }
+                let mut r = r0 as isize;
+                let mut c = c0 as isize;
+                let mut last_color: u8 = bg;
+                let mut bg_since_last: usize = 0;
+                let mut cur_color: u8 = bg;
+                let mut cur_run: usize = 0;
+                while r >= 0 && r < h as isize && c >= 0 && c < w as isize {
+                    let cell = grid.cells[r as usize * w + c as usize];
+                    line_cells += 1;
+                    if cell != bg {
+                        if cell == last_color && bg_since_last > 0 {
+                            gaps += bg_since_last;
+                        }
+                        last_color = cell;
+                        bg_since_last = 0;
+                        if cell == cur_color {
+                            cur_run += 1;
+                        } else {
+                            if cur_run > 0 {
+                                runs += 1;
+                                run_len_sum += cur_run;
+                            }
+                            cur_color = cell;
+                            cur_run = 1;
+                        }
+                    } else {
+                        if last_color != bg {
+                            bg_since_last += 1;
+                        }
+                        if cur_run > 0 {
+                            runs += 1;
+                            run_len_sum += cur_run;
+                            cur_run = 0;
+                            cur_color = bg;
+                        }
+                    }
+                    r += dr;
+                    c += dc;
+                }
+                if cur_run > 0 {
+                    runs += 1;
+                    run_len_sum += cur_run;
+                }
+            }
+        }
+        let gap_d = gaps as f32 / line_cells.max(1) as f32;
+        let mean_run = if runs > 0 {
+            (run_len_sum as f32 / runs as f32) / max_dim
+        } else {
+            0.0
+        };
+        (gap_d, mean_run)
+    };
+    let (gh, rh) = line_stats(0, 1);
+    let (gv, rv) = line_stats(1, 0);
+    let (gd1, rd1) = line_stats(1, 1);
+    let (gd2, rd2) = line_stats(1, -1);
+    let ray_gap = [gh, gv, gd1, gd2];
+    let fg_run_len = [rh, rv, rd1, rd2];
+
+    // 2D periodic autocorrelation excess for periods 1..=6 (row & col)
+    let mut row_periods = [0.0f32; 6];
+    let mut col_periods = [0.0f32; 6];
+    let mut best_pr = 0usize;
+    let mut best_pr_v = 0.0f32;
+    let mut best_pc = 0usize;
+    let mut best_pc_v = 0.0f32;
+    for p in 1..=6usize {
+        if p < h {
+            let mut eq = 0usize;
+            let mut n = 0usize;
+            for r in 0..(h - p) {
+                for c in 0..w {
+                    let a = grid.cells[r * w + c];
+                    let b = grid.cells[(r + p) * w + c];
+                    if a != bg || b != bg {
+                        n += 1;
+                        if a == b {
+                            eq += 1;
+                        }
+                    }
+                }
+            }
+            let ac = if n > 0 { eq as f32 / n as f32 } else { 0.0 };
+            row_periods[p - 1] = ac;
+            if ac > best_pr_v {
+                best_pr_v = ac;
+                best_pr = p;
+            }
+        }
+        if p < w {
+            let mut eq = 0usize;
+            let mut n = 0usize;
+            for r in 0..h {
+                for c in 0..(w - p) {
+                    let a = grid.cells[r * w + c];
+                    let b = grid.cells[r * w + (c + p)];
+                    if a != bg || b != bg {
+                        n += 1;
+                        if a == b {
+                            eq += 1;
+                        }
+                    }
+                }
+            }
+            let ac = if n > 0 { eq as f32 / n as f32 } else { 0.0 };
+            col_periods[p - 1] = ac;
+            if ac > best_pc_v {
+                best_pc_v = ac;
+                best_pc = p;
+            }
+        }
+    }
+    let tile_ac = if best_pr > 0 && best_pc > 0 && best_pr < h && best_pc < w {
+        let mut eq = 0usize;
+        let mut n = 0usize;
+        for r in 0..(h - best_pr) {
+            for c in 0..(w - best_pc) {
+                let a = grid.cells[r * w + c];
+                let b = grid.cells[(r + best_pr) * w + (c + best_pc)];
+                if a != bg || b != bg {
+                    n += 1;
+                    if a == b {
+                        eq += 1;
+                    }
+                }
+            }
+        }
+        if n > 0 { eq as f32 / n as f32 } else { 0.0 }
+    } else {
+        best_pr_v.max(best_pc_v)
+    };
+
+    // Multi-view object-graph features (96..120)
+    let o4 = segment_grid(grid, bg, SegmentationMode::Conn4);
+    let o8 = segment_grid(grid, bg, SegmentationMode::Conn8);
+    let fill_stats = |dst: &mut [f32], objs: &[VisualObject]| {
+        let n = objs.len() as f32;
+        let denom = n.max(1.0);
+        dst[0] = (n / 16.0).clamp(0.0, 1.0);
+        dst[1] = objs.iter().filter(|o| o.has_hole).count() as f32 / denom;
+        dst[2] = objs.iter().filter(|o| !o.has_hole).count() as f32 / denom;
+        dst[3] = objs.iter().filter(|o| o.bbox_w() > o.bbox_h()).count() as f32 / denom;
+        dst[4] = objs.iter().filter(|o| o.bbox_h() > o.bbox_w()).count() as f32 / denom;
+        dst[5] = objs.iter().filter(|o| o.is_divider()).count() as f32 / denom;
+        dst[6] = objs.iter().filter(|o| o.area == 1).count() as f32 / denom;
+        dst[7] = objs.iter().filter(|o| o.touches_boundary()).count() as f32 / denom;
+        dst[8] = objs
+            .iter()
+            .filter(|o| objs.iter().filter(|x| x.shape_sig == o.shape_sig).count() >= 2)
+            .count() as f32
+            / denom;
+    };
+    fill_stats(&mut z120[96..105], &o4);
+    fill_stats(&mut z120[105..114], &o8);
+
+    let k = o4.len().min(12);
+    let pairs = (k * k.saturating_sub(1)).max(1) as f32;
+    let mut e_touch = 0usize;
+    let mut e_inside = 0usize;
+    let mut e_same_col = 0usize;
+    let mut e_same_shp = 0usize;
+    let mut e_align_h = 0usize;
+    let mut e_align_v = 0usize;
+    for i in 0..k {
+        for j in 0..k {
+            if i == j {
+                continue;
+            }
+            if o4[i].cells_touching(&o4[j]) {
+                e_touch += 1;
+            }
+            if o4[j].bbox_contains(&o4[i]) {
+                e_inside += 1;
+            }
+            if o4[i].primary_color == o4[j].primary_color {
+                e_same_col += 1;
+            }
+            if o4[i].shape_sig == o4[j].shape_sig {
+                e_same_shp += 1;
+            }
+            if eval_binary_rel(OgOp::RelAlignedH, &o4[i], &o4[j]) {
+                e_align_h += 1;
+            }
+            if eval_binary_rel(OgOp::RelAlignedV, &o4[i], &o4[j]) {
+                e_align_v += 1;
+            }
+        }
+    }
+    z120[114] = e_touch as f32 / pairs;
+    z120[115] = e_inside as f32 / pairs;
+    z120[116] = e_same_col as f32 / pairs;
+    z120[117] = e_same_shp as f32 / pairs;
+    z120[118] = e_align_h as f32 / pairs;
+    z120[119] = e_align_v as f32 / pairs;
+
+    let cc4 = o4.len();
+    let cc8 = o8.len();
+    let euler_proxy = (cc4 as f32 - hole_comps as f32) / (cc4 + hole_comps).max(1) as f32;
+    let cc4_cc8_gap = (cc4 as f32 - cc8 as f32) / cc4.max(1) as f32;
+    let enclosed_obj_frac = if !o4.is_empty() {
+        let mut inside_cnt = 0usize;
+        for (i, oi) in o4.iter().enumerate() {
+            if o4.iter()
+                .enumerate()
+                .any(|(j, oj)| i != j && oj.has_hole && oj.bbox_contains(oi))
+            {
+                inside_cnt += 1;
+            }
+        }
+        inside_cnt as f32 / o4.len() as f32
+    } else {
+        0.0
+    };
+
+    let mut areas: Vec<f32> = o4.iter().map(|o| o.area as f32 / total_f).collect();
+    areas.sort_by(|a, b| a.total_cmp(b));
+    let area_stats = if areas.is_empty() {
+        [0.0; 4]
+    } else {
+        let mn = areas[0];
+        let mx = areas[areas.len() - 1];
+        let mean = areas.iter().sum::<f32>() / areas.len() as f32;
+        let var = areas.iter().map(|&a| (a - mean) * (a - mean)).sum::<f32>() / areas.len() as f32;
+        [mx, mn, mean, var.sqrt()]
+    };
+    let mut rcs: Vec<f32> = o4
+        .iter()
+        .map(|o| (o.center_r2 as f32 * 0.5) / h_f)
+        .collect();
+    let mut ccs: Vec<f32> = o4
+        .iter()
+        .map(|o| (o.center_c2 as f32 * 0.5) / w_f)
+        .collect();
+    rcs.sort_by(|a, b| a.total_cmp(b));
+    ccs.sort_by(|a, b| a.total_cmp(b));
+    let quantiles = |vs: &[f32]| -> [f32; 3] {
+        if vs.is_empty() {
+            return [0.5; 3];
+        }
+        let n = vs.len() - 1;
+        [vs[n / 4], vs[n / 2], vs[(n * 3) / 4]]
+    };
+    let has_divider = o4.iter().any(|o| o.is_divider());
+    let has_hollow = o4.iter().any(|o| o.has_hole) || o8.iter().any(|o| o.has_hole);
+    let shape_sigs: Vec<u64> = o4.iter().map(|o| o.shape_sig).collect();
+
+    // Normalize `z120` to unit length so `0..120` matches `encode_grid_graph_512d` exactly.
+    let norm = z120.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-8 {
+        let inv = 1.0 / norm;
+        for x in &mut z120 {
+            *x *= inv;
+        }
+    }
+
+    GridTopoSummary {
+        z120,
+        euler_proxy,
+        enclosed_bg_frac,
+        enclosed_obj_frac,
+        boundary_fg_frac,
+        interior_fg_frac,
+        outline_fg_frac,
+        isolated_fg_frac,
+        endpoint_fg_frac,
+        junction_fg_frac,
+        cc4_cc8_gap,
+        sym_h,
+        sym_v,
+        sym_d1,
+        sym_d2,
+        sym_rot180,
+        bbox_sym_h,
+        bbox_sym_v,
+        ray_gap,
+        fg_run_len,
+        row_periods,
+        col_periods,
+        best_pr,
+        best_pc,
+        tile_ac,
+        n_objs: cc4,
+        area_stats,
+        row_q: quantiles(&rcs),
+        col_q: quantiles(&ccs),
+        centroid_r,
+        centroid_c,
+        bbox_hr,
+        bbox_wr,
+        row_occ8,
+        col_occ8,
+        occ4x4,
+        color_mask,
+        distinct_fg,
+        dom_fg,
+        shape_sigs,
+        has_divider,
+        has_hollow,
+        is_tile_h2: false,
+        is_tile_v2: false,
+    }
+}
+
+/// Full `512d` residual & topological transformation descriptor (`M129k-1`).
+///
+/// Shares one exact metric space across root tasks (`task_graph_delta_512d`), intermediate
+/// search residuals `(S_t -> Goal)`, Dream/Play step keys, and operator `effect_delta_vec` rows.
+/// Dims `0..128` store mean `z_out - z_in`, `128..256` store `0.45 * z_in`, `256..384` store
+/// `0.45 * z_out`, `384..396` store structural constraint flags, and `396..512` (116d) store
+/// L2-balanced Euler/enclosure, symmetry, ray-gap, 2D periodic autocorrelation, component
+/// count/size/color/quantile, and signed `4x4` spatial diff channels.
+pub fn encode_residual_512d(cur_grids: &[Grid], goal_grids: &[Grid]) -> Vec<f32> {
+    let n = cur_grids.len().min(goal_grids.len());
+    if n == 0 {
+        return vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    }
+    let refs: Vec<(&Grid, &Grid)> = cur_grids[..n]
+        .iter()
+        .zip(goal_grids[..n].iter())
+        .collect();
+    encode_residual_512d_refs(&refs)
+}
+
+fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
+    if pairs.is_empty() {
+        return vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    }
+    let n_f = pairs.len() as f32;
+    let inv = 1.0 / n_f;
+    let mut ctx = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let mut tail = [0.0f32; 116];
+
+    let mut all_same_dims = true;
+    let mut all_smaller = true;
+    let mut all_larger = true;
+    let mut all_1x1 = true;
+    let mut const_1x_w: Option<usize> = Some(pairs[0].1.width);
+    let mut any_new_color = false;
+    let mut has_divider_all = true;
+    let mut has_hollow_all = true;
+    let mut all_tile_h2 = true;
+    let mut all_tile_v2 = true;
+    let mut all_tile_2x2 = true;
+    let mut same_pal_drop = true;
+
+    for &(gi, go) in pairs {
+        let bg = gi.most_frequent_color();
+        let obg = go.most_frequent_color();
+        let mut si = encode_grid_topo_summary(gi, bg);
+        let so = encode_grid_topo_summary(go, bg);
+        for d in 0..120 {
+            ctx[d] += (so.z120[d] - si.z120[d]) * inv;
+            ctx[128 + d] += 0.20 * si.z120[d] * inv;
+            ctx[256 + d] += 0.20 * so.z120[d] * inv;
+        }
+
+        let same_dim = gi.height == go.height && gi.width == go.width;
+        let smaller = go.height < gi.height || go.width < gi.width;
+        let larger = go.height > gi.height || go.width > gi.width;
+        all_same_dims &= same_dim;
+        all_smaller &= smaller && !larger;
+        all_larger &= larger && !smaller;
+        all_1x1 &= go.height == 1 && go.width == 1;
+        if go.height != 1 || const_1x_w != Some(go.width) {
+            const_1x_w = None;
+        }
+        has_divider_all &= si.has_divider;
+        has_hollow_all &= si.has_hollow;
+        let tile_h2 = go.height == gi.height && go.width == gi.width * 2;
+        let tile_v2 = go.height == gi.height * 2 && go.width == gi.width;
+        let tile_2x2 = go.height == gi.height * 2 && go.width == gi.width * 2;
+        si.is_tile_h2 = tile_h2;
+        si.is_tile_v2 = tile_v2;
+        all_tile_h2 &= tile_h2;
+        all_tile_v2 &= tile_v2;
+        all_tile_2x2 &= tile_2x2;
+        if (so.color_mask & !si.color_mask) != 0 {
+            any_new_color = true;
+        }
+        let in_fg = gi.fg_count(bg);
+        let out_fg = go.fg_count(obg);
+        same_pal_drop &= same_dim && (so.color_mask & !si.color_mask) == 0 && out_fg < in_fg;
+
+        // Same-dim cell diff stats
+        let (diff_frac, add_frac, erase_frac, recolor_frac, iou_fg) = if same_dim {
+            let mut changed = 0usize;
+            let mut added = 0usize;
+            let mut erased = 0usize;
+            let mut recolored = 0usize;
+            let mut inter_fg = 0usize;
+            let mut union_fg = 0usize;
+            for (&a, &b) in gi.cells.iter().zip(go.cells.iter()) {
+                let af = a != bg;
+                let bf = b != bg;
+                if af || bf {
+                    union_fg += 1;
+                }
+                if af && bf {
+                    inter_fg += 1;
+                }
+                if a != b {
+                    changed += 1;
+                    if !af && bf {
+                        added += 1;
+                    } else if af && !bf {
+                        erased += 1;
+                    } else {
+                        recolored += 1;
+                    }
+                }
+            }
+            let ch_den = changed.max(1) as f32;
+            (
+                changed as f32 / gi.cell_count().max(1) as f32,
+                added as f32 / ch_den,
+                erased as f32 / ch_den,
+                recolored as f32 / ch_den,
+                inter_fg as f32 / union_fg.max(1) as f32,
+            )
+        } else {
+            let hr = (go.height as f32 / gi.height.max(1) as f32).clamp(0.1, 4.0);
+            let wr = (go.width as f32 / gi.width.max(1) as f32).clamp(0.1, 4.0);
+            let dc = ((hr - 1.0).abs() + (wr - 1.0).abs()).min(1.0);
+            (dc, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        // 396..412 (offset 0..16): Euler / enclosure / topology delta
+        tail[0] += (so.euler_proxy - si.euler_proxy) * inv;
+        tail[1] += si.enclosed_bg_frac * 0.4 * inv;
+        tail[2] += ((si.enclosed_bg_frac - so.enclosed_bg_frac) / (si.enclosed_bg_frac + 0.02))
+            .clamp(-1.0, 1.0)
+            * inv;
+        tail[3] += ((so.enclosed_bg_frac - si.enclosed_bg_frac)
+            / (si.enclosed_bg_frac + so.enclosed_bg_frac + 0.015))
+            .clamp(-1.2, 1.2)
+            * 1.4
+            * inv;
+        tail[4] += (so.enclosed_obj_frac - si.enclosed_obj_frac) * inv;
+        tail[5] += (so.boundary_fg_frac - si.boundary_fg_frac) * inv;
+        tail[6] += ((so.interior_fg_frac - si.interior_fg_frac) * 3.0).clamp(-1.0, 1.0) * 1.3 * inv;
+        tail[7] += (so.outline_fg_frac - si.outline_fg_frac) * inv;
+        tail[8] += (so.isolated_fg_frac - si.isolated_fg_frac) * 1.3 * inv;
+        tail[9] += (so.endpoint_fg_frac - si.endpoint_fg_frac) * inv;
+        tail[10] += (so.junction_fg_frac - si.junction_fg_frac) * inv;
+        tail[11] += (so.cc4_cc8_gap - si.cc4_cc8_gap) * inv;
+        let fg_rel = (out_fg as f32 - in_fg as f32) / in_fg.max(out_fg).max(1) as f32;
+        tail[12] += fg_rel * inv;
+        tail[13] += diff_frac * inv;
+        tail[14] += (add_frac - erase_frac) * 0.6 * inv;
+        tail[15] += (add_frac - 0.5) * 0.4 * inv;
+
+        // 412..428 (offset 16..32): reflection & rotational symmetry residual delta
+        let ds_h = so.sym_h - si.sym_h;
+        let ds_v = so.sym_v - si.sym_v;
+        let ds_d1 = so.sym_d1 - si.sym_d1;
+        let ds_d2 = so.sym_d2 - si.sym_d2;
+        tail[16] += si.sym_h * 0.35 * inv;
+        tail[17] += si.sym_v * 0.35 * inv;
+        tail[18] += si.sym_d1 * 0.35 * inv;
+        tail[19] += si.sym_d2 * 0.35 * inv;
+        tail[20] += (ds_h.max(ds_v).max(ds_d1).max(ds_d2) * 3.0).clamp(-1.2, 1.2) * inv;
+        tail[21] += ((ds_h + ds_v + ds_d1 + ds_d2) * 1.5).clamp(-1.2, 1.2) * inv;
+        tail[22] += ((so.bbox_sym_h - si.bbox_sym_h).max(so.bbox_sym_v - si.bbox_sym_v) * 3.0)
+            .clamp(-1.2, 1.2)
+            * inv;
+        tail[23] += ((ds_h + ds_v) * 2.0).clamp(-1.0, 1.0) * inv;
+        tail[24] += (ds_h * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[25] += (ds_v * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[26] += (ds_d1 * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[27] += (ds_d2 * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[28] += si.sym_rot180 * 0.35 * inv;
+        tail[29] += ((so.sym_rot180 - si.sym_rot180) * 3.0).clamp(-1.0, 1.0) * inv;
+        tail[30] += ((so.bbox_sym_h - si.bbox_sym_h) * 3.0).clamp(-1.0, 1.0) * inv;
+        tail[31] += ((so.bbox_sym_v - si.bbox_sym_v) * 3.0).clamp(-1.0, 1.0) * inv;
+
+        // 428..444 (offset 32..48): collinear cardinal & diagonal ray-gap delta
+        let si_ray_sum: f32 = si.ray_gap.iter().sum();
+        let so_ray_sum: f32 = so.ray_gap.iter().sum();
+        let si_run_max: f32 = si.fg_run_len.iter().copied().fold(0.0f32, f32::max);
+        let so_run_max: f32 = so.fg_run_len.iter().copied().fold(0.0f32, f32::max);
+        let si_run_sum: f32 = si.fg_run_len.iter().sum();
+        let so_run_sum: f32 = so.fg_run_len.iter().sum();
+        for k in 0..4 {
+            tail[32 + k] += si.ray_gap[k] * 0.35 * inv;
+            tail[40 + k] += ((so.ray_gap[k] - si.ray_gap[k]) * 1.5).clamp(-1.0, 1.0) * inv;
+            tail[44 + k] += ((so.fg_run_len[k] - si.fg_run_len[k]) * 1.5).clamp(-1.0, 1.0) * inv;
+        }
+        tail[36] += si_ray_sum.min(1.0) * inv;
+        tail[37] += ((so_ray_sum - si_ray_sum) / (si_ray_sum + so_ray_sum + 0.015))
+            .clamp(-1.2, 1.2)
+            * 1.6
+            * inv;
+        tail[38] += ((so_run_max - si_run_max) / (si_run_max + so_run_max + 0.04))
+            .clamp(-1.2, 1.2)
+            * 1.6
+            * inv;
+        tail[39] += ((so_run_sum - si_run_sum) / (si_run_sum + so_run_sum + 0.08))
+            .clamp(-1.2, 1.2)
+            * 1.3
+            * inv;
+
+        // 444..464 (offset 48..68): 2D periodic autocorrelation peaks
+        for p in 0..6 {
+            tail[48 + p] += (so.row_periods[p] - si.row_periods[p]) * inv;
+            tail[54 + p] += (so.col_periods[p] - si.col_periods[p]) * inv;
+        }
+        let max_rpi = si.row_periods.iter().copied().fold(0.0f32, f32::max);
+        let max_rpo = so.row_periods.iter().copied().fold(0.0f32, f32::max);
+        let max_cpi = si.col_periods.iter().copied().fold(0.0f32, f32::max);
+        let max_cpo = so.col_periods.iter().copied().fold(0.0f32, f32::max);
+        tail[60] += ((max_rpo - max_rpi) * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[61] += ((max_cpo - max_cpi) * 2.5).clamp(-1.0, 1.0) * inv;
+        tail[62] += (so.best_pr as f32 / 6.0) * inv;
+        tail[63] += (so.best_pc as f32 / 6.0) * inv;
+        tail[64] += si.tile_ac * inv;
+        tail[65] += so.tile_ac * inv;
+        tail[66] += ((so.tile_ac - si.tile_ac) * 2.5).clamp(-1.0, 1.0) * inv;
+        let int_mult = (gi.height > 0 && go.height > gi.height && go.height % gi.height == 0)
+            || (gi.width > 0 && go.width > gi.width && go.width % gi.width == 0);
+        tail[67] += if int_mult { 1.0 } else { 0.0 } * inv;
+
+        // 464..496 (offset 68..100): component count, size, color & centroid-quantile shifts
+        tail[68] += (((so.n_objs + 1) as f32).ln() - ((si.n_objs + 1) as f32).ln()) / 3.0 * inv;
+        for k in 0..4 {
+            tail[69 + k] += (so.area_stats[k] - si.area_stats[k]) * inv;
+        }
+        for k in 0..3 {
+            tail[73 + k] += ((so.row_q[k] - si.row_q[k]) * 2.5).clamp(-1.0, 1.0) * inv;
+            tail[76 + k] += ((so.col_q[k] - si.col_q[k]) * 2.5).clamp(-1.0, 1.0) * inv;
+        }
+        let dr = (so.centroid_r - si.centroid_r) * 3.0;
+        let dc = (so.centroid_c - si.centroid_c) * 3.0;
+        tail[79] += dr.clamp(-1.0, 1.0) * inv;
+        tail[80] += dc.clamp(-1.0, 1.0) * inv;
+        tail[81] += dr.hypot(dc).clamp(0.0, 1.0) * inv;
+        tail[82] += (so.bbox_hr - si.bbox_hr) * inv;
+        tail[83] += (so.bbox_wr - si.bbox_wr) * inv;
+        let r_l1: f32 = (0..8).map(|k| (so.row_occ8[k] - si.row_occ8[k]).abs()).sum();
+        let c_l1: f32 = (0..8).map(|k| (so.col_occ8[k] - si.col_occ8[k]).abs()).sum();
+        tail[84] += (r_l1 * 0.25).clamp(0.0, 1.0) * inv;
+        tail[85] += (c_l1 * 0.25).clamp(0.0, 1.0) * inv;
+        tail[86] += recolor_frac * inv;
+        let c_inter = (si.color_mask & so.color_mask).count_ones() as f32;
+        let c_union = (si.color_mask | so.color_mask).count_ones().max(1) as f32;
+        tail[87] += ((c_inter / c_union) - 0.5) * 0.5 * inv;
+        tail[88] += ((so.distinct_fg as f32 - si.distinct_fg as f32) / 5.0).clamp(-1.0, 1.0) * inv;
+        tail[89] += if so.distinct_fg == 1 { 1.0 } else { 0.0 } * inv;
+        tail[90] += if so.dom_fg != si.dom_fg { 1.0 } else { 0.0 } * inv;
+        let shp_keep = if !so.shape_sigs.is_empty() {
+            so.shape_sigs
+                .iter()
+                .filter(|s| si.shape_sigs.contains(s))
+                .count() as f32
+                / so.shape_sigs.len() as f32
+        } else {
+            0.0
+        };
+        tail[91] += shp_keep * inv;
+        tail[92] += if so.n_objs < si.n_objs { 1.0 } else { 0.0 } * inv;
+        tail[93] += if so.n_objs > si.n_objs { 1.0 } else { 0.0 } * inv;
+        tail[94] += if so.n_objs == 1 { 1.0 } else { 0.0 } * inv;
+        tail[95] += ((go.height as f32 / gi.height.max(1) as f32) - 1.0).clamp(-1.0, 1.0) * inv;
+        tail[96] += ((go.width as f32 / gi.width.max(1) as f32) - 1.0).clamp(-1.0, 1.0) * inv;
+        tail[97] += if gi.height != gi.width && go.height == gi.width && go.width == gi.height {
+            1.0
+        } else {
+            0.0
+        } * inv;
+        tail[98] += if go.height == 1 || go.width == 1 { 1.0 } else { 0.0 } * inv;
+        tail[99] += (iou_fg - 0.5) * 0.5 * inv;
+
+        // 496..512 (offset 100..116): 4x4 signed spatial diff quadrant map
+        if same_dim {
+            let h = gi.height;
+            let w = gi.width;
+            for br in 0..4usize {
+                let r0 = (br * h) / 4;
+                let r1 = (((br + 1) * h) / 4).max(r0 + 1).min(h);
+                for bc in 0..4usize {
+                    let c0 = (bc * w) / 4;
+                    let c1 = (((bc + 1) * w) / 4).max(c0 + 1).min(w);
+                    let mut net = 0i32;
+                    let mut cells = 0usize;
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            cells += 1;
+                            let af = gi.cells[r * w + c] != bg;
+                            let bf = go.cells[r * w + c] != bg;
+                            if bf && !af {
+                                net += 1;
+                            } else if af && !bf {
+                                net -= 1;
+                            }
+                        }
+                    }
+                    tail[100 + br * 4 + bc] += (net as f32 / cells.max(1) as f32) * inv;
+                }
+            }
+        } else {
+            for k in 0..16 {
+                tail[100 + k] += (so.occ4x4[k] - si.occ4x4[k]) * inv;
+            }
+        }
+    }
+
+    // Slots 384..396: explicit structural constraint indicators (scaled so tail invariants lead).
+    ctx[384] = if all_same_dims { 0.35 } else { 0.0 };
+    ctx[385] = if all_smaller { 0.35 } else { 0.0 };
+    ctx[386] = if all_larger { 0.35 } else { 0.0 };
+    ctx[387] = if all_1x1 { 0.35 } else { 0.0 };
+    ctx[388] = if const_1x_w.is_some() { 0.35 } else { 0.0 };
+    ctx[389] = if any_new_color { 0.35 } else { 0.0 };
+    ctx[390] = if has_divider_all { 0.35 } else { 0.0 };
+    ctx[391] = if has_hollow_all { 0.35 } else { 0.0 };
+    ctx[392] = if all_tile_h2 { 0.35 } else { 0.0 };
+    ctx[393] = if all_tile_v2 { 0.35 } else { 0.0 };
+    ctx[394] = if all_tile_2x2 { 0.35 } else { 0.0 };
+    ctx[395] = if same_pal_drop { 0.35 } else { 0.0 };
+
+    // Balance the 116d topological tail to norm 1.60 so transformation invariants lead cosine!
+    let tnorm = tail.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if tnorm > 1e-6 {
+        let scale = 1.60 / tnorm;
+        for (i, &val) in tail.iter().enumerate() {
+            ctx[396 + i] = val * scale;
+        }
+    }
+    l2_normalize(&ctx)
+}
+
 /// Factorized `512d` task-context descriptor combining `z_in`, `z_out`, `z_out - z_in`,
-/// and structural delta indicators strictly from `task.train` (`M129-2`, zero eval leakage).
+/// structural constraint indicators, and full `396..512` topological/relational residuals
+/// strictly from `task.train` (`M129k-1`, zero eval leakage).
 pub fn task_graph_delta_512d(train: &[GridPair]) -> Vec<f32> {
     if train.is_empty() {
         return vec![0.0f32; DEFAULT_CONCEPT_DIM];
     }
-    let mut z_in_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
-    let mut z_out_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
-    let mut z_diff_acc = vec![0.0f32; DEFAULT_CONCEPT_DIM];
-    for p in train {
-        let bg = p.input.most_frequent_color();
-        let zi = encode_grid_graph_512d(&p.input, bg);
-        let zo = encode_grid_graph_512d(&p.output, bg);
-        for d in 0..DEFAULT_CONCEPT_DIM {
-            z_in_acc[d] += zi[d];
-            z_out_acc[d] += zo[d];
-            z_diff_acc[d] += zo[d] - zi[d];
-        }
-    }
-    let inv = 1.0 / (train.len() as f32);
-    for d in 0..DEFAULT_CONCEPT_DIM {
-        z_in_acc[d] *= inv;
-        z_out_acc[d] *= inv;
-        z_diff_acc[d] *= inv;
-    }
-
-    let prof = TaskConstraintProfile::from_train_pairs(train);
-    let mut ctx = vec![0.0f32; DEFAULT_CONCEPT_DIM];
-    // Slots 0..128: mean delta (z_out - z_in)
-    ctx[0..128].copy_from_slice(&z_diff_acc[0..128]);
-    // Slots 128..256: mean input graph profile
-    ctx[128..256].copy_from_slice(&z_in_acc[0..128]);
-    // Slots 256..384: mean output graph profile
-    ctx[256..384].copy_from_slice(&z_out_acc[0..128]);
-    // Slots 384..400: explicit structural constraint indicators
-    ctx[384] = if prof.all_same_dims { 1.0 } else { 0.0 };
-    ctx[385] = if prof.all_smaller { 1.0 } else { 0.0 };
-    ctx[386] = if prof.all_larger { 1.0 } else { 0.0 };
-    ctx[387] = if prof.all_1x1 { 1.0 } else { 0.0 };
-    ctx[388] = if prof.all_1x_const_w.is_some() { 1.0 } else { 0.0 };
-    ctx[389] = if !prof.inferred_new_colors.is_empty() { 1.0 } else { 0.0 };
-    ctx[390] = if prof.has_divider_all_train { 1.0 } else { 0.0 };
-    ctx[391] = if prof.has_hollow_all_train { 1.0 } else { 0.0 };
-    ctx[392] = if prof.inferred_tile_h2 { 1.0 } else { 0.0 };
-    ctx[393] = if prof.inferred_tile_v2 { 1.0 } else { 0.0 };
-    ctx[394] = if prof.inferred_tile_2x2 { 1.0 } else { 0.0 };
-    ctx[395] = if prof.same_palette_count_drop { 1.0 } else { 0.0 };
-    l2_normalize(&ctx)
+    let refs: Vec<(&Grid, &Grid)> = train.iter().map(|p| (&p.input, &p.output)).collect();
+    encode_residual_512d_refs(&refs)
 }
 
 /// Pure signed transformation delta (`128d`) without uncentered input/output vectors (`M129e`, `R-329`).
@@ -5392,5 +6312,244 @@ mod tests {
         assert_eq!(stamped.current.cells[4 * 5 + 2], 2);
         assert_eq!(stamped.current.cells[4 * 5 + 3], 2);
         assert_eq!(stamped.current.cells[2], 0);
+    }
+
+    #[test]
+    fn m129k_1_residual_512d_separates_enclosure_ray_symmetry_and_periodic() {
+        let cos = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+        };
+        // (a) Hole-enclosure fill
+        let enc_in = grid_from_str(&[
+            ".......",
+            ".1111..",
+            ".1..1..",
+            ".1..1..",
+            ".1111..",
+            ".......",
+            ".......",
+        ]);
+        let enc_out = grid_from_str(&[
+            ".......",
+            ".1111..",
+            ".1221..",
+            ".1221..",
+            ".1111..",
+            ".......",
+            ".......",
+        ]);
+        let enc_in2 = grid_from_str(&[
+            "........",
+            "..3333..",
+            "..3..3..",
+            "..3333..",
+            "........",
+            "........",
+        ]);
+        let enc_out2 = grid_from_str(&[
+            "........",
+            "..3333..",
+            "..3443..",
+            "..3333..",
+            "........",
+            "........",
+        ]);
+        // (b) Collinear ray-gap connection
+        let ray_in = grid_from_str(&[
+            ".......",
+            "1.....1",
+            ".......",
+            ".......",
+            "2.....2",
+            ".......",
+            ".......",
+        ]);
+        let ray_out = grid_from_str(&[
+            ".......",
+            "1111111",
+            ".......",
+            ".......",
+            "2222222",
+            ".......",
+            ".......",
+        ]);
+        let ray_in_h2 = grid_from_str(&[
+            ".......",
+            ".......",
+            "4.....4",
+            ".......",
+            ".......",
+            "3...3..",
+            ".......",
+        ]);
+        let ray_out_h2 = grid_from_str(&[
+            ".......",
+            ".......",
+            "4444444",
+            ".......",
+            ".......",
+            "33333..",
+            ".......",
+        ]);
+        let ray_in_v = grid_from_str(&[
+            ".......",
+            "..3....",
+            ".......",
+            ".......",
+            ".......",
+            "..3....",
+            ".......",
+        ]);
+        let ray_out_v = grid_from_str(&[
+            ".......",
+            "..3....",
+            "..3....",
+            "..3....",
+            "..3....",
+            "..3....",
+            ".......",
+        ]);
+        // (c) H-reflection symmetry completion
+        let sym_in = grid_from_str(&[
+            "11.....",
+            "1......",
+            "111....",
+            "1......",
+            "11.....",
+            ".......",
+            ".......",
+        ]);
+        let sym_out = grid_from_str(&[
+            "11...11",
+            "1.....1",
+            "111.111",
+            "1.....1",
+            "11...11",
+            ".......",
+            ".......",
+        ]);
+        let sym_in2 = grid_from_str(&[
+            "222....",
+            ".2.....",
+            "22.....",
+            ".......",
+            ".......",
+            ".......",
+            ".......",
+        ]);
+        let sym_out2 = grid_from_str(&[
+            "222.222",
+            ".2...2.",
+            "22...22",
+            ".......",
+            ".......",
+            ".......",
+            ".......",
+        ]);
+        // (d) 2D periodic tiling (expand 2x2)
+        let per_in = grid_from_str(&[
+            "12",
+            "34",
+        ]);
+        let per_out = grid_from_str(&[
+            "1212",
+            "3434",
+            "1212",
+            "3434",
+        ]);
+        let per_in2 = grid_from_str(&[
+            "56",
+            "78",
+        ]);
+        let per_out2 = grid_from_str(&[
+            "5656",
+            "7878",
+            "5656",
+            "7878",
+        ]);
+        // (e) Opposite horizontal shifts (+dc vs -dc)
+        let sh_base = grid_from_str(&[
+            ".......",
+            "..11...",
+            "..11...",
+            ".......",
+            ".......",
+        ]);
+        let sh_right = grid_from_str(&[
+            ".......",
+            "....11.",
+            "....11.",
+            ".......",
+            ".......",
+        ]);
+        let sh_left = grid_from_str(&[
+            ".......",
+            "11.....",
+            "11.....",
+            ".......",
+            ".......",
+        ]);
+
+        let v_enc = encode_residual_512d(&[enc_in], &[enc_out]);
+        let v_enc2 = encode_residual_512d(&[enc_in2], &[enc_out2]);
+        let v_ray = encode_residual_512d(&[ray_in], &[ray_out]);
+        let v_ray_h2 = encode_residual_512d(&[ray_in_h2], &[ray_out_h2]);
+        let v_ray_v = encode_residual_512d(&[ray_in_v], &[ray_out_v]);
+        let v_sym = encode_residual_512d(&[sym_in], &[sym_out]);
+        let v_sym2 = encode_residual_512d(&[sym_in2], &[sym_out2]);
+        let v_per = encode_residual_512d(&[per_in], &[per_out]);
+        let v_per2 = encode_residual_512d(&[per_in2], &[per_out2]);
+        let v_shr = encode_residual_512d(std::slice::from_ref(&sh_base), &[sh_right]);
+        let v_shl = encode_residual_512d(&[sh_base], &[sh_left]);
+
+        for v in [&v_enc, &v_ray, &v_sym, &v_per, &v_shr, &v_shl] {
+            assert_eq!(v.len(), DEFAULT_CONCEPT_DIM);
+            assert!(v.iter().all(|x| x.is_finite()));
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
+            let tail_l2: f32 = v[396..512].iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(tail_l2 > 0.25, "expected active 396..512 tail, got {tail_l2}");
+        }
+
+        let fams = [
+            ("enc", &v_enc, &v_enc2),
+            ("ray", &v_ray, &v_ray_h2),
+            ("sym", &v_sym, &v_sym2),
+            ("per", &v_per, &v_per2),
+        ];
+        let mut max_cross_ray = f32::NEG_INFINITY;
+        for (i, (name, a1, a2)) in fams.iter().enumerate() {
+            let same = cos(a1, a2);
+            let max_cross = fams
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, (_, b1, _))| cos(a1, b1))
+                .fold(f32::NEG_INFINITY, f32::max);
+            if *name == "ray" {
+                max_cross_ray = max_cross;
+            }
+            assert!(
+                same - max_cross > 0.35,
+                "family {name}: same={same:.3} max_cross={max_cross:.3} (margin={:.3} <= 0.35)",
+                same - max_cross
+            );
+        }
+        let ray_same_h = cos(&v_ray, &v_ray_h2);
+        let ray_cross_hv = cos(&v_ray, &v_ray_v);
+        assert!(
+            ray_cross_hv - max_cross_ray > 0.20,
+            "cross-orientation ray transfer: hv={ray_cross_hv:.3} max_cross={max_cross_ray:.3} (margin={:.3} <= 0.20)",
+            ray_cross_hv - max_cross_ray
+        );
+        assert!(
+            ray_cross_hv < ray_same_h,
+            "directional ray distinction lost: hv={ray_cross_hv:.3} >= hh={ray_same_h:.3}"
+        );
+        let sh_cos = cos(&v_shr, &v_shl);
+        assert!(
+            1.0 - sh_cos > 0.35,
+            "+dc vs -dc must separate cleanly: cos={sh_cos:.3}"
+        );
     }
 }

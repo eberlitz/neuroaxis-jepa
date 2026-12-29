@@ -14,7 +14,7 @@
 //!    into `JEPA-1` micro-experts and 1-hop `H-JEPA` latent predictors, guarded atomically by
 //!    `SleepRetentionGate`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +23,7 @@ use neuroaxis_core::{
     JEPA1_OBS_DIM, Jepa1ActionChunk, Jepa1Config, Jepa1ExpertId, Jepa1GoalCommand,
     Jepa1GoalSource, Jepa1Observation, NmiReason, ProgramHost, cosine_similarity, l2_normalize,
 };
+use neuroaxis_memory::{AssociativeMemory, HopfieldRetrievalResult};
 use serde::{Deserialize, Serialize};
 
 use crate::jepa1::{
@@ -1296,6 +1297,78 @@ impl JepaProgramProposer {
         }
         self.trained = true;
     }
+}
+
+/// Configuration for `M129k` non-parametric `AssociativeMemory` + Modern Hopfield + CSLS +
+/// Hebbian spreading-activation search steering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssociativeSearchConfig {
+    pub enabled: bool,
+    pub use_csls: bool,
+    pub use_hebbian: bool,
+    pub beta: f32,
+    pub top_k_skills: usize,
+}
+
+impl Default for AssociativeSearchConfig {
+    fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl AssociativeSearchConfig {
+    pub const fn full() -> Self {
+        Self {
+            enabled: true,
+            use_csls: true,
+            use_hebbian: true,
+            beta: 12.0,
+            top_k_skills: 6,
+        }
+    }
+
+    pub const fn no_csls() -> Self {
+        Self {
+            enabled: true,
+            use_csls: false,
+            use_hebbian: true,
+            beta: 12.0,
+            top_k_skills: 6,
+        }
+    }
+
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            use_csls: false,
+            use_hebbian: false,
+            beta: 12.0,
+            top_k_skills: 6,
+        }
+    }
+}
+
+/// Queries [`AssociativeMemory`]'s Modern Hopfield step bank, CSLS `512d` quantized prototype slab,
+/// and 2-hop Hebbian + `Precedes` spreading activation graph (`M129k-2`, `R-363`–`R-366`).
+pub fn retrieve_associative_operators(
+    mem: &AssociativeMemory,
+    query_512d: &[f32],
+    prev_op: Option<ConceptId>,
+    skill_ids: Option<&HashSet<ConceptId>>,
+    cfg: AssociativeSearchConfig,
+) -> HopfieldRetrievalResult {
+    if !cfg.enabled || mem.hopfield_step_bank().is_empty() {
+        return HopfieldRetrievalResult::default();
+    }
+    mem.retrieve_hopfield_operators(
+        query_512d,
+        prev_op,
+        cfg.beta,
+        cfg.use_csls,
+        cfg.use_hebbian,
+        skill_ids,
+        cfg.top_k_skills,
+    )
 }
 
 #[cfg(test)]

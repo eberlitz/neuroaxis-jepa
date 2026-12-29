@@ -23,14 +23,15 @@ use neuroaxis_memory::AssociativeMemory;
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use crate::concept_arc_bench::{Grid, GridPair, GridState};
-use crate::concept_runtime::{HJepaMacroPredictor, JepaProgramProposer};
+use crate::concept_runtime::{AssociativeSearchConfig, HJepaMacroPredictor, JepaProgramProposer};
 use crate::discourse_planner::MemoryTomUnfoldResolver;
 use crate::model::WorkspaceError;
 use crate::object_graph::{
-    ObjectGraphHost, ObjectGraphRegistry, task_graph_delta_512d, task_pure_delta_128d,
+    ObjectGraphHost, ObjectGraphRegistry, encode_residual_512d, task_graph_delta_512d,
+    task_pure_delta_128d,
 };
 use crate::object_graph_synth::{
-    eval_hybrid_expr_on_grid, synthesize_hybrid_visual_expr,
+    eval_hybrid_expr_on_grid, seed_associative_memory_from_expr, synthesize_hybrid_visual_expr,
 };
 use crate::camera::{CameraPoseAccumulator, Pose6DDelta};
 use crate::dorsal_3d::{
@@ -675,6 +676,11 @@ impl LiveVisualConceptReasoner {
         } else {
             None
         };
+        let assoc_opt = if !memory.hopfield_step_bank().is_empty() {
+            Some((&*memory, AssociativeSearchConfig::full()))
+        } else {
+            None
+        };
         let syn = synthesize_hybrid_visual_expr(
             train,
             og_reg_ref,
@@ -682,6 +688,7 @@ impl LiveVisualConceptReasoner {
             lib_ref,
             prop_opt,
             hjepa_opt,
+            assoc_opt,
             max_nodes,
             max_depth,
             !is_imagination,
@@ -737,6 +744,7 @@ impl LiveVisualConceptReasoner {
                 collect_concepts_local(&canon_expr, &mut cids);
                 let ctx = task_graph_delta_512d(train);
                 let d128 = task_pure_delta_128d(train);
+                let _ = encode_residual_512d;
                 self.wake_concept_examples.push((ctx, cids.clone()));
                 self.wake_delta_examples.push((d128, cids));
                 for dv in &syn.on_path_states {
@@ -744,6 +752,23 @@ impl LiveVisualConceptReasoner {
                 }
                 for dv in &syn.off_path_states {
                     self.value_examples.push((dv.clone(), false));
+                }
+                let og_reg_clone = self.og_reg.clone();
+                let mreg_clone = mreg.clone();
+                let lib_snap = memory.concept_programs().clone();
+                if let Some(og_r) = og_reg_clone.as_ref() {
+                    seed_associative_memory_from_expr(
+                        memory,
+                        &canon_expr,
+                        train,
+                        og_r,
+                        Some(&mreg_clone),
+                        &lib_snap,
+                        epoch,
+                        false,
+                        4.0,
+                    );
+                    memory.rebuild_hopfield_csls_cohorts(10);
                 }
                 let io_samples = train
                     .iter()

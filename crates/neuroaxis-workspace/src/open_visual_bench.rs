@@ -24,7 +24,7 @@ use crate::object_graph::ObjectGraphRegistry;
 use crate::object_graph_synth::synthesize_concept_arc_expr;
 use crate::visual_micro_kernel::{
     HelmholtzDreamReport, HybridVisualHost, MicroKernelHost, MicroKernelRegistry, VisualMicroOp,
-    eval_micro_on_grid_pair, run_helmholtz_play_dream_phase, synthesize_micro_kernel_expr,
+    eval_micro_on_grid_pair, synthesize_micro_kernel_expr,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -753,11 +753,13 @@ pub fn run_open_visual_bench(
         });
     }
 
-    // Arm 2: Zero-Accelerator Micro-Kernel + Helmholtz Dream/Play + Stitch + JEPA
+    // Arm 2: Zero-Accelerator Micro-Kernel + Helmholtz Dream/Play + Stitch + JEPA + AssociativeMemory
     let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
     let micro_reg = MicroKernelRegistry::seed_into(&mut mem, &lang);
     let (proposer, dream_rep): (_, HelmholtzDreamReport) =
-        run_helmholtz_play_dream_phase(&mut mem, &micro_reg, seed, 32);
+        crate::visual_micro_kernel::run_helmholtz_play_dream_phase_scaled(
+            &mut mem, &micro_reg, None, seed, 32, 2000,
+        );
 
     // Wake-Sleep over Tier-1 solved traces (real wake traces, strictly non-imagination).
     let mut host = MicroKernelHost::from_registry(&micro_reg);
@@ -777,9 +779,11 @@ pub fn run_open_visual_bench(
         );
         if syn.train_exact { syn.expr } else { None }
     });
+    let mut wake_solved_pairs: Vec<(ConceptExpr, Vec<GridPair>)> = Vec::new();
     for (ti, maybe_expr) in wake_solved.into_iter().enumerate() {
         if let Some(expr) = maybe_expr {
             let expr = crate::visual_micro_kernel::canonicalize_visual_trace_expr(&expr, &micro_reg);
+            wake_solved_pairs.push((expr.clone(), tasks[ti].train.clone()));
             let io_samples = tasks[ti]
                 .train
                 .iter()
@@ -812,6 +816,12 @@ pub fn run_open_visual_bench(
     };
     let s_rep = mem.consolidate_concept_programs_stitch(&s_cfg, Some(&mut host), 1);
     wake_admitted += s_rep.admitted_concepts.len();
+    crate::visual_micro_kernel::seed_micro_wake_skills_into_memory(
+        &mut mem,
+        &micro_reg,
+        &wake_solved_pairs,
+        1,
+    );
 
     let mut samples = Vec::new();
     let mut tom_raw_id_leaks = 0usize;
@@ -825,12 +835,15 @@ pub fn run_open_visual_bench(
         let (mut t1_ok, mut t1_tot, mut t2_ok, mut t2_tot, mut nodes_sum, mut t2_nodes, mut t2_n, mut skill_hits) =
             (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let lib = mem.concept_programs();
+        let assoc_cfg = crate::concept_runtime::AssociativeSearchConfig::full();
         let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
-            let syn = synthesize_micro_kernel_expr(
+            let syn = crate::visual_micro_kernel::synthesize_micro_kernel_expr_assoc(
                 &task.train,
                 &micro_reg,
                 lib,
                 Some(&proposer),
+                Some((&mem, assoc_cfg)),
+                None,
                 eval_max_nodes,
                 true,
             );
@@ -907,12 +920,15 @@ pub fn run_open_visual_bench(
         let mut hyb_mem = mem.clone();
         let og_reg = ObjectGraphRegistry::seed_into(&mut hyb_mem, &lang);
         let lib = hyb_mem.concept_programs();
+        let assoc_cfg = crate::concept_runtime::AssociativeSearchConfig::full();
         let per_task = crate::object_graph_synth::par_map_deterministic(&tasks, |_, task| {
-            let micro_syn = synthesize_micro_kernel_expr(
+            let micro_syn = crate::visual_micro_kernel::synthesize_micro_kernel_expr_assoc(
                 &task.train,
                 &micro_reg,
                 lib,
                 Some(&proposer),
+                Some((&hyb_mem, assoc_cfg)),
+                None,
                 eval_max_nodes,
                 true,
             );
@@ -927,6 +943,7 @@ pub fn run_open_visual_bench(
                     lib,
                     Some(&proposer),
                     None,
+                    Some((&hyb_mem, assoc_cfg)),
                     rem,
                     5,
                     false,

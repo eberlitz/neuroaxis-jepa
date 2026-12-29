@@ -2906,6 +2906,16 @@ pub struct ConceptArcBenchReport {
     pub multi_arg_concepts_invented: usize,
     #[serde(default)]
     pub proposer_params: usize,
+    #[serde(default)]
+    pub ws_mlp_only: Option<ConceptArcArmMetrics>,
+    #[serde(default)]
+    pub ws_assoc_no_csls: Option<ConceptArcArmMetrics>,
+    #[serde(default)]
+    pub assoc_hopfield_exemplars: usize,
+    #[serde(default)]
+    pub assoc_dreams_accepted: usize,
+    #[serde(default)]
+    pub assoc_m67_imagination_leaks: usize,
 }
 
 struct TaskEvalOutcome {
@@ -3732,6 +3742,11 @@ pub fn run_concept_arc_bench_on_tasks(
         ws_no_jepa_mean_nodes: None,
         multi_arg_concepts_invented: 0,
         proposer_params: 0,
+        ws_mlp_only: None,
+        ws_assoc_no_csls: None,
+        assoc_hopfield_exemplars: 0,
+        assoc_dreams_accepted: 0,
+        assoc_m67_imagination_leaks: 0,
     }
 }
 
@@ -3772,18 +3787,34 @@ pub fn print_concept_arc_bench_report(report: &ConceptArcBenchReport, show_sampl
     );
     if let (Some(nj1), Some(nj_n)) = (report.ws_no_jepa_grid_at_1, report.ws_no_jepa_mean_nodes) {
         println!(
-            "Ablation: ws_no_jepa Grid@1={:.1}% (Nodes={:.1}) vs ws_jepa_full Grid@1={:.1}% (Nodes={:.1})",
+            "Ablation: ws_no_jepa Grid@1={:.1}% (Nodes={:.1}) vs ws_assoc_full Grid@1={:.1}% (Nodes={:.1})",
             nj1 * 100.0,
             nj_n,
             report.wake_sleep.test_grid_solve_at_1_rate * 100.0,
             report.wake_sleep.mean_nodes_expanded
         );
     }
+    if report.assoc_hopfield_exemplars > 0 || report.assoc_dreams_accepted > 0 {
+        println!(
+            "AssociativeMemory: hopfield_exemplars={} assoc_dreams={} m67_imagination_leaks={}",
+            report.assoc_hopfield_exemplars,
+            report.assoc_dreams_accepted,
+            report.assoc_m67_imagination_leaks
+        );
+    }
     println!(
         "  {:<18} {:>9} {:>10} {:>10} {:>10} {:>10} {:>9} {:>8}",
         "Arm", "TrainFit", "Task@1", "Task@2", "Grid@1", "Grid@2", "Nodes", "SkillUse"
     );
-    for arm in [&report.flat, &report.wake_sleep] {
+    let mut arms_to_print: Vec<&ConceptArcArmMetrics> = vec![&report.flat];
+    if let Some(ref mlp) = report.ws_mlp_only {
+        arms_to_print.push(mlp);
+    }
+    if let Some(ref nc) = report.ws_assoc_no_csls {
+        arms_to_print.push(nc);
+    }
+    arms_to_print.push(&report.wake_sleep);
+    for arm in arms_to_print {
         println!(
             "  {:<18} {:>4}/{:<4} {:>4}/{:<4}  {:>4}/{:<4}  {:>5.1}% ({:>3}) {:>5.1}% ({:>3}) {:>8.1} {:>7.2}",
             arm.name,

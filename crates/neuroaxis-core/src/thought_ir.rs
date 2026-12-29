@@ -170,6 +170,7 @@ pub const fn canonical_relation_tag(kind: crate::SemanticRelationKind) -> &'stat
         K::ActionTarget => "acts-on",
         K::DependsOn => "depends-on",
         K::Antonym => "opposite-of",
+        K::Precedes => "precedes",
     }
 }
 
