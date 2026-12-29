@@ -4975,15 +4975,1047 @@ fn encode_grid_topo_summary(grid: &Grid, bg: u8) -> GridTopoSummary {
     }
 }
 
-/// Full `512d` pure-delta residual & topological transformation descriptor (`M129k-1`, `R-329`).
+/// Start offset of the `M141-1` Unified Visual Object-File Pure-Delta subspace inside `512d` keys.
+pub const OBJECT_FILE_SUBSPACE_START: usize = 128;
+/// Length (`268d`, slots `128..396`) of the `M141-1` Visual Object-File Pure-Delta subspace.
+pub const OBJECT_FILE_SUBSPACE_LEN: usize = 268;
+/// Start offset (`320..396`, `76d`) of the shared 3D Video <-> 2D Visual kinematic/relational bridge.
+pub const SHARED_KINEMATIC_BRIDGE_START: usize = 320;
+/// Length (`76d`) of the shared 3D Video <-> 2D Visual kinematic/relational bridge.
+pub const SHARED_KINEMATIC_BRIDGE_LEN: usize = 76;
+
+/// Domain-general pure-delta object-file kinematic & relational summary (`M141-1`, `R-371`–`R-374`).
+///
+/// Populated identically from 2D `VisualObject` transitions (`object_graph.rs`) and `M139` 3D
+/// persistent slot trajectories (`VideoTrajectoryScene` / `SlotTrack3D` in `video_concepts.rs`)
+/// so both domains share the exact `320..396` Hopfield subspace without hardcoded task dictionaries.
+#[derive(Debug, Clone, Default)]
+pub struct SharedObjectFileDeltaSummary {
+    pub active_count_delta: f32,
+    pub persist_frac: f32,
+    pub displaced_frac: f32,
+    pub appeared_frac: f32,
+    pub disappeared_frac: f32,
+    pub mean_disp_x: f32,
+    pub mean_disp_y: f32,
+    pub mean_disp_mag: f32,
+    pub max_disp_mag: f32,
+    pub axis_align_x_vs_y: f32,
+    pub coherent_motion: f32,
+    pub boundary_clearance_delta: f32,
+    pub touched_boundary_delta: f32,
+    pub centered_delta: f32,
+    pub pair_min_clearance_delta: f32,
+    pub pair_contact_delta: f32,
+    pub causal_reach_proxy: f32,
+    pub enclosure_or_occlusion_delta: f32,
+    pub occluded_continuity_proxy: f32,
+    pub depth_or_overlap_order_delta: f32,
+    pub appearance_drift_in_place: f32,
+    pub appearance_stability: f32,
+    pub radius_or_area_growth: f32,
+    pub radius_or_area_shrink: f32,
+    pub symmetry_gain: f32,
+    pub periodicity_or_repetition_gain: f32,
+    pub spatial_order_gain: f32,
+    pub copy_multiplicity_delta: f32,
+}
+
+/// Maps a [`SharedObjectFileDeltaSummary`] into the `76d` shared 3D-video <-> 2D-visual subspace
+/// (`slots 320..396` of the `512d` Hopfield key; strictly `0.0` when all summary fields are `0.0`).
+pub fn encode_shared_object_file_kinematic_bridge_76d(s: &SharedObjectFileDeltaSummary) -> [f32; SHARED_KINEMATIC_BRIDGE_LEN] {
+    let raw = [
+        s.active_count_delta.clamp(-1.0, 1.0),
+        s.persist_frac.clamp(-1.0, 1.0),
+        s.displaced_frac.clamp(-1.0, 1.0),
+        s.appeared_frac.clamp(-1.0, 1.0),
+        s.disappeared_frac.clamp(-1.0, 1.0),
+        s.mean_disp_x.clamp(-1.0, 1.0),
+        s.mean_disp_y.clamp(-1.0, 1.0),
+        s.mean_disp_mag.clamp(-1.0, 1.0),
+        s.max_disp_mag.clamp(-1.0, 1.0),
+        s.axis_align_x_vs_y.clamp(-1.0, 1.0),
+        s.coherent_motion.clamp(-1.0, 1.0),
+        s.boundary_clearance_delta.clamp(-1.0, 1.0),
+        s.touched_boundary_delta.clamp(-1.0, 1.0),
+        s.centered_delta.clamp(-1.0, 1.0),
+        s.pair_min_clearance_delta.clamp(-1.0, 1.0),
+        s.pair_contact_delta.clamp(-1.0, 1.0),
+        s.causal_reach_proxy.clamp(-1.0, 1.0),
+        s.enclosure_or_occlusion_delta.clamp(-1.0, 1.0),
+        s.occluded_continuity_proxy.clamp(-1.0, 1.0),
+        s.depth_or_overlap_order_delta.clamp(-1.0, 1.0),
+        s.appearance_drift_in_place.clamp(-1.0, 1.0),
+        s.appearance_stability.clamp(-1.0, 1.0),
+        s.radius_or_area_growth.clamp(-1.0, 1.0),
+        s.radius_or_area_shrink.clamp(-1.0, 1.0),
+        s.symmetry_gain.clamp(-1.0, 1.0),
+        s.periodicity_or_repetition_gain.clamp(-1.0, 1.0),
+        s.spatial_order_gain.clamp(-1.0, 1.0),
+        s.copy_multiplicity_delta.clamp(-1.0, 1.0),
+    ];
+    let mut out = [0.0f32; SHARED_KINEMATIC_BRIDGE_LEN];
+    // 0..28: signed universal invariants
+    out[..28].copy_from_slice(&raw);
+    // 28..56: rectified positive/negative channel splits for asymmetric Hopfield matching
+    for k in 0..14 {
+        let v = raw[k];
+        out[28 + 2 * k] = v.max(0.0);
+        out[28 + 2 * k + 1] = (-v).max(0.0);
+    }
+    // 56..76: domain-general relational/kinematic conjunctions (Gentner systematicity, R-372)
+    out[56] = raw[2].max(0.0) * (-raw[11]).max(0.0); // displaced & approached boundary
+    out[57] = raw[2].max(0.0) * raw[12].max(0.0); // displaced & touched boundary
+    out[58] = raw[2].max(0.0) * (-raw[14]).max(0.0); // displaced & approached pair contact
+    out[59] = raw[2].max(0.0) * raw[13].max(0.0); // displaced & centered
+    out[60] = raw[2].max(0.0) * raw[10].max(0.0); // coherent rigid translation
+    out[61] = raw[1].max(0.0) * raw[20].max(0.0); // static identity & appearance drift
+    out[62] = raw[1].max(0.0) * raw[21].max(0.0); // static identity & stable appearance
+    out[63] = raw[4].max(0.0) * (-raw[0]).max(0.0); // selective object deletion
+    out[64] = raw[3].max(0.0) * raw[0].max(0.0); // object creation / spawning
+    out[65] = raw[3].max(0.0) * raw[27].max(0.0); // copy / duplication multiplicity
+    out[66] = raw[17].max(0.0) * raw[18].max(0.0); // enclosure / occluded continuity
+    out[67] = (-raw[17]).max(0.0) * raw[22].max(0.0); // hole/enclosure filled via growth
+    out[68] = raw[15].max(0.0) * raw[16].max(0.0); // contact & causal chain reach
+    out[69] = raw[22].max(0.0) * (-raw[11]).max(0.0); // extended toward boundary
+    out[70] = raw[23].max(0.0) * raw[4].max(0.0); // shrink & selective pruning
+    out[71] = raw[24].max(0.0) * raw[3].max(0.0); // symmetry completion via added cells
+    out[72] = raw[25].max(0.0) * raw[3].max(0.0); // periodic repetition / tiling
+    out[73] = raw[26].max(0.0) * raw[2].max(0.0); // spatial reordering / alignment
+    out[74] = raw[5].abs() * (-raw[11]).max(0.0); // horizontal boundary approach
+    out[75] = raw[6].abs() * (-raw[11]).max(0.0); // vertical boundary approach
+    out
+}
+
+#[derive(Clone)]
+struct ObjectFileDesc {
+    cx: f32,
+    cy: f32,
+    w_norm: f32,
+    h_norm: f32,
+    area_norm: f32,
+    fill_ratio: f32,
+    aspect: f32,
+    has_hole: f32,
+    is_rect: f32,
+    is_divider: f32,
+    is_tiny: f32,
+    border_l: f32,
+    border_r: f32,
+    border_t: f32,
+    border_b: f32,
+    min_border: f32,
+    color_rank_norm: f32,
+    sym_h: f32,
+    sym_v: f32,
+    distinct_colors: f32,
+    shape_sig: u64,
+    primary_color: u8,
+    area: usize,
+    bbox: (usize, usize, usize, usize),
+    feat: [f32; 11],
+}
+
+fn extract_object_file_descs(g: &Grid, bg: u8) -> (Vec<ObjectFileDesc>, usize) {
+    let mut objs = segment_grid(g, bg, SegmentationMode::Conn4);
+    let multi_objs = segment_grid(g, bg, SegmentationMode::Multicolor4);
+    let multi_color_cnt = multi_objs
+        .iter()
+        .filter(|o| {
+            let mut m = 0u16;
+            for &(_, _, c) in &o.cells {
+                m |= 1u16 << (c.min(15));
+            }
+            m.count_ones() >= 2
+        })
+        .count();
+    if objs.len() > 32 {
+        objs.sort_by(|a, b| {
+            b.area
+                .cmp(&a.area)
+                .then_with(|| a.bbox.cmp(&b.bbox))
+        });
+        objs.truncate(32);
+    }
+    let h = g.height.max(1) as f32;
+    let w = g.width.max(1) as f32;
+    let total_cells = (g.height * g.width).max(1) as f32;
+
+    // Color-label-agnostic frequency ranks within the grid (`0..=9` never leaked directly!).
+    let mut color_counts = [0usize; 10];
+    for &c in &g.cells {
+        if c != bg && (c as usize) < 10 {
+            color_counts[c as usize] += 1;
+        }
+    }
+    let mut active_colors: Vec<(usize, usize)> = color_counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &cnt)| cnt > 0)
+        .map(|(c, &cnt)| (c, cnt))
+        .collect();
+    active_colors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut color_rank = [0.0f32; 10];
+    let n_ac = active_colors.len().max(1) as f32;
+    for (rank, &(c, _)) in active_colors.iter().enumerate() {
+        color_rank[c] = (rank as f32 + 1.0) / n_ac;
+    }
+
+    let mut out = Vec::with_capacity(objs.len());
+    for o in &objs {
+        let (r0, r1, c0, c1) = o.bbox;
+        let bh = (r1.saturating_sub(r0) + 1).max(1);
+        let bw = (c1.saturating_sub(c0) + 1).max(1);
+        let cy = (o.center_r2 as f32) / (2.0 * h);
+        let cx = (o.center_c2 as f32) / (2.0 * w);
+        let h_norm = bh as f32 / h;
+        let w_norm = bw as f32 / w;
+        let area_norm = o.area as f32 / total_cells;
+        let fill_ratio = (o.area as f32 / (bh * bw) as f32).clamp(0.0, 1.0);
+        let aspect = (bh as f32 - bw as f32) / (bh + bw) as f32;
+        let border_t = r0 as f32 / h;
+        let border_b = (g.height.saturating_sub(1).saturating_sub(r1)) as f32 / h;
+        let border_l = c0 as f32 / w;
+        let border_r = (g.width.saturating_sub(1).saturating_sub(c1)) as f32 / w;
+        let min_border = border_t.min(border_b).min(border_l).min(border_r);
+
+        // Local per-object H/V symmetry (palette-agnostic occupancy).
+        let mut occ = vec![false; bh * bw];
+        let mut cmask = 0u16;
+        for &(r, c, col) in &o.cells {
+            if r >= r0 && r <= r1 && c >= c0 && c <= c1 {
+                occ[(r - r0) * bw + (c - c0)] = true;
+            }
+            cmask |= 1u16 << (col.min(15));
+        }
+        let mut sh = 0usize;
+        let mut sv = 0usize;
+        for rr in 0..bh {
+            for cc in 0..bw {
+                if occ[rr * bw + cc] {
+                    if occ[rr * bw + (bw - 1 - cc)] {
+                        sh += 1;
+                    }
+                    if occ[(bh - 1 - rr) * bw + cc] {
+                        sv += 1;
+                    }
+                }
+            }
+        }
+        let denom = o.area.max(1) as f32;
+        let sym_h = sh as f32 / denom;
+        let sym_v = sv as f32 / denom;
+        let has_hole = if o.has_hole { 1.0 } else { 0.0 };
+        let is_rect = if o.is_rect { 1.0 } else { 0.0 };
+        let is_divider = if o.is_divider_h || o.is_divider_v { 1.0 } else { 0.0 };
+        let is_tiny = if o.area <= 1 { 1.0 } else { 0.0 };
+        let cr = if (o.primary_color as usize) < 10 {
+            color_rank[o.primary_color as usize]
+        } else {
+            0.5
+        };
+
+        let raw_f = [
+            cx,
+            cy,
+            w_norm,
+            h_norm,
+            area_norm.sqrt(),
+            fill_ratio,
+            aspect,
+            has_hole,
+            is_rect,
+            sym_h,
+            sym_v,
+        ];
+        let fnrm = raw_f.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+        let mut feat = [0.0f32; 11];
+        for k in 0..11 {
+            feat[k] = raw_f[k] / fnrm;
+        }
+        out.push(ObjectFileDesc {
+            cx,
+            cy,
+            w_norm,
+            h_norm,
+            area_norm,
+            fill_ratio,
+            aspect,
+            has_hole,
+            is_rect,
+            is_divider,
+            is_tiny,
+            border_l,
+            border_r,
+            border_t,
+            border_b,
+            min_border,
+            color_rank_norm: cr,
+            sym_h,
+            sym_v,
+            distinct_colors: cmask.count_ones() as f32,
+            shape_sig: o.shape_sig,
+            primary_color: o.primary_color,
+            area: o.area,
+            bbox: o.bbox,
+            feat,
+        });
+    }
+    (out, multi_color_cnt)
+}
+
+fn pairwise_bbox_clear_norm(a: &ObjectFileDesc, b: &ObjectFileDesc, h: f32, w: f32) -> f32 {
+    let dr = if a.bbox.1 < b.bbox.0 {
+        (b.bbox.0 - a.bbox.1) as f32 / h
+    } else if b.bbox.1 < a.bbox.0 {
+        (a.bbox.0 - b.bbox.1) as f32 / h
+    } else {
+        0.0
+    };
+    let dc = if a.bbox.3 < b.bbox.2 {
+        (b.bbox.2 - a.bbox.3) as f32 / w
+    } else if b.bbox.3 < a.bbox.2 {
+        (a.bbox.2 - b.bbox.3) as f32 / w
+    } else {
+        0.0
+    };
+    dr.hypot(dc)
+}
+
+struct SceneObjStats {
+    mean_min_clear: f32,
+    min_pair_clear: f32,
+    mean_border: f32,
+    border_l: f32,
+    border_r: f32,
+    border_t: f32,
+    border_b: f32,
+    touch_border_frac: f32,
+    centered_frac: f32,
+    spread_r: f32,
+    spread_c: f32,
+    largest_frac: f32,
+    smallest_frac: f32,
+    unique_shape_frac: f32,
+    repeated_shape_frac: f32,
+    hollow_frac: f32,
+    rect_frac: f32,
+    tiny_frac: f32,
+    divider_frac: f32,
+    sym_h_mean: f32,
+    sym_v_mean: f32,
+    fill_mean: f32,
+    area_std: f32,
+    order_c_area: f32,
+    order_r_area: f32,
+    order_c_h: f32,
+    order_r_w: f32,
+    rel14: [f32; 14],
+    anchor6: [f32; 6],
+    colors_per_obj: f32,
+    mono_frac: f32,
+}
+
+fn summarize_object_files(objs: &[ObjectFileDesc], h: f32, w: f32) -> SceneObjStats {
+    let n = objs.len();
+    if n == 0 {
+        return SceneObjStats {
+            mean_min_clear: 0.0,
+            min_pair_clear: 0.0,
+            mean_border: 0.0,
+            border_l: 0.0,
+            border_r: 0.0,
+            border_t: 0.0,
+            border_b: 0.0,
+            touch_border_frac: 0.0,
+            centered_frac: 0.0,
+            spread_r: 0.0,
+            spread_c: 0.0,
+            largest_frac: 0.0,
+            smallest_frac: 0.0,
+            unique_shape_frac: 0.0,
+            repeated_shape_frac: 0.0,
+            hollow_frac: 0.0,
+            rect_frac: 0.0,
+            tiny_frac: 0.0,
+            divider_frac: 0.0,
+            sym_h_mean: 0.0,
+            sym_v_mean: 0.0,
+            fill_mean: 0.0,
+            area_std: 0.0,
+            order_c_area: 0.0,
+            order_r_area: 0.0,
+            order_c_h: 0.0,
+            order_r_w: 0.0,
+            rel14: [0.0; 14],
+            anchor6: [0.0; 6],
+            colors_per_obj: 0.0,
+            mono_frac: 0.0,
+        };
+    }
+    let nf = n as f32;
+    let mean_r = objs.iter().map(|o| o.cy).sum::<f32>() / nf;
+    let mean_c = objs.iter().map(|o| o.cx).sum::<f32>() / nf;
+    let spread_r = (objs.iter().map(|o| (o.cy - mean_r).powi(2)).sum::<f32>() / nf).sqrt();
+    let spread_c = (objs.iter().map(|o| (o.cx - mean_c).powi(2)).sum::<f32>() / nf).sqrt();
+    let mean_area = objs.iter().map(|o| o.area_norm).sum::<f32>() / nf;
+    let area_std = (objs.iter().map(|o| (o.area_norm - mean_area).powi(2)).sum::<f32>() / nf).sqrt();
+
+    let mut max_a = 0usize;
+    let mut min_a = usize::MAX;
+    let mut largest_idx = 0usize;
+    let mut shape_cnts: HashMap<u64, usize> = HashMap::new();
+    for (i, o) in objs.iter().enumerate() {
+        if o.area > max_a {
+            max_a = o.area;
+            largest_idx = i;
+        }
+        min_a = min_a.min(o.area);
+        *shape_cnts.entry(o.shape_sig).or_insert(0) += 1;
+    }
+    let unique_shape = objs
+        .iter()
+        .filter(|o| shape_cnts.get(&o.shape_sig).copied().unwrap_or(0) == 1)
+        .count() as f32
+        / nf;
+    let repeated_shape = 1.0 - unique_shape;
+    let largest_frac = objs.iter().filter(|o| o.area == max_a).count() as f32 / nf;
+    let smallest_frac = objs.iter().filter(|o| o.area == min_a).count() as f32 / nf;
+
+    let mut mean_min_clear = 0.0f32;
+    let mut min_pair_clear = 1.0f32;
+    let mut rel14 = [0.0f32; 14];
+    let mut anchor6 = [0.0f32; 6];
+    let mut ord_ca = 0.0f32;
+    let mut ord_ra = 0.0f32;
+    let mut ord_ch = 0.0f32;
+    let mut ord_rw = 0.0f32;
+    let mut ord_pairs = 0.0f32;
+
+    if n >= 2 {
+        let mut pair_cnt = 0.0f32;
+        for i in 0..n {
+            let mut best_c = 1.5f32;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let clr = pairwise_bbox_clear_norm(&objs[i], &objs[j], h, w);
+                if clr < best_c {
+                    best_c = clr;
+                }
+                if clr < min_pair_clear {
+                    min_pair_clear = clr;
+                }
+                if j > i {
+                    pair_cnt += 1.0;
+                    let a = &objs[i];
+                    let b = &objs[j];
+                    let dr = b.cy - a.cy;
+                    let dc = b.cx - a.cx;
+                    if a.bbox.1 < b.bbox.0 {
+                        rel14[0] += 1.0; // above
+                    }
+                    if b.bbox.1 < a.bbox.0 {
+                        rel14[1] += 1.0; // below
+                    }
+                    if a.bbox.3 < b.bbox.2 {
+                        rel14[2] += 1.0; // left
+                    }
+                    if b.bbox.3 < a.bbox.2 {
+                        rel14[3] += 1.0; // right
+                    }
+                    if dr.abs() <= 0.12 {
+                        rel14[4] += 1.0; // aligned_row
+                    }
+                    if dc.abs() <= 0.12 {
+                        rel14[5] += 1.0; // aligned_col
+                    }
+                    let adj4 = (a.bbox.1 + 1 == b.bbox.0 || b.bbox.1 + 1 == a.bbox.0)
+                        && a.bbox.2 <= b.bbox.3
+                        && b.bbox.2 <= a.bbox.3
+                        || (a.bbox.3 + 1 == b.bbox.2 || b.bbox.3 + 1 == a.bbox.2)
+                            && a.bbox.0 <= b.bbox.1
+                            && b.bbox.0 <= a.bbox.1;
+                    let adj8 = a.bbox.0 <= b.bbox.1 + 1
+                        && b.bbox.0 <= a.bbox.1 + 1
+                        && a.bbox.2 <= b.bbox.3 + 1
+                        && b.bbox.2 <= a.bbox.3 + 1;
+                    if adj4 {
+                        rel14[6] += 1.0;
+                    }
+                    if adj8 {
+                        rel14[7] += 1.0;
+                    }
+                    let enc = (a.bbox.0 >= b.bbox.0
+                        && a.bbox.1 <= b.bbox.1
+                        && a.bbox.2 >= b.bbox.2
+                        && a.bbox.3 <= b.bbox.3)
+                        || (b.bbox.0 >= a.bbox.0
+                            && b.bbox.1 <= a.bbox.1
+                            && b.bbox.2 >= a.bbox.2
+                            && b.bbox.3 <= a.bbox.3);
+                    let ovl = a.bbox.0 <= b.bbox.1
+                        && b.bbox.0 <= a.bbox.1
+                        && a.bbox.2 <= b.bbox.3
+                        && b.bbox.2 <= a.bbox.3;
+                    if enc {
+                        rel14[8] += 1.0;
+                    }
+                    if ovl {
+                        rel14[9] += 1.0;
+                    }
+                    if a.shape_sig == b.shape_sig {
+                        rel14[10] += 1.0;
+                    }
+                    if a.area == b.area {
+                        rel14[11] += 1.0;
+                    }
+                    if a.primary_color == b.primary_color {
+                        rel14[12] += 1.0;
+                    }
+                    if a.has_hole > 0.5 && b.has_hole > 0.5 {
+                        rel14[13] += 1.0;
+                    }
+                    // Monotonic spatial-order Kendall proxy
+                    let da = b.area as f32 - a.area as f32;
+                    let dh = b.h_norm - a.h_norm;
+                    let dw = b.w_norm - a.w_norm;
+                    if dc.abs() > 1e-4 && da.abs() > 1e-4 {
+                        ord_ca += if dc * da > 0.0 { 1.0 } else { -1.0 };
+                    }
+                    if dr.abs() > 1e-4 && da.abs() > 1e-4 {
+                        ord_ra += if dr * da > 0.0 { 1.0 } else { -1.0 };
+                    }
+                    if dc.abs() > 1e-4 && dh.abs() > 1e-4 {
+                        ord_ch += if dc * dh > 0.0 { 1.0 } else { -1.0 };
+                    }
+                    if dr.abs() > 1e-4 && dw.abs() > 1e-4 {
+                        ord_rw += if dr * dw > 0.0 { 1.0 } else { -1.0 };
+                    }
+                    ord_pairs += 1.0;
+                }
+            }
+            mean_min_clear += best_c.min(1.0) / nf;
+        }
+        if pair_cnt > 0.0 {
+            for r in &mut rel14 {
+                *r /= pair_cnt;
+            }
+        }
+        if ord_pairs > 0.0 {
+            ord_ca /= ord_pairs;
+            ord_ra /= ord_pairs;
+            ord_ch /= ord_pairs;
+            ord_rw /= ord_pairs;
+        }
+        // Directed relations relative to largest/divider anchor
+        let anc = &objs[largest_idx];
+        let mut an_n = 0.0f32;
+        for (i, o) in objs.iter().enumerate() {
+            if i == largest_idx {
+                continue;
+            }
+            an_n += 1.0;
+            if o.bbox.1 < anc.bbox.0 {
+                anchor6[0] += 1.0;
+            }
+            if o.bbox.0 > anc.bbox.1 {
+                anchor6[1] += 1.0;
+            }
+            if o.bbox.3 < anc.bbox.2 {
+                anchor6[2] += 1.0;
+            }
+            if o.bbox.2 > anc.bbox.3 {
+                anchor6[3] += 1.0;
+            }
+            if o.bbox.0 >= anc.bbox.0
+                && o.bbox.1 <= anc.bbox.1
+                && o.bbox.2 >= anc.bbox.2
+                && o.bbox.3 <= anc.bbox.3
+            {
+                anchor6[4] += 1.0;
+            }
+            if pairwise_bbox_clear_norm(o, anc, h, w) <= (1.5 / h.min(w)) {
+                anchor6[5] += 1.0;
+            }
+        }
+        if an_n > 0.0 {
+            for a in &mut anchor6 {
+                *a /= an_n;
+            }
+        }
+    } else {
+        min_pair_clear = 0.0;
+    }
+
+    SceneObjStats {
+        mean_min_clear,
+        min_pair_clear: min_pair_clear.min(1.0),
+        mean_border: objs.iter().map(|o| o.min_border).sum::<f32>() / nf,
+        border_l: objs.iter().map(|o| o.border_l).sum::<f32>() / nf,
+        border_r: objs.iter().map(|o| o.border_r).sum::<f32>() / nf,
+        border_t: objs.iter().map(|o| o.border_t).sum::<f32>() / nf,
+        border_b: objs.iter().map(|o| o.border_b).sum::<f32>() / nf,
+        touch_border_frac: objs.iter().filter(|o| o.min_border <= 1e-4).count() as f32 / nf,
+        centered_frac: objs
+            .iter()
+            .filter(|o| (o.cx - 0.5).abs() <= 0.18 && (o.cy - 0.5).abs() <= 0.18)
+            .count() as f32
+            / nf,
+        spread_r,
+        spread_c,
+        largest_frac,
+        smallest_frac,
+        unique_shape_frac: unique_shape,
+        repeated_shape_frac: repeated_shape,
+        hollow_frac: objs.iter().map(|o| o.has_hole).sum::<f32>() / nf,
+        rect_frac: objs.iter().map(|o| o.is_rect).sum::<f32>() / nf,
+        tiny_frac: objs.iter().map(|o| o.is_tiny).sum::<f32>() / nf,
+        divider_frac: objs.iter().map(|o| o.is_divider).sum::<f32>() / nf,
+        sym_h_mean: objs.iter().map(|o| o.sym_h).sum::<f32>() / nf,
+        sym_v_mean: objs.iter().map(|o| o.sym_v).sum::<f32>() / nf,
+        fill_mean: objs.iter().map(|o| o.fill_ratio).sum::<f32>() / nf,
+        area_std,
+        order_c_area: ord_ca,
+        order_r_area: ord_ra,
+        order_c_h: ord_ch,
+        order_r_w: ord_rw,
+        rel14,
+        anchor6,
+        colors_per_obj: objs.iter().map(|o| o.distinct_colors).sum::<f32>() / nf,
+        mono_frac: objs.iter().filter(|o| o.distinct_colors <= 1.0).count() as f32 / nf,
+    }
+}
+
+/// Computes the `268d` pure-delta Visual Object-File transition descriptor (`slots 128..396`)
+/// via innate soft cosine-attention reviewing (`R-371`–`R-374`, zero Hungarian/bipartite matcher,
+/// strictly `0.0` on identity grids and invariant to arbitrary non-bg palette permutation).
+fn encode_object_file_delta_268d(gi: &Grid, go: &Grid) -> [f32; OBJECT_FILE_SUBSPACE_LEN] {
+    if gi == go {
+        return [0.0f32; OBJECT_FILE_SUBSPACE_LEN];
+    }
+    let bg_i = gi.most_frequent_color();
+    let bg_o = go.most_frequent_color();
+    let (in_objs, in_mc) = extract_object_file_descs(gi, bg_i);
+    let (out_objs, out_mc) = extract_object_file_descs(go, bg_o);
+    let hi = gi.height.max(1) as f32;
+    let wi = gi.width.max(1) as f32;
+    let ho = go.height.max(1) as f32;
+    let wo = go.width.max(1) as f32;
+
+    let si = summarize_object_files(&in_objs, hi, wi);
+    let so = summarize_object_files(&out_objs, ho, wo);
+
+    let ni = in_objs.len();
+    let no = out_objs.len();
+    let same_dims = gi.height == go.height && gi.width == go.width;
+
+    // Soft cosine-attention object-file reviewing (exact Slot-Attention / Hopfield inner product).
+    let mut persist_unmoved = 0.0f32;
+    let mut displaced = 0.0f32;
+    let mut recolored_in_place = 0.0f32;
+    let mut deleted = 0.0f32;
+    let mut spawned = 0.0f32;
+    let mut copy_mult = 0.0f32;
+    let mut mean_dr = 0.0f32;
+    let mut mean_dc = 0.0f32;
+    let mut max_dr = 0.0f32;
+    let mut max_dc = 0.0f32;
+    let mut mean_disp = 0.0f32;
+    let mut max_disp = 0.0f32;
+    let mut d_area_m = 0.0f32;
+    let mut d_w_m = 0.0f32;
+    let mut d_h_m = 0.0f32;
+    let mut d_fill_m = 0.0f32;
+    let mut d_aspect_m = 0.0f32;
+    let mut d_hole_filled = 0.0f32;
+    let mut d_hole_created = 0.0f32;
+    let mut d_sym_h_m = 0.0f32;
+    let mut d_sym_v_m = 0.0f32;
+    let mut disp_sq_r = 0.0f32;
+    let mut disp_sq_c = 0.0f32;
+    let mut color_rank_drift_m = 0.0f32;
+    let mut largest_kept = 0.0f32;
+    let mut smallest_kept = 0.0f32;
+    let mut top_kept = 0.0f32;
+    let mut bot_kept = 0.0f32;
+    let mut left_kept = 0.0f32;
+    let mut right_kept = 0.0f32;
+
+    if ni > 0 && no > 0 {
+        let mut sims = vec![0.0f32; ni * no];
+        for (i, a) in in_objs.iter().enumerate() {
+            for (j, b) in out_objs.iter().enumerate() {
+                let mut dot = 0.0f32;
+                for k in 0..11 {
+                    dot += a.feat[k] * b.feat[k];
+                }
+                let shape_b = if a.shape_sig == b.shape_sig { 0.35 } else { 0.0 };
+                let pos_d = (a.cx - b.cx).hypot(a.cy - b.cy);
+                let pos_b = if pos_d < 0.03 { 0.25 } else { 0.0 };
+                sims[i * no + j] = dot + shape_b + pos_b;
+            }
+        }
+        let max_a_in = in_objs.iter().map(|o| o.area).max().unwrap_or(0);
+        let min_a_in = in_objs.iter().map(|o| o.area).min().unwrap_or(0);
+        let min_r_in = in_objs.iter().map(|o| o.cy).fold(f32::INFINITY, f32::min);
+        let max_r_in = in_objs.iter().map(|o| o.cy).fold(f32::NEG_INFINITY, f32::max);
+        let min_c_in = in_objs.iter().map(|o| o.cx).fold(f32::INFINITY, f32::min);
+        let max_c_in = in_objs.iter().map(|o| o.cx).fold(f32::NEG_INFINITY, f32::max);
+
+        let mut in_att_mass = vec![0.0f32; ni];
+        let beta = 8.0f32;
+        for (i, a) in in_objs.iter().enumerate() {
+            let row = &sims[i * no..(i + 1) * no];
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut z = 0.0f32;
+            let mut best_j = 0usize;
+            for (j, &v) in row.iter().enumerate() {
+                z += ((v - m) * beta).exp();
+                if v == m {
+                    best_j = j;
+                }
+            }
+            let z_inv = 1.0 / z.max(1e-8);
+            let mut exp_cx = 0.0f32;
+            let mut exp_cy = 0.0f32;
+            let mut exp_area = 0.0f32;
+            let mut exp_w = 0.0f32;
+            let mut exp_h = 0.0f32;
+            let mut exp_fill = 0.0f32;
+            let mut exp_asp = 0.0f32;
+            let mut exp_hole = 0.0f32;
+            let mut exp_sh = 0.0f32;
+            let mut exp_sv = 0.0f32;
+            let mut exp_cr = 0.0f32;
+            for (j, b) in out_objs.iter().enumerate() {
+                let w_ij = ((row[j] - m) * beta).exp() * z_inv;
+                exp_cx += w_ij * b.cx;
+                exp_cy += w_ij * b.cy;
+                exp_area += w_ij * b.area_norm;
+                exp_w += w_ij * b.w_norm;
+                exp_h += w_ij * b.h_norm;
+                exp_fill += w_ij * b.fill_ratio;
+                exp_asp += w_ij * b.aspect;
+                exp_hole += w_ij * b.has_hole;
+                exp_sh += w_ij * b.sym_h;
+                exp_sv += w_ij * b.sym_v;
+                exp_cr += w_ij * b.color_rank_norm;
+            }
+            let dr = exp_cy - a.cy;
+            let dc = exp_cx - a.cx;
+            let dm = dr.hypot(dc);
+            let matched_ok = m >= 0.88;
+            let b_best = &out_objs[best_j];
+            if matched_ok {
+                if dm < 0.04 {
+                    if (b_best.color_rank_norm - a.color_rank_norm).abs() > 0.05
+                        || (same_dims && b_best.primary_color != a.primary_color)
+                    {
+                        recolored_in_place += 1.0;
+                    } else {
+                        persist_unmoved += 1.0;
+                    }
+                } else {
+                    displaced += 1.0;
+                }
+                if a.area == max_a_in {
+                    largest_kept += 1.0;
+                }
+                if a.area == min_a_in {
+                    smallest_kept += 1.0;
+                }
+                if (a.cy - min_r_in).abs() < 1e-4 {
+                    top_kept += 1.0;
+                }
+                if (a.cy - max_r_in).abs() < 1e-4 {
+                    bot_kept += 1.0;
+                }
+                if (a.cx - min_c_in).abs() < 1e-4 {
+                    left_kept += 1.0;
+                }
+                if (a.cx - max_c_in).abs() < 1e-4 {
+                    right_kept += 1.0;
+                }
+            } else {
+                deleted += 1.0;
+            }
+            mean_dr += dr;
+            mean_dc += dc;
+            disp_sq_r += dr * dr;
+            disp_sq_c += dc * dc;
+            if dr.abs() > max_dr.abs() {
+                max_dr = dr;
+            }
+            if dc.abs() > max_dc.abs() {
+                max_dc = dc;
+            }
+            mean_disp += dm;
+            max_disp = max_disp.max(dm);
+            d_area_m += exp_area - a.area_norm;
+            d_w_m += exp_w - a.w_norm;
+            d_h_m += exp_h - a.h_norm;
+            d_fill_m += exp_fill - a.fill_ratio;
+            d_aspect_m += exp_asp - a.aspect;
+            if a.has_hole > 0.5 && exp_hole < 0.35 {
+                d_hole_filled += 1.0;
+            } else if a.has_hole < 0.5 && exp_hole > 0.65 {
+                d_hole_created += 1.0;
+            }
+            d_sym_h_m += exp_sh - a.sym_h;
+            d_sym_v_m += exp_sv - a.sym_v;
+            color_rank_drift_m += (exp_cr - a.color_rank_norm).abs();
+        }
+        for j in 0..no {
+            let mut m = f32::NEG_INFINITY;
+            let mut best_i = 0usize;
+            for i in 0..ni {
+                let v = sims[i * no + j];
+                if v > m {
+                    m = v;
+                    best_i = i;
+                }
+            }
+            if m < 0.88 {
+                spawned += 1.0;
+            } else {
+                in_att_mass[best_i] += 1.0;
+            }
+        }
+        let excess: f32 = in_att_mass.iter().map(|&c| (c - 1.0).max(0.0)).sum();
+        copy_mult = (excess / no as f32).clamp(0.0, 1.0);
+
+        let inv_i = 1.0 / ni as f32;
+        let inv_o = 1.0 / no as f32;
+        persist_unmoved *= inv_i;
+        displaced *= inv_i;
+        recolored_in_place *= inv_i;
+        deleted *= inv_i;
+        spawned *= inv_o;
+        mean_dr *= inv_i;
+        mean_dc *= inv_i;
+        mean_disp *= inv_i;
+        d_area_m *= inv_i;
+        d_w_m *= inv_i;
+        d_h_m *= inv_i;
+        d_fill_m *= inv_i;
+        d_aspect_m *= inv_i;
+        d_hole_filled *= inv_i;
+        d_hole_created *= inv_i;
+        d_sym_h_m *= inv_i;
+        d_sym_v_m *= inv_i;
+        color_rank_drift_m *= inv_i;
+        disp_sq_r = (disp_sq_r * inv_i - mean_dr * mean_dr).max(0.0).sqrt();
+        disp_sq_c = (disp_sq_c * inv_i - mean_dc * mean_dc).max(0.0).sqrt();
+        largest_kept = largest_kept.min(1.0);
+        smallest_kept = smallest_kept.min(1.0);
+        top_kept = top_kept.min(1.0);
+        bot_kept = bot_kept.min(1.0);
+        left_kept = left_kept.min(1.0);
+        right_kept = right_kept.min(1.0);
+    } else if ni > 0 {
+        deleted = 1.0;
+    } else if no > 0 {
+        spawned = 1.0;
+    }
+
+    let coherent_motion = mean_dr.hypot(mean_dc) / (mean_disp + 1e-4);
+    let axis_bias = (mean_dc.abs() - mean_dr.abs()) / (mean_dc.abs() + mean_dr.abs() + 1e-4);
+    let cnt_delta = (no as f32 - ni as f32) / ni.max(no).max(1) as f32;
+    let log_cnt = (((no + 1) as f32 / (ni + 1) as f32).ln() * 0.5).clamp(-1.0, 1.0);
+
+    let mut out = [0.0f32; OBJECT_FILE_SUBSPACE_LEN];
+
+    // Block 1 (0..64 -> slots 128..192): Object-File Persistence, Motion & Clearance Deltas
+    out[0] = persist_unmoved;
+    out[1] = displaced;
+    out[2] = recolored_in_place;
+    out[3] = deleted;
+    out[4] = spawned;
+    out[5] = copy_mult;
+    out[6] = (mean_dr * 2.5).clamp(-1.0, 1.0);
+    out[7] = (mean_dc * 2.5).clamp(-1.0, 1.0);
+    out[8] = (max_dr * 2.0).clamp(-1.0, 1.0);
+    out[9] = (max_dc * 2.0).clamp(-1.0, 1.0);
+    out[10] = (mean_disp * 2.5).clamp(0.0, 1.0);
+    out[11] = (max_disp * 2.0).clamp(0.0, 1.0);
+    out[12] = axis_bias.clamp(-1.0, 1.0);
+    out[13] = (disp_sq_r * 3.0).clamp(0.0, 1.0);
+    out[14] = (disp_sq_c * 3.0).clamp(0.0, 1.0);
+    out[15] = coherent_motion.clamp(0.0, 1.0);
+    out[16] = ((so.mean_border - si.mean_border) * 3.0).clamp(-1.0, 1.0);
+    out[17] = ((so.border_l - si.border_l) * 3.0).clamp(-1.0, 1.0);
+    out[18] = ((so.border_r - si.border_r) * 3.0).clamp(-1.0, 1.0);
+    out[19] = ((so.border_t - si.border_t) * 3.0).clamp(-1.0, 1.0);
+    out[20] = ((so.border_b - si.border_b) * 3.0).clamp(-1.0, 1.0);
+    out[21] = (so.touch_border_frac - si.touch_border_frac).clamp(-1.0, 1.0);
+    out[22] = (so.centered_frac - si.centered_frac).clamp(-1.0, 1.0);
+    out[23] = ((so.mean_min_clear - si.mean_min_clear) * 3.0).clamp(-1.0, 1.0);
+    out[24] = ((so.min_pair_clear - si.min_pair_clear) * 3.0).clamp(-1.0, 1.0);
+    out[25] = ((so.spread_r - si.spread_r) * 3.0).clamp(-1.0, 1.0);
+    out[26] = ((so.spread_c - si.spread_c) * 3.0).clamp(-1.0, 1.0);
+    out[27] = (d_area_m * 4.0).clamp(-1.0, 1.0);
+    out[28] = (d_w_m * 3.0).clamp(-1.0, 1.0);
+    out[29] = (d_h_m * 3.0).clamp(-1.0, 1.0);
+    out[30] = (d_fill_m * 2.0).clamp(-1.0, 1.0);
+    out[31] = (d_aspect_m * 2.0).clamp(-1.0, 1.0);
+    out[32] = d_hole_filled;
+    out[33] = d_hole_created;
+    out[34] = (d_sym_h_m * 2.0).clamp(-1.0, 1.0);
+    out[35] = (d_sym_v_m * 2.0).clamp(-1.0, 1.0);
+    out[36] = cnt_delta;
+    out[37] = log_cnt;
+    out[38] = if ni > 1 && no == 1 { 1.0 } else { 0.0 };
+    out[39] = if ni == 1 && no > 1 { 1.0 } else { 0.0 };
+    out[40] = if ni == no && ni > 0 { 1.0 } else { 0.0 };
+    out[41] = if same_dims { 0.0 } else { ((ho / hi) - 1.0).clamp(-1.0, 1.0) };
+    out[42] = if same_dims { 0.0 } else { ((wo / wi) - 1.0).clamp(-1.0, 1.0) };
+    out[43] = ((out_mc as f32 - in_mc as f32) / (in_mc.max(out_mc).max(1) as f32)).clamp(-1.0, 1.0);
+    out[44] = (color_rank_drift_m * 2.0).clamp(0.0, 1.0);
+    out[45] = (-out[16]).max(0.0); // approached boundary
+    out[46] = out[16].max(0.0); // retreated from boundary
+    out[47] = (-out[23]).max(0.0); // moved closer to peer objects
+    out[48] = out[23].max(0.0); // spread away from peer objects
+    out[49] = out[27].max(0.0); // objects grew
+    out[50] = (-out[27]).max(0.0); // objects shrank
+    out[51] = out[6].max(0.0); // moved down
+    out[52] = (-out[6]).max(0.0); // moved up
+    out[53] = out[7].max(0.0); // moved right
+    out[54] = (-out[7]).max(0.0); // moved left
+    out[55] = if displaced > 0.15 && deleted < 0.15 && spawned < 0.15 { 1.0 } else { 0.0 };
+    out[56] = if recolored_in_place > 0.15 && displaced < 0.10 { 1.0 } else { 0.0 };
+    out[57] = if deleted > 0.15 && spawned < 0.10 { 1.0 } else { 0.0 };
+    out[58] = if spawned > 0.15 && deleted < 0.10 { 1.0 } else { 0.0 };
+    out[59] = if d_hole_filled > 0.10 { 1.0 } else { 0.0 };
+    out[60] = ((so.fill_mean - si.fill_mean) * 2.0).clamp(-1.0, 1.0);
+    out[61] = ((so.sym_h_mean - si.sym_h_mean) * 2.0).clamp(-1.0, 1.0);
+    out[62] = ((so.sym_v_mean - si.sym_v_mean) * 2.0).clamp(-1.0, 1.0);
+    out[63] = ((so.area_std - si.area_std) * 4.0).clamp(-1.0, 1.0);
+
+    // Block 2 (64..128 -> slots 192..256): Object-File Structural Role & Order Deltas
+    out[64] = (so.largest_frac - si.largest_frac).clamp(-1.0, 1.0);
+    out[65] = (so.smallest_frac - si.smallest_frac).clamp(-1.0, 1.0);
+    out[66] = largest_kept - smallest_kept;
+    out[67] = smallest_kept - largest_kept;
+    out[68] = (so.unique_shape_frac - si.unique_shape_frac).clamp(-1.0, 1.0);
+    out[69] = (so.repeated_shape_frac - si.repeated_shape_frac).clamp(-1.0, 1.0);
+    out[70] = (so.hollow_frac - si.hollow_frac).clamp(-1.0, 1.0);
+    out[71] = (so.rect_frac - si.rect_frac).clamp(-1.0, 1.0);
+    out[72] = (so.tiny_frac - si.tiny_frac).clamp(-1.0, 1.0);
+    out[73] = (so.divider_frac - si.divider_frac).clamp(-1.0, 1.0);
+    out[74] = top_kept - bot_kept;
+    out[75] = left_kept - right_kept;
+    out[76] = if deleted > 0.10 { largest_kept } else { 0.0 };
+    out[77] = if deleted > 0.10 { smallest_kept } else { 0.0 };
+    out[78] = if deleted > 0.10 { top_kept } else { 0.0 };
+    out[79] = if deleted > 0.10 { bot_kept } else { 0.0 };
+    out[80] = if deleted > 0.10 { left_kept } else { 0.0 };
+    out[81] = if deleted > 0.10 { right_kept } else { 0.0 };
+    out[82] = (so.order_c_area - si.order_c_area).clamp(-1.0, 1.0);
+    out[83] = (so.order_r_area - si.order_r_area).clamp(-1.0, 1.0);
+    out[84] = (so.order_c_h - si.order_c_h).clamp(-1.0, 1.0);
+    out[85] = (so.order_r_w - si.order_r_w).clamp(-1.0, 1.0);
+    out[86] = (so.order_c_area.abs() - si.order_c_area.abs()).clamp(-1.0, 1.0);
+    out[87] = (so.order_r_area.abs() - si.order_r_area.abs()).clamp(-1.0, 1.0);
+    out[88] = (so.order_c_h.abs() - si.order_c_h.abs()).clamp(-1.0, 1.0);
+    out[89] = (so.order_r_w.abs() - si.order_r_w.abs()).clamp(-1.0, 1.0);
+    // Role-change conjunctions (filtered by role vs transformed by role)
+    out[90] = deleted * (-out[72]).max(0.0); // tiny 1px noise cleaned up
+    out[91] = deleted * (-out[70]).max(0.0); // hollow objects removed
+    out[92] = deleted * out[70].max(0.0); // non-hollow objects removed
+    out[93] = deleted * (-out[68]).max(0.0); // unique-shape objects removed
+    out[94] = deleted * out[68].max(0.0); // repeated-shape objects removed
+    out[95] = deleted * (-out[71]).max(0.0); // rect objects removed
+    out[96] = deleted * out[71].max(0.0); // non-rect objects removed
+    out[97] = recolored_in_place * (1.0 - persist_unmoved).clamp(0.0, 1.0); // global recolor
+    out[98] = recolored_in_place * persist_unmoved; // subset selective recolor
+    out[99] = if so.area_std < si.area_std - 0.01 { 1.0 } else { 0.0 }; // regularized sizes
+    out[100] = if so.spread_r < si.spread_r - 0.04 { 1.0 } else { 0.0 }; // aligned into row
+    out[101] = if so.spread_c < si.spread_c - 0.04 { 1.0 } else { 0.0 }; // aligned into col
+    // Signed + rectified delta copies for high-signal role indicators (102..128)
+    for k in 0..13 {
+        let v = out[64 + k];
+        out[102 + 2 * k] = v.max(0.0);
+        out[102 + 2 * k + 1] = (-v).max(0.0);
+    }
+
+    // Block 3 (128..192 -> slots 256..320): Pairwise Relational-Graph Deltas (`R-372`, `R-373`)
+    for k in 0..14 {
+        let d = (so.rel14[k] - si.rel14[k]).clamp(-1.0, 1.0);
+        out[128 + k] = d;
+        out[142 + 2 * k] = d.max(0.0);
+        out[142 + 2 * k + 1] = (-d).max(0.0);
+    }
+    // 170..182: anchor-relative directed relation deltas + rectified
+    for k in 0..6 {
+        let d = (so.anchor6[k] - si.anchor6[k]).clamp(-1.0, 1.0);
+        out[170 + k] = d;
+        out[176 + k] = d.abs();
+    }
+    // 182..192: color-partition & structural equivalence deltas
+    out[182] = ((so.colors_per_obj - si.colors_per_obj) * 0.5).clamp(-1.0, 1.0);
+    out[183] = (so.mono_frac - si.mono_frac).clamp(-1.0, 1.0);
+    out[184] = (si.mono_frac - so.mono_frac).clamp(-1.0, 1.0);
+    out[185] = out[128 + 10]; // same_shape relation gain
+    out[186] = out[128 + 11]; // same_area relation gain
+    out[187] = out[128 + 12]; // same_color relation gain
+    out[188] = out[128 + 8]; // enclosed_in_bbox gain
+    out[189] = out[128 + 6] + out[128 + 7]; // adjacency/contact gain
+    out[190] = out[128 + 4] + out[128 + 5]; // alignment gain
+    out[191] = out[128] - out[128 + 1] + out[128 + 2] - out[128 + 3]; // directional order shift
+
+    // Block 4 (192..268 -> slots 320..396): Shared 3D Video <-> 2D Visual Kinematic Bridge
+    let order_gain = (out[86] + out[87] + out[88] + out[89]) * 0.5;
+    let sym_gain = ((so.sym_h_mean - si.sym_h_mean) + (so.sym_v_mean - si.sym_v_mean)).clamp(-1.0, 1.0);
+    let shared = SharedObjectFileDeltaSummary {
+        active_count_delta: cnt_delta,
+        persist_frac: persist_unmoved,
+        displaced_frac: displaced,
+        appeared_frac: spawned,
+        disappeared_frac: deleted,
+        mean_disp_x: (mean_dc * 2.5).clamp(-1.0, 1.0),
+        mean_disp_y: (mean_dr * 2.5).clamp(-1.0, 1.0),
+        mean_disp_mag: (mean_disp * 2.5).clamp(0.0, 1.0),
+        max_disp_mag: (max_disp * 2.0).clamp(0.0, 1.0),
+        axis_align_x_vs_y: axis_bias,
+        coherent_motion,
+        boundary_clearance_delta: ((so.mean_border - si.mean_border) * 3.0).clamp(-1.0, 1.0),
+        touched_boundary_delta: (so.touch_border_frac - si.touch_border_frac).clamp(-1.0, 1.0),
+        centered_delta: (so.centered_frac - si.centered_frac).clamp(-1.0, 1.0),
+        pair_min_clearance_delta: ((so.mean_min_clear - si.mean_min_clear) * 3.0).clamp(-1.0, 1.0),
+        pair_contact_delta: (so.rel14[6] - si.rel14[6] + so.rel14[7] - si.rel14[7]).clamp(-1.0, 1.0),
+        causal_reach_proxy: (so.rel14[7] - si.rel14[7]).max(0.0),
+        enclosure_or_occlusion_delta: (so.rel14[8] - si.rel14[8] + so.hollow_frac - si.hollow_frac).clamp(-1.0, 1.0),
+        occluded_continuity_proxy: (d_hole_filled + (so.rel14[8] - si.rel14[8]).max(0.0)).clamp(0.0, 1.0),
+        depth_or_overlap_order_delta: (so.rel14[9] - si.rel14[9]).clamp(-1.0, 1.0),
+        appearance_drift_in_place: recolored_in_place,
+        appearance_stability: (persist_unmoved + displaced - recolored_in_place).clamp(0.0, 1.0),
+        radius_or_area_growth: (d_area_m * 4.0).clamp(0.0, 1.0),
+        radius_or_area_shrink: (-d_area_m * 4.0).clamp(0.0, 1.0),
+        symmetry_gain: sym_gain,
+        periodicity_or_repetition_gain: (so.repeated_shape_frac - si.repeated_shape_frac + copy_mult).clamp(-1.0, 1.0),
+        spatial_order_gain: order_gain.clamp(-1.0, 1.0),
+        copy_multiplicity_delta: copy_mult,
+    };
+    let bridge76 = encode_shared_object_file_kinematic_bridge_76d(&shared);
+    out[192..268].copy_from_slice(&bridge76);
+    out
+}
+
+/// Full `512d` pure-delta residual, Visual Object-File (`M141-1`) & topological descriptor (`M129k-1`, `R-329`, `R-371`–`R-374`).
 ///
 /// Shares one exact metric space across root tasks (`task_graph_delta_512d`), intermediate
-/// search residuals `(S_t -> Goal)`, Dream/Play step keys, and operator `effect_delta_vec` rows.
-/// Dims `0..120` store mean `z_out - z_in`, `120..128` store compact pure-delta structural
-/// constraint channels matching `task_pure_delta_128d`, `128..396` remain strictly `0.0`
-/// (excluding uncentered scene appearance so Hopfield retrieves by transformation delta, `R-329`),
-/// and `396..512` (116d) store L2-balanced Euler/enclosure, symmetry, ray-gap, 2D periodic
-/// autocorrelation, component count/size/color/quantile, and signed `4x4` spatial diff channels.
+/// search residuals `(S_t -> Goal)`, Dream/Play step keys, `M139` 3D video object-file trajectories,
+/// and operator `effect_delta_vec` rows.
+/// - `0..120`: mean `z_out - z_in`
+/// - `120..128`: compact pure-delta structural constraint channels matching `task_pure_delta_128d`
+/// - `128..396` (`268d`, `M141-1`): strictly pure-delta, color-label-agnostic Visual Object-File
+///   transition subspace (persistence/motion/clearance `128..192`, role/order `192..256`,
+///   pairwise relational graph `256..320`, shared 3D-video<->2D-visual kinematic bridge `320..396`;
+///   strictly `0.0` on identity grids)
+/// - `396..512` (`116d`): L2-balanced Euler/enclosure, symmetry, ray-gap, 2D periodic
+///   autocorrelation, component count/size/color/quantile, and signed `4x4` spatial diff channels.
 pub fn encode_residual_512d(cur_grids: &[Grid], goal_grids: &[Grid]) -> Vec<f32> {
     let n = cur_grids.len().min(goal_grids.len());
     if n == 0 {
@@ -5003,6 +6035,7 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
     let n_f = pairs.len() as f32;
     let inv = 1.0 / n_f;
     let mut ctx = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    let mut obj_delta = [0.0f32; OBJECT_FILE_SUBSPACE_LEN];
     let mut tail = [0.0f32; 116];
 
     let mut all_smaller = true;
@@ -5026,6 +6059,10 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
         let so = encode_grid_topo_summary(go, bg);
         for d in 0..120 {
             ctx[d] += (so.z120[d] - si.z120[d]) * inv;
+        }
+        let od = encode_object_file_delta_268d(gi, go);
+        for k in 0..OBJECT_FILE_SUBSPACE_LEN {
+            obj_delta[k] += od[k] * inv;
         }
 
         let same_dim = gi.height == go.height && gi.width == go.width;
@@ -5277,8 +6314,7 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
         }
     }
 
-    // Slots 120..128: compact pure-delta structural constraints matching `task_pure_delta_128d`
-    // (`128..396` stays strictly zero so Hopfield retrieves by transformation delta, R-329).
+    // Slots 120..128: compact pure-delta structural constraints matching `task_pure_delta_128d`.
     ctx[120] = (all_smaller as i32 - all_larger as i32) as f32 * 0.35;
     ctx[121] = if all_1x1 { 0.35 } else { 0.0 };
     ctx[122] = if all_height_1 { 0.35 } else { 0.0 };
@@ -5288,6 +6324,15 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
     ctx[126] = if all_tile_h2 || all_tile_v2 || all_tile_2x2 { 0.35 } else { 0.0 };
     ctx[127] = (if has_divider_all || has_hollow_all { 0.20 } else { 0.0 })
         + fg_ratio_delta * 0.35;
+
+    // Slots 128..396 (268d, M141-1): L2-balanced pure-delta Visual Object-File subspace.
+    let onorm = obj_delta.iter().map(|&x| x * x).sum::<f32>().sqrt();
+    if onorm > 1e-6 {
+        let oscale = 1.15 / onorm;
+        for (i, &val) in obj_delta.iter().enumerate() {
+            ctx[OBJECT_FILE_SUBSPACE_START + i] = val * oscale;
+        }
+    }
 
     // Balance the 116d topological tail to norm 1.60 so transformation invariants lead cosine!
     let tnorm = tail.iter().map(|&x| x * x).sum::<f32>().sqrt();
@@ -6499,7 +7544,7 @@ mod tests {
         let v_per = encode_residual_512d(&[per_in], &[per_out]);
         let v_per2 = encode_residual_512d(&[per_in2], &[per_out2]);
         let v_shr = encode_residual_512d(std::slice::from_ref(&sh_base), &[sh_right]);
-        let v_shl = encode_residual_512d(&[sh_base], &[sh_left]);
+        let v_shl = encode_residual_512d(std::slice::from_ref(&sh_base), &[sh_left]);
 
         for v in [&v_enc, &v_ray, &v_sym, &v_per, &v_shr, &v_shl] {
             assert_eq!(v.len(), DEFAULT_CONCEPT_DIM);
@@ -6508,11 +7553,15 @@ mod tests {
             assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
             let tail_l2: f32 = v[396..512].iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!(tail_l2 > 0.25, "expected active 396..512 tail, got {tail_l2}");
-            assert!(
-                v[128..396].iter().all(|&x| x == 0.0),
-                "R-329 pure-delta invariant: uncentered 128..396 dims must be 0.0"
-            );
+            let obj_l2: f32 = v[128..396].iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(obj_l2 > 0.25, "expected active M141-1 128..396 object-file subspace, got {obj_l2}");
         }
+        // R-329 pure-delta invariant: identity transformation has strictly zero 128..396 object-file delta.
+        let v_id = encode_residual_512d(std::slice::from_ref(&sh_base), std::slice::from_ref(&sh_base));
+        assert!(
+            v_id[128..396].iter().all(|&x| x == 0.0),
+            "R-329 pure-delta invariant: identity 128..396 dims must be strictly 0.0"
+        );
 
         let fams = [
             ("enc", &v_enc, &v_enc2),
@@ -6553,6 +7602,102 @@ mod tests {
         assert!(
             1.0 - sh_cos > 0.35,
             "+dc vs -dc must separate cleanly: cos={sh_cos:.3}"
+        );
+    }
+
+    #[test]
+    fn m141_1_object_file_pure_delta_subspace_separates_transforms_and_is_color_invariant() {
+        let cos_slice = |a: &[f32], b: &[f32]| -> f32 {
+            let dot: f32 = a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum();
+            let na: f32 = a.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
+            let nb: f32 = b.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-8);
+            dot / (na * nb)
+        };
+        // Slide-to-boundary vs its palette-permuted twin
+        let sl_a_in = grid_from_str(&[
+            ".......",
+            "..11...",
+            "..11...",
+            ".......",
+        ]);
+        let sl_a_out = grid_from_str(&[
+            ".......",
+            ".....11",
+            ".....11",
+            ".......",
+        ]);
+        let sl_b_in = grid_from_str(&[
+            ".......",
+            "..77...",
+            "..77...",
+            ".......",
+        ]);
+        let sl_b_out = grid_from_str(&[
+            ".......",
+            ".....77",
+            ".....77",
+            ".......",
+        ]);
+        // Delete smallest object
+        let del_in = grid_from_str(&[
+            "111..2.",
+            "111....",
+            "111....",
+        ]);
+        let del_out = grid_from_str(&[
+            "111....",
+            "111....",
+            "111....",
+        ]);
+        // In-place recolor
+        let rec_in = grid_from_str(&[
+            ".......",
+            "..11...",
+            "..11...",
+            ".......",
+        ]);
+        let rec_out = grid_from_str(&[
+            ".......",
+            "..33...",
+            "..33...",
+            ".......",
+        ]);
+        let v_sl_a = encode_residual_512d(&[sl_a_in], &[sl_a_out]);
+        let v_sl_b = encode_residual_512d(&[sl_b_in], &[sl_b_out]);
+        let v_del = encode_residual_512d(&[del_in], &[del_out]);
+        let v_rec = encode_residual_512d(&[rec_in], &[rec_out]);
+
+        let perm_cos = cos_slice(&v_sl_a[128..396], &v_sl_b[128..396]);
+        assert!(
+            perm_cos > 0.999,
+            "128..396 object-file delta must be color-permutation invariant, got {perm_cos:.4}"
+        );
+        let c_sl_del = cos_slice(&v_sl_a[128..396], &v_del[128..396]);
+        let c_sl_rec = cos_slice(&v_sl_a[128..396], &v_rec[128..396]);
+        assert!(
+            c_sl_del < 0.45 && c_sl_rec < 0.45,
+            "slide must separate cleanly from delete ({c_sl_del:.3}) and recolor ({c_sl_rec:.3})"
+        );
+        // Verify 3D kinematic bridge alignment with 2D slide-to-boundary (`320..396`).
+        let video_slide = SharedObjectFileDeltaSummary {
+            persist_frac: 0.0,
+            displaced_frac: 1.0,
+            mean_disp_x: 0.8,
+            mean_disp_mag: 0.8,
+            max_disp_mag: 0.8,
+            axis_align_x_vs_y: 1.0,
+            coherent_motion: 1.0,
+            boundary_clearance_delta: -0.6,
+            touched_boundary_delta: 1.0,
+            appearance_stability: 1.0,
+            ..Default::default()
+        };
+        let vb = encode_shared_object_file_kinematic_bridge_76d(&video_slide);
+        let bridge_slide_cos = cos_slice(&vb, &v_sl_a[320..396]);
+        let bridge_del_cos = cos_slice(&vb, &v_del[320..396]);
+        assert!(
+            bridge_slide_cos > 0.55 && bridge_slide_cos > bridge_del_cos + 0.30,
+            "3D video slide bridge must align with 2D slide ({bridge_slide_cos:.3}) > delete ({bridge_del_cos:.3})"
         );
     }
 }

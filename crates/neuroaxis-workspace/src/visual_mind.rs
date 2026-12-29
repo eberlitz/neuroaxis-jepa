@@ -954,14 +954,18 @@ impl LiveVisualConceptReasoner {
         let mut dream_proposer = None;
         if run_dream_play {
             if let Some(ref mreg) = self.micro_reg {
-                let mut analogy_mem = AssociativeMemory::new(memory.dim());
-                let _ = crate::video_concepts::seed_video_to_grid_cross_domain_analogies(
-                    &mut analogy_mem,
+                // M141-2: Bridge M139 3D persistent slot-track object-files into live
+                // `memory.hopfield_step_bank` (`is_imagination = true`, strictly M67 == 0)
+                // and ground cross-domain analogies without throwing away the result.
+                let _ = crate::video_concepts::seed_video_object_files_into_hopfield(
+                    memory,
                     mreg,
-                    dream_seed ^ 0x1393,
-                    epoch,
+                    self.og_reg.as_ref(),
+                    dream_seed ^ 0x1412,
+                    32,
                 );
                 let (dp, drep) = run_helmholtz_play_dream_phase(memory, mreg, dream_seed, 24);
+                memory.rebuild_hopfield_csls_cohorts(10);
                 dream_skills_l1 = drep.dream_skills_l1;
                 dream_skills_l2 = drep.dream_skills_l2;
                 m67_wake_imagination_traces += drep.wake_traces_imagination;

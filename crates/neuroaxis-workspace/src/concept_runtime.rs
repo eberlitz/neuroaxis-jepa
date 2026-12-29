@@ -1453,6 +1453,31 @@ pub fn retrieve_associative_operators(
     )
 }
 
+/// Retrieves top-K Wake episodic `ConceptExpr` cases matching `query_512d` (`M141-2`, `R-363`/`R-372`).
+pub fn retrieve_associative_episodes(
+    mem: &AssociativeMemory,
+    query_512d: &[f32],
+    cfg: AssociativeSearchConfig,
+    top_k: usize,
+) -> Vec<(neuroaxis_core::ConceptExpr, f32, f32)> {
+    if !cfg.enabled || mem.hopfield_step_bank().episode_count() == 0 {
+        return Vec::new();
+    }
+    mem.retrieve_hopfield_episodes(query_512d, cfg.use_csls, top_k)
+}
+
+/// Estimates Hopfield Value-to-Go (`[0.0, 1.0]`) for an intermediate residual `(S_t -> Goal)` (`M141-3`).
+pub fn associative_value_to_go(
+    mem: &AssociativeMemory,
+    query_512d: &[f32],
+    cfg: AssociativeSearchConfig,
+) -> f32 {
+    if !cfg.enabled || mem.hopfield_step_bank().is_empty() {
+        return 0.0;
+    }
+    mem.hopfield_value_to_go(query_512d, cfg.use_csls)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

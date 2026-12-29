@@ -98,7 +98,7 @@ use crate::concept_arc_bench::{
 };
 use crate::concept_runtime::{
     AssociativeSearchConfig, HJepaMacroPredictor, JepaProgramProposer,
-    retrieve_associative_operators,
+    retrieve_associative_episodes, retrieve_associative_operators,
 };
 use crate::discourse_planner::MemoryTomUnfoldResolver;
 use crate::object_graph::{
@@ -3369,7 +3369,11 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             .and_then(|r| r.scores.get(&p.concept_id).copied())
             .map(|a| 0.35 * (a.clamp(0.48, 0.92) - 0.5))
             .unwrap_or(0.0);
-        let cos_delta = cosine_delta_prefix(&task_delta, &p.effect_delta_vec);
+        let cos_delta = if p.effect_delta_vec.len() == task_ctx.len() {
+            cosine_similarity(&task_ctx, &p.effect_delta_vec)
+        } else {
+            cosine_delta_prefix(&task_delta, &p.effect_delta_vec)
+        };
         let hjepa_gain = if use_jepa {
             h_jepa
                 .and_then(|m| m.get(&p.concept_id))
@@ -4492,7 +4496,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                 // M129k-3: Hebbian spreading activation intersected with residual 512d retrieval
                 // shadows `op_prior` cleanly across all renders/sorts/folds/slices/filters/transforms!
                 let prev_op_obj = crate::visual_micro_kernel::expr_tail_concept(&node.expr);
-                let obj_assoc_map: Option<HashMap<ConceptId, f32>> =
+                let obj_assoc_pair: Option<(HashMap<ConceptId, f32>, f32)> =
                     if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
                         c.enabled && !m.hopfield_step_bank().is_empty()
                     }) {
@@ -4501,7 +4505,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         let gkey = hash_grid_batch_128(&cur_grids);
                         let cache_key = (gkey, prev_op_obj);
                         if let Some(hit) = residual_assoc_cache.get(&cache_key) {
-                            Some(hit.scores.clone())
+                            Some((hit.scores.clone(), hit.confidence))
                         } else if residual_assoc_cache.len() < 48 {
                             let res512 = encode_residual_512d(&cur_grids, &target_grids_ref);
                             let computed = retrieve_associative_operators(
@@ -4511,15 +4515,17 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                                 Some(&active_all_skill_ids),
                                 acfg,
                             );
-                            let m = computed.scores.clone();
+                            let pair = (computed.scores.clone(), computed.confidence);
                             residual_assoc_cache.insert(cache_key, computed);
-                            Some(m)
+                            Some(pair)
                         } else {
-                            root_assoc.as_ref().map(|r| r.scores.clone())
+                            root_assoc.as_ref().map(|r| (r.scores.clone(), r.confidence))
                         }
                     } else {
                         None
                     };
+                let obj_assoc_conf = obj_assoc_pair.as_ref().map(|(_, c)| *c).unwrap_or(0.0);
+                let obj_assoc_map = obj_assoc_pair.map(|(m, _)| m);
                 let op_prior = |op: OgOp| -> f32 {
                     let cid = reg.cid(op);
                     let p_mlp = prop_scores.get(&cid).copied().unwrap_or(0.5);
@@ -4611,6 +4617,19 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                 let node_lists_hk = hash_obj_lists(&lists);
                 let node_base_hk = hash_grids(&base_grids);
                 let node_expr_sig = node.expr.canonical_signature(0);
+                // M141-3: Order render candidates by associative bottom-up operator prior strictly
+                // when Wake-calibrated R-342 confidence confirms in-distribution match (`> 0.35`).
+                if obj_assoc_map.is_some() && obj_assoc_conf > 0.35 {
+                    type RenderSpec = (OgOp, Option<OgOp>, i64, i64);
+                    let mut indexed_renders: Vec<(usize, RenderSpec)> =
+                        renders.into_iter().enumerate().collect();
+                    indexed_renders.sort_by(|a, b| {
+                        let pa = op_prior(a.1.0);
+                        let pb = op_prior(b.1.0);
+                        pb.total_cmp(&pa).then_with(|| a.0.cmp(&b.0))
+                    });
+                    renders = indexed_renders.into_iter().map(|(_, r)| r).collect();
+                }
                 for (rop, anchor_opt, p1, p2) in renders {
                     candidate_evals += 1;
                     let mut next_gs = Vec::with_capacity(base_grids.len());
@@ -7469,10 +7488,9 @@ pub(crate) fn synthesize_hybrid_visual_expr(
         );
     };
     // Unified joint Wake/Sleep/Dream synthesis strictly inside `max_nodes`:
-    // 1. Run fast deductive micro-kernel probe FIRST with arm-invariant budget (restores Pass 4b's
-    //    `Order 8/15 & 8/30` and `TopBottom2D 24/30`), then run `ObjectGraph` with arm-invariant
-    //    `og_budget = max_nodes - micro_probe_budget`, plus an unused-budget micro fallback when
-    //    neither found an exact solution!
+    // 1. Run fast deductive micro-kernel probe FIRST with arm-invariant budget (preserves
+    //    `Order 8/15 & 8/30` and `TopBottom2D 12/15 & 24/30`), then run `ObjectGraph` with
+    //    arm-invariant `og_budget = 132`, plus `>= 42` live nodes for Sections 3 & 4 (`76+132+42`).
     let same_dims = !train.is_empty()
         && train
             .iter()
@@ -8109,6 +8127,72 @@ pub(crate) fn synthesize_hybrid_visual_expr(
         }
     }
 
+    // M141-3: Unused-budget Analogical Wake Episode Retrieval (`R-363`, `R-371`, `R-372`, strictly
+    // `<= 4` nodes, runs ONLY after `ms_probe`, `ObjectGraph`, `partial_seeds`, and `bridge_seeds`
+    // all missed — zero node theft from primary paradigms or Section 4 subgoals!).
+    if !og_has_exact && !ms_probe.train_exact && nodes_used + 4 <= max_nodes {
+        if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
+            c.enabled && m.hopfield_step_bank().episode_count() > 0
+        }) {
+            let q512_ep = task_graph_delta_512d(train);
+            let ep_hits = retrieve_associative_episodes(am, &q512_ep, acfg, 3);
+            let ep_cap = (nodes_used + 4).min(max_nodes);
+            let ep_colors: Vec<i64> = if prof.inferred_new_colors.is_empty() {
+                vec![-1, -2]
+            } else {
+                prof.inferred_new_colors.iter().copied().take(3).collect()
+            };
+            let mut ep_seen_sigs: HashSet<String> = HashSet::new();
+            for (ep_expr, _rank_sc, raw_cos) in ep_hits {
+                if nodes_used >= ep_cap || raw_cos < 0.72 {
+                    break;
+                }
+                let variants =
+                    instantiate_hybrid_episode_variants(&ep_expr, reg, mreg, library, &ep_colors, 3);
+                for vexpr in variants {
+                    if nodes_used >= ep_cap {
+                        break;
+                    }
+                    let vsig = vexpr.canonical_signature(0);
+                    if !ep_seen_sigs.insert(vsig) {
+                        continue;
+                    }
+                    nodes_used += 1;
+                    evals_used += 1;
+                    let mut preds = Vec::with_capacity(train.len());
+                    let mut ok = true;
+                    for p in train {
+                        if let Some(g) =
+                            eval_hybrid_expr_on_grid(&vexpr, &p.input, reg, Some(mreg), library)
+                        {
+                            preds.push(g);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && preds.iter().zip(train.iter()).all(|(g, p)| *g == p.output) {
+                        let sk = expr_skill_ids(&vexpr, library).len();
+                        syn.attempts.insert(
+                            0,
+                            SynthAttempt {
+                                expr: vexpr,
+                                train_exact: true,
+                                train_heuristic: 0.0,
+                                skill_invocations: sk,
+                                depth: 2,
+                            },
+                        );
+                        syn.attempts.truncate(2);
+                        syn.nodes_expanded = nodes_used;
+                        syn.candidate_evals = evals_used;
+                        return syn;
+                    }
+                }
+            }
+        }
+    }
+
     // Fallback `ms_deep` after Sections 3 & 4 only if neither paradigm nor residual chaining solved.
     if !og_has_exact && !ms_probe.train_exact && nodes_used + 24 < max_nodes {
         let rem_micro = (max_nodes - nodes_used).min(104);
@@ -8308,7 +8392,7 @@ pub(crate) fn fit_program_effects_and_hjepa_from_traces(
         let Some(t) = wake_tasks.get(ti) else {
             continue;
         };
-        let dz = task_pure_delta_128d(&t.train);
+        let dz = task_graph_delta_512d(&t.train);
         let mut refs = collect_expr_concepts(&tr.expr);
         let mut queue: Vec<(ConceptId, u8)> = refs.iter().map(|&c| (c, 0)).collect();
         while let Some((cid, dep_depth)) = queue.pop() {
@@ -8333,8 +8417,8 @@ pub(crate) fn fit_program_effects_and_hjepa_from_traces(
             if lib_snapshot.get(cid).is_some_and(|p| p.status != AbstractionStatus::Retired) {
                 let e = effect_accs
                     .entry(cid)
-                    .or_insert_with(|| vec![0.0f32; 128]);
-                for d in 0..128 {
+                    .or_insert_with(|| vec![0.0f32; DEFAULT_CONCEPT_DIM]);
+                for d in 0..DEFAULT_CONCEPT_DIM {
                     e[d] += dz[d];
                 }
                 for p in &t.train {
@@ -8492,91 +8576,217 @@ pub(crate) fn seed_associative_memory_from_expr(
         }
     }
 
-    // 2. AST parent -> child edges (including `Map`/`Filter`/`Fold`/`Call` dependencies).
-    fn walk_edges(
-        e: &ConceptExpr,
-        parent: Option<ConceptId>,
-        root_q: &[f32],
-        mem: &mut AssociativeMemory,
-        epoch: u64,
-        is_imagination: bool,
-        w: f32,
-    ) {
+    // M141-2: Index verified real Wake `ConceptExpr` into the episodic Hopfield case bank
+    // (`is_imagination == true` strictly rejected inside `record_hopfield_episode`, M67 == 0).
+    if !is_imagination {
+        mem.record_hopfield_episode(&root_q, expr.clone(), step_weight, false);
+    }
+
+    // 2. M141-2: Walk AST in true bottom-up dataflow execution order (`child -> parent`,
+    //    e.g., `Objects4Conn -> Filter -> Transform -> RenderOnBg` and `Mask* -> GridSlide/Paint`),
+    //    recording both forward `Precedes` transitions AND `record_hopfield_step` exemplars for
+    //    discriminative inner operators and skills (fixing the old top-down reversed edge bug!).
+    let wrapper_cids = [
+        reg.cid(OgOp::RenderOnBg),
+        reg.cid(OgOp::RenderOntoGrid),
+        reg.cid(OgOp::Objects4Conn),
+    ];
+    let micro_paint_cid = micro_reg.map(|m| m.cid(crate::visual_micro_kernel::VisualMicroOp::GridPaintMask));
+    let is_generic_wrapper = |cid: ConceptId| -> bool {
+        wrapper_cids.contains(&cid) || micro_paint_cid == Some(cid)
+    };
+    fn collect_bottom_up_ops(e: &ConceptExpr, out: &mut Vec<ConceptId>) {
         match e {
             ConceptExpr::Call { concept, args } => {
-                if let Some(p) = parent {
-                    if p != *concept {
-                        mem.strengthen_operator_transition(p, *concept, w * 0.35, epoch, is_imagination);
-                    }
-                }
-                mem.update_operator_prototype(*concept, root_q, w * 0.25);
                 for a in args {
-                    walk_edges(a, Some(*concept), root_q, mem, epoch, is_imagination, w);
+                    collect_bottom_up_ops(a, out);
                 }
+                out.push(*concept);
             }
             ConceptExpr::Compose { first, second } => {
-                walk_edges(first, parent, root_q, mem, epoch, is_imagination, w);
-                let tail = crate::visual_micro_kernel::expr_tail_concept(first);
-                walk_edges(second, tail.or(parent), root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(first, out);
+                collect_bottom_up_ops(second, out);
             }
             ConceptExpr::Map { list, func } | ConceptExpr::Filter { list, pred: func } => {
-                walk_edges(list, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(func, parent, root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(list, out);
+                collect_bottom_up_ops(func, out);
             }
             ConceptExpr::Fold { list, init, func } => {
-                walk_edges(list, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(init, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(func, parent, root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(list, out);
+                collect_bottom_up_ops(init, out);
+                collect_bottom_up_ops(func, out);
             }
             ConceptExpr::If { cond, then_br, else_br } => {
-                walk_edges(cond, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(then_br, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(else_br, parent, root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(cond, out);
+                collect_bottom_up_ops(then_br, out);
+                collect_bottom_up_ops(else_br, out);
             }
             ConceptExpr::Lambda { body, .. } | ConceptExpr::Not(body) => {
-                walk_edges(body, parent, root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(body, out);
             }
-            ConceptExpr::Seq(steps) => {
-                let mut p = parent;
+            ConceptExpr::Seq(steps) | ConceptExpr::Fallback(steps) | ConceptExpr::And(steps) => {
                 for s in steps {
-                    walk_edges(s, p, root_q, mem, epoch, is_imagination, w);
-                    p = crate::visual_micro_kernel::expr_tail_concept(s).or(p);
+                    collect_bottom_up_ops(s, out);
                 }
-            }
-            ConceptExpr::Fallback(steps) | ConceptExpr::And(steps) => {
-                for s in steps {
-                    walk_edges(s, parent, root_q, mem, epoch, is_imagination, w);
-                }
-            }
-            ConceptExpr::RepeatUntil { cond, body, .. } => {
-                walk_edges(cond, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(body, parent, root_q, mem, epoch, is_imagination, w);
             }
             ConceptExpr::RelMatch { predicate, args } => {
-                if let Some(p) = parent {
-                    if p != *predicate {
-                        mem.strengthen_operator_transition(
-                            p,
-                            *predicate,
-                            w * 0.35,
-                            epoch,
-                            is_imagination,
-                        );
-                    }
-                }
-                mem.update_operator_prototype(*predicate, root_q, w * 0.25);
                 for a in args {
-                    walk_edges(a, Some(*predicate), root_q, mem, epoch, is_imagination, w);
+                    collect_bottom_up_ops(a, out);
                 }
+                out.push(*predicate);
+            }
+            ConceptExpr::RepeatUntil { cond, body, .. } => {
+                collect_bottom_up_ops(cond, out);
+                collect_bottom_up_ops(body, out);
             }
             ConceptExpr::Cmp { left, right, .. } => {
-                walk_edges(left, parent, root_q, mem, epoch, is_imagination, w);
-                walk_edges(right, parent, root_q, mem, epoch, is_imagination, w);
+                collect_bottom_up_ops(left, out);
+                collect_bottom_up_ops(right, out);
             }
             ConceptExpr::Var(_) | ConceptExpr::Const(_) => {}
         }
     }
-    walk_edges(expr, None, &root_q, mem, epoch, is_imagination, step_weight);
+    let mut chain = Vec::new();
+    collect_bottom_up_ops(expr, &mut chain);
+    let mut seen_inner: HashSet<ConceptId> = HashSet::new();
+    let mut prev_bu: Option<ConceptId> = None;
+    for cid in chain {
+        if let Some(p) = prev_bu {
+            if p != cid {
+                mem.strengthen_operator_transition(p, cid, step_weight * 0.45, epoch, is_imagination);
+            }
+        }
+        let is_skill = library
+            .get(cid)
+            .is_some_and(|p| p.status != AbstractionStatus::Retired);
+        let op_w = if is_skill {
+            step_weight * 0.85
+        } else if is_generic_wrapper(cid) {
+            step_weight * 0.20
+        } else {
+            step_weight * 0.65
+        };
+        mem.update_operator_prototype(cid, &root_q, op_w * 0.5);
+        if seen_inner.insert(cid) && (!is_generic_wrapper(cid) || is_skill) {
+            mem.record_hopfield_step(&root_q, prev_bu, cid, op_w, is_imagination);
+        }
+        prev_bu = Some(cid);
+    }
+}
+
+/// Instantiates bounded analogical literal-slot variants of a retrieved Wake `ConceptExpr`
+/// across both `OgOp` and `VisualMicroOp` (`M141-3`, Gentner Structure-Mapping `R-372`).
+fn instantiate_hybrid_episode_variants(
+    expr: &ConceptExpr,
+    reg: &ObjectGraphRegistry,
+    mreg: &crate::visual_micro_kernel::MicroKernelRegistry,
+    library: &ConceptProgramLibrary,
+    target_colors: &[i64],
+    max_variants: usize,
+) -> Vec<ConceptExpr> {
+    if crate::visual_micro_kernel::expr_uses_only_micro_and_skills(
+        expr,
+        mreg,
+        library,
+    ) {
+        let mut base = crate::visual_micro_kernel::instantiate_micro_episode_variants(
+            expr,
+            mreg,
+            target_colors,
+            max_variants,
+        );
+        // Also substitute literal color arg on arity-2 Stitch skills (`Call(skill_cid, [Var(0), Int(c)])`).
+        if let ConceptExpr::Call { concept, args } = expr {
+            if args.len() == 2
+                && library.get(*concept).is_some()
+                && matches!(args[1], ConceptExpr::Const(ConceptValue::Int(v)) if (0..=9).contains(&v))
+            {
+                let mut seen: HashSet<String> =
+                    base.iter().map(|e| e.canonical_signature(0)).collect();
+                for &c in target_colors.iter().take(3) {
+                    if base.len() >= max_variants {
+                        break;
+                    }
+                    let cand = ConceptExpr::Call {
+                        concept: *concept,
+                        args: vec![args[0].clone(), ConceptExpr::Const(ConceptValue::Int(c))],
+                    };
+                    if seen.insert(cand.canonical_signature(0)) {
+                        base.push(cand);
+                    }
+                }
+            }
+        }
+        return base;
+    }
+    let recolor_cid = reg.cid(OgOp::ObjRecolor);
+    let count_bar_cid = reg.cid(OgOp::CountToBar);
+    let grid_recolor_cid = reg.cid(OgOp::GridRecolorColor);
+    let paint_cid = mreg.cid(crate::visual_micro_kernel::VisualMicroOp::GridPaintMask);
+    fn subst_color(
+        e: &ConceptExpr,
+        cids: &[ConceptId; 4],
+        library: &ConceptProgramLibrary,
+        new_c: i64,
+    ) -> ConceptExpr {
+        match e {
+            ConceptExpr::Call { concept, args }
+                if cids.contains(concept) || library.get(*concept).is_some() =>
+            {
+                let mut na: Vec<ConceptExpr> = args
+                    .iter()
+                    .map(|a| subst_color(a, cids, library, new_c))
+                    .collect();
+                if let Some(last) = na.last_mut() {
+                    if matches!(last, ConceptExpr::Const(ConceptValue::Int(v)) if (0..=9).contains(v)) {
+                        *last = ConceptExpr::Const(ConceptValue::Int(new_c));
+                    }
+                }
+                ConceptExpr::Call {
+                    concept: *concept,
+                    args: na,
+                }
+            }
+            ConceptExpr::Call { concept, args } => ConceptExpr::Call {
+                concept: *concept,
+                args: args
+                    .iter()
+                    .map(|a| subst_color(a, cids, library, new_c))
+                    .collect(),
+            },
+            ConceptExpr::Compose { first, second } => ConceptExpr::Compose {
+                first: Box::new(subst_color(first, cids, library, new_c)),
+                second: Box::new(subst_color(second, cids, library, new_c)),
+            },
+            ConceptExpr::Map { list, func } => ConceptExpr::Map {
+                list: Box::new(subst_color(list, cids, library, new_c)),
+                func: Box::new(subst_color(func, cids, library, new_c)),
+            },
+            ConceptExpr::Filter { list, pred } => ConceptExpr::Filter {
+                list: Box::new(subst_color(list, cids, library, new_c)),
+                pred: Box::new(subst_color(pred, cids, library, new_c)),
+            },
+            ConceptExpr::Lambda { params, body } => ConceptExpr::Lambda {
+                params: *params,
+                body: Box::new(subst_color(body, cids, library, new_c)),
+            },
+            other => other.clone(),
+        }
+    }
+    let cids = [recolor_cid, count_bar_cid, grid_recolor_cid, paint_cid];
+    let mut out = vec![expr.clone()];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(expr.canonical_signature(0));
+    for &c in target_colors.iter().take(3) {
+        if out.len() >= max_variants {
+            break;
+        }
+        let v = subst_color(expr, &cids, library, c);
+        if seen.insert(v.canonical_signature(0)) {
+            out.push(v);
+        }
+    }
+    out
 }
 
 fn seed_associative_memory_from_wake_traces(
@@ -8974,6 +9184,15 @@ pub fn run_concept_arc_object_graph_bench(
                 cfg.seed,
                 32,
                 4_000,
+            );
+            // M141-2: Project M139 3D persistent slot-track trajectories into the shared
+            // `320..396` Object-File Kinematic Bridge of `ws_mem.hopfield_step_bank` (`M67 == 0`).
+            let _ = crate::video_concepts::seed_video_object_files_into_hopfield(
+                &mut ws_mem,
+                mreg,
+                og_opt,
+                cfg.seed ^ 0x1412,
+                64,
             );
             assoc_dreams_accepted = drep.dreams_accepted;
             assoc_m67_leaks += drep.wake_traces_imagination;

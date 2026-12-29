@@ -2230,6 +2230,303 @@ pub fn seed_video_to_grid_cross_domain_analogies(
     (minted.len(), anchors_2d.to_vec())
 }
 
+/// Projects a `M139` 3D persistent slot trajectory scene (`SlotTrack3D`, `(frame_0 -> frame_last)`)
+/// into the shared `320..396` kinematic & relational subspace of `neuroaxis`'s `512d` Hopfield key
+/// (`M141-1`, `R-371`–`R-373`).
+pub fn encode_video_scene_object_file_delta(sc: &VideoTrajectoryScene) -> Vec<f32> {
+    use crate::object_graph::{
+        SHARED_KINEMATIC_BRIDGE_START, SharedObjectFileDeltaSummary,
+        encode_shared_object_file_kinematic_bridge_76d,
+    };
+
+    let mut out = vec![0.0f32; DEFAULT_CONCEPT_DIM];
+    if sc.tracks.is_empty() || sc.num_frames < 2 {
+        return out;
+    }
+
+    let mut active_start = 0.0f32;
+    let mut active_end = 0.0f32;
+    let mut persist = 0.0f32;
+    let mut displaced = 0.0f32;
+    let mut appeared = 0.0f32;
+    let mut disappeared = 0.0f32;
+    let mut sum_dx = 0.0f32;
+    let mut sum_dy = 0.0f32;
+    let mut sum_disp = 0.0f32;
+    let mut max_disp = 0.0f32;
+    let mut bclear_delta = 0.0f32;
+    let mut touch_b_delta = 0.0f32;
+    let mut center_delta = 0.0f32;
+    let mut occ_delta = 0.0f32;
+    let mut occ_cont = 0.0f32;
+    let mut app_drift = 0.0f32;
+    let mut app_stab = 0.0f32;
+    let mut rad_grow = 0.0f32;
+    let mut rad_shrink = 0.0f32;
+
+    let boundary_clear = |f: &SlotTrackFrame3D, sc_ref: &VideoTrajectoryScene| -> f32 {
+        let floor_c = (sc_ref.floor_y - f.xyz[1] - f.radius).abs();
+        let wall_c = (1.2 - f.xyz[0].abs() - f.radius).max(0.0);
+        let bar_c = sc_ref
+            .static_barrier
+            .map(|(bx, by, bz, br)| {
+                let d = ((f.xyz[0] - bx).powi(2) + (f.xyz[1] - by).powi(2) + (f.xyz[2] - bz).powi(2))
+                    .sqrt();
+                (d - f.radius - br).max(0.0)
+            })
+            .unwrap_or(2.0);
+        floor_c.min(wall_c).min(bar_c).clamp(0.0, 2.0) / 2.0
+    };
+
+    let n = sc.tracks.len() as f32;
+    for tr in &sc.tracks {
+        let (Some(f0), Some(f1)) = (tr.frames.first(), tr.frames.last()) else {
+            continue;
+        };
+        let p0 = f0.presence > 0.35;
+        let p1 = f1.presence > 0.35;
+        if p0 {
+            active_start += 1.0;
+        }
+        if p1 {
+            active_end += 1.0;
+        }
+        let dx = f1.xyz[0] - f0.xyz[0];
+        let dy = f1.xyz[1] - f0.xyz[1];
+        let dm = dx.hypot(dy);
+        let drift = calc_appearance_drift(tr);
+        let cont = calc_occluded_coasting_continuity(tr);
+        if p0 && p1 {
+            if dm > 0.12 {
+                displaced += 1.0;
+            } else if drift > 0.25 {
+                app_drift += 1.0;
+            } else {
+                persist += 1.0;
+            }
+            if drift <= 0.20 {
+                app_stab += 1.0;
+            }
+        } else if p0 && !p1 {
+            disappeared += 1.0;
+        } else if !p0 && p1 {
+            appeared += 1.0;
+        }
+        sum_dx += dx;
+        sum_dy += dy;
+        sum_disp += dm;
+        max_disp = max_disp.max(dm);
+
+        let bc0 = boundary_clear(f0, sc);
+        let bc1 = boundary_clear(f1, sc);
+        bclear_delta += bc1 - bc0;
+        if bc1 < 0.08 && bc0 >= 0.08 {
+            touch_b_delta += 1.0;
+        } else if bc0 < 0.08 && bc1 >= 0.08 {
+            touch_b_delta -= 1.0;
+        }
+        let c0 = f0.xyz[0].abs() < 0.25 && f0.xyz[1].abs() < 0.25;
+        let c1 = f1.xyz[0].abs() < 0.25 && f1.xyz[1].abs() < 0.25;
+        center_delta += (c1 as i32 - c0 as i32) as f32;
+
+        let max_occ = tr.frames.iter().map(|f| f.occ_score).fold(0.0f32, f32::max);
+        occ_delta += max_occ - f0.occ_score;
+        if max_occ > 0.35 && cont < 0.30 {
+            occ_cont += 1.0;
+        }
+        let drad = (f1.radius - f0.radius) / f0.radius.max(0.05);
+        if drad > 0.0 {
+            rad_grow += drad.min(1.0);
+        } else {
+            rad_shrink += (-drad).min(1.0);
+        }
+    }
+
+    let inv = 1.0 / n.max(1.0);
+    let mean_dx = (sum_dx * inv * 0.8).clamp(-1.0, 1.0);
+    let mean_dy = (sum_dy * inv * 0.8).clamp(-1.0, 1.0);
+    let mean_disp = (sum_disp * inv * 0.8).clamp(0.0, 1.0);
+    let coherent = mean_dx.hypot(mean_dy) / (mean_disp + 1e-4);
+    let axis_bias = (mean_dx.abs() - mean_dy.abs()) / (mean_dx.abs() + mean_dy.abs() + 1e-4);
+
+    // Pairwise 3D surface-clearance & causal interaction delta
+    let mut pair_clr_delta = 0.0f32;
+    let mut pair_contact_delta = 0.0f32;
+    let mut depth_order_delta = 0.0f32;
+    let mut pairs = 0.0f32;
+    for i in 0..sc.tracks.len() {
+        for j in (i + 1)..sc.tracks.len() {
+            let (Some(a0), Some(a1)) = (sc.tracks[i].frames.first(), sc.tracks[i].frames.last()) else {
+                continue;
+            };
+            let (Some(b0), Some(b1)) = (sc.tracks[j].frames.first(), sc.tracks[j].frames.last()) else {
+                continue;
+            };
+            let c0 = (vec3_dist(a0.xyz, b0.xyz) - a0.radius - b0.radius).max(0.0);
+            let c1 = (vec3_dist(a1.xyz, b1.xyz) - a1.radius - b1.radius).max(0.0);
+            pair_clr_delta += (c1 - c0).clamp(-1.0, 1.0);
+            pair_contact_delta += ((c1 < 0.15) as i32 - (c0 < 0.15) as i32) as f32;
+            let z0 = (a0.xyz[2] - b0.xyz[2]).signum();
+            let z1 = (a1.xyz[2] - b1.xyz[2]).signum();
+            if z0 != z1 {
+                depth_order_delta += 1.0;
+            }
+            pairs += 1.0;
+        }
+    }
+    if pairs > 0.0 {
+        pair_clr_delta /= pairs;
+        pair_contact_delta /= pairs;
+        depth_order_delta /= pairs;
+    }
+    let reach = if sc.tracks.len() >= 2 {
+        (count_causal_reach(sc, 0, 0.30) as f32 / n).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let summary = SharedObjectFileDeltaSummary {
+        active_count_delta: (active_end - active_start) / active_start.max(active_end).max(1.0),
+        persist_frac: persist * inv,
+        displaced_frac: displaced * inv,
+        appeared_frac: appeared * inv,
+        disappeared_frac: disappeared * inv,
+        mean_disp_x: mean_dx,
+        mean_disp_y: mean_dy,
+        mean_disp_mag: mean_disp,
+        max_disp_mag: (max_disp * 0.7).clamp(0.0, 1.0),
+        axis_align_x_vs_y: axis_bias,
+        coherent_motion: coherent.clamp(0.0, 1.0),
+        boundary_clearance_delta: (bclear_delta * inv * 2.5).clamp(-1.0, 1.0),
+        touched_boundary_delta: (touch_b_delta * inv).clamp(-1.0, 1.0),
+        centered_delta: (center_delta * inv).clamp(-1.0, 1.0),
+        pair_min_clearance_delta: pair_clr_delta.clamp(-1.0, 1.0),
+        pair_contact_delta: pair_contact_delta.clamp(-1.0, 1.0),
+        causal_reach_proxy: reach,
+        enclosure_or_occlusion_delta: (occ_delta * inv).clamp(-1.0, 1.0),
+        occluded_continuity_proxy: (occ_cont * inv).clamp(0.0, 1.0),
+        depth_or_overlap_order_delta: depth_order_delta.clamp(-1.0, 1.0),
+        appearance_drift_in_place: app_drift * inv,
+        appearance_stability: app_stab * inv,
+        radius_or_area_growth: (rad_grow * inv).clamp(0.0, 1.0),
+        radius_or_area_shrink: (rad_shrink * inv).clamp(0.0, 1.0),
+        symmetry_gain: 0.0,
+        periodicity_or_repetition_gain: 0.0,
+        spatial_order_gain: 0.0,
+        copy_multiplicity_delta: 0.0,
+    };
+    let bridge76 = encode_shared_object_file_kinematic_bridge_76d(&summary);
+    out[SHARED_KINEMATIC_BRIDGE_START..SHARED_KINEMATIC_BRIDGE_START + bridge76.len()]
+        .copy_from_slice(&bridge76);
+    neuroaxis_core::l2_normalize(&out)
+}
+
+/// Seeds `M139` 3D persistent slot-track trajectories (`is_imagination = true`, strictly `M67 == 0`)
+/// into `memory.hopfield_step_bank` through the shared `320..396` Object-File Kinematic Bridge
+/// (`M141-2`, `R-371`–`R-373`), transferring cross-domain relational priors from 3D video physics
+/// onto innate 2D visual operators without touching `wake_traces`, `episodes`, or factual QA.
+pub fn seed_video_object_files_into_hopfield(
+    memory: &mut AssociativeMemory,
+    micro_reg: &crate::visual_micro_kernel::MicroKernelRegistry,
+    og_reg: Option<&crate::object_graph::ObjectGraphRegistry>,
+    seed: u64,
+    n_scenes: usize,
+) -> usize {
+    use crate::object_graph::OgOp;
+    use crate::visual_micro_kernel::VisualMicroOp;
+
+    let mut seeded = 0usize;
+    let slide_cid = micro_reg.cid(VisualMicroOp::GridSlideMask);
+    let ray_cid = micro_reg.cid(VisualMicroOp::MaskRayCast);
+    let flood_cid = micro_reg.cid(VisualMicroOp::MaskFloodFrom);
+    let paint_cid = micro_reg.cid(VisualMicroOp::GridPaintMask);
+    let rel_cid = micro_reg.cid(VisualMicroOp::MaskSpatialRelation);
+    let comp_cid = micro_reg.cid(VisualMicroOp::MaskComponentSelect);
+
+    for i in 0..n_scenes {
+        let sc = sample_procedural_3d_scene(
+            seed.wrapping_add(0x1410_0000).wrapping_add(i as u64),
+            2 + (i % 3),
+            12,
+        );
+        let q512 = encode_video_scene_object_file_delta(&sc);
+        if neuroaxis_core::l2_norm(&q512) <= 1e-6 {
+            continue;
+        }
+        // Inspect the scene's own innate kinematic predicates (zero hardcoded law strings) to link
+        // 3D persistent object-file events to corresponding domain-general 2D geometric micro-ops.
+        let mut moved_to_boundary = false;
+        let mut had_occlusion = false;
+        let mut had_app_drift = false;
+        let mut had_contact = false;
+        for tr in &sc.tracks {
+            if tr.mean_speed() > 0.08 {
+                let b0 = tr
+                    .frames
+                    .first()
+                    .map(|f| (sc.floor_y - f.xyz[1] - f.radius).abs().min((1.2 - f.xyz[0].abs()).max(0.0)))
+                    .unwrap_or(1.0);
+                let b1 = tr
+                    .frames
+                    .last()
+                    .map(|f| (sc.floor_y - f.xyz[1] - f.radius).abs().min((1.2 - f.xyz[0].abs()).max(0.0)))
+                    .unwrap_or(1.0);
+                if b1 + 0.05 < b0 {
+                    moved_to_boundary = true;
+                }
+            }
+            if tr.frames.iter().any(|f| f.occ_score > 0.35) {
+                had_occlusion = true;
+            }
+            if calc_appearance_drift(tr) > 0.20 {
+                had_app_drift = true;
+            }
+        }
+        if sc.tracks.len() >= 2 && count_causal_reach(&sc, 0, 0.30) >= 2 {
+            had_contact = true;
+        }
+
+        let w = 0.55f32;
+        if moved_to_boundary {
+            memory.record_hopfield_step(&q512, None, slide_cid, w, true);
+            memory.record_hopfield_step(&q512, Some(comp_cid), slide_cid, w, true);
+            memory.record_hopfield_step(&q512, None, ray_cid, w * 0.7, true);
+            if let Some(or) = og_reg {
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::ObjSlideToNearestBoundary), w, true);
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::ObjSlideDir), w * 0.7, true);
+            }
+            seeded += 1;
+        }
+        if had_contact {
+            memory.record_hopfield_step(&q512, None, rel_cid, w, true);
+            memory.record_hopfield_step(&q512, Some(rel_cid), slide_cid, w * 0.8, true);
+            if let Some(or) = og_reg {
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::ObjSlideToAnchor), w * 0.8, true);
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::RelTouching), w * 0.8, true);
+            }
+            seeded += 1;
+        }
+        if had_occlusion {
+            memory.record_hopfield_step(&q512, None, flood_cid, w, true);
+            memory.record_hopfield_step(&q512, Some(flood_cid), paint_cid, w * 0.7, true);
+            if let Some(or) = og_reg {
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::ObjFillInterior), w * 0.8, true);
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::RelInsideBbox), w * 0.8, true);
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::RelInsideInterior), w * 0.8, true);
+            }
+            seeded += 1;
+        }
+        if had_app_drift {
+            memory.record_hopfield_step(&q512, None, paint_cid, w, true);
+            if let Some(or) = og_reg {
+                memory.record_hopfield_step(&q512, None, or.cid(OgOp::ObjRecolor), w, true);
+            }
+            seeded += 1;
+        }
+    }
+    seeded
+}
+
 /// Checks if a graduated `ConceptProgram` library contains any retired-free video abstractions.
 pub fn video_concept_ids_by_level(mem: &AssociativeMemory) -> HashSet<ConceptId> {
     mem.concept_programs()
@@ -2262,5 +2559,22 @@ mod tests {
                 assert!(!lbl.contains(b), "label '{lbl}' leaked banned term '{b}'");
             }
         }
+    }
+
+    #[test]
+    fn m141_2_video_object_file_bridge_seeds_hopfield_zero_m67_leaks() {
+        let mut mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
+        let lang = LanguageTag::new("en");
+        let mreg = crate::visual_micro_kernel::MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let oreg = crate::object_graph::ObjectGraphRegistry::seed_into(&mut mem, &lang);
+        let wake_before = mem.concept_programs().wake_traces.len();
+        let ep_before = mem.episodes().len();
+
+        let seeded = seed_video_object_files_into_hopfield(&mut mem, &mreg, Some(&oreg), 141, 48);
+        assert!(seeded > 0, "expected 3D video scenes to seed cross-domain Hopfield exemplars");
+        assert!(mem.hopfield_step_bank().dream_exemplar_count() > 0);
+        assert_eq!(mem.hopfield_step_bank().episode_count(), 0, "M67: dreams must not enter Wake episodes");
+        assert_eq!(mem.concept_programs().wake_traces.len(), wake_before, "M67: zero wake_traces leak");
+        assert_eq!(mem.episodes().len(), ep_before, "M67: zero factual episode leak");
     }
 }

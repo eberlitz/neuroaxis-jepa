@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::concept_arc_bench::{Grid, GridPair, GridState, MAX_GRID_DIM};
 use crate::concept_runtime::{
-    AssociativeSearchConfig, JepaProgramProposer, retrieve_associative_operators,
+    AssociativeSearchConfig, JepaProgramProposer, associative_value_to_go,
+    retrieve_associative_episodes, retrieve_associative_operators,
 };
 use crate::object_graph::{
     ObjectGraphHost, ObjectGraphRegistry, OgOp, SegmentationMode, apply_grid_op,
@@ -4535,13 +4536,19 @@ fn synthesize_micro_single_stage(
         pool.first()
             .is_some_and(|mc| mask_f1_mean(&mc.masks, chg) >= 0.95)
     });
-    // M129k-3: Only promote the 5 cheap `GridShift` ops ahead of `GridPaintMask` when associative
-    // memory favors shifts (never promote the 51-candidate `GridSlideMask` block ahead of paint!).
+    // M129k-3 / M141-3: Let AssociativeMemory dynamically promote GridShift / GridSlideMask /
+    // GridPeriodicTile ahead of GridPaintMask when Object-File Delta + Hopfield/CSLS favor them
+    // (never overriding an exact >= 0.95 paint witness!).
     let shift_first = !top_paint_exact
         && budget >= 6
-        && assoc_conf > 0.15
+        && assoc_conf > 0.12
         && assoc_score(reg.cid(VisualMicroOp::GridShift))
-            > assoc_score(reg.cid(VisualMicroOp::GridPaintMask)) + 0.06;
+            > assoc_score(reg.cid(VisualMicroOp::GridPaintMask)) + 0.05;
+    let slide_first = !top_paint_exact
+        && budget >= 8
+        && assoc_conf > 0.20
+        && assoc_score(reg.cid(VisualMicroOp::GridSlideMask))
+            > assoc_score(reg.cid(VisualMicroOp::GridPaintMask)) + 0.04;
     if shift_first {
         for &(dr, dc) in &[(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1)] {
             if nodes_used >= budget {
@@ -4567,7 +4574,12 @@ fn synthesize_micro_single_stage(
         }
     }
 
-    for do_paint in [true, false] {
+    let stage2_order = if slide_first {
+        [false, true]
+    } else {
+        [true, false]
+    };
+    for do_paint in stage2_order {
         if do_paint {
             // Pass 2a: top 4 color modes across top 10 masks (interleaves literal colors + -3/-4).
             for mc in paint_budget.iter().take(10) {
@@ -4600,9 +4612,10 @@ fn synthesize_micro_single_stage(
                     break;
                 }
             }
-        } else if budget > 24 {
-            // Run GridShift (unless already run via `shift_first`), GridPeriodicTile,
-            // GridResample(2, 7), and GridSlideMask (0..=16).
+        } else if budget > 24 || (budget >= 8 && slide_first) {
+            // M141-3: Unlocked for Stage-2/3 Compose subgoals when Hopfield explicitly predicts
+            // `GridSlideMask` (`budget >= 8 && slide_first`), breaking the old `budget > 24` cliff
+            // without bloating paint-only subgoal branches at `budget <= 24`!
             if !shift_first {
                 for &(dr, dc) in &[(1i64, 0i64), (-1, 0), (0, 1), (0, -1), (1, 1)] {
                     if nodes_used >= budget {
@@ -4685,8 +4698,15 @@ fn synthesize_micro_single_stage(
                     slide_masks.push(mc.expr.clone());
                 }
             }
-            let slide_cap = (nodes_used + (budget / 4).min(28)).min(budget);
-            for mexpr in slide_masks.into_iter().take(3) {
+            let max_slide_n = if slide_first {
+                (budget / 2).clamp(8, 34)
+            } else if budget <= 24 {
+                (budget / 2).clamp(6, 12)
+            } else {
+                (budget / 4).clamp(8, 28)
+            };
+            let slide_cap = (nodes_used + max_slide_n).min(budget);
+            for mexpr in slide_masks.into_iter().take(if budget <= 24 { 2 } else { 3 }) {
                 for dm in [12i64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16] {
                     if nodes_used >= slide_cap {
                         break;
@@ -4985,6 +5005,37 @@ pub(crate) fn synthesize_micro_vardim_expr(
             let q512 = encode_residual_512d(&inputs, &outputs);
             retrieve_associative_operators(m, &q512, prev_op, Some(&active_vd_skill_ids), c)
         });
+    // M141-3: Check top-3 Wake dimension-changing episodes (`raw_cos >= 0.72`, `<= 3` nodes).
+    if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
+        c.enabled && m.hopfield_step_bank().episode_count() > 0
+    }) {
+        let q512 = encode_residual_512d(&inputs, &outputs);
+        let ep_hits = retrieve_associative_episodes(am, &q512, acfg, 3);
+        let ep_cap = (nodes_used + 3).min(max_nodes);
+        for (ep_expr, _, raw_cos) in ep_hits {
+            if nodes_used >= ep_cap || raw_cos < 0.72 {
+                break;
+            }
+            if !expr_uses_only_micro_and_skills(&ep_expr, reg, library)
+                || !expr_can_change_dims(&ep_expr, reg, library, 0)
+            {
+                continue;
+            }
+            nodes_used += 1;
+            if let Some(preds) = eval_grid_expr_batch(&ep_expr, &inputs, reg, library) {
+                if let Some(hit) = eval_cand(
+                    ep_expr,
+                    &preds,
+                    nodes_used,
+                    &mut best_expr,
+                    &mut best_acc,
+                    &mut best_skills,
+                ) {
+                    return hit;
+                }
+            }
+        }
+    }
     let mut vd_skills: Vec<(f32, usize, ConceptId)> = if let Some(ref ar) = vd_assoc {
         ar.top_skills
             .iter()
@@ -5754,6 +5805,81 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         }
     }
 
+    // M141-3: Analogical Wake Episode Retrieval (`R-363`, `R-371`, `R-372`):
+    // Only test ultra-high-similarity (`raw_cos >= 0.85`, `<= 3` nodes) Wake episodes ahead of
+    // Stage 1 so easy/open-visual tasks incur 0 wasted nodes; broader analogical episodes
+    // (`raw_cos >= 0.62`) run ONLY if Stage 1 missed, feeding Stage-2 Compose cleanly!
+    let mut deferred_ep_hits: Vec<(ConceptExpr, f32, f32)> = Vec::new();
+    let mut episode_inters: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::new();
+    if allow_compose && allow_p0_skills && max_nodes > 76 {
+        if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
+            c.enabled && m.hopfield_step_bank().episode_count() > 0
+        }) {
+            let q512_ep = encode_residual_512d(&inputs, &outputs);
+            let ep_hits = retrieve_associative_episodes(am, &q512_ep, acfg, 5);
+            let ep_cmodes = infer_witness_color_modes(train);
+            let pre_cap = (fast_nodes_used + 3).min(max_nodes);
+            let mut ep_seen_sigs: HashSet<String> = HashSet::new();
+            for (ep_expr, rank_sc, raw_cos) in ep_hits {
+                if !expr_uses_only_micro_and_skills(&ep_expr, reg, library) {
+                    continue;
+                }
+                if raw_cos >= 0.85 && fast_nodes_used < pre_cap {
+                    let variants = instantiate_micro_episode_variants(&ep_expr, reg, &ep_cmodes, 3);
+                    for vexpr in variants {
+                        if fast_nodes_used >= pre_cap {
+                            break;
+                        }
+                        let vsig = vexpr.canonical_signature(0);
+                        if !ep_seen_sigs.insert(vsig) {
+                            continue;
+                        }
+                        let Some(preds) = eval_grid_expr_batch(&vexpr, &inputs, reg, library) else {
+                            continue;
+                        };
+                        if preds == inputs {
+                            continue;
+                        }
+                        fast_nodes_used += 1;
+                        let skills = expr_count_skills(&vexpr, library);
+                        if preds == outputs {
+                            return (
+                                MicroSynthResult {
+                                    expr: Some(vexpr),
+                                    alt_expr: None,
+                                    train_exact: true,
+                                    best_acc: 1.0,
+                                    nodes_used: fast_nodes_used,
+                                    skill_invocations: skills,
+                                },
+                                Vec::new(),
+                            );
+                        }
+                        let same_ep = preds
+                            .iter()
+                            .zip(&outputs)
+                            .all(|(m, o)| m.height == o.height && m.width == o.width);
+                        if same_ep {
+                            let total = grid_total_cells(&outputs).max(1) as f32;
+                            let acc = grid_matches_count(&preds, &outputs) as f32 / total;
+                            if fast_best
+                                .as_ref()
+                                .is_none_or(|(_, ba, _)| acc > *ba + 1e-5)
+                            {
+                                fast_best = Some((vexpr.clone(), acc, skills));
+                            }
+                            if fast_seen_hashes.insert(grids_semantic_hash(&preds)) {
+                                episode_inters.push((vexpr, preds, acc));
+                            }
+                        }
+                    }
+                } else if raw_cos >= 0.68 {
+                    deferred_ep_hits.push((ep_expr, rank_sc, raw_cos));
+                }
+            }
+        }
+    }
+
     let rem_after_fast = max_nodes.saturating_sub(fast_nodes_used);
     let stage1_budget = if allow_compose {
         (rem_after_fast * 45 / 100).max(36).min(rem_after_fast)
@@ -5863,9 +5989,29 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
             }
         }
     }
+    intermediates.extend(episode_inters);
+    // M141-3: Rank Stage-1 intermediates by monotone subset progress + Hopfield Value-to-Go
+    // (`associative_value_to_go` over residual `(mid -> outputs)` in the `512d` Object-File space).
+    let vtg_cache: HashMap<String, f32> = if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
+        c.enabled && !m.hopfield_step_bank().is_empty()
+    }) {
+        intermediates
+            .iter()
+            .take(14)
+            .map(|(ex, mids, _)| {
+                let res_q = encode_residual_512d(mids, &outputs);
+                let v = associative_value_to_go(am, &res_q, acfg);
+                (ex.canonical_signature(0), v)
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
     intermediates.sort_by(|a, b| {
-        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library);
-        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library);
+        let sa = compose_progress_score(&a.0, &a.1, &inputs, &outputs, a.2, library)
+            + 0.05 * vtg_cache.get(&a.0.canonical_signature(0)).copied().unwrap_or(0.0);
+        let sb = compose_progress_score(&b.0, &b.1, &inputs, &outputs, b.2, library)
+            + 0.05 * vtg_cache.get(&b.0.canonical_signature(0)).copied().unwrap_or(0.0);
         sb.partial_cmp(&sa)
             .unwrap_or(Ordering::Equal)
             .then_with(|| a.0.canonical_signature(0).cmp(&b.0.canonical_signature(0)))
@@ -5882,10 +6028,11 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
     let saved_inter = intermediates.iter().take(4).cloned().collect::<Vec<_>>();
     // Never shrink primitive Stage-3 budget when learned skills are present (prevents starving `Order`!).
     let prim_max_nodes = max_nodes;
-    let branch_cnt = intermediates.len().clamp(1, 6);
+    let branch_cap = if max_nodes >= 200 { 5 } else { 6 };
+    let branch_cnt = intermediates.len().clamp(1, branch_cap);
     let per_branch = ((prim_max_nodes.saturating_sub(best.nodes_used)) / branch_cnt).max(16);
     let mut stage2_progress: Vec<(f32, ConceptExpr, Vec<Grid>, usize)> = Vec::new();
-    for (first_expr, mid_grids, first_acc) in intermediates.into_iter().take(6) {
+    for (first_expr, mid_grids, first_acc) in intermediates.into_iter().take(branch_cap) {
         if best.nodes_used >= prim_max_nodes {
             break;
         }
@@ -6017,7 +6164,147 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
             }
         }
     }
+    // M141-3: Deferred analogical Wake episodes (`0.68 <= raw_cos < 0.85`, `<= 4` nodes) run ONLY
+    // on leftover budget after Stage-2/3 Compose did not solve the task (zero node bloat on solved
+    // Stage-1/Stage-2 tasks such as `open-visual` Tier-2!).
+    if !deferred_ep_hits.is_empty() && !best.train_exact && best.nodes_used + 4 <= max_nodes {
+        let ep_cmodes = infer_witness_color_modes(train);
+        let ep_cap = (best.nodes_used + 4).min(max_nodes);
+        let mut ep_seen_sigs: HashSet<String> = HashSet::new();
+        for (ep_expr, _, _) in deferred_ep_hits {
+            if best.nodes_used >= ep_cap {
+                break;
+            }
+            let variants = instantiate_micro_episode_variants(&ep_expr, reg, &ep_cmodes, 3);
+            for vexpr in variants {
+                if best.nodes_used >= ep_cap {
+                    break;
+                }
+                if !ep_seen_sigs.insert(vexpr.canonical_signature(0)) {
+                    continue;
+                }
+                let Some(preds) = eval_grid_expr_batch(&vexpr, &inputs, reg, library) else {
+                    continue;
+                };
+                if preds == inputs {
+                    continue;
+                }
+                best.nodes_used += 1;
+                let skills = expr_count_skills(&vexpr, library);
+                if preds == outputs {
+                    best.expr = Some(vexpr);
+                    best.train_exact = true;
+                    best.best_acc = 1.0;
+                    best.skill_invocations = skills;
+                    return (best, saved_inter);
+                }
+                let same_ep = preds
+                    .iter()
+                    .zip(&outputs)
+                    .all(|(m, o)| m.height == o.height && m.width == o.width);
+                if same_ep {
+                    let total = grid_total_cells(&outputs).max(1) as f32;
+                    let acc = grid_matches_count(&preds, &outputs) as f32 / total;
+                    if acc > best.best_acc + 1e-5 {
+                        best.expr = Some(vexpr);
+                        best.best_acc = acc;
+                        best.skill_invocations = skills;
+                    }
+                }
+            }
+        }
+    }
     (best, saved_inter)
+}
+
+/// Instantiates clean literal-color/direction variants of a Hopfield-retrieved Wake `ConceptExpr`
+/// (`M141-3`, Gentner Structure-Mapping `R-372`, strictly bounded to `<= max_variants`).
+pub(crate) fn instantiate_micro_episode_variants(
+    expr: &ConceptExpr,
+    reg: &MicroKernelRegistry,
+    target_cmodes: &[i64],
+    max_variants: usize,
+) -> Vec<ConceptExpr> {
+    fn subst_paint_color(e: &ConceptExpr, paint_cid: ConceptId, new_cm: i64) -> ConceptExpr {
+        match e {
+            ConceptExpr::Call { concept, args } if *concept == paint_cid && args.len() == 3 => {
+                let mut na = args.clone();
+                if matches!(na[2], ConceptExpr::Const(ConceptValue::Int(v)) if (0..=9).contains(&v)) {
+                    na[2] = ConceptExpr::Const(ConceptValue::Int(new_cm));
+                }
+                ConceptExpr::Call {
+                    concept: *concept,
+                    args: na,
+                }
+            }
+            ConceptExpr::Call { concept, args } => ConceptExpr::Call {
+                concept: *concept,
+                args: args
+                    .iter()
+                    .map(|a| subst_paint_color(a, paint_cid, new_cm))
+                    .collect(),
+            },
+            ConceptExpr::Compose { first, second } => ConceptExpr::Compose {
+                first: Box::new(subst_paint_color(first, paint_cid, new_cm)),
+                second: Box::new(subst_paint_color(second, paint_cid, new_cm)),
+            },
+            other => other.clone(),
+        }
+    }
+    fn subst_slide_dir(e: &ConceptExpr, slide_cid: ConceptId, new_dm: i64) -> ConceptExpr {
+        match e {
+            ConceptExpr::Call { concept, args } if *concept == slide_cid && args.len() == 3 => {
+                let mut na = args.clone();
+                if matches!(na[2], ConceptExpr::Const(ConceptValue::Int(v)) if (0..=11).contains(&v)) {
+                    na[2] = ConceptExpr::Const(ConceptValue::Int(new_dm));
+                }
+                ConceptExpr::Call {
+                    concept: *concept,
+                    args: na,
+                }
+            }
+            ConceptExpr::Call { concept, args } => ConceptExpr::Call {
+                concept: *concept,
+                args: args
+                    .iter()
+                    .map(|a| subst_slide_dir(a, slide_cid, new_dm))
+                    .collect(),
+            },
+            ConceptExpr::Compose { first, second } => ConceptExpr::Compose {
+                first: Box::new(subst_slide_dir(first, slide_cid, new_dm)),
+                second: Box::new(subst_slide_dir(second, slide_cid, new_dm)),
+            },
+            other => other.clone(),
+        }
+    }
+    let paint_cid = reg.cid(VisualMicroOp::GridPaintMask);
+    let slide_cid = reg.cid(VisualMicroOp::GridSlideMask);
+    let mut out = vec![expr.clone()];
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(expr.canonical_signature(0));
+    for &cm in target_cmodes.iter().take(3) {
+        if out.len() >= max_variants {
+            break;
+        }
+        let v = subst_paint_color(expr, paint_cid, cm);
+        if seen.insert(v.canonical_signature(0)) {
+            out.push(v);
+        }
+    }
+    // If episode contains a directional GridSlideMask, also probe opposite/orthogonal cardinal dirs.
+    let base_sig = expr.canonical_signature(0);
+    if out.len() < max_variants && base_sig.contains(&format!("c{}", slide_cid.0)) {
+        for dm in [0i64, 1, 2, 3, 4, 5, 6, 7] {
+            if out.len() >= max_variants {
+                break;
+            }
+            let v = subst_slide_dir(expr, slide_cid, dm);
+            if seen.insert(v.canonical_signature(0)) {
+                out.push(v);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -8584,6 +8871,99 @@ mod tests {
             "zero skill-crowding regression violated (50 irrelevant={} vs 0 irrelevant={})",
             guided_crowd.nodes_used,
             guided_clean.nodes_used
+        );
+    }
+
+    #[test]
+    fn m141_3_analogical_episode_and_subgoal_slide_solves_multistep_inside_250_nodes() {
+        let lang = LanguageTag::new("en");
+        let mut mem = AssociativeMemory::new(neuroaxis_core::DEFAULT_CONCEPT_DIM);
+        let reg = MicroKernelRegistry::seed_into(&mut mem, &lang);
+        let lib = mem.concept_programs().clone();
+
+        // 2-step transformation: erase tiny 1px noise (`MaskComponentSelect` area==1 -> paint 0)
+        // then slide remaining foreground right (`GridSlideMask` dir=3).
+        let mk_grid = |rows: &[&str]| -> Grid {
+            let h = rows.len();
+            let w = rows[0].len();
+            let mut cells = Vec::with_capacity(h * w);
+            for r in rows {
+                for ch in r.chars() {
+                    cells.push(if ch == '.' { 0 } else { (ch as u8).saturating_sub(b'0') });
+                }
+            }
+            Grid { height: h, width: w, cells }
+        };
+        let step1 = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridPaintMask),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskComponentSelect),
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Const(ConceptValue::Int(0)),
+                        ConceptExpr::Const(ConceptValue::Int(1)),
+                    ],
+                },
+                ConceptExpr::Const(ConceptValue::Int(0)),
+            ],
+        };
+        let step2 = ConceptExpr::Call {
+            concept: reg.cid(VisualMicroOp::GridSlideMask),
+            args: vec![
+                ConceptExpr::Var(0),
+                ConceptExpr::Call {
+                    concept: reg.cid(VisualMicroOp::MaskNonZero),
+                    args: vec![ConceptExpr::Var(0)],
+                },
+                ConceptExpr::Const(ConceptValue::Int(3)),
+            ],
+        };
+        let wake_prog = ConceptExpr::Compose {
+            first: Box::new(step1),
+            second: Box::new(step2),
+        };
+        let wake_in = mk_grid(&[
+            ".......",
+            ".11..2.",
+            ".11....",
+            ".......",
+        ]);
+        let wake_out = eval_micro_on_grid_pair(&wake_prog, &wake_in, &reg, &lib).expect("wake eval");
+        let q_wake = encode_residual_512d(std::slice::from_ref(&wake_in), std::slice::from_ref(&wake_out));
+        mem.record_hopfield_episode(&q_wake, wake_prog.clone(), 12.0, false);
+        mem.record_hopfield_step(&q_wake, None, reg.cid(VisualMicroOp::GridSlideMask), 12.0, false);
+        mem.rebuild_hopfield_csls_cohorts(4);
+
+        // Novel eval task with different palette (colors 4 & 7) and shifted layout.
+        let eval_in = mk_grid(&[
+            "........",
+            "..44....",
+            "..44..7.",
+            "........",
+        ]);
+        let eval_out = eval_micro_on_grid_pair(&wake_prog, &eval_in, &reg, &lib).expect("eval eval");
+        let eval_pair = vec![GridPair {
+            input: eval_in,
+            output: eval_out,
+        }];
+
+        let guided = synthesize_micro_kernel_expr_assoc(
+            &eval_pair,
+            &reg,
+            &lib,
+            None,
+            Some((&mem, AssociativeSearchConfig::full())),
+            None,
+            120,
+            true,
+        );
+        assert!(
+            guided.train_exact && guided.nodes_used <= 16,
+            "Hopfield episode bridge must solve analogical 2-step task in <= 16 nodes (exact={}, nodes={})",
+            guided.train_exact,
+            guided.nodes_used
         );
     }
 }

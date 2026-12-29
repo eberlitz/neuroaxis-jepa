@@ -31,7 +31,8 @@ pub use tom::{
 };
 
 use neuroaxis_core::{
-    CategoryId, ConceptId, ConceptNode, ConceptProgram, ConceptProgramLibrary, EmergentCategory,
+    CategoryId, ConceptExpr, ConceptId, ConceptNode, ConceptProgram, ConceptProgramLibrary,
+    EmergentCategory,
     EpisodeRoles, EvalBudget, HumanCorrectionReport, HumanProgramCorrection, LanguageTag,
     ModalityId, PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, ProgramHost, ProgramTrace,
     RelationalAbstraction, RepairConfig, RepairReport, SemanticCategory, SemanticRelationKind,
@@ -804,6 +805,18 @@ pub struct HopfieldStepBank {
     /// Directed Hebbian `op_A -> op_B` synapse weights (sorted deterministically by `(a, b)`).
     #[serde(default)]
     pub hebbian_transitions: Vec<(ConceptId, ConceptId, f32)>,
+    /// M141: Quantized `512d` pure-delta Object-File keys for verified episodic Wake
+    /// `ConceptExpr` cases (strictly `!is_imagination`, CBOR v4 additive, `R-363`/`R-371`/`R-372`).
+    #[serde(default, with = "i8_packed_bytes")]
+    pub episode_keys_i8: Vec<i8>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub episode_scales: Vec<f32>,
+    #[serde(default)]
+    pub episode_exprs: Vec<ConceptExpr>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub episode_weights: Vec<f32>,
+    #[serde(default, with = "f32_le_bytes")]
+    pub episode_csls_rk: Vec<f32>,
     /// Transient unnormalized running prototype sums during batch Wake/Dream seeding.
     #[serde(skip)]
     proto_acc: Vec<(ConceptId, Vec<f32>, f32)>,
@@ -811,6 +824,7 @@ pub struct HopfieldStepBank {
 
 const HOPFIELD_MAX_DREAM_EXEMPLARS: usize = 6_000;
 const HOPFIELD_MAX_WAKE_EXEMPLARS: usize = 2_000;
+const HOPFIELD_MAX_WAKE_EPISODES: usize = 512;
 
 impl HopfieldStepBank {
     #[inline]
@@ -820,12 +834,20 @@ impl HopfieldStepBank {
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.scales.is_empty() && self.proto_cids.is_empty() && self.hebbian_transitions.is_empty()
+        self.scales.is_empty()
+            && self.proto_cids.is_empty()
+            && self.hebbian_transitions.is_empty()
+            && self.episode_scales.is_empty()
     }
 
     #[inline]
     pub fn exemplar_count(&self) -> usize {
         self.scales.len()
+    }
+
+    #[inline]
+    pub fn episode_count(&self) -> usize {
+        self.episode_scales.len()
     }
 
     #[inline]
@@ -2159,6 +2181,266 @@ impl AssociativeMemory {
             *rk_out = topk_mean(&mut sims);
         }
         bank.csls_exemplar_rk = exemplar_rk;
+
+        // M141: Leave-self-out CSLS cohort radii for episodic Wake `ConceptExpr` cases (`R-366`).
+        let n_ep = bank.episode_scales.len();
+        let mut ep_rk = vec![0.0f32; n_ep];
+        if n_ep > 0 {
+            let mut ep_refs: Vec<(Vec<i16>, f32, usize)> = Vec::with_capacity(n_ep.min(max_refs));
+            let n_ep_refs = n_ep.min(max_refs);
+            for ri in 0..n_ep_refs {
+                let idx = (ri * n_ep) / n_ep_refs;
+                let s = idx * dim;
+                let e = s + dim;
+                if e <= bank.episode_keys_i8.len() {
+                    dequantize_row_i8(&bank.episode_keys_i8[s..e], bank.episode_scales[idx], &mut fbuf);
+                    let mut q16 = vec![0i16; dim];
+                    let qs = quantize_row_i16(&fbuf, &mut q16);
+                    ep_refs.push((q16, qs, idx));
+                }
+            }
+            for (ei, rk_out) in ep_rk.iter_mut().enumerate() {
+                let s = ei * dim;
+                let e = s + dim;
+                if e > bank.episode_keys_i8.len() {
+                    break;
+                }
+                sims.clear();
+                let row = &bank.episode_keys_i8[s..e];
+                let es = bank.episode_scales[ei];
+                for (q16, qs, ridx) in &ep_refs {
+                    if *ridx == ei {
+                        continue;
+                    }
+                    sims.push(dot_i16_i8(q16, *qs, row, es));
+                }
+                for (q16, qs, _) in &ref_q {
+                    sims.push(dot_i16_i8(q16, *qs, row, es));
+                }
+                *rk_out = topk_mean(&mut sims);
+            }
+        }
+        bank.episode_csls_rk = ep_rk;
+    }
+
+    /// Stores a verified real Wake `ConceptExpr` case keyed by its `512d` Object-File Pure-Delta
+    /// vector (`M141-2`, `R-363`, `R-371`, `R-372`).
+    ///
+    /// **M67 Invariant:** Strictly ignores `is_imagination == true` so synthetic dreams never
+    /// contaminate episodic Wake cases.
+    pub fn record_hopfield_episode(
+        &mut self,
+        query_vec: &[f32],
+        expr: ConceptExpr,
+        weight: f32,
+        is_imagination: bool,
+    ) {
+        let dim = self.dim;
+        if is_imagination || dim == 0 || query_vec.len() != dim || !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let qn = l2_normalize(query_vec);
+        if l2_norm(&qn) <= 1e-6 {
+            return;
+        }
+        let bank = &mut self.hopfield_step_bank;
+        bank.dim = dim;
+
+        let sig = expr.canonical_signature(0);
+        let mut q16_stack = [0i16; 512];
+        let mut q16_heap: Vec<i16>;
+        let (q16, q_scale): (&[i16], f32) = if dim <= 512 {
+            let qs = quantize_row_i16(&qn, &mut q16_stack[..dim]);
+            (&q16_stack[..dim], qs)
+        } else {
+            q16_heap = vec![0i16; dim];
+            let qs = quantize_row_i16(&qn, &mut q16_heap);
+            (&q16_heap[..dim], qs)
+        };
+        let n_ep = bank.episode_scales.len();
+        for i in 0..n_ep {
+            let s = i * dim;
+            let e = s + dim;
+            if e <= bank.episode_keys_i8.len()
+                && bank.episode_exprs.get(i).is_some_and(|ex| ex.canonical_signature(0) == sig)
+            {
+                let sim = dot_i16_i8(q16, q_scale, &bank.episode_keys_i8[s..e], bank.episode_scales[i]);
+                if sim > 0.992 {
+                    if let Some(w) = bank.episode_weights.get_mut(i) {
+                        *w = (*w).max(weight);
+                    }
+                    return;
+                }
+            }
+        }
+        if n_ep >= HOPFIELD_MAX_WAKE_EPISODES {
+            if dim <= bank.episode_keys_i8.len() {
+                bank.episode_keys_i8.drain(0..dim);
+            }
+            bank.episode_scales.remove(0);
+            bank.episode_exprs.remove(0);
+            bank.episode_weights.remove(0);
+            if !bank.episode_csls_rk.is_empty() {
+                bank.episode_csls_rk.remove(0);
+            }
+        }
+        let mut qrow = vec![0i8; dim];
+        let scale = quantize_row_i8(&qn, &mut qrow);
+        bank.episode_keys_i8.extend_from_slice(&qrow);
+        bank.episode_scales.push(scale);
+        bank.episode_exprs.push(expr);
+        bank.episode_weights.push(weight);
+        bank.episode_csls_rk.push(0.0);
+    }
+
+    /// Retrieves top-K Wake episodic `ConceptExpr` cases matching `query_vec` via quantized
+    /// `dot_i16_i8` with optional CSLS hubness suppression (`M141-2`, `R-363`, `R-366`, `R-372`).
+    /// Returns `(expr, rank_score, raw_cosine)` sorted deterministically descending.
+    pub fn retrieve_hopfield_episodes(
+        &self,
+        query_vec: &[f32],
+        use_csls: bool,
+        top_k: usize,
+    ) -> Vec<(ConceptExpr, f32, f32)> {
+        let bank = &self.hopfield_step_bank;
+        let dim = self.dim;
+        let n_ep = bank.episode_scales.len();
+        if dim == 0 || query_vec.len() != dim || n_ep == 0 || top_k == 0 {
+            return Vec::new();
+        }
+        let qn = l2_normalize(query_vec);
+        if l2_norm(&qn) <= 1e-6 {
+            return Vec::new();
+        }
+        let mut q16_stack = [0i16; 512];
+        let mut q16_heap: Vec<i16>;
+        let (q16, q_scale): (&[i16], f32) = if dim <= 512 {
+            let qs = quantize_row_i16(&qn, &mut q16_stack[..dim]);
+            (&q16_stack[..dim], qs)
+        } else {
+            q16_heap = vec![0i16; dim];
+            let qs = quantize_row_i16(&qn, &mut q16_heap);
+            (&q16_heap[..dim], qs)
+        };
+        let mut raw_list: Vec<(usize, f32)> = Vec::with_capacity(n_ep);
+        let mut top_rk_q: Vec<f32> = Vec::with_capacity(11);
+        for i in 0..n_ep {
+            let s = i * dim;
+            let e = s + dim;
+            if e > bank.episode_keys_i8.len() {
+                break;
+            }
+            let raw_sim = dot_i16_i8(q16, q_scale, &bank.episode_keys_i8[s..e], bank.episode_scales[i]);
+            raw_list.push((i, raw_sim));
+            if top_rk_q.len() < 10 || raw_sim > top_rk_q[top_rk_q.len() - 1] {
+                let pos = top_rk_q.partition_point(|&v| v > raw_sim);
+                top_rk_q.insert(pos, raw_sim);
+                if top_rk_q.len() > 10 {
+                    top_rk_q.pop();
+                }
+            }
+        }
+        let rk_q = if top_rk_q.is_empty() {
+            0.0
+        } else {
+            top_rk_q.iter().sum::<f32>() / top_rk_q.len() as f32
+        };
+        let mut scored: Vec<(f32, f32, String, usize)> = Vec::with_capacity(raw_list.len());
+        for (i, raw_sim) in raw_list {
+            let rk_e = if use_csls {
+                bank.episode_csls_rk.get(i).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let score = if use_csls {
+                2.0 * raw_sim - 0.5 * rk_e - 0.5 * rk_q
+            } else {
+                raw_sim
+            };
+            if let Some(ex) = bank.episode_exprs.get(i) {
+                scored.push((score, raw_sim, ex.canonical_signature(0), i));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut out = Vec::with_capacity(top_k);
+        let mut seen_sigs: HashSet<String> = HashSet::new();
+        for (sc, raw_sim, sig, i) in scored {
+            if out.len() >= top_k {
+                break;
+            }
+            if seen_sigs.insert(sig) {
+                if let Some(ex) = bank.episode_exprs.get(i) {
+                    out.push((ex.clone(), sc, raw_sim));
+                }
+            }
+        }
+        out
+    }
+
+    /// Fast Hopfield Value-to-Go (`[0.0, 1.0]`): estimates how closely residual `(S_t -> Goal)`
+    /// matches known 1-step Wake/Dream exemplars in [`HopfieldStepBank`] (`M141-3`, `R-364`).
+    pub fn hopfield_value_to_go(&self, query_vec: &[f32], use_csls: bool) -> f32 {
+        let bank = &self.hopfield_step_bank;
+        let dim = self.dim;
+        let n_ex = bank.scales.len();
+        if dim == 0 || query_vec.len() != dim || n_ex == 0 {
+            return 0.0;
+        }
+        let qn = l2_normalize(query_vec);
+        if l2_norm(&qn) <= 1e-6 {
+            return 0.0;
+        }
+        let mut q16_stack = [0i16; 512];
+        let mut q16_heap: Vec<i16>;
+        let (q16, q_scale): (&[i16], f32) = if dim <= 512 {
+            let qs = quantize_row_i16(&qn, &mut q16_stack[..dim]);
+            (&q16_stack[..dim], qs)
+        } else {
+            q16_heap = vec![0i16; dim];
+            let qs = quantize_row_i16(&qn, &mut q16_heap);
+            (&q16_heap[..dim], qs)
+        };
+        let mut top3 = [f32::NEG_INFINITY; 3];
+        for i in 0..n_ex {
+            let s = i * dim;
+            let e = s + dim;
+            if e > bank.keys_i8.len() {
+                break;
+            }
+            let raw_sim = dot_i16_i8(q16, q_scale, &bank.keys_i8[s..e], bank.scales[i]);
+            let rk_e = if use_csls {
+                bank.csls_exemplar_rk.get(i).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let is_wake = !bank.is_imagination.get(i).copied().unwrap_or(false);
+            let sc = raw_sim - 0.35 * rk_e + if is_wake { 0.04 } else { 0.0 };
+            if sc > top3[2] {
+                top3[2] = sc;
+                if top3[2] > top3[1] {
+                    top3.swap(1, 2);
+                }
+                if top3[1] > top3[0] {
+                    top3.swap(0, 1);
+                }
+            }
+        }
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for &v in &top3 {
+            if v.is_finite() {
+                sum += v;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return 0.0;
+        }
+        ((sum / cnt as f32 - 0.25) / 0.55).clamp(0.0, 1.0)
     }
 
     /// Retrieves context-relevant operators and `Top-K` skills via fused:
@@ -17837,5 +18119,54 @@ mod m97_priming_tests {
             "Orthogonal OOD query must return 0.0 confidence, got {}",
             ood_res.confidence
         );
+    }
+
+    #[test]
+    fn m141_2_hopfield_episode_bank_cbor_roundtrip_and_m67_quarantine() {
+        let mut mem = AssociativeMemory::new(64);
+        let mut q1 = vec![0.0f32; 64];
+        q1[0] = 1.0;
+        q1[16] = 0.6;
+        let mut q2 = vec![0.0f32; 64];
+        q2[32] = 1.0;
+        q2[48] = 0.6;
+
+        let e1 = ConceptExpr::Call {
+            concept: ConceptId(101),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        let e2 = ConceptExpr::Call {
+            concept: ConceptId(202),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        let e_dream = ConceptExpr::Call {
+            concept: ConceptId(999),
+            args: vec![ConceptExpr::Var(0)],
+        };
+        mem.record_hopfield_episode(&q1, e1.clone(), 12.0, false);
+        mem.record_hopfield_episode(&q2, e2.clone(), 12.0, false);
+        // M67: dream episodes must be strictly ignored.
+        mem.record_hopfield_episode(&q1, e_dream, 12.0, true);
+        assert_eq!(mem.hopfield_step_bank().episode_count(), 2);
+
+        mem.record_hopfield_step(&q1, None, ConceptId(101), 12.0, false);
+        mem.rebuild_hopfield_csls_cohorts(4);
+
+        let hits = mem.retrieve_hopfield_episodes(&q1, true, 2);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].0, e1);
+        assert!(hits[0].2 > 0.95, "expected near-exact match, got {}", hits[0].2);
+        assert!(mem.hopfield_value_to_go(&q1, true) > 0.6);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_m141_ep_cbor_{}.cbor",
+            std::process::id()
+        ));
+        mem.save_cbor(&tmp).expect("save_cbor");
+        let reloaded = AssociativeMemory::load_cbor(&tmp).expect("load_cbor");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(reloaded.hopfield_step_bank().episode_count(), 2);
+        let hits2 = reloaded.retrieve_hopfield_episodes(&q2, true, 1);
+        assert_eq!(hits2[0].0, e2);
     }
 }
