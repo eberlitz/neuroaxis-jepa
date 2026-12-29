@@ -35,7 +35,13 @@ use crate::object_graph_synth::{
 };
 use crate::camera::{CameraPoseAccumulator, Pose6DDelta};
 use crate::dorsal_3d::{
-    DORSAL_POSE_DIM, Dorsal3dPhysicsWorldModel, PersistentSlotState3D, compute_voe_3d_pred_err,
+    DORSAL_POSE_DIM, Dorsal3dPhysicsWorldModel, PersistentSlotState3D,
+    compute_roll_invariant_landmark_desc, compute_voe_3d_pred_err,
+    extract_video_scene_from_states_with_poses,
+};
+use crate::video_concepts::{
+    VideoDreamReport, VideoKernelRegistry, VideoTrajectoryScene,
+    evaluate_video_invariant_violation, run_video_helmholtz_play_dream_phase,
 };
 use crate::physics_slots::{
     PHYSICS_GRID_H, PHYSICS_GRID_W, PHYSICS_NUM_PATCHES, PHYSICS_NUM_SLOTS, PHYSICS_PATCH_DIM,
@@ -76,12 +82,17 @@ pub fn format_grid_ascii(grid: &Grid) -> String {
 pub struct PhysicsStepTelemetry {
     pub step_index: u64,
     pub voe_score: f32,
+    pub topdown_voe_score: f32,
+    pub combined_voe_score: f32,
     pub max_voe_score: f32,
     pub active_slots: f32,
     pub occluded_coasting_slots: usize,
+    pub loop_closure_count: u64,
     pub all_finite: bool,
     pub voe_epistemic_triggered: bool,
 }
+
+const RECENT_VIDEO_RING_CAP: usize = 24;
 
 /// Persistent [`Dorsal3dPhysicsWorldModel`] runtime state carried inside `CognitiveEngine`.
 /// `loaded_model` uses `Arc` so `EngineEvalSnapshot` clones in `O(1)`.
@@ -95,10 +106,14 @@ pub struct LivePhysicsWorldState {
     pub pose_accumulator: CameraPoseAccumulator,
     pub last_pose_delta: Pose6DDelta,
     slot_history: VecDeque<(Tensor<3>, Tensor<3>, Tensor<3>, [f32; DORSAL_POSE_DIM])>,
+    recent_video_states: VecDeque<(PersistentSlotState3D, Pose6DDelta)>,
     patch_map_history: VecDeque<Tensor<4>>,
     prev_pred: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>, // (pred_patches, sigma_16, valid_3d)
+    pub video_reg: Option<VideoKernelRegistry>,
     pub step_count: u64,
     pub last_voe_score: f32,
+    pub last_topdown_voe_score: f32,
+    pub lambda_topdown: f32,
     pub max_voe_score: f32,
     pub baseline_voe_ema: f32,
     pub last_active_slots: f32,
@@ -118,10 +133,14 @@ impl Default for LivePhysicsWorldState {
             pose_accumulator: CameraPoseAccumulator::default(),
             last_pose_delta: Pose6DDelta::default(),
             slot_history: VecDeque::with_capacity(PHYSICS_WINDOW_FRAMES),
+            recent_video_states: VecDeque::with_capacity(RECENT_VIDEO_RING_CAP),
             patch_map_history: VecDeque::with_capacity(3),
             prev_pred: None,
+            video_reg: None,
             step_count: 0,
             last_voe_score: 0.0,
+            last_topdown_voe_score: 0.0,
+            lambda_topdown: 0.0,
             max_voe_score: 0.0,
             baseline_voe_ema: 0.0,
             last_active_slots: 0.0,
@@ -157,14 +176,53 @@ impl LivePhysicsWorldState {
         self.pose_accumulator = CameraPoseAccumulator::default();
         self.last_pose_delta = Pose6DDelta::default();
         self.slot_history.clear();
+        self.recent_video_states.clear();
         self.patch_map_history.clear();
         self.prev_pred = None;
         self.step_count = 0;
         self.last_voe_score = 0.0;
+        self.last_topdown_voe_score = 0.0;
         self.max_voe_score = 0.0;
         self.baseline_voe_ema = 0.0;
         self.last_active_slots = 0.0;
         self.last_occluded_coasting_slots = 0;
+    }
+
+    /// Extracts a detached [`VideoTrajectoryScene`] from the bounded recent Dorsal-3D slot ring.
+    pub fn extract_recent_video_scene(
+        &self,
+        scene_id: u64,
+    ) -> Result<Option<VideoTrajectoryScene>, WorkspaceError> {
+        if self.recent_video_states.len() < 4 {
+            return Ok(None);
+        }
+        let states: Vec<PersistentSlotState3D> =
+            self.recent_video_states.iter().map(|x| x.0.clone()).collect();
+        let poses: Vec<Pose6DDelta> =
+            self.recent_video_states.iter().map(|x| x.1).collect();
+        let focal = poses
+            .last()
+            .map(|p| p.focal_norm)
+            .filter(|f| f.is_finite() && *f > 0.1)
+            .unwrap_or(0.85);
+        extract_video_scene_from_states_with_poses(scene_id, &states, &poses, focal).map(Some)
+    }
+
+    /// Lazily ensures the [`VideoKernelRegistry`] is seeded in `memory` and runs Helmholtz
+    /// Dream/Play `Stitch` consolidation (`is_imagination: true`, strict `M67 == 0`).
+    pub fn consolidate_video_concepts_in_sleep(
+        &mut self,
+        memory: &mut AssociativeMemory,
+        lang: &LanguageTag,
+        n_dream_scenes: usize,
+        seed: u64,
+        epoch: u64,
+    ) -> VideoDreamReport {
+        let reg = self.video_reg.get_or_insert_with(|| {
+            VideoKernelRegistry::from_existing(memory, lang)
+                .unwrap_or_else(|| VideoKernelRegistry::seed_into(memory, lang))
+        });
+        run_video_helmholtz_play_dream_phase(memory, reg, n_dream_scenes, seed, epoch)
     }
 
     /// Full multi-scale pyramid step feeding `DepthHead`, `Pose6DHead`, `CameraPoseAccumulator`,
@@ -220,8 +278,16 @@ impl LivePhysicsWorldState {
             self.prior_state.as_ref(),
             grids,
         )?;
-        self.pose_accumulator.integrate(&pose_delta);
+        let lm_desc = compute_roll_invariant_landmark_desc(tap);
+        let _ = self
+            .pose_accumulator
+            .integrate_with_landmark(&pose_delta, lm_desc.as_deref());
         self.last_pose_delta = pose_delta;
+        if self.recent_video_states.len() >= RECENT_VIDEO_RING_CAP {
+            self.recent_video_states.pop_front();
+        }
+        self.recent_video_states
+            .push_back((cur_state.clone(), pose_delta));
 
         let pres_vec = cur_state
             .presence
@@ -373,22 +439,38 @@ impl LivePhysicsWorldState {
             None
         };
         self.prior_state = Some(cur_state);
+        let topdown_voe_score = if self.recent_video_states.len() >= 4 {
+            self.extract_recent_video_scene(self.step_count)
+                .ok()
+                .flatten()
+                .map(|sc| evaluate_video_invariant_violation(&sc))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let combined_voe_score = voe_score + self.lambda_topdown * topdown_voe_score;
+        if !combined_voe_score.is_finite() {
+            all_finite = false;
+        }
         self.step_count += 1;
         self.last_voe_score = voe_score;
-        if voe_score > self.max_voe_score {
-            self.max_voe_score = voe_score;
+        self.last_topdown_voe_score = topdown_voe_score;
+        if combined_voe_score > self.max_voe_score {
+            self.max_voe_score = combined_voe_score;
         }
         self.last_active_slots = active_slots;
         self.last_occluded_coasting_slots = occluded_coasting_slots;
 
         let prev_base = self.baseline_voe_ema;
-        let rel_spike = self.step_count >= 2 && prev_base > 2e-5 && voe_score > 3.0 * prev_base;
-        let voe_epistemic_triggered =
-            self.step_count >= 2 && (voe_score > self.voe_epistemic_threshold || rel_spike);
+        let rel_spike =
+            self.step_count >= 2 && prev_base > 2e-5 && combined_voe_score > 3.0 * prev_base;
+        let voe_epistemic_triggered = self.step_count >= 2
+            && (combined_voe_score > self.voe_epistemic_threshold || rel_spike);
         if self.step_count == 2 {
-            self.baseline_voe_ema = voe_score;
+            self.baseline_voe_ema = combined_voe_score;
         } else if self.step_count > 2 && !voe_epistemic_triggered {
-            self.baseline_voe_ema = 0.8 * prev_base + 0.2 * voe_score;
+            self.baseline_voe_ema = 0.8 * prev_base + 0.2 * combined_voe_score;
         }
         if voe_epistemic_triggered {
             self.voe_epistemic_triggers += 1;
@@ -396,9 +478,12 @@ impl LivePhysicsWorldState {
         Ok(PhysicsStepTelemetry {
             step_index: self.step_count,
             voe_score,
+            topdown_voe_score,
+            combined_voe_score,
             max_voe_score: self.max_voe_score,
             active_slots,
             occluded_coasting_slots,
+            loop_closure_count: self.pose_accumulator.loop_closure_count(),
             all_finite,
             voe_epistemic_triggered,
         })

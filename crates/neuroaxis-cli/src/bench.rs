@@ -6586,11 +6586,15 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
     let val_dir = parse_optional_path_flag(args, "--val-dir")?
         .unwrap_or_else(|| PathBuf::from("/var/home/eberlitz/.cache/neuroaxis_m139_shards/val"));
     let voe_dev_dir = parse_optional_path_flag(args, "--voe-dev")?;
+    let parity_clip = parse_optional_path_flag(args, "--parity-clip")?;
     let lambda_topdown = parse_nonneg_f32_flag(args, "--lambda-topdown", 0.0)?;
     let json_out = parse_optional_path_flag(args, "--json")?;
 
-    if !val_only && !blind_ip2 && voe_dev_dir.is_none() {
-        return Err("specify --val-only, --voe-dev <dir>, or --intphys2-blind".to_string());
+    if !val_only && !blind_ip2 && voe_dev_dir.is_none() && parity_clip.is_none() {
+        return Err(
+            "specify --val-only, --voe-dev <dir>, --parity-clip <file.m36d>, or --intphys2-blind"
+                .to_string(),
+        );
     }
 
     let data_root = default_data_root();
@@ -6652,6 +6656,156 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
         }
         out
     };
+
+    if let Some(pclip) = parity_clip {
+        use neuroaxis_workspace::physics_slots::{
+            PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM, PHYSICS_WINDOW_FRAMES,
+        };
+        const SEQ_LEN: usize = 12;
+        let clip = LoadedM36dClip::load_file(&pclip)
+            .map_err(|e| format!("load parity clip '{}': {e}", pclip.display()))?;
+        if clip.frames.len() < SEQ_LEN {
+            return Err(format!(
+                "parity clip '{}' has {} frames (< {SEQ_LEN})",
+                pclip.display(),
+                clip.frames.len()
+            ));
+        }
+        let chws: Vec<Vec<f32>> = clip.frames[..SEQ_LEN]
+            .iter()
+            .map(|f| rgb_u8_to_chw_norm(&f.rgb_u8, f.rgb_hw))
+            .collect();
+        let mut flat_in = Vec::with_capacity(SEQ_LEN * 3 * 256 * 256);
+        for chw in &chws {
+            flat_in.extend_from_slice(chw);
+        }
+        let imgs = Tensor::<4>::from_data(TensorData::new(flat_in, [SEQ_LEN, 3, 256, 256]), &infer_dev);
+        let pyr = vis_enc.forward_dorsal_pyramid(imgs);
+        let to_vec = |data: burn::tensor::TensorData| -> Result<Vec<f32>, String> {
+            data.convert::<f32>().try_to_vec::<f32>().map_err(|e| format!("{e:?}"))
+        };
+        let s1_v = to_vec(pyr.s1_64.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let s2_v = to_vec(pyr.s2_32.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let s3_v = to_vec(pyr.spatial_16.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let mean_std = |v: &[f32]| -> (f64, f64, f64) {
+            let n = v.len().max(1) as f64;
+            let mean = v.iter().map(|&x| x as f64).sum::<f64>() / n;
+            let var = v.iter().map(|&x| (x as f64 - mean) * (x as f64 - mean)).sum::<f64>() / n;
+            let amax = v.iter().fold(0.0_f64, |m, &x| m.max((x as f64).abs()));
+            (mean, var.sqrt(), amax)
+        };
+        let (s1_m, s1_s, s1_max) = mean_std(&s1_v);
+        let (s2_m, s2_s, _) = mean_std(&s2_v);
+        let (s3_m, s3_s, _) = mean_std(&s3_v);
+
+        let mut taps = Vec::with_capacity(SEQ_LEN);
+        for i in 0..SEQ_LEN {
+            taps.push(DorsalPyramidTap {
+                s1_64: pyr.s1_64.clone().slice([i..i + 1, 0..96, 0..64, 0..64]),
+                s2_32: pyr.s2_32.clone().slice([i..i + 1, 0..192, 0..32, 0..32]),
+                spatial_16: pyr.spatial_16.clone().slice([i..i + 1, 0..320, 0..16, 0..16]),
+            });
+        }
+        let mut states = Vec::with_capacity(SEQ_LEN);
+        let mut poses = Vec::with_capacity(SEQ_LEN);
+        let mut d64s = Vec::with_capacity(SEQ_LEN);
+        for i in 0..SEQ_LEN {
+            let pt = if i > 0 { Some(&taps[i - 1]) } else { None };
+            let ps = if i > 0 { Some(&taps[i - 1].spatial_16) } else { None };
+            let pr = if i > 0 { Some(&states[i - 1]) } else { None };
+            let (st, pd, d64, _) = model
+                .step_persistent_3d(&taps[i], pt, ps, pr, &grids)
+                .map_err(|e| e.to_string())?;
+            states.push(st);
+            poses.push(pd);
+            d64s.push(d64);
+        }
+        let s_frames: Vec<Tensor<4>> = states[..PHYSICS_WINDOW_FRAMES]
+            .iter()
+            .map(|s| s.slots.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]))
+            .collect();
+        let x_frames: Vec<Tensor<4>> = states[..PHYSICS_WINDOW_FRAMES]
+            .iter()
+            .map(|s| s.xyz.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]))
+            .collect();
+        let v_frames: Vec<Tensor<4>> = states[..PHYSICS_WINDOW_FRAMES]
+            .iter()
+            .map(|s| s.vel_xyz.clone().reshape([1, 1, PHYSICS_NUM_SLOTS, 3]))
+            .collect();
+        let mut p_flat = Vec::with_capacity(PHYSICS_WINDOW_FRAMES * 7);
+        for pd in &poses[..PHYSICS_WINDOW_FRAMES] {
+            p_flat.extend_from_slice(&pd.trans);
+            p_flat.extend_from_slice(&pd.rot_axis_angle);
+            p_flat.push(pd.focal_norm);
+        }
+        let (ps8, px8, pp8, pm8, vm8) = model.predict_next_3d(
+            Tensor::cat(s_frames, 1),
+            Tensor::cat(x_frames, 1),
+            Tensor::cat(v_frames, 1),
+            Tensor::<3>::from_data(TensorData::new(p_flat, [1, PHYSICS_WINDOW_FRAMES, 7]), &infer_dev),
+            &poses[8],
+            states[7].inv_depth_16.clone(),
+            states[8].inv_depth_16.clone(),
+            states[8].sigma_16.clone(),
+            states[7].slot_app.clone(),
+            taps[7].spatial_16.clone(),
+            taps[6].spatial_16.clone(),
+            taps[5].spatial_16.clone(),
+            &grids,
+        );
+        let d64_8_v = to_vec(d64s[8].clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let d16_8_v = to_vec(states[8].inv_depth_16.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let s16_8_v = to_vec(states[8].sigma_16.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let slot8_v = to_vec(states[8].slots.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let xyz8_v = to_vec(states[8].xyz.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let pm8_v = to_vec(pm8.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let vm8_v = to_vec(vm8.clone().try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let ps8_v = to_vec(ps8.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let px8_v = to_vec(px8.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let pp8_v = to_vec(pp8.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+        let l1_t8 = ((pm8 - taps[8].spatial_16.clone()).abs().mean_dim(1) * vm8.clone()).sum()
+            / vm8.sum().clamp_min(1.0);
+        let l1_t8_val = l1_t8.into_scalar::<f32>() as f64;
+        let (d64_m, d64_s, _) = mean_std(&d64_8_v);
+        let (d16_m, _, _) = mean_std(&d16_8_v);
+        let (s16_m, _, _) = mean_std(&s16_8_v);
+        let (slot_m, _, _) = mean_std(&slot8_v);
+        let (xyz_m, _, _) = mean_std(&xyz8_v);
+        let (pm_m, pm_s, _) = mean_std(&pm8_v);
+        let (ps_m, _, _) = mean_std(&ps8_v);
+        let (px_m, _, _) = mean_std(&px8_v);
+        let (pp_m, _, _) = mean_std(&pp8_v);
+        let vm_sum: f64 = vm8_v.iter().map(|&x| x as f64).sum();
+        let clip_name = pclip.file_name().and_then(|s| s.to_str()).unwrap_or("clip");
+        let stats = serde_json::json!({
+            "clip": clip_name,
+            "s1_mean": s1_m, "s1_std": s1_s, "s1_abs_max": s1_max,
+            "s2_mean": s2_m, "s2_std": s2_s,
+            "s3_mean": s3_m, "s3_std": s3_s, "s3_0_0_0": s3_v.first().copied().unwrap_or(0.0),
+            "d64_t8_mean": d64_m, "d64_t8_std": d64_s, "d64_t8_0": d64_8_v.first().copied().unwrap_or(0.0),
+            "d16_t8_mean": d16_m, "s16_t8_mean": s16_m,
+            "pose_t8": [
+                poses[8].trans[0], poses[8].trans[1], poses[8].trans[2],
+                poses[8].rot_axis_angle[0], poses[8].rot_axis_angle[1], poses[8].rot_axis_angle[2],
+                poses[8].focal_norm
+            ],
+            "slot_t8_mean": slot_m, "xyz_t8_mean": xyz_m,
+            "pm8_mean": pm_m, "pm8_std": pm_s, "vm8_sum": vm_sum,
+            "ps8_mean": ps_m, "px8_mean": px_m, "pp8_mean": pp_m,
+            "l1_t8_frustum": l1_t8_val,
+        });
+        let pretty = serde_json::to_string_pretty(&stats)
+            .map_err(|e| format!("serialize parity json: {e}"))?;
+        println!("[parity] {pretty}");
+        if let Some(out_path) = json_out {
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&out_path, pretty)
+                .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+        }
+        return Ok(());
+    }
 
     if val_only {
         // Round-robin interleave val files across source prefixes so `--max-val` always covers

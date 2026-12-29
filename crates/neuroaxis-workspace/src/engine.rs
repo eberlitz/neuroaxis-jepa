@@ -2008,6 +2008,23 @@ impl CognitiveEngine {
         &mut self.physics_world
     }
 
+    /// Runs live `VideoTrajectoryProgramHost` Helmholtz Dream/Play `Stitch` consolidation
+    /// (`is_imagination: true`, strict `M67 == 0`, zero reads of `AffectModule` internals).
+    pub fn consolidate_live_video_concepts(
+        &mut self,
+        n_dream_scenes: usize,
+        seed: u64,
+    ) -> crate::video_concepts::VideoDreamReport {
+        let lang = self.preferred_lang.clone();
+        self.physics_world.consolidate_video_concepts_in_sleep(
+            &mut self.memory,
+            &lang,
+            n_dream_scenes,
+            seed,
+            self.epoch,
+        )
+    }
+
     /// Runs the live Wake visual concept reasoner inside `CognitiveEngine` (`M135`).
     /// Strict `M67` quarantine applies whenever `is_imagination == true`.
     pub fn solve_visual_grid_task(
@@ -13183,6 +13200,64 @@ mod tests {
             engine.physics_world().pose_accumulator.current_pose(),
             crate::camera::CameraPose::default()
         );
+    }
+
+    #[test]
+    fn m139_5_live_dorsal_3d_video_concepts_loop_closure_snapshot_and_m67_isolation() {
+        let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints_m139_dorsal3d/dorsal_3d_physics_512d.bpk");
+        if !ckpt.is_file() {
+            println!("[M139-5] skipped: checkpoint missing at {}", ckpt.display());
+            return;
+        }
+        let device = Device::flex();
+        let cfg = WorkspaceConfig::compact(32);
+        let mem = AssociativeMemory::new(neuroaxis_core::DEFAULT_CONCEPT_DIM);
+        let model = WorkspaceModel::new(&cfg, &device);
+        let mut engine = CognitiveEngine::new(model, mem, cfg, device.clone());
+        let snap = engine.snapshot_for_eval();
+        engine
+            .load_slot_physics_checkpoint(&ckpt)
+            .expect("load dorsal_3d_physics_512d.bpk");
+        assert!(engine.physics_world().is_loaded());
+
+        let m67_before = engine.memory().quarantined_count();
+        let mut last_tel = None;
+        for t in 0..6usize {
+            let v = (t as f32 + 1.0) * 0.1;
+            let tap = crate::vision_dual_tower::DorsalPyramidTap {
+                s1_64: Tensor::<4>::ones([1, 96, 64, 64], &device) * v,
+                s2_32: Tensor::<4>::ones([1, 192, 32, 32], &device) * (v * 0.5),
+                spatial_16: Tensor::<4>::ones([1, 320, 16, 16], &device) * (v * 0.25),
+            };
+            let tel = engine
+                .physics_world_mut()
+                .step_dorsal_pyramid_tap(&tap, true, None, &device)
+                .expect("step_dorsal_pyramid_tap");
+            assert!(tel.all_finite);
+            assert!(tel.topdown_voe_score.is_finite());
+            assert!(tel.combined_voe_score.is_finite());
+            last_tel = Some(tel);
+        }
+        let tel = last_tel.expect("at least one step");
+        assert_eq!(tel.loop_closure_count, engine.physics_world().pose_accumulator.loop_closure_count());
+        let scene = engine
+            .physics_world()
+            .extract_recent_video_scene(42)
+            .expect("extract_recent_video_scene")
+            .expect("6 frames >= 4");
+        assert!(!scene.tracks.is_empty());
+
+        let dream = engine.consolidate_live_video_concepts(12, 0x1395_BEEF);
+        assert!(dream.dream_traces_synthesized > 0);
+        assert!(dream.abstractions_admitted >= 1);
+        assert_eq!(engine.memory().quarantined_count(), m67_before);
+
+        engine.restore_from_eval_snapshot(snap);
+        assert!(!engine.physics_world().is_loaded());
+        assert_eq!(engine.physics_world().pose_accumulator.loop_closure_count(), 0);
+        assert_eq!(engine.memory().quarantined_count(), m67_before);
+        assert!(engine.physics_world().video_reg.is_none());
     }
 
     #[test]

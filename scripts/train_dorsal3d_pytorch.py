@@ -20,9 +20,11 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import math
 import os
 import random
+import shutil
 import struct
 import time
 from pathlib import Path
@@ -78,8 +80,17 @@ M36D_FLAG_HAS_POSE_GT = 1 << 1
 M36D_FLAG_SYNTH_DISTILLABLE_DEPTH = 1 << 2
 
 
-def groups_for(channels: int) -> int:
-    for g in (8, 4, 2, 1):
+def vision_groups_for(channels: int) -> int:
+    """Exact mirror of `vision_dual_tower.rs::groups_for` (`ConvNeXtPicoTower`)."""
+    for g in (16, 8, 4, 2, 1):
+        if channels >= g * 8 and channels % g == 0:
+            return g
+    return 1
+
+
+def dorsal_groups_for(channels: int) -> int:
+    """Exact mirror of `dorsal_3d.rs::groups_for` (`DorsalDepthHead` / `DorsalPose6DHead`)."""
+    for g in (16, 8, 4, 2, 1):
         if channels % g == 0:
             return g
     return 1
@@ -185,7 +196,85 @@ class NrubCheckpoint:
 # ---------------------------------------------------------------------------
 # `.m36d` v1 shard reader (mirrors `m36d_io.rs`)
 # ---------------------------------------------------------------------------
-def load_m36d_clip(path: str | Path, seq_len: int = SEQ_LEN) -> Optional[dict]:
+def _reflect_coords(v: np.ndarray, max_coord: float) -> np.ndarray:
+    if max_coord <= 0.0:
+        return np.zeros_like(v)
+    period = 2.0 * max_coord
+    r = np.mod(v, period)
+    return np.where(r > max_coord, period - r, r)
+
+
+def rotate_rgb_u8_bilinear(rgb: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Exact mirror of `m36d_io.rs::rotate_rgb_u8_bilinear` (reflected border)."""
+    hw = rgb.shape[0]
+    c = (hw - 1.0) * 0.5
+    max_coord = max(hw - 1.0, 0.0)
+    sa, ca = math.sin(angle_rad), math.cos(angle_rad)
+    ys, xs = np.meshgrid(np.arange(hw, dtype=np.float32) - c, np.arange(hw, dtype=np.float32) - c, indexing="ij")
+    sx = _reflect_coords(ca * xs + sa * ys + c, max_coord)
+    sy = _reflect_coords(-sa * xs + ca * ys + c, max_coord)
+    x0 = np.floor(sx).astype(np.int32)
+    y0 = np.floor(sy).astype(np.int32)
+    x1 = np.minimum(x0 + 1, hw - 1)
+    y1 = np.minimum(y0 + 1, hw - 1)
+    fx = (sx - x0)[..., None]
+    fy = (sy - y0)[..., None]
+    w00 = (1.0 - fx) * (1.0 - fy)
+    w01 = fx * (1.0 - fy)
+    w10 = (1.0 - fx) * fy
+    w11 = fx * fy
+    src = rgb.astype(np.float32)
+    out = src[y0, x0] * w00 + src[y0, x1] * w01 + src[y1, x0] * w10 + src[y1, x1] * w11
+    return np.clip(np.rint(out), 0.0, 255.0).astype(np.uint8)
+
+
+def rotate_f32_bilinear_with_mask(src: np.ndarray, angle_rad: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Exact mirror of `m36d_io.rs::rotate_f32_bilinear_with_mask`."""
+    hw = src.shape[0]
+    c = (hw - 1.0) * 0.5
+    max_coord = max(hw - 1.0, 0.0)
+    sa, ca = math.sin(angle_rad), math.cos(angle_rad)
+    ys, xs = np.meshgrid(np.arange(hw, dtype=np.float32) - c, np.arange(hw, dtype=np.float32) - c, indexing="ij")
+    raw_sx = ca * xs + sa * ys + c
+    raw_sy = -sa * xs + ca * ys + c
+    in_bounds = ((raw_sx >= 0.0) & (raw_sx <= max_coord) & (raw_sy >= 0.0) & (raw_sy <= max_coord)).astype(np.float32)
+    sx = _reflect_coords(raw_sx, max_coord)
+    sy = _reflect_coords(raw_sy, max_coord)
+    x0 = np.floor(sx).astype(np.int32)
+    y0 = np.floor(sy).astype(np.int32)
+    x1 = np.minimum(x0 + 1, hw - 1)
+    y1 = np.minimum(y0 + 1, hw - 1)
+    fx = sx - x0
+    fy = sy - y0
+    w00 = (1.0 - fx) * (1.0 - fy)
+    w01 = fx * (1.0 - fy)
+    w10 = (1.0 - fx) * fy
+    w11 = fx * fy
+    out = src[y0, x0] * w00 + src[y0, x1] * w01 + src[y1, x0] * w10 + src[y1, x1] * w11
+    return out.astype(np.float32), in_bounds
+
+
+def rotate_relative_pose_inplane(pose: np.ndarray, roll_rad: float) -> np.ndarray:
+    """Exact mirror of `m36d_io.rs::rotate_relative_pose_inplane`."""
+    if abs(roll_rad) <= 1e-6:
+        return pose.astype(np.float32)
+    sa, ca = math.sin(roll_rad), math.cos(roll_rad)
+    out = pose.astype(np.float32).copy()
+    tx, ty = float(pose[0]), float(pose[1])
+    rx, ry = float(pose[3]), float(pose[4])
+    out[0] = ca * tx - sa * ty
+    out[1] = sa * tx + ca * ty
+    out[3] = ca * rx - sa * ry
+    out[4] = sa * rx + ca * ry
+    return out
+
+
+def load_m36d_clip(
+    path: str | Path,
+    seq_len: int = SEQ_LEN,
+    deterministic: bool = False,
+    allow_roll_aug: bool = True,
+) -> Optional[dict]:
     try:
         raw = Path(path).read_bytes()
     except OSError:
@@ -199,7 +288,7 @@ def load_m36d_clip(path: str | Path, seq_len: int = SEQ_LEN) -> Optional[dict]:
     has_pose = bool(flags & M36D_FLAG_HAS_POSE_GT)
     is_metric = has_depth and not bool(flags & M36D_FLAG_SYNTH_DISTILLABLE_DEPTH)
     pos = 32
-    frames_rgb = []
+    raw_u8 = []
     depths = [] if has_depth else None
     c2ws = [] if has_pose else None
     for _ in range(num_frames):
@@ -214,12 +303,7 @@ def load_m36d_clip(path: str | Path, seq_len: int = SEQ_LEN) -> Optional[dict]:
         img = Image.open(io.BytesIO(jpg)).convert("RGB")
         if img.size != (256, 256):
             img = img.resize((256, 256), Image.BILINEAR)
-        arr = np.asarray(img, dtype=np.float32) / 255.0
-        # Standard ImageNet normalization matching `rgb_u8_to_chw_norm`
-        arr = (arr - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
-            [0.229, 0.224, 0.225], dtype=np.float32
-        )
-        frames_rgb.append(arr.transpose(2, 0, 1))
+        raw_u8.append(np.asarray(img, dtype=np.uint8))
         if has_depth:
             nbytes = depth_hw * depth_hw * 2
             if pos + nbytes > len(raw):
@@ -228,7 +312,7 @@ def load_m36d_clip(path: str | Path, seq_len: int = SEQ_LEN) -> Optional[dict]:
                 np.float32
             )
             pos += nbytes
-            depths.append(d.reshape(1, depth_hw, depth_hw))
+            depths.append(d.reshape(depth_hw, depth_hw))
         if has_pose:
             nbytes = 13 * 4
             if pos + nbytes > len(raw):
@@ -236,22 +320,49 @@ def load_m36d_clip(path: str | Path, seq_len: int = SEQ_LEN) -> Optional[dict]:
             p = np.frombuffer(raw, dtype="<f4", count=13, offset=pos).copy()
             pos += nbytes
             c2ws.append(p)
-    start = random.randint(0, num_frames - seq_len) if num_frames > seq_len else 0
+    start = 0 if deterministic or num_frames <= seq_len else random.randint(0, num_frames - seq_len)
+    # Exact SE(3)-covariant in-plane roll augmentation (±45°, 50% prob) matching Rust trainer.
+    if allow_roll_aug and not deterministic and random.random() < 0.5:
+        roll_rad = math.radians(float(random.randint(-45, 45)))
+    else:
+        roll_rad = 0.0
+    mean_rgb = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std_rgb = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    frames_rgb = []
+    d_list = []
+    dm_list = []
+    for t in range(seq_len):
+        idx = start + t
+        u8 = raw_u8[idx]
+        if abs(roll_rad) > 1e-3:
+            u8 = rotate_rgb_u8_bilinear(u8, roll_rad)
+        arr = (u8.astype(np.float32) / 255.0 - mean_rgb) / std_rgb
+        frames_rgb.append(arr.transpose(2, 0, 1))
+        if has_depth and depths is not None:
+            d_hw = depths[idx]
+            if depth_hw != DEPTH_HW:
+                d_pil = Image.fromarray(d_hw, mode="F").resize((DEPTH_HW, DEPTH_HW), Image.BILINEAR)
+                d_hw = np.asarray(d_pil, dtype=np.float32)
+            if abs(roll_rad) > 1e-3 and t in (4, 6, 8, 10):
+                d_rot, dm_rot = rotate_f32_bilinear_with_mask(d_hw, roll_rad)
+            else:
+                d_rot = d_hw
+                dm_rot = np.ones((DEPTH_HW, DEPTH_HW), dtype=np.float32)
+            d_list.append(d_rot[None, :, :])
+            dm_list.append(dm_rot[None, :, :])
     out = {
-        "rgb": np.stack(frames_rgb[start : start + seq_len], axis=0),  # [T, 3, 256, 256]
+        "rgb": np.stack(frames_rgb, axis=0),  # [T, 3, 256, 256]
         "has_depth": has_depth,
         "has_pose": has_pose,
         "is_metric": is_metric,
+        "roll_rad": np.float32(roll_rad),
     }
     if has_depth and depths is not None:
-        d_stack = np.stack(depths[start : start + seq_len], axis=0)
-        if depth_hw != DEPTH_HW:
-            d_t = torch.from_numpy(d_stack)
-            d_t = F.interpolate(d_t, size=(DEPTH_HW, DEPTH_HW), mode="bilinear", align_corners=False)
-            d_stack = d_t.numpy()
-        out["depth"] = d_stack
+        out["depth"] = np.stack(d_list, axis=0)
+        out["depth_mask"] = np.stack(dm_list, axis=0)
     else:
         out["depth"] = np.zeros((seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32)
+        out["depth_mask"] = np.zeros((seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32)
     if has_pose and c2ws is not None:
         out["c2w"] = np.stack(c2ws[start : start + seq_len], axis=0)
     else:
@@ -311,7 +422,13 @@ def relative_pose_t2s(c2w_prev: np.ndarray, c2w_cur: np.ndarray) -> Optional[np.
 
 
 class M36dDataset(Dataset):
-    def __init__(self, root: str | Path, seq_len: int = SEQ_LEN, photoreal_only: bool = False):
+    def __init__(
+        self,
+        root: str | Path,
+        seq_len: int = SEQ_LEN,
+        photoreal_only: bool = False,
+        allow_roll_aug: bool = True,
+    ):
         all_files = sorted(str(p) for p in Path(root).rglob("*.m36d"))
         if photoreal_only:
             # Exclude flat-shaded primitive synthetic sources (`mujoco`, `pinhole3d`).
@@ -319,22 +436,29 @@ class M36dDataset(Dataset):
             all_files = [f for f in all_files if Path(f).name.startswith(keep_prefixes)]
         self.files = all_files
         self.seq_len = seq_len
+        self.allow_roll_aug = allow_roll_aug
 
     def __len__(self) -> int:
         return len(self.files)
 
     def __getitem__(self, idx: int) -> dict:
         for attempt in range(4):
-            item = load_m36d_clip(self.files[(idx + attempt) % len(self.files)], self.seq_len)
+            item = load_m36d_clip(
+                self.files[(idx + attempt) % len(self.files)],
+                self.seq_len,
+                allow_roll_aug=self.allow_roll_aug,
+            )
             if item is not None:
                 return item
         return {
             "rgb": np.zeros((self.seq_len, 3, 256, 256), dtype=np.float32),
             "depth": np.zeros((self.seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32),
+            "depth_mask": np.zeros((self.seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32),
             "c2w": np.zeros((self.seq_len, 13), dtype=np.float32),
             "has_depth": False,
             "has_pose": False,
             "is_metric": False,
+            "roll_rad": np.float32(0.0),
         }
 
 
@@ -392,7 +516,7 @@ if torch is not None:
             super().__init__()
             mid = channels * expand
             self.dw_conv = nn.Conv2d(channels, channels, 5, padding=2, groups=channels)
-            self.gn = nn.GroupNorm(groups_for(channels), channels)
+            self.gn = nn.GroupNorm(vision_groups_for(channels), channels)
             self.pw_expand = nn.Conv2d(channels, mid, 1)
             self.pw_proj = nn.Conv2d(mid, channels, 1)
 
@@ -405,15 +529,15 @@ if torch is not None:
         def __init__(self):
             super().__init__()
             self.stem_conv = nn.Conv2d(3, 64, 4, stride=4)
-            self.stem_gn = nn.GroupNorm(groups_for(64), 64)
+            self.stem_gn = nn.GroupNorm(vision_groups_for(64), 64)
             self.s1_down = nn.Conv2d(64, 96, 1)
-            self.s1_gn = nn.GroupNorm(groups_for(96), 96)
+            self.s1_gn = nn.GroupNorm(vision_groups_for(96), 96)
             self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3) for _ in range(2)])
             self.s2_down = nn.Conv2d(96, 192, 2, stride=2)
-            self.s2_gn = nn.GroupNorm(groups_for(192), 192)
+            self.s2_gn = nn.GroupNorm(vision_groups_for(192), 192)
             self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3) for _ in range(3)])
             self.s3_down = nn.Conv2d(192, PATCH_DIM, 2, stride=2)
-            self.s3_gn = nn.GroupNorm(groups_for(PATCH_DIM), PATCH_DIM)
+            self.s3_gn = nn.GroupNorm(vision_groups_for(PATCH_DIM), PATCH_DIM)
             self.s3_blocks = nn.ModuleList([ConvNeXtBlock(PATCH_DIM, 3) for _ in range(4)])
             self.se3 = DualSeBlock(PATCH_DIM)
 
@@ -433,31 +557,44 @@ if torch is not None:
             return s1, s2, self.se3(x)
 
     def build_2d_rope(gh: int, gw: int, head_dim: int, device: torch.device):
+        """Exact mirror of `vision_dual_tower.rs::build_2d_grid_coords_xy` + `build_2d_rope_cos_sin`."""
+        half_max = 0.5 * float(max(gh, gw, 1))
+        half_h = 0.5 * float(max(gh, 1))
+        half_w = 0.5 * float(max(gw, 1))
         coords = []
-        for r in range(gh):
-            y = (r / max(gh - 1, 1)) * 2.0 - 1.0 if gh > 1 else 0.0
-            for c in range(gw):
-                x = (c / max(gw - 1, 1)) * 2.0 - 1.0 if gw > 1 else 0.0
-                coords.append((x, y))
-        half = head_dim // 2
-        q_pairs = half // 2
-        freqs = [10000.0 ** (-2.0 * i / half) for i in range(q_pairs)]
+        for gy in range(max(gh, 1)):
+            cy = ((float(gy) + 0.5) - half_h) / half_max
+            for gx in range(max(gw, 1)):
+                cx = ((float(gx) + 0.5) - half_w) / half_max
+                coords.append((cx, cy))
+        half_dim = head_dim // 2
+        x_pairs = half_dim // 2
+        y_pairs = half_dim - x_pairs
+        x_denom = float(max(x_pairs - 1, 1))
+        y_denom = float(max(y_pairs - 1, 1))
         cos_l, sin_l = [], []
-        for x, y in coords:
-            angs = [x * math.pi * f for f in freqs] + [y * math.pi * f for f in freqs]
-            full_c = [math.cos(a) for a in angs for _ in (0, 1)]
-            full_s = [math.sin(a) for a in angs for _ in (0, 1)]
-            cos_l.append(full_c)
-            sin_l.append(full_s)
-        cos = torch.tensor(cos_l, dtype=torch.float32, device=device).view(1, 1, gh * gw, head_dim)
-        sin = torch.tensor(sin_l, dtype=torch.float32, device=device).view(1, 1, gh * gw, head_dim)
+        for cx, cy in coords:
+            row_c, row_s = [], []
+            for k in range(x_pairs):
+                theta = cx * math.pi * (8.0 ** (float(k) / x_denom))
+                row_c.append(math.cos(theta))
+                row_s.append(math.sin(theta))
+            for k in range(y_pairs):
+                theta = cy * math.pi * (8.0 ** (float(k) / y_denom))
+                row_c.append(math.cos(theta))
+                row_s.append(math.sin(theta))
+            cos_l.append(row_c)
+            sin_l.append(row_s)
+        cos = torch.tensor(cos_l, dtype=torch.float32, device=device).view(1, 1, len(coords), half_dim)
+        sin = torch.tensor(sin_l, dtype=torch.float32, device=device).view(1, 1, len(coords), half_dim)
         return cos, sin
 
     def apply_2d_rope(t: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-        even = t[..., 0::2]
-        odd = t[..., 1::2]
-        rot = torch.stack([-odd, even], dim=-1).reshape_as(t)
-        return t * cos + rot * sin
+        """Exact mirror of `vision_dual_tower.rs::apply_2d_rope_4d` (split-half)."""
+        half = t.shape[-1] // 2
+        x0 = t[..., :half]
+        x1 = t[..., half:]
+        return torch.cat([x0 * cos - x1 * sin, x0 * sin + x1 * cos], dim=-1)
 
     class DualVitBlock(nn.Module):
         def __init__(self, d_model: int, n_heads: int, d_ff: int):
@@ -627,11 +764,21 @@ if torch is not None:
         ) * valid
         return warped, valid, zs_p
 
+    def se3_inverse_batched(trans: torch.Tensor, rot_omega: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Exact mirror of `dorsal_3d.rs::se3_inverse_batched`."""
+        r_fwd = rodrigues_so3(rot_omega)
+        r_t2s = r_fwd.transpose(1, 2)
+        t_t2s = (r_t2s @ (-trans).unsqueeze(-1)).squeeze(-1)
+        return r_t2s, t_t2s
+
     def pool_inv_depth_64_to_16(d64: torch.Tensor, s64: torch.Tensor):
-        w = s64.clamp(0.05, 1.0)
-        num = F.avg_pool2d(d64 * w, 4, stride=4)
-        den = F.avg_pool2d(w, 4, stride=4).clamp_min(1e-4)
-        return num / den, F.avg_pool2d(w, 4, stride=4)
+        """Exact mirror of `dorsal_3d.rs::pool_inv_depth_64_to_16`."""
+        b, _, h, w = d64.shape
+        gh, gw = h // 4, w // 4
+        wd = (d64 * s64).view(b, 1, gh, 4, gw, 4).permute(0, 1, 2, 4, 3, 5).reshape(b, 1, gh, gw, 16).sum(dim=-1)
+        ws = s64.view(b, 1, gh, 4, gw, 4).permute(0, 1, 2, 4, 3, 5).reshape(b, 1, gh, gw, 16)
+        w_sum = ws.sum(dim=-1) + 1e-5
+        return wd / w_sum, ws.mean(dim=-1)
 
     # -----------------------------------------------------------------------
     # Trainable Dorsal3dPhysicsWorldModel (300 tensors, 8,532,636 params)
@@ -641,25 +788,25 @@ if torch is not None:
             super().__init__()
             st = DEPTH_STATE_CH
             self.s1_proj = nn.Conv2d(96, 64, 1)
-            self.s1_gn = nn.GroupNorm(groups_for(64), 64)
+            self.s1_gn = nn.GroupNorm(dorsal_groups_for(64), 64)
             self.s2_proj = nn.Conv2d(192, 96, 1)
-            self.s2_gn = nn.GroupNorm(groups_for(96), 96)
+            self.s2_gn = nn.GroupNorm(dorsal_groups_for(96), 96)
             self.s3_proj = nn.Conv2d(PATCH_DIM, st, 1)
-            self.s3_gn = nn.GroupNorm(groups_for(st), st)
+            self.s3_gn = nn.GroupNorm(dorsal_groups_for(st), st)
             self.s3_dil1 = nn.Conv2d(st, st, 3, padding=1)
-            self.s3_dil1_gn = nn.GroupNorm(groups_for(st), st)
+            self.s3_dil1_gn = nn.GroupNorm(dorsal_groups_for(st), st)
             self.s3_dil2 = nn.Conv2d(st, st, 3, padding=2, dilation=2)
-            self.s3_dil2_gn = nn.GroupNorm(groups_for(st), st)
+            self.s3_dil2_gn = nn.GroupNorm(dorsal_groups_for(st), st)
             self.gru_gate = nn.Conv2d(st * 2, st, 1)
             self.gru_cand = nn.Conv2d(st * 2, st, 1)
             self.up32_conv = nn.Conv2d(st + 96, 96, 3, padding=1)
-            self.up32_gn = nn.GroupNorm(groups_for(96), 96)
+            self.up32_gn = nn.GroupNorm(dorsal_groups_for(96), 96)
             self.up32_ref = nn.Conv2d(96, 96, 3, padding=1)
-            self.up32_ref_gn = nn.GroupNorm(groups_for(96), 96)
+            self.up32_ref_gn = nn.GroupNorm(dorsal_groups_for(96), 96)
             self.up64_conv = nn.Conv2d(96 + 64, 64, 3, padding=1)
-            self.up64_gn = nn.GroupNorm(groups_for(64), 64)
+            self.up64_gn = nn.GroupNorm(dorsal_groups_for(64), 64)
             self.up64_ref = nn.Conv2d(64, 64, 3, padding=1)
-            self.up64_ref_gn = nn.GroupNorm(groups_for(64), 64)
+            self.up64_ref_gn = nn.GroupNorm(dorsal_groups_for(64), 64)
             self.out_head = nn.Conv2d(64, 2, 1)
 
         def forward(self, s1: torch.Tensor, s2: torch.Tensor, s3: torch.Tensor, prev_h: Optional[torch.Tensor]):
@@ -674,10 +821,11 @@ if torch is not None:
             z = torch.sigmoid(self.gru_gate(ch))
             cand = torch.tanh(self.gru_cand(ch))
             hn = hp * (1.0 - z) + cand * z
-            u32 = F.interpolate(hn, size=(32, 32), mode="bilinear", align_corners=True)
+            # `align_corners=False` matches Rust `dorsal_3d.rs::upsample_bilinear_4d`.
+            u32 = F.interpolate(hn, size=(32, 32), mode="bilinear", align_corners=False)
             u32 = F.gelu(self.up32_gn(self.up32_conv(torch.cat([u32, p2], dim=1))))
             u32 = F.gelu(self.up32_ref_gn(self.up32_ref(u32))) + u32
-            u64 = F.interpolate(u32, size=(DEPTH_HW, DEPTH_HW), mode="bilinear", align_corners=True)
+            u64 = F.interpolate(u32, size=(DEPTH_HW, DEPTH_HW), mode="bilinear", align_corners=False)
             u64 = F.gelu(self.up64_gn(self.up64_conv(torch.cat([u64, p1], dim=1))))
             u64 = F.gelu(self.up64_ref_gn(self.up64_ref(u64))) + u64
             raw = self.out_head(u64)
@@ -691,15 +839,15 @@ if torch is not None:
             super().__init__()
             in_ch = PATCH_DIM * 3 + 98
             self.s1_diff_conv = nn.Conv2d(96, 48, 4, stride=4)
-            self.s1_diff_gn = nn.GroupNorm(groups_for(48), 48)
+            self.s1_diff_gn = nn.GroupNorm(dorsal_groups_for(48), 48)
             self.s2_diff_conv = nn.Conv2d(192, 48, 2, stride=2)
-            self.s2_diff_gn = nn.GroupNorm(groups_for(48), 48)
+            self.s2_diff_gn = nn.GroupNorm(dorsal_groups_for(48), 48)
             self.in_proj = nn.Conv2d(in_ch, 128, 1)
-            self.in_gn = nn.GroupNorm(groups_for(128), 128)
+            self.in_gn = nn.GroupNorm(dorsal_groups_for(128), 128)
             self.down1 = nn.Conv2d(128, 128, 3, stride=2, padding=1)
-            self.down1_gn = nn.GroupNorm(groups_for(128), 128)
+            self.down1_gn = nn.GroupNorm(dorsal_groups_for(128), 128)
             self.down2 = nn.Conv2d(128, 128, 3, stride=2, padding=1)
-            self.down2_gn = nn.GroupNorm(groups_for(128), 128)
+            self.down2_gn = nn.GroupNorm(dorsal_groups_for(128), 128)
             self.fc1 = nn.Linear(128 * 4 * 4, 256)
             self.fc_out = nn.Linear(256, POSE_DIM)
 
@@ -985,6 +1133,20 @@ if torch is not None:
         def save_nrub(self, template_ck: NrubCheckpoint, out_path: str | Path) -> None:
             self._sync_nrub(template_ck, save=True)
             template_ck.save(out_path)
+            meta_path = Path(out_path).with_suffix(".meta.json")
+            meta = {
+                "milestone": "M139",
+                "version": 1,
+                "metric": "voe_3d_pred_err",
+                "control": "ctrl_6d_depth_warped_copy_last",
+                "depth_hw": DEPTH_HW,
+                "grid": [GRID_H, GRID_W],
+                "patch_dim": PATCH_DIM,
+                "num_slots": NUM_SLOTS,
+                "slot_dim": SLOT_DIM,
+                "params": sum(p.numel() for p in self.parameters()),
+            }
+            meta_path.write_text(json.dumps(meta, indent=2))
 
         def step_persistent(self, tap, prev_tap, prior, use_hr: bool = True):
             s1, s2, s3 = tap
@@ -1092,19 +1254,120 @@ if torch is not None:
             return ns, nxyz, npres, pred_tok.transpose(1, 2).view(b, PATCH_DIM, GRID_H, GRID_W), vm0
 
     def ssi_depth_loss(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        eps = 1e-4
-        m_sum = mask.sum(dim=(1, 2, 3), keepdim=True).clamp_min(1.0)
-        p_mu = (pred * mask).sum(dim=(1, 2, 3), keepdim=True) / m_sum
-        g_mu = (gt * mask).sum(dim=(1, 2, 3), keepdim=True) / m_sum
-        p_c = (pred - p_mu) * mask
-        g_c = (gt - g_mu) * mask
-        p_s = (p_c.abs().sum(dim=(1, 2, 3), keepdim=True) / m_sum).clamp_min(eps)
-        g_s = (g_c.abs().sum(dim=(1, 2, 3), keepdim=True) / m_sum).clamp_min(eps)
-        pn, gn = p_c / p_s, g_c / g_s
-        l1 = ((pn - gn).abs() * mask).sum() / mask.sum().clamp_min(1.0)
-        dx = ((pn[:, :, :, 1:] - pn[:, :, :, :-1]) - (gn[:, :, :, 1:] - gn[:, :, :, :-1])).abs() * (mask[:, :, :, 1:] * mask[:, :, :, :-1])
-        dy = ((pn[:, :, 1:, :] - pn[:, :, :-1, :]) - (gn[:, :, 1:, :] - gn[:, :, :-1, :])).abs() * (mask[:, :, 1:, :] * mask[:, :, :-1, :])
-        return l1 + 0.5 * (dx.mean() + dy.mean())
+        """Exact mirror of `dorsal_3d.rs::ssi_depth_and_grad_loss` (per-sample valid gate)."""
+        eps = 1e-5
+        m_raw = mask.clamp(0.0, 1.0)
+        raw_sum = m_raw.sum(dim=(2, 3), keepdim=True)
+        sample_valid = (raw_sum > 1.0).float()
+        m = m_raw * sample_valid
+        inv_valid = 1.0 - sample_valid
+        safe_denom = raw_sum * sample_valid + inv_valid
+
+        p_med = (pred * m).sum(dim=(2, 3), keepdim=True) / safe_denom
+        g_med = (gt * m).sum(dim=(2, 3), keepdim=True) / safe_denom
+        p_scale = ((pred - p_med).abs() * m).sum(dim=(2, 3), keepdim=True) / safe_denom + inv_valid + eps
+        g_scale = ((gt - g_med).abs() * m).sum(dim=(2, 3), keepdim=True) / safe_denom + inv_valid + eps
+        pn = (pred - p_med) / p_scale
+        gn = (gt - g_med) / g_scale
+
+        l1_per = ((pn - gn).abs() * m).sum(dim=(2, 3), keepdim=True) / safe_denom
+        valid_count = sample_valid.sum().clamp_min(1.0)
+        l1 = (l1_per * sample_valid).sum() / valid_count
+
+        dx_p = pn[:, :, :, 1:] - pn[:, :, :, :-1]
+        dx_g = gn[:, :, :, 1:] - gn[:, :, :, :-1]
+        mx = m[:, :, :, 1:] * m[:, :, :, :-1]
+        mx_sum = mx.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+        l_gx = (((dx_p - dx_g).abs() * mx).sum(dim=(2, 3), keepdim=True) / mx_sum * sample_valid).sum() / valid_count
+
+        dy_p = pn[:, :, 1:, :] - pn[:, :, :-1, :]
+        dy_g = gn[:, :, 1:, :] - gn[:, :, :-1, :]
+        my = m[:, :, 1:, :] * m[:, :, :-1, :]
+        my_sum = my.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+        l_gy = (((dy_p - dy_g).abs() * my).sum(dim=(2, 3), keepdim=True) / my_sum * sample_valid).sum() / valid_count
+        return l1 + 0.5 * (l_gx + l_gy)
+
+    def monodepth2_scsfm_reproj_loss(
+        prev_map: torch.Tensor,
+        cur_map: torch.Tensor,
+        next_map: torch.Tensor,
+        cur_d16: torch.Tensor,
+        prev_d16: torch.Tensor,
+        next_d16: torch.Tensor,
+        pose_prev_to_cur: torch.Tensor,
+        pose_cur_to_next: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact mirror of `dorsal_3d.rs::monodepth2_scsfm_reproj_loss`."""
+        focal = pose_cur_to_next[:, 6:7]
+        r_c2p = rodrigues_so3(pose_prev_to_cur[:, 3:6])
+        t_c2p = pose_prev_to_cur[:, 0:3]
+        w_p2c, vm_p, pz_p = pinhole_warp_3d(prev_map, cur_d16, r_c2p, t_c2p, focal)
+        d_pw, _, _ = pinhole_warp_3d(prev_d16, cur_d16, r_c2p, t_c2p, focal)
+
+        r_c2n, t_c2n = se3_inverse_batched(pose_cur_to_next[:, 0:3], pose_cur_to_next[:, 3:6])
+        w_n2c, vm_n, pz_n = pinhole_warp_3d(next_map, cur_d16, r_c2n, t_c2n, focal)
+        d_nw, _, _ = pinhole_warp_3d(next_d16, cur_d16, r_c2n, t_c2n, focal)
+
+        zp_s = d_pw.clamp(0.04, 20.0).reciprocal()
+        zn_s = d_nw.clamp(0.04, 20.0).reciprocal()
+        gc_p = torch.exp(-(pz_p - zp_s).abs() / (zp_s + 1e-3))
+        gc_n = torch.exp(-(pz_n - zn_s).abs() / (zn_s + 1e-3))
+
+        e_p = (w_p2c - cur_map).abs().mean(dim=1, keepdim=True)
+        e_n = (w_n2c - cur_map).abs().mean(dim=1, keepdim=True)
+        e_id_p = (prev_map - cur_map).abs().mean(dim=1, keepdim=True)
+        e_id_n = (next_map - cur_map).abs().mean(dim=1, keepdim=True)
+
+        min_warp = torch.minimum(e_p, e_n)
+        min_id = torch.minimum(e_id_p, e_id_n)
+        auto_mask = (min_id > min_warp).float()
+        valid = torch.maximum(vm_p * gc_p, vm_n * gc_n)
+        w_eff = valid * auto_mask
+
+        d_gx = (cur_d16[:, :, :, 1:] - cur_d16[:, :, :, :-1]).abs().mean()
+        d_gy = (cur_d16[:, :, 1:, :] - cur_d16[:, :, :-1, :]).abs().mean()
+        reproj = (min_warp * w_eff).sum() / (w_eff.sum() + 1e-4)
+        return reproj + 0.05 * (d_gx + d_gy)
+
+    def run_parity_check(vis: FrozenVisionPyramid, model: Dorsal3dPhysicsWorldModel, clip_path: str, dev: torch.device) -> None:
+        item = load_m36d_clip(clip_path, SEQ_LEN, deterministic=True, allow_roll_aug=False)
+        if item is None:
+            raise RuntimeError(f"failed to load parity clip: {clip_path}")
+        rgb = torch.from_numpy(item["rgb"]).unsqueeze(0).to(dev)
+        with torch.no_grad():
+            s1, s2, s3 = vis.forward_dorsal_pyramid(rgb.view(SEQ_LEN, 3, 256, 256))
+            taps = [(s1[i : i + 1], s2[i : i + 1], s3[i : i + 1]) for i in range(SEQ_LEN)]
+            states, poses, d64s = [], [], []
+            for i in range(SEQ_LEN):
+                st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr=(i > 0))
+                states.append(st)
+                poses.append(pt)
+                d64s.append(d64)
+            sw = torch.cat([states[i]["slots"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+            xw = torch.cat([states[i]["xyz"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+            vw = torch.cat([states[i]["vel"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+            pw = torch.cat([poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+            ps, px, pp, pm8, vm8 = model.predict_next(
+                sw, xw, vw, pw, poses[8],
+                states[7]["d16"], states[8]["d16"], states[8]["s16"],
+                states[7]["slot_app"], taps[7][2], taps[6][2], taps[5][2],
+            )
+            stats = {
+                "clip": Path(clip_path).name,
+                "s1_mean": float(s1.mean()), "s1_std": float(s1.std(unbiased=False)), "s1_abs_max": float(s1.abs().max()),
+                "s2_mean": float(s2.mean()), "s2_std": float(s2.std(unbiased=False)),
+                "s3_mean": float(s3.mean()), "s3_std": float(s3.std(unbiased=False)), "s3_0_0_0": float(s3[0, 0, 0, 0]),
+                "d64_t8_mean": float(d64s[8].mean()), "d64_t8_std": float(d64s[8].std(unbiased=False)), "d64_t8_0": float(d64s[8][0, 0, 0, 0]),
+                "d16_t8_mean": float(states[8]["d16"].mean()), "s16_t8_mean": float(states[8]["s16"].mean()),
+                "pose_t8": [float(x) for x in poses[8][0].cpu().tolist()],
+                "slot_t8_mean": float(states[8]["slots"].mean()), "xyz_t8_mean": float(states[8]["xyz"].mean()),
+                "pm8_mean": float(pm8.mean()), "pm8_std": float(pm8.std(unbiased=False)), "vm8_sum": float(vm8.sum()),
+                "ps8_mean": float(ps.mean()), "px8_mean": float(px.mean()), "pp8_mean": float(pp.mean()),
+                "l1_t8_frustum": float(
+                    ((pm8 - taps[8][2]).abs().mean(dim=1, keepdim=True) * vm8).sum() / vm8.sum().clamp_min(1.0)
+                ),
+            }
+            print("[parity]", json.dumps(stats, indent=2), flush=True)
 
 
 def main() -> None:
@@ -1120,6 +1383,11 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--rebound-weight", type=float, default=0.0, help="0.0 = pure bottom-up photorealistic prediction")
     ap.add_argument("--cf-weight", type=float, default=0.35, help="Gentle foreground counterfactual margin weight")
+    ap.add_argument("--warmup-steps", type=int, default=100, help="Linear LR warmup steps (0.1*lr -> lr)")
+    ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on total optimizer steps (0 = full epochs)")
+    ap.add_argument("--no-roll-aug", action="store_true", help="Disable SE(3)-covariant in-plane ±45° roll augmentation")
+    ap.add_argument("--mirror-dir", default="", help="Optional Google Drive dir to mirror per-epoch & best .bpk checkpoints")
+    ap.add_argument("--parity-clip", default="", help="Optional .m36d clip path to run FP32 forward parity summary and exit")
     ap.add_argument("--photoreal-only", action="store_true", help="Train only on photorealistic sources (movi/clevrer/tartanair/pointodyssey)")
     ap.add_argument("--verify-export-only", action="store_true")
     args = ap.parse_args()
@@ -1128,7 +1396,7 @@ def main() -> None:
         raise RuntimeError("PyTorch is required to run training")
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs}")
+    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} rebound={args.rebound_weight}", flush=True)
 
     vis = FrozenVisionPyramid().to(dev).eval()
     vis.load_nrub(args.vis_ckpt)
@@ -1137,30 +1405,73 @@ def main() -> None:
 
     model = Dorsal3dPhysicsWorldModel().to(dev)
     tpl_ck = model.load_nrub(args.dorsal_ckpt)
-    print(f"[init] loaded {sum(p.numel() for p in model.parameters())} dorsal params from {args.dorsal_ckpt}")
+    print(f"[init] loaded {sum(p.numel() for p in model.parameters())} dorsal params from {args.dorsal_ckpt}", flush=True)
 
     if args.verify_export_only:
         model.save_nrub(tpl_ck, args.out_ckpt)
         b_in = Path(args.dorsal_ckpt).read_bytes()
         b_out = Path(args.out_ckpt).read_bytes()
-        print(f"[verify] round-trip exact match: {b_in == b_out} ({len(b_out)} bytes)")
+        print(f"[verify] round-trip exact match: {b_in == b_out} ({len(b_out)} bytes)", flush=True)
         return
 
-    ds = M36dDataset(args.train_dir, SEQ_LEN, photoreal_only=args.photoreal_only)
-    print(f"[data] clips={len(ds)} photoreal_only={args.photoreal_only}", flush=True)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True)
+    if args.parity_clip:
+        model.eval()
+        run_parity_check(vis, model, args.parity_clip, dev)
+        return
+
+    mirror_dir = Path(args.mirror_dir) if args.mirror_dir else None
+    if mirror_dir is not None:
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+
+    ds = M36dDataset(
+        args.train_dir,
+        SEQ_LEN,
+        photoreal_only=args.photoreal_only,
+        allow_roll_aug=not args.no_roll_aug,
+    )
+    print(f"[data] clips={len(ds)} photoreal_only={args.photoreal_only} roll_aug={not args.no_roll_aug}", flush=True)
+    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True, persistent_workers=(args.workers > 0))
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
-    total_steps = args.epochs * len(dl)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(total_steps, 1), eta_min=args.lr * 0.1)
+    total_steps = args.max_steps if args.max_steps > 0 else args.epochs * len(dl)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.amp]
     use_amp = args.amp != "fp32" and dev.type == "cuda"
+
+    def set_lr(global_step: int) -> float:
+        if args.warmup_steps > 0 and global_step < args.warmup_steps:
+            lr_cur = args.lr * (0.1 + 0.9 * (global_step / float(args.warmup_steps)))
+        else:
+            denom = max(total_steps - args.warmup_steps, 1)
+            frac = min(max((global_step - args.warmup_steps) / float(denom), 0.0), 1.0)
+            lr_cur = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+        for pg in opt.param_groups:
+            pg["lr"] = lr_cur
+        return lr_cur
+
+    def mirror_file(src: Path) -> None:
+        if mirror_dir is None or not src.is_file():
+            return
+        dst = mirror_dir / src.name
+        tmp = dst.with_suffix(dst.suffix + ".tmp")
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        meta_src = src.with_suffix(".meta.json")
+        if meta_src.is_file():
+            shutil.copy2(meta_src, mirror_dir / meta_src.name)
 
     t0 = time.time()
     best_ema = float("inf")
     ema = None
+    global_step = 0
+    done = False
     for ep in range(args.epochs):
+        if done:
+            break
         model.train()
         for step, batch in enumerate(dl):
+            if args.max_steps > 0 and global_step >= args.max_steps:
+                done = True
+                break
+            lr_cur = set_lr(global_step)
             rgb = batch["rgb"].to(dev, non_blocking=True)  # [B, T, 3, 256, 256]
             b, t_len = rgb.shape[0], rgb.shape[1]
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
@@ -1171,117 +1482,199 @@ def main() -> None:
             taps = [(s1[:, i], s2[:, i], s3[:, i]) for i in range(t_len)]
 
             opt.zero_grad(set_to_none=True)
+            use_hr = random.random() >= 0.2
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 states, poses, depths64 = [], [], []
-                use_hr = random.random() >= 0.2
                 for i in range(t_len):
                     st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr)
                     states.append(st)
                     poses.append(pt)
                     depths64.append(d64)
+                p_rev_87 = model.pose_head(taps[8], taps[7], use_highres=use_hr)
 
-                # Multi-frame supervised depth loss (where present)
-                gt_d = batch["depth"].to(dev, non_blocking=True)
-                has_d = batch["has_depth"].to(dev, non_blocking=True).float()
-                loss = torch.zeros((), device=dev)
-                if has_d.sum() > 0:
-                    ld = 0.0
-                    for td in (4, 6, 8, 10):
-                        dm = (gt_d[:, td] > 1e-3).float() * has_d.view(b, 1, 1, 1)
-                        ld = ld + ssi_depth_loss(depths64[td], gt_d[:, td].clamp_min(1e-3), dm)
-                    loss = loss + 1.5 * (ld / 4.0)
+            # Compute geometric & rollout losses in FP32 for numerical stability.
+            poses_f = [p.float() for p in poses]
+            depths64_f = [d.float() for d in depths64]
+            d16_f = [st["d16"].float() for st in states]
+            p_rev_87_f = p_rev_87.float()
 
-                # Supervised SE(3) relative pose loss
-                c2w = batch["c2w"].numpy()
-                has_p = batch["has_pose"].numpy()
-                if has_p.any():
-                    lp = 0.0
-                    gpm = torch.tensor(has_p, device=dev, dtype=torch.float32).view(b, 1)
-                    gpm_s = gpm.sum().clamp_min(1e-4)
-                    for i in range(1, t_len):
-                        gp = np.zeros((b, POSE_DIM), dtype=np.float32)
-                        valid_i = np.zeros((b, 1), dtype=np.float32)
-                        for bi in range(b):
-                            if has_p[bi]:
-                                rp = relative_pose_t2s(c2w[bi, i - 1], c2w[bi, i])
-                                if rp is not None:
-                                    gp[bi] = rp
-                                    valid_i[bi, 0] = 1.0
-                        gp_t = torch.from_numpy(gp).to(dev)
-                        vm = torch.from_numpy(valid_i).to(dev) * gpm
-                        diff = (poses[i] - gp_t).abs()
-                        et = (diff[:, 0:3].mean(1, keepdim=True) * vm).sum() / gpm_s
-                        er = (diff[:, 3:6].mean(1, keepdim=True) * vm).sum() / gpm_s
-                        ef = (diff[:, 6:7].mean(1, keepdim=True) * vm).sum() / gpm_s
-                        lp = lp + (et * 2.5 + er * 4.0 + ef)
-                    loss = loss + 2.2 * (lp / (t_len - 1))
+            # 1. Multi-triplet self-supervised Monodepth2 + SC-SfMLearner reprojection (0.45x).
+            l_reproj = torch.zeros((), device=dev)
+            for t_mid in (7, 8, 9):
+                l_reproj = l_reproj + monodepth2_scsfm_reproj_loss(
+                    taps[t_mid - 1][2], taps[t_mid][2], taps[t_mid + 1][2],
+                    d16_f[t_mid], d16_f[t_mid - 1], d16_f[t_mid + 1],
+                    poses_f[t_mid], poses_f[t_mid + 1],
+                )
+            l_reproj = l_reproj / 3.0
+            loss = 0.45 * l_reproj
 
-                # 4-step autoregressive 3D slot + patch rollout loss
-                sw_h = [states[i]["slots"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
-                xw_h = [states[i]["xyz"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
-                vw_h = [states[i]["vel"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
-                pw_h = [poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)]
-                fp1, fp2, fp3 = taps[7][2], taps[6][2], taps[5][2]
-                l_roll = 0.0
-                e8_pl = pm8 = vm8 = None
-                for sk in range(4):
-                    tt = 8 + sk
+            # 2. Multi-frame supervised SSI depth + grad + metric-only log_l1 (1.5x).
+            gt_d = batch["depth"].to(dev, non_blocking=True)
+            gt_dm = batch["depth_mask"].to(dev, non_blocking=True)
+            has_d = batch["has_depth"].to(dev, non_blocking=True).float()
+            is_metric = batch["is_metric"].to(dev, non_blocking=True).float()
+            l_depth_val = 0.0
+            if has_d.sum() > 0:
+                ld = torch.zeros((), device=dev)
+                metric_m_base = is_metric.view(b, 1, 1, 1)
+                for td in (4, 6, 8, 10):
+                    dm = (gt_d[:, td] > 1e-3).float() * gt_dm[:, td] * has_d.view(b, 1, 1, 1)
+                    l_ssi = ssi_depth_loss(depths64_f[td], gt_d[:, td].clamp_min(1e-3), dm)
+                    mm = metric_m_base * dm
+                    log_l1 = ((depths64_f[td].clamp_min(1e-3).log() - gt_d[:, td].clamp_min(1e-3).log()).abs() * mm).sum() / (mm.sum() + 1e-4)
+                    ld = ld + (l_ssi + 0.35 * log_l1)
+                l_depth = ld / 4.0
+                loss = loss + 1.5 * l_depth
+                l_depth_val = float(l_depth.detach().cpu())
+
+            # 3. Supervised SE(3) relative pose + reverse p_rev_87 + exact SE(3) cycle loss (2.2x).
+            c2w = batch["c2w"].numpy()
+            has_p = batch["has_pose"].numpy()
+            rolls = batch["roll_rad"].numpy()
+            l_pose_val = 0.0
+            if has_p.any():
+                lp = torch.zeros((), device=dev)
+                gpm = torch.tensor(has_p, device=dev, dtype=torch.float32).view(b, 1)
+                gpm_s = gpm.sum() + 1e-4
+                gp_rev_np = np.zeros((b, POSE_DIM), dtype=np.float32)
+                for i in range(1, t_len):
+                    gp = np.zeros((b, POSE_DIM), dtype=np.float32)
+                    valid_i = np.zeros((b, 1), dtype=np.float32)
+                    for bi in range(b):
+                        if has_p[bi]:
+                            rp = relative_pose_t2s(c2w[bi, i - 1], c2w[bi, i])
+                            if rp is not None:
+                                gp[bi] = rotate_relative_pose_inplane(rp, float(rolls[bi]))
+                                valid_i[bi, 0] = 1.0
+                            if i == 8:
+                                rev = relative_pose_t2s(c2w[bi, i], c2w[bi, i - 1])
+                                if rev is not None:
+                                    gp_rev_np[bi] = rotate_relative_pose_inplane(rev, float(rolls[bi]))
+                    gp_t = torch.from_numpy(gp).to(dev)
+                    vm = torch.from_numpy(valid_i).to(dev) * gpm
+                    diff = (poses_f[i] - gp_t).abs()
+                    et = (diff[:, 0:3].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    er = (diff[:, 3:6].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    ef = (diff[:, 6:7].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    lp = lp + (et * 2.5 + er * 4.0 + ef)
+                gp_rev = torch.from_numpy(gp_rev_np).to(dev)
+                dr = (p_rev_87_f - gp_rev).abs()
+                ert = (dr[:, 0:3].mean(1, keepdim=True) * gpm).sum() / gpm_s
+                err = (dr[:, 3:6].mean(1, keepdim=True) * gpm).sum() / gpm_s
+                erf = (dr[:, 6:7].mean(1, keepdim=True) * gpm).sum() / gpm_s
+                r_fwd = rodrigues_so3(poses_f[8][:, 3:6])
+                r_rev = rodrigues_so3(p_rev_87_f[:, 3:6])
+                t_fwd = poses_f[8][:, 0:3]
+                t_rev = p_rev_87_f[:, 0:3].unsqueeze(-1)
+                eye3 = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1, -1)
+                l_cyc = (r_fwd @ r_rev - eye3).abs().mean() + ((r_fwd @ t_rev).squeeze(-1) + t_fwd).abs().mean()
+                l_pose = lp / float(t_len - 1) + 0.5 * (ert * 2.5 + err * 4.0 + erf) + 0.35 * l_cyc
+                loss = loss + 2.2 * l_pose
+                l_pose_val = float(l_pose.detach().cpu())
+
+            # 4. Genuine 4-step autoregressive W=8 rollout (t=8..11) in autocast, losses in FP32.
+            sw_h = [states[i]["slots"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
+            xw_h = [states[i]["xyz"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
+            vw_h = [states[i]["vel"].unsqueeze(1) for i in range(WINDOW_FRAMES)]
+            pw_h = [poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)]
+            fp1, fp2, fp3 = taps[7][2], taps[6][2], taps[5][2]
+            l_roll = torch.zeros((), device=dev)
+            e8_pl = pm8 = vm8 = None
+            for sk in range(4):
+                tt = 8 + sk
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     ps, px, pp, pm, vm = model.predict_next(
                         torch.cat(sw_h, 1), torch.cat(xw_h, 1), torch.cat(vw_h, 1), torch.cat(pw_h, 1),
                         poses[tt], states[tt - 1]["d16"].detach(), states[tt]["d16"].detach(), states[tt]["s16"].detach(),
                         states[tt - 1]["slot_app"], fp1, fp2, fp3,
                     )
-                    mot = (taps[tt][2] - taps[tt - 1][2]).abs().mean(dim=1, keepdim=True).detach()
-                    fg_w = (mot * 3.5).clamp(0.0, 2.5) + 1.0
-                    w_m = vm * states[tt]["s16"] * fg_w
-                    e_pl = ((pm - taps[tt][2]).abs().mean(dim=1, keepdim=True) * w_m).sum(dim=(2, 3)) / w_m.sum(dim=(2, 3)).clamp_min(1e-4)
-                    unocc = (1.0 - states[tt]["occ"].detach())
-                    slot_l = (((ps - states[tt]["slots"].detach()).abs().mean(dim=2, keepdim=True)
-                              + (px - states[tt]["obs_xyz"].detach()).abs().mean(dim=2, keepdim=True) * 0.65) * unocc).mean()
-                    pres_l = (pp - states[tt]["pres"].detach()).abs().mean()
-                    sw = 1.0 if sk == 0 else 0.65
-                    l_roll = l_roll + (e_pl.mean() + 0.70 * slot_l + 0.25 * pres_l) * sw
-                    if sk == 0:
-                        e8_pl, pm8, vm8 = e_pl, pm, vm
-                    pvel = px - xw_h[-1].squeeze(1)
-                    sw_h.pop(0); sw_h.append(ps.unsqueeze(1))
-                    xw_h.pop(0); xw_h.append(px.unsqueeze(1))
-                    vw_h.pop(0); vw_h.append(pvel.unsqueeze(1))
-                    pw_h.pop(0); pw_h.append(poses[tt].unsqueeze(1))
-                    fp3, fp2, fp1 = fp2, fp1, pm
-                loss = loss + 1.40 * (l_roll / 2.95)
+                pm_f, vm_f, ps_f, px_f, pp_f = pm.float(), vm.float(), ps.float(), px.float(), pp.float()
+                mot = (taps[tt][2] - taps[tt - 1][2]).abs().mean(dim=1, keepdim=True).detach()
+                fg_w = (mot * 3.5).clamp(0.0, 2.5) + 1.0
+                w_m = vm_f * states[tt]["s16"].float() * fg_w
+                e_pl = ((pm_f - taps[tt][2]).abs().mean(dim=1, keepdim=True) * w_m).sum(dim=(2, 3)) / (w_m.sum(dim=(2, 3)) + 1e-4)
+                # Acceleration-weighted slot & 3D centroid supervision matching Rust trainer.
+                accel_mag = (states[tt]["vel"].float() - states[tt - 1]["vel"].float()).abs().sum(dim=2, keepdim=True).detach()
+                accel_w = accel_mag.clamp(0.0, 1.0) * 4.0 + 1.0
+                unocc_w = (1.0 - states[tt]["occ"].float().detach()) * accel_w
+                slot_l = (((ps_f - states[tt]["slots"].float().detach()).abs().mean(dim=2, keepdim=True)
+                          + (px_f - states[tt]["obs_xyz"].float().detach()).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
+                pres_l = (pp_f - states[tt]["pres"].float().detach()).abs().mean()
+                sw_k = 1.0 if sk == 0 else 0.65
+                l_roll = l_roll + (e_pl.mean() + 0.70 * slot_l + 0.25 * pres_l) * sw_k
+                if sk == 0:
+                    if args.rebound_weight > 0.0:
+                        gt_x = states[tt]["obs_xyz"].float().detach()
+                        lin_x = (states[tt - 1]["xyz"].float() + states[tt - 1]["vel"].float()).detach()
+                        contact_mask = (accel_mag > 0.05).float()
+                        d_pred = (px_f - gt_x).abs().mean(dim=2, keepdim=True)
+                        d_lin = (lin_x - gt_x).abs().mean(dim=2, keepdim=True)
+                        rebound_m = (F.relu(d_pred - d_lin + 0.08) * contact_mask).sum() / contact_mask.sum().clamp_min(1.0)
+                        l_roll = l_roll + args.rebound_weight * rebound_m
+                    e8_pl, pm8, vm8 = e_pl, pm_f, vm_f
+                pvel = px - xw_h[-1].squeeze(1)
+                sw_h.pop(0); sw_h.append(ps.unsqueeze(1))
+                xw_h.pop(0); xw_h.append(px.unsqueeze(1))
+                vw_h.pop(0); vw_h.append(pvel.unsqueeze(1))
+                pw_h.pop(0); pw_h.append(poses[tt].unsqueeze(1))
+                fp3, fp2, fp1 = fp2, fp1, pm
+            l_roll = l_roll / 2.95
+            loss = loss + 1.40 * l_roll
 
-                # Optional gentle counterfactual margin loss (disabled/small for pure bottom-up)
-                if args.cf_weight > 0.0 and e8_pl is not None:
-                    mot8 = (taps[8][2] - taps[7][2]).abs().mean(dim=1, keepdim=True).detach()
-                    fg = (mot8 > (mot8.mean(dim=(2, 3), keepdim=True) + 0.02)).float()
-                    bg = 1.0 - fg
-                    w8 = vm8 * states[8]["s16"] * ((mot8 * 3.5).clamp(0.0, 2.5) + 1.0)
-                    def perr(tgt):
-                        return ((pm8 - tgt).abs().mean(dim=1, keepdim=True) * w8).sum(dim=(2, 3)) / w8.sum(dim=(2, 3)).clamp_min(1e-4)
-                    cf_time = perr(taps[1][2])
-                    cf_swap = perr(taps[8][2].roll(1, dims=0) * fg + taps[8][2] * bg)
-                    cf_van = perr(taps[0][2] * fg + taps[8][2] * bg)
-                    l_cf = (F.relu(e8_pl - cf_time + 0.35).mean() + F.relu(e8_pl - cf_swap + 0.30).mean() + F.relu(e8_pl - cf_van + 0.25).mean()) / 3.0
-                    loss = loss + args.cf_weight * l_cf
+            # 5. All 4 foreground-isolated object-centric counterfactuals (time, swap, vanish, shift).
+            l_cf_val = 0.0
+            if args.cf_weight > 0.0 and e8_pl is not None:
+                mot8 = (taps[8][2] - taps[7][2]).abs().mean(dim=1, keepdim=True).detach()
+                fg = (mot8 > (mot8.mean(dim=(2, 3), keepdim=True) + 0.02)).float()
+                bg = 1.0 - fg
+                w8 = vm8 * states[8]["s16"].float() * ((mot8 * 3.5).clamp(0.0, 2.5) + 1.0)
+                def perr(tgt):
+                    return ((pm8 - tgt).abs().mean(dim=1, keepdim=True) * w8).sum(dim=(2, 3)) / (w8.sum(dim=(2, 3)) + 1e-4)
+                cf_time = perr(taps[1][2])
+                cf_swap = perr(taps[8][2].roll(1, dims=0) * fg + taps[8][2] * bg)
+                cf_van = perr(taps[0][2] * fg + taps[8][2] * bg)
+                fg_sh = fg.roll(4, dims=3)
+                cf_shift = perr(taps[8][2].roll(4, dims=3) * fg_sh + taps[8][2] * (1.0 - fg_sh))
+                l_cf = (
+                    F.relu(e8_pl - cf_time + 0.35).mean()
+                    + F.relu(e8_pl - cf_swap + 0.30).mean()
+                    + F.relu(e8_pl - cf_van + 0.25).mean()
+                    + F.relu(e8_pl - cf_shift + 0.25).mean()
+                ) / 4.0
+                loss = loss + args.cf_weight * l_cf
+                l_cf_val = float(l_cf.detach().cpu())
 
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            sched.step()
+            global_step += 1
 
             lv = float(loss.detach().cpu())
             if math.isfinite(lv):
                 ema = lv if ema is None else 0.9 * ema + 0.1 * lv
             if step == 0 or (step + 1) % 25 == 0:
-                print(f"[ep {ep+1}/{args.epochs} step {step+1}/{len(dl)}] loss={lv:.4f} ema={ema:.4f} lr={sched.get_last_lr()[0]:.2e} t={time.time()-t0:.1f}s", flush=True)
-                if step >= 50 and ema < best_ema:
+                print(
+                    f"[ep {ep+1}/{args.epochs} step {step+1}/{len(dl)} gs={global_step}] "
+                    f"loss={lv:.4f} ema={ema:.4f} depth={l_depth_val:.4f} pose={l_pose_val:.4f} "
+                    f"reproj={float(l_reproj.detach().cpu()):.4f} roll={float(l_roll.detach().cpu()):.4f} "
+                    f"cf={l_cf_val:.4f} lr={lr_cur:.2e} t={time.time()-t0:.1f}s",
+                    flush=True,
+                )
+                if global_step >= 50 and ema is not None and ema < best_ema:
                     best_ema = ema
                     model.save_nrub(tpl_ck, args.out_ckpt)
+                    mirror_file(Path(args.out_ckpt))
+        if not done:
+            model.save_nrub(tpl_ck, args.out_ckpt)
+            ep_out = Path(args.out_ckpt).with_name(f"dorsal_3d_ep{ep+1}.bpk")
+            model.save_nrub(tpl_ck, ep_out)
+            mirror_file(Path(args.out_ckpt))
+            mirror_file(ep_out)
+            print(f"=== saved {ep_out} (ema={ema:.4f}, {time.time()-t0:.1f}s) ===", flush=True)
+    if args.max_steps > 0:
         model.save_nrub(tpl_ck, args.out_ckpt)
-        ep_out = Path(args.out_ckpt).with_name(f"dorsal_3d_ep{ep+1}.bpk")
-        model.save_nrub(tpl_ck, ep_out)
-        print(f"=== saved {ep_out} (ema={ema:.4f}, {time.time()-t0:.1f}s) ===", flush=True)
+        print(f"=== preflight finished at gs={global_step} (ema={ema:.4f}, {time.time()-t0:.1f}s) ===", flush=True)
 
 
 if __name__ == "__main__":

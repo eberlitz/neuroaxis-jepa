@@ -1396,6 +1396,11 @@ impl NeuroaxisDaemon {
             .map(|dir| dir.join(crate::dorsal_3d::DORSAL_3D_CKPT_NAME))
             .filter(|p| p.is_file())
             .or_else(|| {
+                let staged_m139 = Path::new("data/checkpoints_m139_dorsal3d")
+                    .join(crate::dorsal_3d::DORSAL_3D_CKPT_NAME);
+                staged_m139.is_file().then_some(staged_m139)
+            })
+            .or_else(|| {
                 let staged = Path::new(crate::dorsal_3d::DORSAL_3D_STAGING_DIR)
                     .join(crate::dorsal_3d::DORSAL_3D_CKPT_NAME);
                 staged.is_file().then_some(staged)
