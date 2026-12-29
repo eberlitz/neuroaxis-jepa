@@ -13046,7 +13046,7 @@ mod tests {
     #[test]
     fn m135_live_engine_slot_physics_checkpoint_occlusion_voe_and_epistemic_trigger() {
         let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/checkpoints_m136_dorsal3d/dorsal_3d_physics_512d.bpk");
+            .join("../../data/checkpoints_m139_dorsal3d/dorsal_3d_physics_512d.bpk");
         if !ckpt.is_file() {
             println!("[M136 Physics] skipped: checkpoint missing at {}", ckpt.display());
             return;
@@ -13143,7 +13143,7 @@ mod tests {
     #[test]
     fn m136_4_live_engine_dorsal_3d_snapshot_rollback_and_affect_m67_isolation() {
         let ckpt = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/checkpoints_m136_dorsal3d/dorsal_3d_physics_512d.bpk");
+            .join("../../data/checkpoints_m139_dorsal3d/dorsal_3d_physics_512d.bpk");
         if !ckpt.is_file() {
             println!("[M136-4] skipped: checkpoint missing at {}", ckpt.display());
             return;
