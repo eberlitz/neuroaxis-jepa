@@ -211,14 +211,16 @@ Full system health & perceptual scores from the **`M123`/`M124` permissive build
 | **Open Dialogue** | `bench dialogue --open-dialogue` (`n=36` turns) | **`move 100.0%` / `grounding 100.0%` / `0 hall/mint/gib/contra` / `fluent_free 85.7%` / `all_free 80.6%`** | **`197.2 ms/turn` (`165.1 ms/clause`)** |
 | **Discourse Director** | `bench dialogue --director` (`n=477` transitions) | **`yield_F1 73.7%` / `cos 0.449`** (`bg_leaks=0`, beats `copy_last` on all 4 langs) | `1.58 ms/step` |
 | **Thought Learning** | `bench thought` | `derivation 81.7%` / `graduation 100%` / `gap recall 100%` / `0` leaks | `1.64s` |
-| **Self-Monitor (`M113`)** | `Mind's Eye/Ear` (`VisionDualTower`, `COCO`/`SimWorld`/`ESC-50`) | **`COCO k2 0.927` / `SimWorld k2 0.991` / `low_a 0.0%` / `caught 100%` / `recall[Visual] 100%`** | `68.5–125.7 ms` |
+| **Self-Monitor (`M113` / `M140-2`)** | `Mind's Eye/Ear` (`VisionDualTower` + `AudioMonitorEncoder` `speech_bcresnet` matching `M93`) | **`COCO k2 0.927` / `SimWorld k2 0.991` / `ESC-50 k2 0.856` / `low_a 0.0%` / `caught 100%` / `recall[Visual] 100%` / `recall[Audio] 15/16`** | `68.0–125.7 ms` |
+| **Brain-Code (`M134` / `M140-1`)** | `bench brain-code --strict-gates` (`136.5M` `CpuQ8`, `CodeLangRegistry`) | **`Multi-file 13/13 (100%)` · `Code-Jabber 16/16 (100%)` · `Polyglot 24/24 (100%)` · `zig`/`go` `+100 pp` · `ALL_PASS=true`** | `147.0 MiB` (`141.4 ms/hunk`) |
+| **Dialogue Fluidity (`M138` / `M140-3`)** | `bench dialogue-fluid` (`n=24` scenarios / `39` turns, re-entrant `InnerVoice`) | **`faithful 39/39 (100.0%)` · `fluent_faithful 39/39 (100.0%)` · `0` pol_inv/extra/gib/degen/leaks · `distinct_2 0.864` · `rep_open 7.7%`** | `147.0 MiB` (`124.5 ms/sent`, `0.0 MiB` VRAM) |
 | **Video LoRA (`M94`)** | `simworld2d_detour` / `pushblock_heldout` (`VisionDualTower`) | **`flick_l1 0.0173 / 0.0254` · `dyn_err 0.0908 / 0.2511`** (beats `copy_prev`) | `453 KiB` (`73.2–74.9 ms/frame`) |
 | **Sound Imag. (`M93`)** | `ESC-50 Fold-5` (`n=400`, zero-shot) | `oracle_vocos cycle_cos 0.943` · `seam_naive click_ratio 0.801` | `20s` (`56.4 MiB`) |
 | **Theory of Mind** | `tom-bench` | **`100.0%`** (`AUROC 0.872`, `ECE 0.058`) | CPU/core |
 | **Active Science** | `scientist-bench` | **`98.6%`** | CPU/core |
-| **Recursive Abstr. (`M125`)** | `bench abstraction` (3-tier, `56` skills) | **`T1/T2/T3 100%` (`max_lvl=2`) · `rec -77.3%` · `pred PASS` (`0` noise)** | CPU/core (`65.1 ms`) |
-| **Concept Programs (`M128`)** | `list-string` / `workspace-agent` / `self-healing` | **`+50.0 pp` (`70.0%`, `L3`) · `p2_cost -86.9%` (`healed=1`) · `10/10` repaired (`0` orphaned)** | CPU/core (`1.6–80.1 ms`) |
-| **ConceptARC (`M129f`)** | `stratified-50-50` / `cross-group-12v4` (`130` ops) | **`33.3% / 37.5%` (`Order 5/15`, `L2`)** · **`45.0% / 45.8%` (`no_jepa 45.8%`, `Order 6/30`, `L2`)** (`100%` det., `CBOR v4 PASS`) | CPU/core (`86–88 s`) |
+| **Recursive Abstr. (`M125`)** | `bench abstraction` (3-tier, `56` skills) | **`T1/T2/T3 100%` (`max_lvl=2`) · `rec -77.3%` · `pred PASS` (`0` noise)** | CPU/core (`69.5 ms`) |
+| **Concept Programs (`M128`)** | `list-string` / `workspace-agent` / `self-healing` | **`+50.0 pp` (`70.0%`, `L3`) · `p2_nodes -50.9%` / `p2_tools -49.3%` (`60/60`, `healed=3`) · `10/10` repaired (`0` orphaned)** | CPU/core (`23.9–2098 ms`) |
+| **ConceptARC (`M129k-fix`)** | `stratified-50-50` / `cross-group-12v4` (pure-CPU Hopfield + CSLS, `D-169`) | **`38.8% / 44.2%` (`+2.08 pp @2`, `L3`)** · **`49.2% / 55.8%` (`L3`, `100%` det., `CBOR v4 PASS`)** | CPU/core (`9.4–11.3 s`) |
 
 *\*LoCoMo (`snap-research/locomo`, `CC BY-NC 4.0`, eval-only) uses LLM-free evidence-turn `recall@k`. Remaining perceptual and MCQ gaps reflect compact from-scratch permissive training budgets and flat (non-recursive) concept libraries — directly addressed by the `M125`–`M126` pivot ([docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md), `D-131`).*
 
@@ -251,10 +253,7 @@ Final runs only (excluding superseded experiments and rebuilds). Local jobs ran 
 | **Stage 2** | `speech-stream` (`FastConformer-CTC`) | Strix Halo `8060S` (`ROCm BF16`) | `6m 21s` (`381s`) | `< 12 GiB` |
 | **Stage 2** | `router` (`OutputRouter`, 10-ch `M124-6`) | Strix Halo `8060S` (`ROCm`) | `40s` | `< 4 GiB` |
 | **Stage 2** | `language` (`en`/`pt`/`es`/`de` packs) | Strix Halo CPU (`flex`) | `7s` | `< 2 GiB` RAM |
-| **Stage 3** | `text-vocoder` (`Desktop60M`, `B=8`, `bs=128`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `55m 25s` (`3,325s`) | `78.7 GiB`* |
-| **Stage 3** | `text-vocoder --m111-frame-calibrate` (`M123-4` resync) | Strix Halo `8060S` (`ROCm BF16`) | `3m 48s` (`228s`) | `~22 GiB` |
-| **Stage 3** | `vocoder-adapters` (`en`/`pt`/`es`/`de`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | `2m 09s` (`129s`) | `4.1 GiB` |
-| **Stage 3** | `code-vocoder` (`Desktop60M` `M115`, `B=8`, `bs=128`) | Strix Halo `8060S` (`ROCm BF16`) | `27m 11s` (`1,631s`) | `~24 GiB` |
+| **Stage 3** | `thought_realizer_136m_m138` (unified `136.5M` `ThoughtIR` + `CodeEditIR`, `M126`/`M134`/`M138`, replaces retired `text-vocoder`, `vocoder-adapters`, `code-vocoder`) | Colab `A100-SXM4-80GB` (`CUDA BF16`) | *(see `D-159`/`D-163`)* | `147.0 MiB CpuQ8` (`0.0 MiB` VRAM runtime) |
 | **Stage 3** | `sound-imagination` (`M93`, `FSD50K`) | Strix Halo `8060S` (`ROCm`) | `6m 50s` (`410s`) | `< 8 GiB` |
 | **Stage 3** | `imagination --arm b` (`M66`, `VisionDualTower`) | Colab `L4` (`CUDA`) | `23m 06s` (`1,386s`) | `11.2 GiB` |
 | **Stage 3** | `imagination --arm ref` (`M92`, `VisionDualTower`) | Colab `L4` (`CUDA`) | `24m 16s` (`1,456s`) | `10.9 GiB` |
@@ -326,11 +325,12 @@ Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MI
 
 ## Further Reading
 
+- [docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md](docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md) — Live runtime wiring, polyglot `CodeRealizerPipeline`, metadata-driven `AudioMonitorEncoder`, emergent/re-entrant `InnerVoice` steering, grounded analogies, `M62` epistemic abstractions, and OOD-gated `JEPA-1` reflex closure (`D-171`, `eval 100.0/100.0`, `769/769` tests).
 - [docs/PLAN_M128_CONCEPT_PROGRAMS.md](docs/PLAN_M128_CONCEPT_PROGRAMS.md) — Unified `ConceptExpr` thought-programs, Stitch-MDL compression, 5-layer self-healing repair, and closed-loop `JEPA-1 / JEPA-2` execution (`D-135`–`D-136`).
 - [docs/EVAL_CHARTER.md](docs/EVAL_CHARTER.md) — 5-Pillar Brain Evaluation Charter (external zero-memorization benchmarks, Option-2 anti-cheating rule, and 4-column efficiency reporting).
 - [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — `ThoughtIR`-first output (Option 2 local dumb mouth → Option 1 dedicated `100M–300M` realizer) + Recursive Concept/Abstraction Invention Loop (`D-132`).
 - [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and upcoming tracks (`M129`, `M126`, `M76c`).
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127`–`D-136`.
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, `D-127`–`D-171`.
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.

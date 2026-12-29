@@ -1,6 +1,6 @@
-# `M140` (`D-170`): Live Runtime Wiring, Re-Entrant Line-of-Thought, Abstract Concept Grounding & `JEPA-1` Reflex Closure *(Deconflicted Parallel Track)*
+# `M140` (`D-171`): Live Runtime Wiring, Re-Entrant Line-of-Thought, Abstract Concept Grounding & `JEPA-1` Reflex Closure *(Deconflicted Parallel Track)*
 
-> **Status (`2026-12-29`, Branched from `main @ a586e74`):** **Active Parallel Track** in `/var/home/eberlitz/.gemini/antigravity/worktrees/neuroaxis/m140_runtime_closure` (`milestone_m140_runtime_closure`), running in parallel alongside **`M139` (`D-167`)** in `/var/home/eberlitz/.gemini/antigravity/worktrees/neuroaxis/m136b_photorealistic_scaling`.
+> **Status (`2026-12-29`, Rebased onto `main @ 9190417` with `M139`):** **COMPLETED (`D-171`)** in `/var/home/eberlitz/.gemini/antigravity/worktrees/neuroaxis/m140_runtime_closure` (`milestone_m140_runtime_closure`), deconflicted cleanly alongside **`M139` (`D-167`/`D-170`)** in `/var/home/eberlitz/.gemini/antigravity/worktrees/neuroaxis/m136b_photorealistic_scaling` (zero `M139` files touched, zero `data/` writes, zero `AGENTS.md` edits).
 >
 > **Core Governance:**
 > 1. **100% Pure-Rust CPU / Existing Frozen Weights (`$0` GPU Training, `0` `.bpk` Writes, `0` `data/` Mutations):** `data/*` inside this worktree symlinks directly to `/var/home/eberlitz/projects/neuroaxis/data/*`. Never modify or delete any `.bpk`, `.meta.json`, baseline JSON, or `data/sessions/live/memory.cbor` (`7f429c214be0e7df637e6a5eb73a69ef299ae631cc304584ea00746ce5093c9d`). Promoted `data/checkpoints/thought_realizer_136m_m138.bpk` (`e27e12c6e375159046dc657ebc1053a865f7a655d5915238949632aca56467e6`) and all 5 frozen Ventral/Fovea/Imagination/Audio `.bpk`s remain 100% read-only.
@@ -98,10 +98,10 @@
 #### `M140-5` — Living Documentation Synchronization
 - **Files:** `ROADMAP.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/JOURNAL.md`.
 - **Scope:**
-  - Update `ROADMAP.md` (`M129k` → Completed `D-168`/`D-169`; add `M140` `D-170` + upcoming `M141`–`M143` roadmap entries).
+  - Update `ROADMAP.md` (`M129k` → Completed `D-168`/`D-169`; add `M140` `D-171` + upcoming `M141`–`M143` roadmap entries).
   - Update `README.md` (`ConceptARC` row updated from `M129f` `33.3%/37.5%` to `M129k-fix` `38.8%/44.2%` & `49.2%/55.8%`; remove retired `CodeVocoder`/`text-vocoder`/`code-vocoder`/`vocoder-adapters` rows).
   - Update `docs/ARCHITECTURE.md` Sections 2.5–2.6 (replace retired `60M` `BD3-LM` `TextVocoder`/`CodeVocoder` descriptions with the unified `136.5M` `DedicatedNeuralRealizer` `CpuQ8`, and fix line `154`'s stale note on `rehearse_skill_in_imagination`).
-  - Append `D-170` to `docs/JOURNAL.md` with exact before/after measurements.
+  - Append `D-171` to `docs/JOURNAL.md` with exact before/after measurements.
 
 ---
 
@@ -136,8 +136,8 @@
 
 | Ticket | Status | Summary / Verified Metrics |
 |---|---|---|
-| `M140-1` | Pending | Polyglot `CodeRealizerPipeline` (`CodeLangRegistry` + lazy `CodeEye` + LoRA auto-attach) & opt-in `verify_thought_with_code` |
-| `M140-2` | Pending | `AudioMonitorEncoder` (`HTS-AT-Tiny` preferred) for `M93` Sound Imagination self-monitor |
-| `M140-3` | Pending | Step-by-step `DiscourseDirector` `z_pred → Hippocampus` retrieval + mid-turn re-entrant `InnerVoice` slot steering |
-| `M140-4` | Pending | Grounded cross-domain analogies, `M62` epistemic abstractions, universal `mark_abstraction_active`, & OOD-gated live `JEPA-1` reflex + NMI fallback |
-| `M140-5` | Pending | Post-`M139` living docs sync (`ROADMAP.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/JOURNAL.md` `D-170`) |
+| `M140-1` | **PASS** (`0f39437`) | Polyglot `CodeRealizerPipeline` (`CodeLangRegistry` incl. `zig` + lazy `CodeEye` + `realizer_lora_<lang>.bpk` auto-attach) & `enable_agent_commands`-gated `verify_thought_with_code`. `bench brain-code --realizer-ckpt ... --strict-gates --show-samples`: **`ALL_PASS=true`**, `Multi-file 13/13 (100%)`, `Code-Jabber 16/16 (100%)`, `Polyglot 24/24 (100%)`, `zig`/`go` `+100 pp`, `141.4 ms/hunk`, `m140_1_*` PASS |
+| `M140-2` | **PASS (metadata-gated pending `M142-1`)** (`9e8f17b`) | Added `AudioMonitorEncoder` (`EnvHtsAt` \| `SpeechBcResNet`). **Honest A/B catch:** `train.rs:3478` trained `M93` against `audio_encoder_512d.bpk` (`BcResNet`), not `HTS-AT-Tiny` (`esc50_single_k1` `0.8022 → 0.3555` with `EnvHtsAt`). Switched `load_preferred` to check `sound_imagination_{dim}d.meta.json` (defaulting to `SpeechBcResNet` until `M142-1` retrains `M93` onto `HTS-AT-Tiny`) + `load_env_preferred`. `bench m113`: `esc50_single_k1=0.8254`, `esc50_monitor_k2=0.8562`, `low_a=0.0%`, `caught=100%`, `recall[Audio]=15/16`, `frozen_hashes_unchanged=true`, `m140_2_*` PASS |
+| `M140-3` | **PASS** (`2d15d4e`) | Step-by-step `z_pred → Hippocampus` elaboration retrieval + interleaved `plan_and_realize_turn_reentrant_readonly` (streaming `on_sentence` delivered before step `k+1` quarantined `InnerVoice` re-entry). `bench dialogue-fluid --compare m138_step0`: **`faithful=39/39 (100.0%)`**, **`fluent_faithful=39/39 (100.0%)`**, `pol_inv=0`, `extra_ent=0`, `gib_tok=0`, `degen=0`, `tag_leaks=0`, `distinct_2=0.864`, `repeated_opener=7.7%`, `ttfs=127.1ms`, `mean=124.5ms/sent`, `zero_mem_writes=true`, `m140_3_*` PASS |
+| `M140-4` | **PASS** (`2d15d4e`) | Grounded cross-domain analogies + `RoleGraphSchema`, Invariant-4-safe `M62` epistemic/ToM abstractions (`0` `AffectModule` reads), universal `mark_abstraction_active`, suffix-bridge migration into `GrammarRuleStore`, OOD-gated `JEPA-1` reflex (`EmitMotorReflex` + `ConceptExpr::Fallback` + DAgger/counterexample), `enable_inner_voice: true` in `daemon.rs` + `RelationSource::Corpus` `corpus_study_mode` guard in `runtime.rs`. All 4 `m140_4_*` tests + `abstraction`/`l3`/`tom 100%`/`scientist 98.6%`/`list-string`/`self-healing`/`pillar3`/`workspace-agent`/`pillar2` PASS |
+| `M140-5` | **PASS** | Synced `ROADMAP.md`, `README.md`, `docs/ARCHITECTURE.md`, `docs/JOURNAL.md` (`D-171`), and this scorecard (`AGENTS.md` untouched). Global floor: `clippy -D warnings` `0`, `nextest` **`769/769 PASS`**, `audit-licenses` `0`, `eval --session data/sessions/live` **`100.0/100.0`** (`iv_containment=true`, `0` leaks), SHA-256 locks verified |
