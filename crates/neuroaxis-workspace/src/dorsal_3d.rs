@@ -1789,14 +1789,45 @@ pub fn compute_video_voe_3d_with_states_from_taps(
     device: &Device,
     grids: &PhysicsStaticGrids,
 ) -> Result<(Dorsal3dVideoVoe, Vec<PersistentSlotState3D>, Vec<PersistentSlotState3D>), WorkspaceError> {
+    compute_video_voe_3d_with_states_and_poses_from_taps(
+        model,
+        taps,
+        flat_patches,
+        use_highres_pose,
+        device,
+        grids,
+    )
+    .map(|(v, fs, _fp, bs, _bp)| (v, fs, bs))
+}
+
+/// Same as [`compute_video_voe_3d_with_states_from_taps`], also returning per-step relative
+/// [`Pose6DDelta`] sequences (`T_{t-1 <- t}`) so top-down `VideoTrajectoryScene` tracks can be
+/// stabilized into the shared frame-0 world coordinate frame under moving/rolling cameras.
+pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
+    model: &Dorsal3dPhysicsWorldModel,
+    taps: &[DorsalPyramidTap],
+    flat_patches: &[Vec<f32>],
+    use_highres_pose: bool,
+    device: &Device,
+    grids: &PhysicsStaticGrids,
+) -> Result<
+    (
+        Dorsal3dVideoVoe,
+        Vec<PersistentSlotState3D>,
+        Vec<Pose6DDelta>,
+        Vec<PersistentSlotState3D>,
+        Vec<Pose6DDelta>,
+    ),
+    WorkspaceError,
+> {
     let nf = taps.len();
     let stride = PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM;
     let w = PHYSICS_WINDOW_FRAMES;
     let top_k = 16usize;
 
-    let score_dir = |reverse: bool| -> Result<(f32, f32, Vec<PersistentSlotState3D>), WorkspaceError> {
+    let score_dir = |reverse: bool| -> Result<(f32, f32, Vec<PersistentSlotState3D>, Vec<Pose6DDelta>), WorkspaceError> {
         if nf <= w + 1 {
-            return Ok((0.0, 0.0, Vec::new()));
+            return Ok((0.0, 0.0, Vec::new(), Vec::new()));
         }
         let mut prior: Option<PersistentSlotState3D> = None;
         let mut prev_tap: Option<&DorsalPyramidTap> = None;
@@ -2007,23 +2038,27 @@ pub fn compute_video_voe_3d_with_states_from_taps(
             ctrl_series.push(c_err);
         }
 
-        let dir_states = states.into_iter().map(|x| x.0).collect();
+        let (dir_states, dir_poses): (Vec<PersistentSlotState3D>, Vec<Pose6DDelta>) =
+            states.into_iter().map(|x| (x.0, x.1)).unzip();
         Ok((
             baseline_normalized_peak(&voe_series),
             baseline_normalized_peak(&ctrl_series),
             dir_states,
+            dir_poses,
         ))
     };
 
-    let (fwd_v, fwd_c, fwd_states) = score_dir(false)?;
-    let (bwd_v, bwd_c, bwd_states) = score_dir(true)?;
+    let (fwd_v, fwd_c, fwd_states, fwd_poses) = score_dir(false)?;
+    let (bwd_v, bwd_c, bwd_states, bwd_poses) = score_dir(true)?;
     Ok((
         Dorsal3dVideoVoe {
             voe_3d_pred_err: 0.5 * (fwd_v + bwd_v),
             ctrl_6d_depth_warped_copy_last: 0.5 * (fwd_c + bwd_c),
         },
         fwd_states,
+        fwd_poses,
         bwd_states,
+        bwd_poses,
     ))
 }
 
@@ -2250,9 +2285,24 @@ pub fn extract_video_scene_from_states(
     states: &[PersistentSlotState3D],
     focal_norm: f32,
 ) -> Result<crate::video_concepts::VideoTrajectoryScene, WorkspaceError> {
+    extract_video_scene_from_states_with_poses(scene_id, states, &[], focal_norm)
+}
+
+/// Extracts a detached [`crate::video_concepts::VideoTrajectoryScene`] **stabilized into the
+/// shared frame-0 world coordinate frame** using learned `SE(3)` camera ego-motion deltas
+/// (`T_{t-1 <- t}`) and using the full `PHYSICS_PATCH_DIM` (`320d`) appearance descriptor so
+/// *Immutability*, *Continuity*, and *Solidity* invariants remain clean under moving and rolling
+/// cameras (`M139-4`).
+pub fn extract_video_scene_from_states_with_poses(
+    scene_id: u64,
+    states: &[PersistentSlotState3D],
+    poses: &[Pose6DDelta],
+    focal_norm: f32,
+) -> Result<crate::video_concepts::VideoTrajectoryScene, WorkspaceError> {
     use crate::video_concepts::{SlotTrack3D, SlotTrackFrame3D, VideoTrajectoryScene};
     let nf = states.len();
     let k = PHYSICS_FG_SLOTS;
+    let use_poses = poses.len() == nf && nf > 0;
     let mut tracks: Vec<SlotTrack3D> = (0..k)
         .map(|i| SlotTrack3D {
             track_id: i as u32,
@@ -2261,7 +2311,28 @@ pub fn extract_video_scene_from_states(
         .collect();
     let mut inv_depth_16 = vec![0.25_f32; PHYSICS_NUM_PATCHES];
 
+    // Cumulative SE(3) transform `T_{0 <- t}`: `P_0 = R_w * P_t + t_w`.
+    let mut r_w = [[1.0_f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut t_w = [0.0_f32; 3];
+    let mut prev_world_xyz: Option<Vec<[f32; 3]>> = None;
+    let app_dim = PHYSICS_PATCH_DIM;
+
     for (ti, st) in states.iter().enumerate() {
+        if use_poses && ti > 0 {
+            let p = &poses[ti];
+            let r_d = rodrigues_so3(p.rot_axis_angle);
+            let r_t = mat3_vec(&r_w, p.trans);
+            t_w = [t_w[0] + r_t[0], t_w[1] + r_t[1], t_w[2] + r_t[2]];
+            let mut r_next = [[0.0_f32; 3]; 3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    r_next[r][c] = r_w[r][0] * r_d[0][c]
+                        + r_w[r][1] * r_d[1][c]
+                        + r_w[r][2] * r_d[2][c];
+                }
+            }
+            r_w = r_next;
+        }
         let xyz_v = st
             .xyz
             .clone()
@@ -2328,7 +2399,7 @@ pub fn extract_video_scene_from_states(
         let app_v = st
             .obs_app
             .clone()
-            .slice([0..1, 0..k, 0..16])
+            .slice([0..1, 0..k, 0..app_dim])
             .try_into_data()
             .map_err(|e| WorkspaceError::TensorRead(e.to_string()))?
             .convert::<f32>()
@@ -2346,8 +2417,30 @@ pub fn extract_video_scene_from_states(
                 }
             }
         }
+        let mut cur_world_xyz = Vec::with_capacity(k);
         for i in 0..k {
-            let mut ae = app_v[i * 16..(i + 1) * 16].to_vec();
+            let p_cam = [xyz_v[i * 3], xyz_v[i * 3 + 1], xyz_v[i * 3 + 2]];
+            let p_w = if use_poses {
+                let rp = mat3_vec(&r_w, p_cam);
+                [rp[0] + t_w[0], rp[1] + t_w[1], rp[2] + t_w[2]]
+            } else {
+                p_cam
+            };
+            let v_w = if use_poses {
+                if let Some(ref pw_prev) = prev_world_xyz {
+                    [
+                        p_w[0] - pw_prev[i][0],
+                        p_w[1] - pw_prev[i][1],
+                        p_w[2] - pw_prev[i][2],
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            } else {
+                [vel_v[i * 3], vel_v[i * 3 + 1], vel_v[i * 3 + 2]]
+            };
+            cur_world_xyz.push(p_w);
+            let mut ae = app_v[i * app_dim..(i + 1) * app_dim].to_vec();
             let norm = ae.iter().map(|x| x * x).sum::<f32>().sqrt();
             if norm > 1e-6 {
                 for x in &mut ae {
@@ -2355,8 +2448,8 @@ pub fn extract_video_scene_from_states(
                 }
             }
             tracks[i].frames.push(SlotTrackFrame3D {
-                xyz: [xyz_v[i * 3], xyz_v[i * 3 + 1], xyz_v[i * 3 + 2]],
-                vel_xyz: [vel_v[i * 3], vel_v[i * 3 + 1], vel_v[i * 3 + 2]],
+                xyz: p_w,
+                vel_xyz: v_w,
                 radius: rad_v[i],
                 presence: pres_v[i],
                 vis_gate: vis_v[i],
@@ -2365,6 +2458,7 @@ pub fn extract_video_scene_from_states(
                 app_emb: ae,
             });
         }
+        prev_world_xyz = Some(cur_world_xyz);
     }
 
     Ok(VideoTrajectoryScene {

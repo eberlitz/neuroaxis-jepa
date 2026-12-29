@@ -967,7 +967,7 @@ pub fn evaluate_video_invariant_violation(scene: &VideoTrajectoryScene) -> f32 {
         sorted.sort_by(|a, b| a.total_cmp(b));
         let med = sorted[sorted.len() / 2];
         let max_v = sorted[sorted.len() - 1];
-        ((max_v - med).max(0.0) / (med + eps)).min(4.0)
+        ((max_v - med).max(0.0) / (med + eps)).ln_1p()
     };
 
     let mut worst_vis = 0.0_f32;
