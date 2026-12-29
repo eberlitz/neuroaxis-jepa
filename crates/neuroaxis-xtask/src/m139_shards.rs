@@ -530,6 +530,7 @@ fn decode_kubric_depth_png(bytes: &[u8], minv: f32, maxv: f32) -> Option<(usize,
 
 /// Streams `Kubric MOVi-{C,D,E}` (`Apache-2.0`) TFRecord shards one at a time, writes `M36D`
 /// clips (deleting each raw TFRecord shard immediately to stay well inside disk budget).
+#[allow(clippy::too_many_arguments)]
 pub fn run_fetch_kubric_m36d(
     data_root: &Path,
     out_dir: &Path,
@@ -842,7 +843,7 @@ pub fn run_fetch_tartanair_m36d(
             while start + 14 <= poses.len() && (is_val_traj || kept < max_clips_per_env) {
                 let mut frames = Vec::with_capacity(14);
                 let mut ok = true;
-                for fi in start..(start + 14) {
+                for (fi, &pose_fi) in poses.iter().enumerate().skip(start).take(14) {
                     let ip = img_dir.join(format!("{fi:06}_left.png"));
                     let dp = dep_dir.join(format!("{fi:06}_left_depth.npy"));
                     let (Ok(iraw), Ok(draw)) = (fs::read(&ip), fs::read(&dp)) else {
@@ -869,7 +870,7 @@ pub fn run_fetch_tartanair_m36d(
                         rgb_hw: 256,
                         inv_depth: Some(center_crop_resize_inv_depth_64(&dm, w, h)),
                         depth_hw: 64,
-                        pose_gt: Some(tartanair_ned_pose_to_opencv_c2w(poses[fi], focal_norm)),
+                        pose_gt: Some(tartanair_ned_pose_to_opencv_c2w(pose_fi, focal_norm)),
                     });
                 }
                 start += step;
@@ -1167,7 +1168,7 @@ pub fn run_generate_mujoco_m36d(
         let barrier_z = 3.1 + (rand_f32_local(&mut rng) - 0.5) * 0.7;
         for oi in 0..n_objs {
             let rad = 0.19 + rand_f32_local(&mut rng) * 0.13;
-            let dir5 = if idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            let dir5 = if idx.is_multiple_of(2) { 1.0_f32 } else { -1.0_f32 };
             let x = if scene_kind == 0 {
                 -1.3 + (oi as f32) * (2.6 / (n_objs.max(2) - 1) as f32)
             } else if scene_kind == 1 {
@@ -1223,7 +1224,7 @@ pub fn run_generate_mujoco_m36d(
             _ => None,
         };
         let roll_base = if cam_mode == 2 {
-            ((if idx % 2 == 0 { 30.0_f32 } else { -35.0_f32 })
+            ((if idx.is_multiple_of(2) { 30.0_f32 } else { -35.0_f32 })
                 + (rand_f32_local(&mut rng) - 0.5) * 20.0)
                 .to_radians()
         } else {
@@ -1251,25 +1252,25 @@ pub fn run_generate_mujoco_m36d(
             frames.push(render_voe_room_frame(256, 64, cam_pos, rot, 0.85, &objs, pillar, room_tint));
 
             // Advance rigid-body dynamics with gravity, floor bounce, barrier, and pairwise impacts.
-            for oi in 0..objs.len() {
-                if scene_kind == 2 && oi == 0 && objs[oi].pos[1] + objs[oi].rad < floor_y {
-                    objs[oi].vel[1] += 0.045;
+            for (oi, obj) in objs.iter_mut().enumerate() {
+                if scene_kind == 2 && oi == 0 && obj.pos[1] + obj.rad < floor_y {
+                    obj.vel[1] += 0.045;
                 }
-                objs[oi].pos[0] += objs[oi].vel[0];
-                objs[oi].pos[1] += objs[oi].vel[1];
-                objs[oi].pos[2] += objs[oi].vel[2];
-                if objs[oi].pos[1] + objs[oi].rad > floor_y {
-                    objs[oi].pos[1] = floor_y - objs[oi].rad;
-                    objs[oi].vel[1] = -objs[oi].vel[1].abs() * 0.45;
+                obj.pos[0] += obj.vel[0];
+                obj.pos[1] += obj.vel[1];
+                obj.pos[2] += obj.vel[2];
+                if obj.pos[1] + obj.rad > floor_y {
+                    obj.pos[1] = floor_y - obj.rad;
+                    obj.vel[1] = -obj.vel[1].abs() * 0.45;
                 }
                 if let Some((pcx, _pcz, hw_p, _hd_p)) = pillar {
                     if (scene_kind == 2 || scene_kind == 5)
-                        && (objs[oi].pos[0] - pcx).abs() < hw_p + objs[oi].rad
+                        && (obj.pos[0] - pcx).abs() < hw_p + obj.rad
                     {
-                        objs[oi].vel[0] = -objs[oi].vel[0] * (if scene_kind == 5 { 0.95 } else { 0.85 });
+                        obj.vel[0] = -obj.vel[0] * (if scene_kind == 5 { 0.95 } else { 0.85 });
                         // Push sphere cleanly outside solid barrier face.
-                        let sign = if objs[oi].pos[0] >= pcx { 1.0 } else { -1.0 };
-                        objs[oi].pos[0] = pcx + sign * (hw_p + objs[oi].rad + 0.01);
+                        let sign = if obj.pos[0] >= pcx { 1.0 } else { -1.0 };
+                        obj.pos[0] = pcx + sign * (hw_p + obj.rad + 0.01);
                     }
                 }
             }
@@ -1523,7 +1524,7 @@ pub fn run_extract_clevrer_m36d(
             }
             let _ = fs::remove_file(&mp4);
         }
-        if end % 1000 == 0 || end == n_tr {
+        if end.is_multiple_of(1000) || end == n_tr {
             println!("[clevrer train] {end}/{n_tr} videos processed, kept_clips={kept_tr}");
         }
     }
@@ -1574,6 +1575,7 @@ struct SphereObj {
 /// Renders one clean 3D enclosed-room pinhole z-buffer frame with floor, back/side walls,
 /// optional vertical occluder pillar, and moving spheres (supporting exact matched-state
 /// physical counterfactual pairs with ZERO cross-video texture seams).
+#[allow(clippy::too_many_arguments)]
 fn render_voe_room_frame(
     hw: usize,
     depth_hw: usize,

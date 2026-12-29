@@ -742,10 +742,10 @@ impl VideoTrajectoryProgramHost {
             .ok_or_else(|| EvalFailure::HostError(format!("unknown video scene handle {sh}")))
     }
 
-    fn track_or_err<'a>(
-        sc: &'a VideoTrajectoryScene,
+    fn track_or_err(
+        sc: &VideoTrajectoryScene,
         tid: u32,
-    ) -> Result<&'a SlotTrack3D, EvalFailure> {
+    ) -> Result<&SlotTrack3D, EvalFailure> {
         sc.track(tid)
             .ok_or_else(|| EvalFailure::HostError(format!("unknown track id {tid}")))
     }
@@ -1044,8 +1044,8 @@ pub fn evaluate_video_invariant_violation(scene: &VideoTrajectoryScene) -> f32 {
             if fi.presence <= 0.30 || fi.occ_score >= 0.50 {
                 continue;
             }
-            for j in (i + 1)..n_tr {
-                let fj = &scene.tracks[j].frames[t];
+            for tr_j in scene.tracks.iter().take(n_tr).skip(i + 1) {
+                let fj = &tr_j.frames[t];
                 if fj.presence > 0.30 && fj.occ_score < 0.50 {
                     let clr = vec3_dist(fi.xyz, fj.xyz) - 0.5 * (fi.radius + fj.radius);
                     if clr < 0.0 {
@@ -1118,7 +1118,7 @@ pub fn sample_procedural_3d_scene(seed: u64, n_objects: usize, nf: usize) -> Vid
     let mut rng = seed ^ 0x517C_C1B7_2722_0A95;
     let n_obj = n_objects.clamp(2, 6);
     let floor_y = 0.85_f32;
-    let has_barrier = (splitmix64(&mut rng) % 3) != 0;
+    let has_barrier = !splitmix64(&mut rng).is_multiple_of(3);
     let barrier = if has_barrier {
         Some((
             (rand_f32(&mut rng) - 0.5) * 0.6,
@@ -1494,11 +1494,13 @@ pub fn run_video_helmholtz_play_dream_phase(
 
     let mut total_traces = 0usize;
     let mut total_admitted = 0usize;
-    let mut cfg = StitchConfig::default();
-    cfg.min_task_support = 2;
-    cfg.min_mdl_gain = 0.5;
-    cfg.min_body_cost = 2;
-    cfg.max_inventions_per_cycle = 4;
+    let cfg = StitchConfig {
+        min_task_support: 2,
+        min_mdl_gain: 0.5,
+        min_body_cost: 2,
+        max_inventions_per_cycle: 4,
+        ..Default::default()
+    };
 
     // Round 1: repeated kinematic dream traces compressed via Stitch (no wake_traces touch!).
     let mut r1_traces = Vec::new();
@@ -2206,7 +2208,7 @@ pub fn seed_video_to_grid_cross_domain_analogies(
         vreg.cid(VideoMicroOp::AppearanceStability),
         vreg.cid(VideoMicroOp::CausalChainReachCount),
     ];
-    for (v_cid, g_cid) in v_ops.into_iter().zip(anchors_2d.into_iter()) {
+    for (v_cid, g_cid) in v_ops.into_iter().zip(anchors_2d) {
         let _ = memory.learn_relation_with_source(
             v_cid,
             SemanticRelationKind::Causes,

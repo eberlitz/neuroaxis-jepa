@@ -1803,6 +1803,7 @@ pub fn compute_video_voe_3d_with_states_from_taps(
 /// Same as [`compute_video_voe_3d_with_states_from_taps`], also returning per-step relative
 /// [`Pose6DDelta`] sequences (`T_{t-1 <- t}`) so top-down `VideoTrajectoryScene` tracks can be
 /// stabilized into the shared frame-0 world coordinate frame under moving/rolling cameras.
+#[allow(clippy::type_complexity)]
 pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
     model: &Dorsal3dPhysicsWorldModel,
     taps: &[DorsalPyramidTap],

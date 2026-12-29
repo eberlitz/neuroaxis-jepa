@@ -273,10 +273,8 @@ impl CameraPoseAccumulator {
                     let ang = so3_geodesic_angle(&r_new, &lm.rot);
                     let in_gate = (cos >= 0.985 && dist <= 4.0 && ang <= 1.25)
                         || (cos >= 0.965 && dist <= 1.8 && ang <= 0.75);
-                    if in_gate {
-                        if best_match.is_none_or(|(_, bc)| cos > bc) {
-                            best_match = Some((i, cos));
-                        }
+                    if in_gate && best_match.is_none_or(|(_, bc)| cos > bc) {
+                        best_match = Some((i, cos));
                     }
                 }
                 if let Some((best_i, best_cos)) = best_match {

@@ -7401,12 +7401,12 @@ pub(crate) fn run_video_abstraction_bench_cli(args: &[String]) -> Result<(), Str
                 let img = Tensor::<4>::from_data(TensorData::new(chw, [1, 3, 256, 256]), &infer_dev);
                 taps.push(vis_enc.forward_dorsal_pyramid(img));
             }
-            for t in 0..taps.len() {
+            for tap in &taps {
                 if let Ok((st, _, _, _)) =
-                    model.step_persistent_3d(&taps[t], prev_tap, prev_sp, prior.as_ref(), &grids)
+                    model.step_persistent_3d(tap, prev_tap, prev_sp, prior.as_ref(), &grids)
                 {
-                    prev_tap = Some(&taps[t]);
-                    prev_sp = Some(&taps[t].spatial_16);
+                    prev_tap = Some(tap);
+                    prev_sp = Some(&tap.spatial_16);
                     prior = Some(st.clone());
                     states.push(st);
                 }
