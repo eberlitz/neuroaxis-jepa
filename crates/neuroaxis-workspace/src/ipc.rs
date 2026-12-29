@@ -30,7 +30,7 @@ use crate::output_pipeline::{
     build_eeg_packet,
 };
 use crate::camera::CameraTelemetrySnapshot;
-use crate::code_sandbox::{CodeLang, CodeSynthesisOutcome};
+use crate::code_sandbox::CodeSynthesisOutcome;
 use crate::runtime::{ConceptInspection, RuntimeHandle, RuntimeLoopStats};
 
 /// Single request frame serialized as one JSON line over a Unix domain socket.
@@ -113,7 +113,7 @@ pub enum IpcRequest {
     },
     SynthesizeCode {
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         template_src: String,
         #[serde(default)]
@@ -123,7 +123,7 @@ pub enum IpcRequest {
     },
     RepairCode {
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         broken_code: String,
         #[serde(default)]
@@ -1360,7 +1360,7 @@ impl IpcClient {
     pub fn synthesize_code(
         &self,
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         template_src: String,
         symbol_table: Vec<String>,
@@ -1385,7 +1385,7 @@ impl IpcClient {
     pub fn repair_code(
         &self,
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         broken_code: String,
         symbol_table: Vec<String>,

@@ -19,7 +19,8 @@ use neuroaxis_core::{
 
 use crate::audio_spatial::AcousticDetailEntry;
 use crate::code_sandbox::{
-    CodeLang, CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome,
+    CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome, SandboxedCodeVerifier,
+    SandboxedVerifyResult,
 };
 use crate::encoder_alignment::AnchorPair;
 use crate::engine::{CognitiveEngine, ThoughtLearningReport};
@@ -310,10 +311,18 @@ pub enum RuntimeCommand {
     },
     AttachSubscriber(Box<dyn OutputSubscriber>),
     AttachCodeRealizer(Box<CodeRealizerPipeline>),
+    SetAgentCommandsEnabled(bool),
     RecordVerifiedDialogueTurn(Box<crate::thought_realizer::VerifiedReplyMeta>),
+    VerifyThoughtWithCode {
+        triple: neuroaxis_memory::RelationTriple,
+        lang_id: String,
+        code: String,
+        test_harness: String,
+        reply: mpsc::Sender<Result<(SandboxedVerifyResult, Option<bool>), WorkspaceError>>,
+    },
     SynthesizeCode {
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         template_src: String,
         symbol_table: Vec<String>,
@@ -322,7 +331,7 @@ pub enum RuntimeCommand {
     },
     RepairCode {
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         broken_code: String,
         symbol_table: Vec<String>,
@@ -834,13 +843,38 @@ impl RuntimeHandle {
         self.send_cmd(RuntimeCommand::RecordVerifiedDialogueTurn(Box::new(meta)))
     }
 
-    /// Runs scoped Rust/Python code synthesis & compiler-guided repair on the attached
-    /// [`CodeRealizerPipeline`].
+    /// Enables or disables sandboxed code hypothesis verification (`verify_thought_with_code`).
+    pub fn set_agent_commands_enabled(&self, enabled: bool) -> Result<(), WorkspaceError> {
+        self.send_cmd(RuntimeCommand::SetAgentCommandsEnabled(enabled))
+    }
+
+    /// Runs `CognitiveEngine::verify_thought_with_code` against `SandboxedCodeVerifier` when
+    /// `enable_agent_commands == true` (strictly blocked by default, `M140-1`).
+    pub fn verify_thought_with_code(
+        &self,
+        triple: neuroaxis_memory::RelationTriple,
+        lang_id: String,
+        code: String,
+        test_harness: String,
+    ) -> Result<(SandboxedVerifyResult, Option<bool>), WorkspaceError> {
+        let (reply, rx) = mpsc::channel();
+        self.send_cmd(RuntimeCommand::VerifyThoughtWithCode {
+            triple,
+            lang_id,
+            code,
+            test_harness,
+            reply,
+        })?;
+        rx.recv().map_err(|_| stopped_err())?
+    }
+
+    /// Runs scoped polyglot code synthesis & compiler-guided repair on the attached
+    /// [`CodeRealizerPipeline`] (languages from `config/code_langs.json`).
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_code(
         &self,
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         template_src: String,
         symbol_table: Vec<String>,
@@ -864,7 +898,7 @@ impl RuntimeHandle {
     pub fn repair_code(
         &self,
         task_name: String,
-        lang: CodeLang,
+        lang: String,
         goal: String,
         broken_code: String,
         symbol_table: Vec<String>,
@@ -914,6 +948,7 @@ struct RuntimeWorkerState {
     cached_max_deg: usize,
     subscribers: Vec<Box<dyn OutputSubscriber>>,
     code_realizer: Option<CodeRealizerPipeline>,
+    enable_agent_commands: bool,
     queued_inputs: VecDeque<QueuedInput>,
     queued_frames: VecDeque<SensoryFrame>,
     last_epistemic_dispersion: f32,
@@ -1029,6 +1064,10 @@ impl RuntimeWorkerState {
     ) {
         let is_idle = matches!(&input, SensoryInput::Idle)
             || matches!(&input, SensoryInput::MultiFrame(fs) if fs.is_empty());
+        let prev_study = engine.is_corpus_study_mode();
+        if source == RelationSource::Corpus {
+            engine.set_corpus_study_mode(true);
+        }
         let t0 = Instant::now();
         let res = engine.step_with_source(input, source);
         let step_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1036,11 +1075,13 @@ impl RuntimeWorkerState {
         match res {
             Ok(telemetry) => {
                 let thought = self.record_and_broadcast(engine, telemetry, is_idle, step_ms);
+                engine.set_corpus_study_mode(prev_study);
                 if let Some(tx) = reply {
                     let _ = tx.send(Ok(thought));
                 }
             }
             Err(err) => {
+                engine.set_corpus_study_mode(prev_study);
                 if let Some(tx) = reply {
                     let _ = tx.send(Err(err));
                 }
@@ -1082,6 +1123,10 @@ impl RuntimeWorkerState {
         while let Some((pending_in, pending_src, pending_reply)) = self.queued_inputs.pop_front() {
             self.execute_one_step(engine, pending_in, pending_src, pending_reply);
         }
+        let prev_study = engine.is_corpus_study_mode();
+        if source == RelationSource::Corpus {
+            engine.set_corpus_study_mode(true);
+        }
         let t0 = Instant::now();
         let step_res = if source == RelationSource::HumanDirect {
             engine.step_user_turn(&lang, &text).map(|tel| vec![tel])
@@ -1097,6 +1142,7 @@ impl RuntimeWorkerState {
                         source,
                         Some(reply),
                     );
+                    engine.set_corpus_study_mode(prev_study);
                 } else {
                     let per_clause_ms =
                         t0.elapsed().as_secs_f64() * 1000.0 / (telemetries.len() as f64);
@@ -1109,6 +1155,7 @@ impl RuntimeWorkerState {
                             per_clause_ms,
                         ));
                     }
+                    engine.set_corpus_study_mode(prev_study);
                     if let Some(t) = last_thought {
                         let _ = reply.send(Ok(t));
                     } else {
@@ -1119,6 +1166,7 @@ impl RuntimeWorkerState {
                 }
             }
             Err(err) => {
+                engine.set_corpus_study_mode(prev_study);
                 let _ = reply.send(Err(err));
             }
         }
@@ -1496,6 +1544,30 @@ impl RuntimeWorkerState {
             RuntimeCommand::AttachCodeRealizer(pipe) => {
                 self.code_realizer = Some(*pipe);
             }
+            RuntimeCommand::SetAgentCommandsEnabled(enabled) => {
+                self.enable_agent_commands = enabled;
+            }
+            RuntimeCommand::VerifyThoughtWithCode {
+                triple,
+                lang_id,
+                code,
+                test_harness,
+                reply,
+            } => {
+                let res = if !self.enable_agent_commands {
+                    Err(WorkspaceError::InvalidConfig(
+                        "verify_thought_with_code requires enable_agent_commands=true".to_string(),
+                    ))
+                } else if let Some(ref pipe) = self.code_realizer {
+                    Ok(pipe.verify_thought_hypothesis(engine, triple, &lang_id, &code, &test_harness))
+                } else {
+                    let verifier = SandboxedCodeVerifier::new();
+                    let check = verifier.verify_lang_id(&lang_id, &code, &test_harness);
+                    let verdict = engine.verify_thought_with_code(triple, &check);
+                    Ok((check, verdict))
+                };
+                let _ = reply.send(res);
+            }
             RuntimeCommand::RecordVerifiedDialogueTurn(meta) => {
                 let _ = engine.record_verified_dialogue_turn(
                     true,
@@ -1528,7 +1600,7 @@ impl RuntimeWorkerState {
                     Some(pipe) => pipe.synthesize_code_with_engine(
                         Some(engine),
                         &task_name,
-                        lang,
+                        &lang,
                         &goal,
                         &template_src,
                         &symbol_table,
@@ -1553,7 +1625,7 @@ impl RuntimeWorkerState {
                     Some(pipe) => pipe.repair_code_with_engine(
                         Some(engine),
                         &task_name,
-                        lang,
+                        &lang,
                         &goal,
                         &broken_code,
                         &symbol_table,
@@ -1858,6 +1930,7 @@ impl CognitiveRuntime {
                     cached_max_deg: engine.memory().max_synapse_degree(),
                     subscribers,
                     code_realizer: None,
+                    enable_agent_commands: false,
                     queued_inputs: VecDeque::new(),
                     queued_frames: VecDeque::new(),
                     last_epistemic_dispersion: 0.0,

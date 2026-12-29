@@ -178,6 +178,32 @@
       "return_prefix": null,
       "required_structure_tokens": [],
       "return_type_mismatch_code": null
+    },
+    {
+      "id": "zig",
+      "aliases": [],
+      "file_ext": ".zig",
+      "line_comment": "//",
+      "block_delims": ["{", "}"],
+      "hole_marker_style": "/*HOLE:{kind}*/",
+      "compile_cmd": null,
+      "run_cmd": {
+        "program": "zig",
+        "args": ["test", "{src}"]
+      },
+      "parse_only": false,
+      "diag_regex_file_line_col": "([^:\\s]+\\.zig):(\\d+)(?::(\\d+))?",
+      "diag_scan_reverse": false,
+      "test_harness_template": "{code}\n\n{test_harness}\n",
+      "syntax_error_markers": ["error: expected", "error: invalid"],
+      "expr_keywords": ["if", "else", "return", "true", "false", "const", "var", "pub", "fn", "try", "catch", "while", "for"],
+      "type_names": ["i32", "i64", "usize", "f32", "f64", "bool", "void", "u8", "u32", "u64"],
+      "bool_ops": ["and", "or"],
+      "expr_atoms": ["0", "1", "2", "0.0", "1.0", "true", "false"],
+      "fn_header_prefixes": ["pub fn ", "fn "],
+      "return_prefix": "return ",
+      "required_structure_tokens": ["fn ", "{", "}"],
+      "return_type_mismatch_code": null
     }
   ]
 }

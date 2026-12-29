@@ -8,9 +8,9 @@
 //! - [`CodeRealizerPipeline`]: executes `ThoughtSpeechAct::EmitCodeEdit` through the shared
 //!   `DedicatedNeuralRealizer` (`CpuQ8`, `0.0 MiB` VRAM) with up to `2` diagnostic retry rounds.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,8 +35,8 @@ use crate::thought_realizer::ThoughtIrRealizer;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Thin bootstrap alias for Rust and Python (M70: prefer `CodeLangSpec` / `CodeLangRegistry`
-/// for arbitrary data-driven languages).
+/// Bootstrap alias for `rust` / `python` (M70 / M140: prefer open language IDs resolved
+/// through [`CodeLangRegistry`] loaded from `config/code_langs.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CodeLang {
     Rust,
@@ -173,8 +173,17 @@ impl Default for SandboxedCodeVerifier {
 }
 
 impl SandboxedCodeVerifier {
-    /// Bootstrap verifier with Rust (`rustc`) and Python (`python3`) specs.
+    /// Data-driven verifier loading `config/code_langs.json` when discoverable, falling back
+    /// to bootstrap Rust/Python specs otherwise.
     pub fn new() -> Self {
+        for candidate in ["config/code_langs.json", "../../config/code_langs.json"] {
+            let p = Path::new(candidate);
+            if p.is_file() {
+                if let Ok(v) = Self::new_from_json_file(p) {
+                    return v;
+                }
+            }
+        }
         let reg = CodeLangRegistry::bootstrap();
         Self::new_from_specs(reg.specs())
     }
@@ -452,7 +461,7 @@ impl SandboxedCodeVerifier {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeSynthesisOutcome {
     pub task_name: String,
-    pub lang: CodeLang,
+    pub lang: String,
     pub final_code: String,
     pub synthesized_hole: String,
     pub round1_hole: String,
@@ -494,18 +503,17 @@ pub struct CodeRealizerStats {
     pub skills_reused: u64,
 }
 
-fn code_lang_kind(lang: CodeLang) -> CodeLangKind {
-    match lang {
-        CodeLang::Rust => CodeLangKind::Rust,
-        CodeLang::Python => CodeLangKind::Python,
+fn code_lang_kind_for_id(lang_id: &str) -> CodeLangKind {
+    match lang_id.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => CodeLangKind::Rust,
+        "python" | "py" => CodeLangKind::Python,
+        "typescript" | "ts" | "javascript" | "js" | "mjs" => CodeLangKind::JavaScript,
+        _ => CodeLangKind::C,
     }
 }
 
-fn virtual_entry_filename(task_name: &str, lang: CodeLang) -> String {
-    let ext = match lang {
-        CodeLang::Rust => "rs",
-        CodeLang::Python => "py",
-    };
+fn virtual_entry_filename_for_spec(task_name: &str, spec: &CodeLangSpec) -> String {
+    let ext = spec.file_ext.trim().trim_start_matches('.');
     let clean: String = task_name
         .chars()
         .map(|c| {
@@ -521,7 +529,7 @@ fn virtual_entry_filename(task_name: &str, lang: CodeLang) -> String {
     } else {
         clean.trim_matches('_')
     };
-    if stem.ends_with(&format!(".{ext}")) {
+    if ext.is_empty() || stem.ends_with(&format!(".{ext}")) {
         stem.to_string()
     } else {
         format!("{stem}.{ext}")
@@ -660,17 +668,19 @@ fn compute_readonly_code_jepa_delta(engine: &CognitiveEngine, goal: &str, code: 
     (1.0 - cosine_similarity(summary, &acc)).clamp(0.0, 2.0)
 }
 
-/// Unified `M134-4` + `M116` deliberative code synthesis/repair pipeline backed by
-/// [`DistributionalCodeRoleLearner`] (3-layer Language-Zero Structural Eye),
-/// [`CodeBrain`] (`16`-slot fovea, `M62` `SelfModel` API guard, `M63` diagnostic localization,
-/// AGM signature supersession & `Stitch` MDL schemas), [`DedicatedNeuralRealizer`] (`EmitCodeEdit`),
-/// and [`SandboxedCodeVerifier`] with oracle-verified [`CodeProceduralSkill`] graduation.
+/// Unified `M134-4` + `M116` + `M140-1` deliberative polyglot code synthesis/repair pipeline
+/// backed by [`CodeLangRegistry`] (`config/code_langs.json`), lazy per-language
+/// [`DistributionalCodeRoleLearner`] (3-layer Language-Zero Structural Eye), [`CodeBrain`]
+/// (`16`-slot fovea, `M62` `SelfModel` API guard, `M63` diagnostic localization, AGM signature
+/// supersession & `Stitch` MDL schemas), [`DedicatedNeuralRealizer`] (`EmitCodeEdit` + automatic
+/// `realizer_lora_<lang>.bpk` hot-attachment), and [`SandboxedCodeVerifier`] with oracle-verified
+/// [`CodeProceduralSkill`] graduation.
 pub struct CodeRealizerPipeline {
     realizer: Arc<Mutex<DedicatedNeuralRealizer>>,
     verifier: SandboxedCodeVerifier,
     brain: CodeBrain,
-    eye_rust: DistributionalCodeRoleLearner,
-    eye_python: DistributionalCodeRoleLearner,
+    eyes: HashMap<String, DistributionalCodeRoleLearner>,
+    lora_dir: Option<PathBuf>,
     max_retries: usize,
     stats: CodeRealizerStats,
     total_ms: f64,
@@ -678,12 +688,20 @@ pub struct CodeRealizerPipeline {
 
 impl CodeRealizerPipeline {
     pub fn new(realizer: Arc<Mutex<DedicatedNeuralRealizer>>) -> Self {
+        let lora_dir = realizer
+            .lock()
+            .ok()
+            .and_then(|r| r.lora_dir().map(Path::to_path_buf))
+            .or_else(|| {
+                crate::dedicated_realizer::default_realizer_paths(Path::new("data"))
+                    .and_then(|(_, _, d)| d)
+            });
         Self {
             realizer,
             verifier: SandboxedCodeVerifier::new(),
             brain: CodeBrain::new(),
-            eye_rust: DistributionalCodeRoleLearner::new("rust"),
-            eye_python: DistributionalCodeRoleLearner::new("python"),
+            eyes: HashMap::new(),
+            lora_dir,
             max_retries: 2,
             stats: CodeRealizerStats::default(),
             total_ms: 0.0,
@@ -692,6 +710,11 @@ impl CodeRealizerPipeline {
 
     pub fn with_verifier(mut self, verifier: SandboxedCodeVerifier) -> Self {
         self.verifier = verifier;
+        self
+    }
+
+    pub fn with_lora_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.lora_dir = Some(dir.into());
         self
     }
 
@@ -715,6 +738,91 @@ impl CodeRealizerPipeline {
         &mut self.brain
     }
 
+    pub fn eye_count(&self) -> usize {
+        self.eyes.len()
+    }
+
+    pub fn has_eye(&self, lang_id: &str) -> bool {
+        let key = self
+            .verifier
+            .registry()
+            .get(lang_id)
+            .map(|s| s.id.to_ascii_lowercase())
+            .unwrap_or_else(|| lang_id.trim().to_ascii_lowercase());
+        self.eyes.contains_key(&key)
+    }
+
+    pub fn resolve_lang_spec(&self, lang: &str) -> Result<CodeLangSpec, WorkspaceError> {
+        self.verifier
+            .registry()
+            .get(lang)
+            .cloned()
+            .ok_or_else(|| {
+                let supported: Vec<&str> = self
+                    .verifier
+                    .registry()
+                    .specs()
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect();
+                WorkspaceError::InvalidConfig(format!(
+                    "unsupported code language '{}' (registered: {})",
+                    lang.trim(),
+                    supported.join(", ")
+                ))
+            })
+    }
+
+    /// Runs `SandboxedCodeVerifier` on a hypothesis program and forwards the verdict into
+    /// [`CognitiveEngine::verify_thought_with_code`] (`M140-1`).
+    pub fn verify_thought_hypothesis(
+        &self,
+        engine: &mut CognitiveEngine,
+        triple: neuroaxis_memory::RelationTriple,
+        lang_id: &str,
+        code: &str,
+        test_harness: &str,
+    ) -> (SandboxedVerifyResult, Option<bool>) {
+        let check = self.verifier.verify_lang_id(lang_id, code, test_harness);
+        let verdict = engine.verify_thought_with_code(triple, &check);
+        (check, verdict)
+    }
+
+    fn try_auto_attach_lora(
+        &self,
+        guard: &mut DedicatedNeuralRealizer,
+        lang_id: &str,
+    ) {
+        if guard.has_lora(lang_id) {
+            return;
+        }
+        let dir_candidates: Vec<std::path::PathBuf> = [
+            self.lora_dir.as_deref(),
+            guard.lora_dir(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(std::path::Path::to_path_buf)
+        .collect();
+        for dir in dir_candidates {
+            let path = dir.join(format!("realizer_lora_{lang_id}.bpk"));
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(lmeta) = neuroaxis_grounding::RealizerLoraMeta::load_for_ckpt(&path) else {
+                continue;
+            };
+            let dev = burn::tensor::Device::flex();
+            let Ok(pack) = neuroaxis_grounding::RealizerLoraPack::new(&lmeta.config, &dev)
+                .load_checkpoint(&path)
+            else {
+                continue;
+            };
+            let _ = guard.attach_lora(lang_id, pack);
+            break;
+        }
+    }
+
     /// Consolidates recurring `CodeBrain` diagnostic probe traces into `Stitch`-style MDL
     /// sleep schemas (`M134-2`) during sleep cycles.
     pub fn consolidate_sleep_schemas(&mut self) -> usize {
@@ -732,7 +840,7 @@ impl CodeRealizerPipeline {
     pub fn synthesize_code(
         &mut self,
         task_name: &str,
-        lang: CodeLang,
+        lang: &str,
         goal: &str,
         template_src: &str,
         symbol_table: &[String],
@@ -754,7 +862,7 @@ impl CodeRealizerPipeline {
         &mut self,
         engine: Option<&mut CognitiveEngine>,
         task_name: &str,
-        lang: CodeLang,
+        lang: &str,
         goal: &str,
         template_src: &str,
         symbol_table: &[String],
@@ -786,7 +894,7 @@ impl CodeRealizerPipeline {
     pub fn repair_code(
         &mut self,
         task_name: &str,
-        lang: CodeLang,
+        lang: &str,
         goal: &str,
         broken_code: &str,
         symbol_table: &[String],
@@ -808,14 +916,15 @@ impl CodeRealizerPipeline {
         &mut self,
         engine: Option<&mut CognitiveEngine>,
         task_name: &str,
-        lang: CodeLang,
+        lang: &str,
         goal: &str,
         broken_code: &str,
         symbol_table: &[String],
         test_harness: &str,
     ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
         let t0 = Instant::now();
-        let init_check = self.verifier.verify(lang, broken_code, test_harness);
+        let spec = self.resolve_lang_spec(lang)?;
+        let init_check = self.verifier.verify_with_spec(&spec, broken_code, test_harness);
         let (init_diag, init_out) = if init_check.tests_passed {
             (None, None)
         } else {
@@ -851,7 +960,7 @@ impl CodeRealizerPipeline {
         &mut self,
         mut engine: Option<&mut CognitiveEngine>,
         task_name: &str,
-        lang: CodeLang,
+        lang: &str,
         goal: &str,
         target_span: &str,
         symbol_table: &[String],
@@ -859,23 +968,24 @@ impl CodeRealizerPipeline {
         initial_diag: Option<&str>,
         initial_stdout: Option<&str>,
     ) -> Result<CodeSynthesisOutcome, WorkspaceError> {
-        let entry_file = virtual_entry_filename(task_name, lang);
-        let test_file = match lang {
-            CodeLang::Rust => "tests_harness.rs".to_string(),
-            CodeLang::Python => "test_harness.py".to_string(),
-        };
-        let eye = match lang {
-            CodeLang::Rust => &self.eye_rust,
-            CodeLang::Python => &self.eye_python,
-        };
-        let lang_kind = code_lang_kind(lang);
+        let spec = self.resolve_lang_spec(lang)?;
+        let lang_id = spec.id.to_ascii_lowercase();
+        let entry_file = virtual_entry_filename_for_spec(task_name, &spec);
+        let test_file = virtual_entry_filename_for_spec("test_harness", &spec);
+        let lang_kind = code_lang_kind_for_id(&lang_id);
 
         let mut init_files = BTreeMap::new();
         init_files.insert(entry_file.clone(), target_span.to_string());
         if !test_harness.trim().is_empty() {
             init_files.insert(test_file.clone(), test_harness.to_string());
         }
-        let init_repo = eye.analyze_repo(&init_files);
+        let init_repo = {
+            let eye = self
+                .eyes
+                .entry(lang_id.clone())
+                .or_insert_with(|| DistributionalCodeRoleLearner::new(&lang_id));
+            eye.analyze_repo(&init_files)
+        };
         let (init_fn_name, init_params) =
             if let Some(sym) = primary_callable(&init_repo, &entry_file, task_name, symbol_table) {
                 (sym.name.clone(), sym.params.clone())
@@ -892,13 +1002,13 @@ impl CodeRealizerPipeline {
         if initial_diag.is_none() && !family_sig.is_empty() {
             let matched_skill = engine.as_deref().and_then(|eng| {
                 eng.procedural_skills()
-                    .retrieve_matching_code_skill(lang.id(), &family_sig, init_params.len())
+                    .retrieve_matching_code_skill(&lang_id, &family_sig, init_params.len())
                     .map(|sk| (sk.id, sk.alpha_template.clone()))
             });
             if let Some((skill_id, alpha_tmpl)) = matched_skill {
                 let candidate =
                     instantiate_alpha_code_skill(&alpha_tmpl, &init_fn_name, &init_params);
-                let check = self.verifier.verify(lang, &candidate, test_harness);
+                let check = self.verifier.verify_with_spec(&spec, &candidate, test_harness);
                 let epoch = engine.as_deref().map_or(0, CognitiveEngine::epoch);
                 if check.compiled && check.tests_passed && !check.toolchain_unavailable {
                     if let Some(eng) = engine.as_deref_mut() {
@@ -920,7 +1030,7 @@ impl CodeRealizerPipeline {
                     };
                     return Ok(CodeSynthesisOutcome {
                         task_name: task_name.to_string(),
-                        lang,
+                        lang: lang_id,
                         synthesized_hole: candidate.clone(),
                         round1_hole: candidate.clone(),
                         final_code: candidate,
@@ -980,16 +1090,18 @@ impl CodeRealizerPipeline {
 
         for round in 0..total_attempts {
             rounds_used = round + 1;
-            let eye_ref = match lang {
-                CodeLang::Rust => &self.eye_rust,
-                CodeLang::Python => &self.eye_python,
-            };
             let mut cur_files = BTreeMap::new();
             cur_files.insert(entry_file.clone(), final_code.clone());
             if !test_harness.trim().is_empty() {
                 cur_files.insert(test_file.clone(), test_harness.to_string());
             }
-            let cur_repo = eye_ref.analyze_repo(&cur_files);
+            let cur_repo = {
+                let eye = self
+                    .eyes
+                    .entry(lang_id.clone())
+                    .or_insert_with(|| DistributionalCodeRoleLearner::new(&lang_id));
+                eye.analyze_repo(&cur_files)
+            };
 
             // Run deliberative `CodeBrain::diagnose_and_plan` whenever an oracle failure is active.
             let mut brain_contract_opt: Option<String> = None;
@@ -998,6 +1110,21 @@ impl CodeRealizerPipeline {
             if !last_diag.is_empty() || !last_stdout.is_empty() {
                 let mut parsed_diag =
                     parse_oracle_diagnostic(lang_kind, &last_stdout, &last_diag, Path::new("."));
+                if parsed_diag.line.is_none() {
+                    parsed_diag.line = neuroaxis_grounding::extract_diag_line(
+                        &spec.diag_regex_file_line_col,
+                        &last_diag,
+                        spec.diag_scan_reverse,
+                    )
+                    .or_else(|| {
+                        neuroaxis_grounding::extract_diag_line(
+                            &spec.diag_regex_file_line_col,
+                            &last_stdout,
+                            spec.diag_scan_reverse,
+                        )
+                    })
+                    .map(|m| m.line);
+                }
                 if parsed_diag.file_path.is_none() {
                     parsed_diag.file_path = Some(entry_file.clone());
                 }
@@ -1062,10 +1189,10 @@ impl CodeRealizerPipeline {
             let ir = ThoughtIR {
                 schema_version: neuroaxis_core::THOUGHT_IR_SCHEMA_VERSION,
                 speech_act: ThoughtSpeechAct::EmitCodeEdit,
-                target_lang: LanguageTag::new(lang.id()),
+                target_lang: LanguageTag::new(&lang_id),
                 listener_id: None,
                 nodes: vec![ThoughtNode::CodeEdit {
-                    lang: lang.id().to_string(),
+                    lang: lang_id.clone(),
                     file_path: entry_file.clone(),
                     symbol: init_fn_name.clone(),
                     op: if initial_diag.is_some() || round > 0 {
@@ -1084,15 +1211,16 @@ impl CodeRealizerPipeline {
             };
 
             let realized = {
-                let guard = self
+                let mut guard = self
                     .realizer
                     .lock()
                     .map_err(|_| WorkspaceError::Store("realizer mutex poisoned".to_string()))?;
+                self.try_auto_attach_lora(&mut guard, &lang_id);
                 guard.realize(&ir)?
             };
             total_round_ms += realized.latency_ms;
             let candidate = realized.text.trim().to_string();
-            let check = self.verifier.verify(lang, &candidate, test_harness);
+            let check = self.verifier.verify_with_spec(&spec, &candidate, test_harness);
             if round == 0 {
                 round1_code = candidate.clone();
                 round1_passed = check.tests_passed;
@@ -1118,13 +1246,15 @@ impl CodeRealizerPipeline {
         ) {
             if let Some(eng) = engine {
                 if !family_sig.is_empty() && !test_harness.trim().is_empty() {
-                    let eye_ref = match lang {
-                        CodeLang::Rust => &self.eye_rust,
-                        CodeLang::Python => &self.eye_python,
-                    };
                     let mut pass_files = BTreeMap::new();
                     pass_files.insert(entry_file.clone(), final_code.clone());
-                    let pass_repo = eye_ref.analyze_repo(&pass_files);
+                    let pass_repo = {
+                        let eye = self
+                            .eyes
+                            .entry(lang_id.clone())
+                            .or_insert_with(|| DistributionalCodeRoleLearner::new(&lang_id));
+                        eye.analyze_repo(&pass_files)
+                    };
                     let (fn_name, params) = if let Some(sym) =
                         primary_callable(&pass_repo, &entry_file, task_name, symbol_table)
                     {
@@ -1142,7 +1272,7 @@ impl CodeRealizerPipeline {
                         .procedural_skills_mut()
                         .graduate_verified_code_skill(
                             witness,
-                            lang.id(),
+                            &lang_id,
                             &family_sig,
                             &alpha_tmpl,
                             params.len(),
@@ -1170,7 +1300,7 @@ impl CodeRealizerPipeline {
 
         Ok(CodeSynthesisOutcome {
             task_name: task_name.to_string(),
-            lang,
+            lang: lang_id,
             synthesized_hole: final_code.clone(),
             round1_hole: round1_code,
             final_code,
@@ -1295,7 +1425,7 @@ mod tests {
             .repair_code_with_engine(
                 Some(&mut engine),
                 "broken_div",
-                CodeLang::Python,
+                "python",
                 "divide left by right",
                 "def broken_div(left, right):\n    return left / 0\n",
                 &[
@@ -1339,7 +1469,7 @@ mod tests {
             .synthesize_code_with_engine(
                 Some(&mut engine),
                 "sum_values",
-                CodeLang::Python,
+                "python",
                 "add two numbers",
                 "def sum_values(first, second):\n    pass\n",
                 &[
@@ -1356,5 +1486,240 @@ mod tests {
         assert_eq!(pipe.stats().skills_reused, 1);
         assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
         let _ = pipe.consolidate_sleep_schemas();
+    }
+
+    #[test]
+    fn m140_1_polyglot_code_realizer_pipeline_dispatches_typescript_and_zig_from_registry() {
+        use crate::model::{WorkspaceConfig, WorkspaceModel};
+        use neuroaxis_grounding::{
+            RealizerBpeTokenizer, RealizerLoraConfig, RealizerLoraPack, ThoughtRealizerConfig,
+            ThoughtRealizerPrefixLM,
+        };
+        use neuroaxis_memory::AssociativeMemory;
+
+        let dev = burn::tensor::Device::flex();
+        dev.seed(1401);
+        let rcfg = ThoughtRealizerConfig {
+            vocab_size: 384,
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            head_dim: 16,
+            d_ff: 64,
+            max_seq_len: 1024,
+            rope_theta: 10_000.0,
+            rms_eps: 1e-5,
+        };
+        let bpe = RealizerBpeTokenizer::byte_only(rcfg.vocab_size);
+        let model = ThoughtRealizerPrefixLM::new(&rcfg, &dev);
+        let realizer =
+            DedicatedNeuralRealizer::from_burn_model(model, bpe, true, None).expect("realizer");
+
+        // Write a compact realizer_lora_zig.bpk into a temp lora dir to verify auto-attachment.
+        let tmp_dir = std::env::temp_dir().join(format!("neuroaxis_m140_1_lora_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp lora dir");
+        let lcfg = RealizerLoraConfig {
+            rank: 2,
+            alpha: 4.0,
+            d_model: rcfg.d_model,
+            q_dim: rcfg.n_heads * rcfg.head_dim,
+            kv_dim: rcfg.n_kv_heads * rcfg.head_dim,
+            d_ff: rcfg.d_ff,
+            n_layers: rcfg.n_layers,
+        };
+        let lpack = RealizerLoraPack::new(&lcfg, &dev);
+        let zig_lora_path = tmp_dir.join("realizer_lora_zig.bpk");
+        lpack
+            .save_checkpoint(&zig_lora_path)
+            .expect("save temp zig lora");
+        neuroaxis_grounding::RealizerLoraMeta {
+            version: 1,
+            lang_tag: "zig".to_string(),
+            config: lcfg,
+            param_count: 0,
+            source_note: "m140_1_test".to_string(),
+        }
+        .save_for_ckpt(&zig_lora_path)
+        .expect("save temp zig lora meta");
+
+        let mut pipe = CodeRealizerPipeline::new(Arc::new(Mutex::new(realizer)))
+            .with_lora_dir(&tmp_dir);
+        pipe.max_retries = 0;
+
+        assert!(pipe.resolve_lang_spec("ts").is_ok());
+        assert!(pipe.resolve_lang_spec("typescript").is_ok());
+        assert!(pipe.resolve_lang_spec("zig").is_ok());
+        assert!(pipe.resolve_lang_spec("nonexistent_lang").is_err());
+
+        let wcfg = WorkspaceConfig {
+            dim: 32,
+            ..WorkspaceConfig::default()
+        };
+        let mut engine = CognitiveEngine::new(
+            WorkspaceModel::new(&wcfg, &dev),
+            AssociativeMemory::new(32),
+            wcfg,
+            dev,
+        );
+
+        let ts_out = pipe
+            .synthesize_code_with_engine(
+                Some(&mut engine),
+                "ts_add",
+                "ts",
+                "add left and right",
+                "function tsAdd(left: number, right: number): number { return left + right; }",
+                &["tsAdd".to_string(), "left".to_string(), "right".to_string()],
+                "if (tsAdd(2, 3) !== 5) process.exit(1);",
+            )
+            .expect("ts synthesis");
+        assert_eq!(ts_out.lang, "typescript");
+        assert!(pipe.has_eye("typescript"));
+
+        // Verify real TypeScript execution through SandboxedCodeVerifier (node strips TS types).
+        let ts_check = pipe.verifier().verify_lang_id(
+            "typescript",
+            "function tsAdd(left: number, right: number): number { return left + right; }",
+            "if (tsAdd(2, 3) !== 5) process.exit(1);",
+        );
+        assert!(ts_check.syntax_valid, "ts syntax stderr: {}", ts_check.stderr);
+        if !ts_check.toolchain_unavailable {
+            assert!(ts_check.tests_passed, "ts test stderr: {}", ts_check.stderr);
+        }
+
+        let zig_out = pipe
+            .synthesize_code_with_engine(
+                Some(&mut engine),
+                "zig_add",
+                "zig",
+                "add left and right",
+                "pub fn zigAdd(a: i32, b: i32) i32 { return a + b; }",
+                &["zigAdd".to_string(), "a".to_string(), "b".to_string()],
+                "test \"add\" { try @import(\"std\").testing.expectEqual(@as(i32, 5), zigAdd(2, 3)); }",
+            )
+            .expect("zig synthesis");
+        assert_eq!(zig_out.lang, "zig");
+        assert!(pipe.has_eye("zig"));
+        assert_eq!(pipe.eye_count(), 2);
+        assert!(
+            pipe.shared_realizer()
+                .lock()
+                .expect("lock")
+                .has_lora("zig"),
+            "expected realizer_lora_zig.bpk auto-attached"
+        );
+        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn m140_1_verify_thought_with_code_graduates_hypothesis_via_sandbox_verifier() {
+        use crate::model::{WorkspaceConfig, WorkspaceModel};
+        use crate::runtime::{CognitiveRuntime, RuntimeConfig};
+        use neuroaxis_core::{PartOfSpeech, SemanticCategory, SemanticRelationKind};
+        use neuroaxis_memory::{AssociativeMemory, RelationSource};
+
+        let dev = burn::tensor::Device::flex();
+        let wcfg = WorkspaceConfig {
+            dim: 32,
+            ..WorkspaceConfig::default()
+        };
+        let mut mem = AssociativeMemory::new(32);
+        let subj = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("py_double".to_string()),
+                neuroaxis_core::deterministic_unit_vec(1, 32),
+                None,
+                1,
+            )
+            .expect("subj");
+        let prop = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("doubles_int".to_string()),
+                neuroaxis_core::deterministic_unit_vec(2, 32),
+                None,
+                1,
+            )
+            .expect("prop");
+        let premise_node = mem
+            .insert_concept(
+                SemanticCategory::Abstract,
+                PartOfSpeech::Noun,
+                Some("int_fn".to_string()),
+                neuroaxis_core::deterministic_unit_vec(3, 32),
+                None,
+                1,
+            )
+            .expect("premise");
+        let _ = mem.learn_relation_with_source(
+            subj,
+            SemanticRelationKind::Hypernym,
+            premise_node,
+            0.0,
+            1,
+            RelationSource::HumanDirect,
+        );
+        assert!(mem.stage_thought_hypothesis(
+            subj,
+            SemanticRelationKind::HasProperty,
+            prop,
+            &[(subj, SemanticRelationKind::Hypernym, premise_node)],
+            1,
+        ));
+        let engine = CognitiveEngine::new(WorkspaceModel::new(&wcfg, &dev), mem, wcfg, dev);
+        let rt = CognitiveRuntime::spawn(
+            engine,
+            RuntimeConfig {
+                tick_hz: 20.0,
+                start_paused: true,
+                max_batch_frames: 4,
+            },
+            Vec::new(),
+        )
+        .expect("spawn runtime");
+        let handle = rt.handle();
+        let triple = (subj, SemanticRelationKind::HasProperty, prop);
+
+        // Default gate MUST block execution when enable_agent_commands == false.
+        let blocked = handle.verify_thought_with_code(
+            triple,
+            "python".to_string(),
+            "def f(x):\n    return x * 2\n".to_string(),
+            "assert f(3) == 6\n".to_string(),
+        );
+        assert!(blocked.is_err(), "default agent-command gate must refuse execution");
+
+        // Opt-in confirms passing hypothesis and contradicts failing hypothesis.
+        handle.set_agent_commands_enabled(true).expect("enable");
+        let (ok_res, ok_verdict) = handle
+            .verify_thought_with_code(
+                triple,
+                "python".to_string(),
+                "def f(x):\n    return x * 2\n".to_string(),
+                "assert f(3) == 6\n".to_string(),
+            )
+            .expect("verify pass");
+        assert!(ok_res.compiled && ok_res.tests_passed);
+        assert_eq!(ok_verdict, Some(true));
+
+        let (bad_res, bad_verdict) = handle
+            .verify_thought_with_code(
+                triple,
+                "python".to_string(),
+                "def f(x):\n    return x + 1\n".to_string(),
+                "assert f(3) == 6\n".to_string(),
+            )
+            .expect("verify fail");
+        assert!(bad_res.compiled && !bad_res.tests_passed);
+        assert_eq!(bad_verdict, Some(false));
+
+        let engine = rt.shutdown().expect("engine returned on shutdown");
+        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
     }
 }

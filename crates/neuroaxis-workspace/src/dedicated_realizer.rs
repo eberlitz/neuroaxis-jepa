@@ -202,6 +202,7 @@ pub struct DedicatedNeuralRealizer {
     retry_temp: f32,
     retry_rep_penalty: f32,
     model_id: String,
+    lora_dir: Option<PathBuf>,
     recent_prose_openers: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Vec<u16>>>>,
 }
 
@@ -314,6 +315,7 @@ impl DedicatedNeuralRealizer {
             retry_temp: cfg.retry_temp,
             retry_rep_penalty: cfg.retry_rep_penalty,
             model_id: format!("thought_realizer_{}", meta.profile),
+            lora_dir: cfg.lora_dir.clone(),
             recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -365,8 +367,21 @@ impl DedicatedNeuralRealizer {
             retry_temp: 0.25,
             retry_rep_penalty: 1.08,
             model_id: "thought_realizer_inmem".to_string(),
+            lora_dir: None,
             recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn lora_dir(&self) -> Option<&Path> {
+        self.lora_dir.as_deref()
+    }
+
+    pub fn has_lora(&self, lang_tag: &str) -> bool {
+        let key = lang_tag.trim().to_ascii_lowercase();
+        match &self.engine {
+            LoadedRealizerEngine::Burn { loras, .. } => loras.contains_key(&key),
+            LoadedRealizerEngine::Q8 { loras, .. } => loras.contains_key(&key),
+        }
     }
 
     pub fn model_id(&self) -> &str {
@@ -1414,6 +1429,19 @@ impl DedicatedNeuralRealizer {
         );
 
         let is_code = ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit;
+        let lora_lang = if is_code {
+            ir.nodes
+                .iter()
+                .find_map(|n| match n {
+                    neuroaxis_core::ThoughtNode::CodeEdit { lang, .. } if !lang.trim().is_empty() => {
+                        Some(lang.as_str())
+                    }
+                    _ => None,
+                })
+                .unwrap_or(lang)
+        } else {
+            lang
+        };
         let max_tok_override = is_code.then_some(self.max_new_tokens.max(192));
 
         // k = 0: greedy T=0.0 for code or deterministic mode; low-temp nucleus for natural prose.
@@ -1428,7 +1456,7 @@ impl DedicatedNeuralRealizer {
         let empty_opener: HashSet<u16> = HashSet::new();
         let (text0, ids0) = self.decode_once(
             &prefix_ids,
-            lang,
+            lora_lang,
             init_temp,
             init_top_p,
             init_rp,
@@ -1537,7 +1565,7 @@ impl DedicatedNeuralRealizer {
                 };
                 let (text_k, ids_k) = self.decode_once(
                     &prefix_ids,
-                    lang,
+                    lora_lang,
                     t_k,
                     1.0,
                     rp_k,

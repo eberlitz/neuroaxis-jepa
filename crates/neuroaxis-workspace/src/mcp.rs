@@ -14,8 +14,6 @@ use neuroaxis_memory::IngestionCursorStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::code_sandbox::CodeLang;
-
 use crate::daemon::{
     DaemonMetricSample, DaemonStatus, StudyJobKind, StudyJobSpec, StudyQueueState,
     read_metrics_history,
@@ -313,15 +311,15 @@ fn tool_definitions() -> Vec<Value> {
         },
         ToolDef {
             name: "synthesize_code",
-            description: "Synthesize a scoped Rust or Python function using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed rustc/python3 verification.",
+            description: "Synthesize a scoped function in any language registered in config/code_langs.json using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed CodeLangRegistry verification.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "lang": { "type": "string", "enum": ["rust", "python"], "description": "Target language (`rust` or `python`)." },
+                    "lang": { "type": "string", "description": "Target language ID or alias from config/code_langs.json (e.g. rust, python, typescript, javascript, go, zig, html, css)." },
                     "goal": { "type": "string", "description": "Natural-language specification of the function body to synthesize." },
                     "template_src": { "type": "string", "description": "Source template containing a scoped AST hole (e.g. `/*HOLE:expr_body:16*/`)." },
                     "symbol_table": { "type": "array", "items": { "type": "string" }, "description": "In-scope variable identifiers for Plane-3 verbatim copy." },
-                    "test_harness": { "type": "string", "description": "Optional Rust `#[test]` or Python assertions to verify synthesis." },
+                    "test_harness": { "type": "string", "description": "Optional language test harness to verify synthesis." },
                     "task_name": { "type": "string", "description": "Optional label for telemetry." }
                 },
                 "required": ["lang", "goal", "template_src"],
@@ -330,15 +328,15 @@ fn tool_definitions() -> Vec<Value> {
         },
         ToolDef {
             name: "repair_code",
-            description: "Auto-localize and repair a failing scoped Rust or Python function using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed compiler diagnostics.",
+            description: "Auto-localize and repair a failing scoped function in any language registered in config/code_langs.json using Neuroaxis's unified 136.5M DedicatedNeuralRealizer (EmitCodeEdit) + sandboxed diagnostics.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "lang": { "type": "string", "enum": ["rust", "python"], "description": "Target language (`rust` or `python`)." },
+                    "lang": { "type": "string", "description": "Target language ID or alias from config/code_langs.json (e.g. rust, python, typescript, javascript, go, zig, html, css)." },
                     "goal": { "type": "string", "description": "Intended specification of the function." },
                     "broken_code": { "type": "string", "description": "Raw broken function source (no manual holes required)." },
                     "symbol_table": { "type": "array", "items": { "type": "string" }, "description": "In-scope variable identifiers for Plane-3 verbatim copy." },
-                    "test_harness": { "type": "string", "description": "Optional Rust `#[test]` or Python assertions that trigger failure diagnostics." },
+                    "test_harness": { "type": "string", "description": "Optional test harness that triggers failure diagnostics." },
                     "task_name": { "type": "string", "description": "Optional label for telemetry." }
                 },
                 "required": ["lang", "goal", "broken_code"],
@@ -1026,7 +1024,7 @@ impl NeuroaxisMcpProxy {
         let outcome = self.with_client(|c| {
             c.synthesize_code(
                 task_name.clone(),
-                lang,
+                lang.clone(),
                 parsed.goal.clone(),
                 parsed.template_src.clone(),
                 parsed.symbol_table.clone(),
@@ -1058,7 +1056,7 @@ impl NeuroaxisMcpProxy {
         let outcome = self.with_client(|c| {
             c.repair_code(
                 task_name.clone(),
-                lang,
+                lang.clone(),
                 parsed.goal.clone(),
                 parsed.broken_code.clone(),
                 parsed.symbol_table.clone(),
@@ -1230,12 +1228,22 @@ fn format_status_line(st: &DaemonStatus) -> String {
     )
 }
 
-fn parse_code_lang(raw: &str) -> Result<CodeLang, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rust" | "rs" => Ok(CodeLang::Rust),
-        "python" | "py" => Ok(CodeLang::Python),
-        other => Err(format!("unsupported lang '{other}' (expected rust|python)")),
+fn parse_code_lang(raw: &str) -> Result<String, String> {
+    let verifier = crate::code_sandbox::SandboxedCodeVerifier::new();
+    let needle = raw.trim().to_ascii_lowercase();
+    if let Some(spec) = verifier.registry().get(&needle) {
+        return Ok(spec.id.to_ascii_lowercase());
     }
+    let supported: Vec<&str> = verifier
+        .registry()
+        .specs()
+        .iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    Err(format!(
+        "unsupported lang '{needle}' (registered: {})",
+        supported.join("|")
+    ))
 }
 
 fn format_thought_summary(thought: &ThoughtState) -> Value {
