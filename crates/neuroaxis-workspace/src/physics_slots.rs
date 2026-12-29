@@ -106,6 +106,64 @@ pub struct PhysicsStaticGrids {
     pub causal_mask: Tensor<4>, // [1, 1, W, W]
     pub tp_eye: Tensor<2>,      // [W, W]
     pub adj_nbr: Tensor<3>,     // [1, 256, 256]
+    pub up_16_32_idx: [Tensor<1, burn::tensor::Int>; 4],
+    pub up_16_32_w: [Tensor<3>; 4],
+    pub up_32_64_idx: [Tensor<1, burn::tensor::Int>; 4],
+    pub up_32_64_w: [Tensor<3>; 4],
+    pub dx_16: Tensor<4>,      // [1, 1, 16, 16]
+    pub dy_16: Tensor<4>,      // [1, 1, 16, 16]
+    pub dx_256: Tensor<3>,     // [1, 256, 1]
+    pub dy_256: Tensor<3>,     // [1, 256, 1]
+    pub pose_uv_16: Tensor<4>, // [1, 2, 16, 16]
+    pub eye_3: Tensor<3>,      // [1, 3, 3]
+}
+
+fn build_bilinear_upsample_grid(
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+    device: &Device,
+) -> ([Tensor<1, burn::tensor::Int>; 4], [Tensor<3>; 4]) {
+    let ohw = out_h * out_w;
+    let mut i00 = Vec::with_capacity(ohw);
+    let mut i01 = Vec::with_capacity(ohw);
+    let mut i10 = Vec::with_capacity(ohw);
+    let mut i11 = Vec::with_capacity(ohw);
+    let mut w00 = Vec::with_capacity(ohw);
+    let mut w01 = Vec::with_capacity(ohw);
+    let mut w10 = Vec::with_capacity(ohw);
+    let mut w11 = Vec::with_capacity(ohw);
+    let sy = in_h as f32 / out_h as f32;
+    let sx = in_w as f32 / out_w as f32;
+    for r in 0..out_h {
+        let fy_all = ((r as f32 + 0.5) * sy - 0.5).clamp(0.0, (in_h - 1) as f32);
+        let r0 = fy_all.floor() as usize;
+        let r1 = (r0 + 1).min(in_h - 1);
+        let fy = fy_all - r0 as f32;
+        for col in 0..out_w {
+            let fx_all = ((col as f32 + 0.5) * sx - 0.5).clamp(0.0, (in_w - 1) as f32);
+            let c0 = fx_all.floor() as usize;
+            let c1 = (c0 + 1).min(in_w - 1);
+            let fx = fx_all - c0 as f32;
+            i00.push((r0 * in_w + c0) as i64);
+            i01.push((r0 * in_w + c1) as i64);
+            i10.push((r1 * in_w + c0) as i64);
+            i11.push((r1 * in_w + c1) as i64);
+            w00.push((1.0 - fy) * (1.0 - fx));
+            w01.push((1.0 - fy) * fx);
+            w10.push(fy * (1.0 - fx));
+            w11.push(fy * fx);
+        }
+    }
+    let mk_i = |v: Vec<i64>| {
+        Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(v, [ohw]), device)
+    };
+    let mk_w = |v: Vec<f32>| Tensor::<3>::from_data(TensorData::new(v, [1, 1, ohw]), device);
+    (
+        [mk_i(i00), mk_i(i01), mk_i(i10), mk_i(i11)],
+        [mk_w(w00), mk_w(w01), mk_w(w10), mk_w(w11)],
+    )
 }
 
 impl PhysicsStaticGrids {
@@ -125,6 +183,53 @@ impl PhysicsStaticGrids {
         for i in 0..w {
             tp[i * w + i] = 1.0;
         }
+        let (up_16_32_idx, up_16_32_w) = build_bilinear_upsample_grid(16, 16, 32, 32, device);
+        let (up_32_64_idx, up_32_64_w) = build_bilinear_upsample_grid(32, 32, 64, 64, device);
+        let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+        let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+        let mut dx_flat = Vec::with_capacity(PHYSICS_NUM_PATCHES);
+        let mut dy_flat = Vec::with_capacity(PHYSICS_NUM_PATCHES);
+        let mut pose_uv = Vec::with_capacity(2 * PHYSICS_NUM_PATCHES);
+        let mut pose_v = Vec::with_capacity(PHYSICS_NUM_PATCHES);
+        for r in 0..PHYSICS_GRID_H {
+            let dy = r as f32 - cy;
+            let vf = (r as f32 / (PHYSICS_GRID_H - 1).max(1) as f32) * 2.0 - 1.0;
+            for col in 0..PHYSICS_GRID_W {
+                let uf = (col as f32 / (PHYSICS_GRID_W - 1).max(1) as f32) * 2.0 - 1.0;
+                dx_flat.push(col as f32 - cx);
+                dy_flat.push(dy);
+                pose_uv.push(uf);
+                pose_v.push(vf);
+            }
+        }
+        pose_uv.extend_from_slice(&pose_v);
+        let dx_16 = Tensor::<4>::from_data(
+            TensorData::new(dx_flat.clone(), [1, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]),
+            device,
+        );
+        let dy_16 = Tensor::<4>::from_data(
+            TensorData::new(dy_flat.clone(), [1, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]),
+            device,
+        );
+        let dx_256 = Tensor::<3>::from_data(
+            TensorData::new(dx_flat, [1, PHYSICS_NUM_PATCHES, 1]),
+            device,
+        );
+        let dy_256 = Tensor::<3>::from_data(
+            TensorData::new(dy_flat, [1, PHYSICS_NUM_PATCHES, 1]),
+            device,
+        );
+        let pose_uv_16 = Tensor::<4>::from_data(
+            TensorData::new(pose_uv, [1, 2, PHYSICS_GRID_H, PHYSICS_GRID_W]),
+            device,
+        );
+        let eye_3 = Tensor::<3>::from_data(
+            TensorData::new(
+                vec![1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                [1, 3, 3],
+            ),
+            device,
+        );
         Self {
             c12: Tensor::<3>::from_data(
                 TensorData::new(
@@ -150,6 +255,16 @@ impl PhysicsStaticGrids {
                 ),
                 device,
             ),
+            up_16_32_idx,
+            up_16_32_w,
+            up_32_64_idx,
+            up_32_64_w,
+            dx_16,
+            dy_16,
+            dx_256,
+            dy_256,
+            pose_uv_16,
+            eye_3,
         }
     }
 }

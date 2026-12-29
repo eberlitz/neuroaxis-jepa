@@ -64,10 +64,21 @@ impl LoadedM36dClip {
     pub fn load_file(path: &Path) -> Result<Self, WorkspaceError> {
         let bytes = fs::read(path)
             .map_err(|e| WorkspaceError::Store(format!("read M36D {}: {e}", path.display())))?;
-        Self::decode_bytes(&bytes)
+        Self::decode_bytes_opts(&bytes, true)
+    }
+
+    /// Loads only RGB frames from an `.m36d` shard, skipping unused `f16` depth & pose decoding.
+    pub fn load_file_rgb_only(path: &Path) -> Result<Self, WorkspaceError> {
+        let bytes = fs::read(path)
+            .map_err(|e| WorkspaceError::Store(format!("read M36D {}: {e}", path.display())))?;
+        Self::decode_bytes_opts(&bytes, false)
     }
 
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, WorkspaceError> {
+        Self::decode_bytes_opts(bytes, true)
+    }
+
+    fn decode_bytes_opts(bytes: &[u8], load_aux: bool) -> Result<Self, WorkspaceError> {
         if bytes.len() < 32 || &bytes[0..4] != M36D_MAGIC {
             return Err(WorkspaceError::Store("invalid M36D magic/header".to_string()));
         }
@@ -118,20 +129,25 @@ impl LoadedM36dClip {
                 ImageFormat::Jpeg,
             )
             .map_err(|e| WorkspaceError::Store(format!("M36D JPEG decode: {e}")))?
-            .to_rgb8();
+            .into_rgb8();
             pos += jlen;
             let inv_depth = if has_depth {
                 if pos + dpx * 2 > bytes.len() {
                     return Err(WorkspaceError::Store("truncated M36D depth".to_string()));
                 }
-                let mut dv = Vec::with_capacity(dpx);
-                for i in 0..dpx {
-                    let h = u16::from_le_bytes([bytes[pos + i * 2], bytes[pos + i * 2 + 1]]);
-                    let val = f16_bits_to_f32(h);
-                    dv.push(if val.is_finite() { val.clamp(1e-3, 20.0) } else { 0.1 });
-                }
+                let out_d = if load_aux {
+                    let mut dv = Vec::with_capacity(dpx);
+                    for i in 0..dpx {
+                        let h = u16::from_le_bytes([bytes[pos + i * 2], bytes[pos + i * 2 + 1]]);
+                        let val = f16_bits_to_f32(h);
+                        dv.push(if val.is_finite() { val.clamp(1e-3, 20.0) } else { 0.1 });
+                    }
+                    Some(dv)
+                } else {
+                    None
+                };
                 pos += dpx * 2;
-                Some(dv)
+                out_d
             } else {
                 None
             };
@@ -139,19 +155,24 @@ impl LoadedM36dClip {
                 if pos + 52 > bytes.len() {
                     return Err(WorkspaceError::Store("truncated M36D pose".to_string()));
                 }
-                let mut p = [0.0f32; 13];
-                for (i, slot) in p.iter_mut().enumerate() {
-                    let o = pos + i * 4;
-                    let v = f32::from_le_bytes([
-                        bytes[o],
-                        bytes[o + 1],
-                        bytes[o + 2],
-                        bytes[o + 3],
-                    ]);
-                    *slot = if v.is_finite() { v } else { 0.0 };
-                }
+                let out_p = if load_aux {
+                    let mut p = [0.0f32; 13];
+                    for (i, slot) in p.iter_mut().enumerate() {
+                        let o = pos + i * 4;
+                        let v = f32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]);
+                        *slot = if v.is_finite() { v } else { 0.0 };
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
                 pos += 52;
-                Some(p)
+                out_p
             } else {
                 None
             };
@@ -199,13 +220,24 @@ pub fn list_m36d_files(dir: &Path) -> Vec<PathBuf> {
 pub fn rgb_u8_to_chw_norm(rgb: &[u8], hw: usize) -> Vec<f32> {
     const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
     const STD: [f32; 3] = [0.229, 0.224, 0.225];
+    let inv = 1.0_f32 / 255.0;
+    let mut lut_r = [0.0_f32; 256];
+    let mut lut_g = [0.0_f32; 256];
+    let mut lut_b = [0.0_f32; 256];
+    for v in 0..256usize {
+        let vf = v as f32 * inv;
+        lut_r[v] = (vf - MEAN[0]) / STD[0];
+        lut_g[v] = (vf - MEAN[1]) / STD[1];
+        lut_b[v] = (vf - MEAN[2]) / STD[2];
+    }
     let plane = hw * hw;
     let mut out = vec![0.0_f32; 3 * plane];
-    let inv = 1.0 / 255.0;
-    for i in 0..plane {
-        out[i] = (rgb[i * 3] as f32 * inv - MEAN[0]) / STD[0];
-        out[plane + i] = (rgb[i * 3 + 1] as f32 * inv - MEAN[1]) / STD[1];
-        out[2 * plane + i] = (rgb[i * 3 + 2] as f32 * inv - MEAN[2]) / STD[2];
+    let (r_dst, gb_dst) = out.split_at_mut(plane);
+    let (g_dst, b_dst) = gb_dst.split_at_mut(plane);
+    for (i, px) in rgb.as_chunks::<3>().0.iter().take(plane).enumerate() {
+        r_dst[i] = lut_r[px[0] as usize];
+        g_dst[i] = lut_g[px[1] as usize];
+        b_dst[i] = lut_b[px[2] as usize];
     }
     out
 }
