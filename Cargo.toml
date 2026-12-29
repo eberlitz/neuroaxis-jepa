@@ -38,15 +38,96 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.dev.package.gemm]
-opt-level = 2
+opt-level = 3
 
 [profile.dev.package.gemm-common]
-opt-level = 2
+opt-level = 3
 
 [profile.dev.package.gemm-f32]
-opt-level = 2
+opt-level = 3
+
+[profile.dev.package.gemm-f16]
+opt-level = 3
+
+[profile.dev.package.gemm-f64]
+opt-level = 3
+
+[profile.dev.package.gemm-c32]
+opt-level = 3
+
+[profile.dev.package.gemm-c64]
+opt-level = 3
 
 [profile.dev.package.burn-flex]
+opt-level = 3
+
+[profile.dev.package.burn-dispatch]
+opt-level = 2
+
+[profile.dev.package.burn-fusion]
+opt-level = 2
+
+[profile.dev.package.cubecl-zspace]
+opt-level = 2
+
+[profile.dev.package.aligned-vec]
+opt-level = 2
+
+[profile.dev.package.bytemuck]
+opt-level = 2
+
+[profile.dev.package.burn-tensor]
+opt-level = 2
+
+[profile.dev.package.burn-autodiff]
+opt-level = 2
+
+[profile.dev.package.burn-backend]
+opt-level = 2
+
+[profile.dev.package.burn-nn]
+opt-level = 2
+
+[profile.dev.package.burn-std]
+opt-level = 2
+
+[profile.dev.package.burn-ir]
+opt-level = 2
+
+[profile.dev.package.burn-optim]
+opt-level = 2
+
+[profile.dev.package.burn-core]
+opt-level = 2
+
+[profile.dev.package.macerator]
+opt-level = 3
+
+[profile.dev.package.pulp]
+opt-level = 3
+
+[profile.dev.package.wide]
+opt-level = 3
+
+[profile.dev.package.half]
+opt-level = 2
+
+[profile.dev.package.libm]
+opt-level = 2
+
+[profile.dev.package.matrixmultiply]
+opt-level = 2
+
+[profile.dev.package.ndarray]
+opt-level = 2
+
+[profile.dev.package.rayon]
+opt-level = 2
+
+[profile.dev.package.rayon-core]
+opt-level = 2
+
+[profile.dev.package.ciborium]
 opt-level = 2
 
 [profile.release]
@@ -59,6 +140,7 @@ lto = false
 [profile.gpu-dev]
 inherits = "release"
 opt-level = 2
+codegen-units = 64
 incremental = true
 
 [profile.gpu-dev.package."*"]

@@ -3334,6 +3334,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
         );
     }
 
+    let init_gkey = hash_grid_states_128(&init_grids);
     let mut visited: HashSet<u64> = HashSet::new();
     let mut oe_obj_alts: OeAltMap = HashMap::new();
     visited.insert(hash_grids(&init_grids));
@@ -3592,6 +3593,8 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
     let target_grids_ref: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
     let mut residual_prop_cache: HashMap<(u64, u64), (HashMap<ConceptId, f32>, f32)> =
         HashMap::new();
+    let mut residual_vec_cache: HashMap<(u64, u64), Vec<f32>> = HashMap::new();
+    residual_vec_cache.insert(init_gkey, task_ctx.clone());
     let mut residual_assoc_cache: HashMap<
         ((u64, u64), Option<ConceptId>),
         neuroaxis_memory::HopfieldRetrievalResult,
@@ -3757,16 +3760,19 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         c.enabled && !m.hopfield_step_bank().is_empty()
                     }) {
                         if node.depth >= 1 || prev_op_node.is_some() {
-                            let cur_grids: Vec<Grid> = gs.iter().map(|s| s.current.clone()).collect();
-                            let gkey = hash_grid_batch_128(&cur_grids);
+                            let gkey = hash_grid_states_128(&gs);
                             let cache_key = (gkey, prev_op_node);
                             if let Some(hit) = residual_assoc_cache.get(&cache_key) {
                                 Some((hit.scores.clone(), hit.confidence))
                             } else if residual_assoc_cache.len() < 48 {
-                                let res512 = encode_residual_512d(&cur_grids, &target_grids_ref);
+                                let res512 = residual_vec_cache.entry(gkey).or_insert_with(|| {
+                                    let cur_grids: Vec<Grid> =
+                                        gs.iter().map(|s| s.current.clone()).collect();
+                                    encode_residual_512d(&cur_grids, &target_grids_ref)
+                                });
                                 let computed = retrieve_associative_operators(
                                     am,
-                                    &res512,
+                                    res512,
                                     prev_op_node,
                                     Some(&active_all_skill_ids),
                                     acfg,
@@ -4500,17 +4506,19 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                     if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
                         c.enabled && !m.hopfield_step_bank().is_empty()
                     }) {
-                        let cur_grids: Vec<Grid> =
-                            base_grids.iter().map(|s| s.current.clone()).collect();
-                        let gkey = hash_grid_batch_128(&cur_grids);
+                        let gkey = hash_grid_states_128(&base_grids);
                         let cache_key = (gkey, prev_op_obj);
                         if let Some(hit) = residual_assoc_cache.get(&cache_key) {
                             Some((hit.scores.clone(), hit.confidence))
                         } else if residual_assoc_cache.len() < 48 {
-                            let res512 = encode_residual_512d(&cur_grids, &target_grids_ref);
+                            let res512 = residual_vec_cache.entry(gkey).or_insert_with(|| {
+                                let cur_grids: Vec<Grid> =
+                                    base_grids.iter().map(|s| s.current.clone()).collect();
+                                encode_residual_512d(&cur_grids, &target_grids_ref)
+                            });
                             let computed = retrieve_associative_operators(
                                 am,
-                                &res512,
+                                res512,
                                 prev_op_obj,
                                 Some(&active_all_skill_ids),
                                 acfg,
@@ -7146,6 +7154,25 @@ struct OgTaskOutcome {
 /// Computes a fast deterministic 128-bit `(u64, u64)` observational-equivalence hash for a batch
 /// of grids (dimensions + cells) for deduplicating intermediate search states and memoizing
 /// residual feature vectors.
+pub(crate) fn hash_grid_states_128(states: &[GridState]) -> (u64, u64) {
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0x517c_c1b7_2722_0a95u64;
+    for s in states {
+        let g = &s.current;
+        let mut gh = 0xcbf2_9ce4_8422_2325u64;
+        for &c in &g.cells {
+            gh = gh.wrapping_mul(0x100_0000_01b3) ^ (c as u64);
+        }
+        h1 = h1.wrapping_mul(0x100_0000_01b3) ^ gh ^ ((g.height as u64) << 16) ^ (g.width as u64);
+        h2 = h2
+            .wrapping_add(gh.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .rotate_left(17)
+            ^ ((g.height as u64) << 32)
+            ^ (g.width as u64);
+    }
+    (h1, h2)
+}
+
 pub(crate) fn hash_grid_batch_128(grids: &[Grid]) -> (u64, u64) {
     let mut h1 = 0xcbf2_9ce4_8422_2325u64;
     let mut h2 = 0x517c_c1b7_2722_0a95u64;
@@ -8223,10 +8250,18 @@ pub(crate) fn synthesize_hybrid_visual_expr(
     syn
 }
 
+type OgSingleTaskEval = (usize, usize, bool, usize, usize, OgTaskOutcome);
+
+struct OgEvalArmSpec<'a> {
+    name: &'a str,
+    proposer: Option<&'a JepaProgramProposer>,
+    h_jepa: Option<&'a HashMap<ConceptId, HJepaMacroPredictor>>,
+    assoc_mem: Option<(&'a AssociativeMemory, AssociativeSearchConfig)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn eval_og_arm(
-    name: &str,
-    eval_tasks: &[ConceptArcTask],
+fn eval_single_og_task(
+    task: &ConceptArcTask,
     reg: &ObjectGraphRegistry,
     micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
     library: &ConceptProgramLibrary,
@@ -8236,6 +8271,74 @@ fn eval_og_arm(
     max_nodes: usize,
     max_depth: usize,
     bootstrap_accelerator: bool,
+) -> (usize, usize, bool, usize, usize, OgTaskOutcome) {
+    let syn = synthesize_hybrid_visual_expr(
+        &task.train,
+        reg,
+        micro_reg,
+        library,
+        proposer,
+        h_jepa,
+        assoc_mem,
+        max_nodes,
+        max_depth,
+        false,
+        bootstrap_accelerator,
+    );
+    let a1 = syn.attempts.first();
+    let a2 = syn.attempts.get(1);
+    let tr_ex = a1.is_some_and(|a| a.train_exact);
+    let inv = a1.map(|a| a.skill_invocations).unwrap_or(0);
+    let dep = a1.map(|a| a.depth as usize).unwrap_or(0);
+    let mut m1 = Vec::with_capacity(task.test.len());
+    let mut m2 = Vec::with_capacity(task.test.len());
+    let mut raw_pred0 = None;
+    for (ti, pair) in task.test.iter().enumerate() {
+        let p1 = a1
+            .and_then(|a| eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library));
+        if ti == 0 {
+            raw_pred0 = p1.clone();
+        }
+        let ok1 = p1.as_ref().is_some_and(|g| g == &pair.output);
+        let ok2 = ok1
+            || a2
+                .and_then(|a| {
+                    eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library)
+                })
+                .is_some_and(|g| g == pair.output);
+        m1.push(ok1);
+        m2.push(ok2);
+    }
+    let ts1 = !m1.is_empty() && m1.iter().all(|&b| b);
+    let ts2 = !m2.is_empty() && m2.iter().all(|&b| b);
+    (
+        syn.nodes_expanded,
+        syn.candidate_evals,
+        tr_ex,
+        inv,
+        dep,
+        OgTaskOutcome {
+            task_id: task.id.clone(),
+            group: task.group.clone(),
+            train_exact: tr_ex,
+            task_solve_at_1: ts1,
+            task_solve_at_2: ts2,
+            test_grid_matches_1: m1,
+            test_grid_matches_2: m2,
+            nodes_expanded: syn.nodes_expanded,
+            skill_invocations: inv,
+            top1_expr: a1.map(|a| a.expr.clone()),
+            raw_pred_test0: raw_pred0,
+            raw_exp_test0: task.test.first().map(|p| p.output.clone()),
+        },
+    )
+}
+
+fn aggregate_og_arm_metrics(
+    name: &str,
+    eval_tasks_len: usize,
+    library: &ConceptProgramLibrary,
+    per_task: Vec<(usize, usize, bool, usize, usize, OgTaskOutcome)>,
 ) -> (ConceptArcArmMetrics, Vec<OgTaskOutcome>) {
     let mut train_exact_count = 0usize;
     let mut task_solve_at_1 = 0usize;
@@ -8247,70 +8350,7 @@ fn eval_og_arm(
     let mut total_evals = 0usize;
     let mut total_inv = 0usize;
     let mut total_depth = 0usize;
-    let mut outcomes = Vec::with_capacity(eval_tasks.len());
-
-    let per_task = par_map_deterministic(eval_tasks, |_, task| {
-        let syn = synthesize_hybrid_visual_expr(
-            &task.train,
-            reg,
-            micro_reg,
-            library,
-            proposer,
-            h_jepa,
-            assoc_mem,
-            max_nodes,
-            max_depth,
-            false,
-            bootstrap_accelerator,
-        );
-        let a1 = syn.attempts.first();
-        let a2 = syn.attempts.get(1);
-        let tr_ex = a1.is_some_and(|a| a.train_exact);
-        let inv = a1.map(|a| a.skill_invocations).unwrap_or(0);
-        let dep = a1.map(|a| a.depth as usize).unwrap_or(0);
-        let mut m1 = Vec::with_capacity(task.test.len());
-        let mut m2 = Vec::with_capacity(task.test.len());
-        let mut raw_pred0 = None;
-        for (ti, pair) in task.test.iter().enumerate() {
-            let p1 = a1
-                .and_then(|a| eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library));
-            if ti == 0 {
-                raw_pred0 = p1.clone();
-            }
-            let ok1 = p1.as_ref().is_some_and(|g| g == &pair.output);
-            let ok2 = ok1
-                || a2
-                    .and_then(|a| {
-                        eval_hybrid_expr_on_grid(&a.expr, &pair.input, reg, micro_reg, library)
-                    })
-                    .is_some_and(|g| g == pair.output);
-            m1.push(ok1);
-            m2.push(ok2);
-        }
-        let ts1 = !m1.is_empty() && m1.iter().all(|&b| b);
-        let ts2 = !m2.is_empty() && m2.iter().all(|&b| b);
-        (
-            syn.nodes_expanded,
-            syn.candidate_evals,
-            tr_ex,
-            inv,
-            dep,
-            OgTaskOutcome {
-                task_id: task.id.clone(),
-                group: task.group.clone(),
-                train_exact: tr_ex,
-                task_solve_at_1: ts1,
-                task_solve_at_2: ts2,
-                test_grid_matches_1: m1,
-                test_grid_matches_2: m2,
-                nodes_expanded: syn.nodes_expanded,
-                skill_invocations: inv,
-                top1_expr: a1.map(|a| a.expr.clone()),
-                raw_pred_test0: raw_pred0,
-                raw_exp_test0: task.test.first().map(|p| p.output.clone()),
-            },
-        )
-    });
+    let mut outcomes = Vec::with_capacity(eval_tasks_len);
 
     for (ne, ce, tr_ex, inv, dep, outcome) in per_task {
         total_nodes += ne;
@@ -8342,11 +8382,11 @@ fn eval_og_arm(
         outcomes.push(outcome);
     }
 
-    let n_tasks = eval_tasks.len().max(1) as f32;
+    let n_tasks = eval_tasks_len.max(1) as f32;
     let n_grids = total_test_grids.max(1) as f32;
     let metrics = ConceptArcArmMetrics {
         name: name.to_string(),
-        eval_tasks: eval_tasks.len(),
+        eval_tasks: eval_tasks_len,
         eval_test_grids: total_test_grids,
         train_exact_count,
         train_exact_rate: train_exact_count as f32 / n_tasks,
@@ -8370,6 +8410,82 @@ fn eval_og_arm(
         max_abstraction_level: library.max_abstraction_level(),
     };
     (metrics, outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_og_arms_flattened(
+    arms: &[OgEvalArmSpec<'_>],
+    eval_tasks: &[ConceptArcTask],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+    max_nodes: usize,
+    max_depth: usize,
+    bootstrap_accelerator: bool,
+) -> Vec<(ConceptArcArmMetrics, Vec<OgTaskOutcome>)> {
+    let n_arms = arms.len();
+    let n_tasks = eval_tasks.len();
+    let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(n_arms * n_tasks);
+    for a in 0..n_arms {
+        for t in 0..n_tasks {
+            jobs.push((a, t));
+        }
+    }
+    let flat_res = par_map_deterministic(&jobs, |_, &(arm_idx, task_idx)| {
+        let arm = &arms[arm_idx];
+        eval_single_og_task(
+            &eval_tasks[task_idx],
+            reg,
+            micro_reg,
+            library,
+            arm.proposer,
+            arm.h_jepa,
+            arm.assoc_mem,
+            max_nodes,
+            max_depth,
+            bootstrap_accelerator,
+        )
+    });
+    let mut buckets: Vec<Vec<OgSingleTaskEval>> =
+        (0..n_arms).map(|_| Vec::with_capacity(n_tasks)).collect();
+    for (&(arm_idx, _), item) in jobs.iter().zip(flat_res) {
+        buckets[arm_idx].push(item);
+    }
+    arms.iter()
+        .zip(buckets)
+        .map(|(arm, per_task)| aggregate_og_arm_metrics(arm.name, n_tasks, library, per_task))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_og_arm(
+    name: &str,
+    eval_tasks: &[ConceptArcTask],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    h_jepa: Option<&HashMap<ConceptId, HJepaMacroPredictor>>,
+    assoc_mem: Option<(&AssociativeMemory, AssociativeSearchConfig)>,
+    max_nodes: usize,
+    max_depth: usize,
+    bootstrap_accelerator: bool,
+) -> (ConceptArcArmMetrics, Vec<OgTaskOutcome>) {
+    let per_task = par_map_deterministic(eval_tasks, |_, task| {
+        eval_single_og_task(
+            task,
+            reg,
+            micro_reg,
+            library,
+            proposer,
+            h_jepa,
+            assoc_mem,
+            max_nodes,
+            max_depth,
+            bootstrap_accelerator,
+        )
+    });
+    aggregate_og_arm_metrics(name, eval_tasks.len(), library, per_task)
 }
 
 type HJepaFitResult = (
@@ -9474,59 +9590,105 @@ pub fn run_concept_arc_object_graph_bench(
     // R-342 counterpoint: calibrate KNN-OOD strictly on real Wake examples!
     proposer.fit_knn_ood_and_calibrate(&delta_ex2, &bal_val2);
 
-    // 4-Column Charter Ablation Lock (`flat` vs `ws_mlp_only` vs `ws_assoc_no_csls` vs `ws_assoc_full`).
-    let (ws_no_jepa_metrics, _) = eval_og_arm(
-        "ws_no_jepa",
+    // 4-Column Charter Ablation Lock (`flat` vs `ws_mlp_only` vs `ws_assoc_no_csls` vs `ws_assoc_full`),
+    // flattened into a single parallel dispatch to eliminate 3/4 thread-pool tail barriers.
+    let arm_specs = [
+        OgEvalArmSpec {
+            name: "ws_no_jepa",
+            proposer: None,
+            h_jepa: None,
+            assoc_mem: None,
+        },
+        OgEvalArmSpec {
+            name: "ws_mlp_only",
+            proposer: Some(&proposer),
+            h_jepa: Some(&hjepa_final),
+            assoc_mem: None,
+        },
+        OgEvalArmSpec {
+            name: "ws_assoc_no_csls",
+            proposer: Some(&proposer),
+            h_jepa: Some(&hjepa_final),
+            assoc_mem: Some((&ws_mem, AssociativeSearchConfig::no_csls())),
+        },
+        OgEvalArmSpec {
+            name: "ws_assoc_full",
+            proposer: Some(&proposer),
+            h_jepa: Some(&hjepa_final),
+            assoc_mem: Some((&ws_mem, AssociativeSearchConfig::full())),
+        },
+    ];
+    let mut arm_results = eval_og_arms_flattened(
+        &arm_specs,
         eval_tasks,
         &ws_reg,
         ws_micro.as_ref(),
         ws_mem.concept_programs(),
-        None,
-        None,
-        None,
         cfg.eval_max_nodes,
         cfg.max_depth,
         cfg.bootstrap_accelerator,
-    );
-    let (ws_mlp_only_metrics, _) = eval_og_arm(
-        "ws_mlp_only",
-        eval_tasks,
-        &ws_reg,
-        ws_micro.as_ref(),
-        ws_mem.concept_programs(),
-        Some(&proposer),
-        Some(&hjepa_final),
-        None,
-        cfg.eval_max_nodes,
-        cfg.max_depth,
-        cfg.bootstrap_accelerator,
-    );
-    let (ws_assoc_no_csls_metrics, _) = eval_og_arm(
-        "ws_assoc_no_csls",
-        eval_tasks,
-        &ws_reg,
-        ws_micro.as_ref(),
-        ws_mem.concept_programs(),
-        Some(&proposer),
-        Some(&hjepa_final),
-        Some((&ws_mem, AssociativeSearchConfig::no_csls())),
-        cfg.eval_max_nodes,
-        cfg.max_depth,
-        cfg.bootstrap_accelerator,
-    );
-    let (ws_metrics, ws_outcomes) = eval_og_arm(
-        "ws_assoc_full",
-        eval_tasks,
-        &ws_reg,
-        ws_micro.as_ref(),
-        ws_mem.concept_programs(),
-        Some(&proposer),
-        Some(&hjepa_final),
-        Some((&ws_mem, AssociativeSearchConfig::full())),
-        cfg.eval_max_nodes,
-        cfg.max_depth,
-        cfg.bootstrap_accelerator,
-    );
+    )
+    .into_iter();
+    let (ws_no_jepa_metrics, _) = arm_results.next().unwrap_or_else(|| {
+        eval_og_arm(
+            "ws_no_jepa",
+            eval_tasks,
+            &ws_reg,
+            ws_micro.as_ref(),
+            ws_mem.concept_programs(),
+            None,
+            None,
+            None,
+            cfg.eval_max_nodes,
+            cfg.max_depth,
+            cfg.bootstrap_accelerator,
+        )
+    });
+    let (ws_mlp_only_metrics, _) = arm_results.next().unwrap_or_else(|| {
+        eval_og_arm(
+            "ws_mlp_only",
+            eval_tasks,
+            &ws_reg,
+            ws_micro.as_ref(),
+            ws_mem.concept_programs(),
+            Some(&proposer),
+            Some(&hjepa_final),
+            None,
+            cfg.eval_max_nodes,
+            cfg.max_depth,
+            cfg.bootstrap_accelerator,
+        )
+    });
+    let (ws_assoc_no_csls_metrics, _) = arm_results.next().unwrap_or_else(|| {
+        eval_og_arm(
+            "ws_assoc_no_csls",
+            eval_tasks,
+            &ws_reg,
+            ws_micro.as_ref(),
+            ws_mem.concept_programs(),
+            Some(&proposer),
+            Some(&hjepa_final),
+            Some((&ws_mem, AssociativeSearchConfig::no_csls())),
+            cfg.eval_max_nodes,
+            cfg.max_depth,
+            cfg.bootstrap_accelerator,
+        )
+    });
+    let (ws_metrics, ws_outcomes) = arm_results.next().unwrap_or_else(|| {
+        eval_og_arm(
+            "ws_assoc_full",
+            eval_tasks,
+            &ws_reg,
+            ws_micro.as_ref(),
+            ws_mem.concept_programs(),
+            Some(&proposer),
+            Some(&hjepa_final),
+            Some((&ws_mem, AssociativeSearchConfig::full())),
+            cfg.eval_max_nodes,
+            cfg.max_depth,
+            cfg.bootstrap_accelerator,
+        )
+    });
     let assoc_hopfield_exemplars = ws_mem.hopfield_step_bank().exemplar_count();
 
     // 3. Collect invented ConceptProgram summaries & ThoughtIR audit (BEFORE ToM naming)

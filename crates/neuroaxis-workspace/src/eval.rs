@@ -38,7 +38,9 @@ use crate::reasoning::{AbstractReasoner, HypothesisVerdict};
 use crate::soak::read_process_rss_mib;
 use crate::sense_head_train::SENSE_HEAD_CKPT;
 use crate::text_multiview::TextZoom;
-use crate::text_train::{build_word_embedding_lookup, score_wic_pair_components};
+use crate::text_train::{
+    build_word_embedding_lookup, precompute_wic_gloss_cache, score_wic_pair_components,
+};
 
 /// Configuration for [`run_cognitive_eval`].
 #[derive(Debug, Clone)]
@@ -1489,10 +1491,13 @@ pub fn run_cognitive_eval(
                 };
                 let (in_h, in_w) = enc_ref.vision_input_hw();
                 let coco_chunk = if in_h >= 256 || in_w >= 256 { 32 } else { 64 };
-                if let Ok(ds) =
-                    CocoValDataset::load_coco_dir_sized(&eval_coco_dir, coco_load_cap, in_w, in_h)
-                {
-                    let test_recs: Vec<_> = ds.test.iter().take(cfg.max_coco_test).collect();
+                if let Ok(test_recs) = CocoValDataset::load_eval_only_sized(
+                    &eval_coco_dir,
+                    coco_load_cap,
+                    cfg.max_coco_test,
+                    in_w,
+                    in_h,
+                ) {
                     let chws: Vec<Vec<f32>> = test_recs.iter().map(|r| r.chw.clone()).collect();
                     let caps: Vec<String> = test_recs
                         .iter()
@@ -1594,7 +1599,10 @@ pub fn run_cognitive_eval(
                 }
             }
             if enc_ref.has_audio() {
-                if let Ok(ds) = Esc50Dataset::load_eval_only_dir(&eval_esc50_dir) {
+                if let Ok(ds) = Esc50Dataset::load_eval_only_stratified_mels(
+                    &eval_esc50_dir,
+                    cfg.max_esc50_test,
+                ) {
                     let cat_glosses: Vec<String> = ds
                         .categories
                         .iter()
@@ -1811,12 +1819,13 @@ pub fn run_cognitive_eval(
             .filter(|p| p.is_file())
             .map(|p| p.as_path())
             .collect();
-        let declarative_idx = crate::declarative_index::DeclarativeMemoryIndex::load_from_paths(
-            cs_cache_tsv.is_file().then_some(cs_cache_tsv.as_path()),
-            &prose_refs,
-        )
-        .ok()
-        .filter(|d| !d.is_empty());
+        let declarative_idx =
+            crate::declarative_index::DeclarativeMemoryIndex::load_from_paths_cached(
+                cs_cache_tsv.is_file().then_some(cs_cache_tsv.as_path()),
+                &prose_refs,
+            )
+            .ok()
+            .filter(|d| !d.is_empty());
         let v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
         let workspace_v3_model = if v3_path.is_file() {
             crate::model::WorkspaceModel::new(
@@ -2290,7 +2299,12 @@ fn eval_wic_benchmark(
         if ctx_ok && masked_vecs.len() == rows.len() * 2 {
             let empty_map = HashMap::new();
             let wl = word_lookup.unwrap_or(&empty_map);
-            let mut gloss_cache: HashMap<ConceptId, Vec<f32>> = HashMap::new();
+            let gloss_queries: Vec<(&str, Option<PartOfSpeech>)> = rows
+                .iter()
+                .map(|r| (r.target.as_str(), r.pos_hint))
+                .collect();
+            let mut gloss_cache: HashMap<ConceptId, Vec<f32>> =
+                precompute_wic_gloss_cache(memory, ctx_enc, wl, &gloss_queries, device);
             let zoom = sense_head.map(|head| TextZoom { encoder: ctx_enc, head, device });
             let wc = meta.wic_ctx_weight;
             let ws = meta.wic_sense_weight;
@@ -2559,7 +2573,12 @@ fn eval_sugarcrepe_benchmark(
     // Parallel CPU decode -> native vision encoder `(in_h, in_w)` CHW (capped at 4 workers).
     let (in_h, in_w) = encs.vision_input_hw();
     let img_chunk = if in_h >= 256 || in_w >= 256 { 32 } else { 64 };
-    let num_workers = 4usize.min(ordered_paths.len()).max(1);
+    let num_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(ordered_paths.len())
+        .max(1);
     let chunk_size = ordered_paths.len().div_ceil(num_workers);
     let decoded: Vec<Option<Vec<f32>>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();

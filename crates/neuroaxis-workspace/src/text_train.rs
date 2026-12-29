@@ -1046,6 +1046,96 @@ pub const SENSE_CTX_STD_512: f32 = 1.0;
 pub const SENSE_CTX_MEAN_64: f32 = 0.0;
 pub const SENSE_CTX_STD_64: f32 = 1.0;
 
+pub(crate) fn collect_wic_candidate_senses(
+    memory: &AssociativeMemory,
+    lang: &LanguageTag,
+    target: &str,
+    pos_hint: Option<PartOfSpeech>,
+) -> Vec<ConceptId> {
+    let mut cands: Vec<ConceptId> = memory
+        .all_senses_for(lang, target)
+        .into_iter()
+        .map(|cid| memory.canonical_id(cid))
+        .filter(|&cid| !memory.is_quarantined(cid))
+        .collect();
+    cands.sort_unstable();
+    cands.dedup();
+    if let Some(hint) = pos_hint {
+        let filtered: Vec<ConceptId> = cands
+            .iter()
+            .copied()
+            .filter(|&cid| {
+                memory.concept(cid).is_some_and(|n| match hint {
+                    PartOfSpeech::Noun | PartOfSpeech::ProperNoun => {
+                        matches!(n.canonical_pos, PartOfSpeech::Noun | PartOfSpeech::ProperNoun)
+                    }
+                    PartOfSpeech::Verb | PartOfSpeech::MotionVerb => {
+                        matches!(n.canonical_pos, PartOfSpeech::Verb | PartOfSpeech::MotionVerb)
+                    }
+                    other => n.canonical_pos == other,
+                })
+            })
+            .collect();
+        if !filtered.is_empty() {
+            cands = filtered;
+        }
+    }
+    cands
+}
+
+/// Pre-encodes all multi-sense WiC candidate gloss profiles in one batched GPU/device pass
+/// preserving exact first-writer order parity with incremental [`score_wic_pair_components`].
+pub fn precompute_wic_gloss_cache(
+    memory: &AssociativeMemory,
+    ctx_enc: &ContextualTextEncoder,
+    word_lookup: &HashMap<String, Vec<f32>>,
+    queries: &[(&str, Option<PartOfSpeech>)],
+    device: &Device,
+) -> HashMap<ConceptId, Vec<f32>> {
+    let en = LanguageTag::en();
+    let mut seen: HashSet<ConceptId> = HashSet::new();
+    let mut missing_ids: Vec<ConceptId> = Vec::new();
+    let mut missing_texts: Vec<String> = Vec::new();
+    for &(target, pos_hint) in queries {
+        let cands = collect_wic_candidate_senses(memory, &en, target, pos_hint);
+        if cands.len() < 2 {
+            continue;
+        }
+        for cid in cands {
+            if seen.insert(cid) {
+                missing_ids.push(cid);
+                missing_texts.push(build_clean_sense_profile(memory, cid, Some(target)));
+            }
+        }
+    }
+    let mut gloss_cache: HashMap<ConceptId, Vec<f32>> = HashMap::with_capacity(missing_ids.len());
+    if missing_ids.is_empty() {
+        return gloss_cache;
+    }
+    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let encoded = ctx_enc
+        .encode_sentences_with_lookup(&missing_texts, lookup_fn, device)
+        .unwrap_or_default();
+    for (i, cid) in missing_ids.into_iter().enumerate() {
+        let own_emb = memory.concept_embedding(cid).map(l2_normalize);
+        let g_vec = match (encoded.get(i), own_emb) {
+            (Some(g), Some(e)) if g.len() == e.len() => {
+                let blended: Vec<f32> = g
+                    .iter()
+                    .zip(e.iter())
+                    .map(|(&a, &b)| 0.65 * a + 0.35 * b)
+                    .collect();
+                l2_normalize(&blended)
+            }
+            (Some(g), None) => l2_normalize(g),
+            (None, Some(e)) => e,
+            _ => Vec::new(),
+        };
+        gloss_cache.insert(cid, g_vec);
+    }
+    gloss_cache
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn score_wic_pair_components(
     memory: &AssociativeMemory,
@@ -1095,34 +1185,7 @@ pub fn score_wic_pair_components(
     );
     let mem_align = cmp.context_sim;
 
-    let mut cands: Vec<ConceptId> = memory
-        .all_senses_for(&en, target)
-        .into_iter()
-        .map(|cid| memory.canonical_id(cid))
-        .filter(|&cid| !memory.is_quarantined(cid))
-        .collect();
-    cands.sort_unstable();
-    cands.dedup();
-    if let Some(hint) = pos_hint {
-        let filtered: Vec<ConceptId> = cands
-            .iter()
-            .copied()
-            .filter(|&cid| {
-                memory.concept(cid).is_some_and(|n| match hint {
-                    PartOfSpeech::Noun | PartOfSpeech::ProperNoun => {
-                        matches!(n.canonical_pos, PartOfSpeech::Noun | PartOfSpeech::ProperNoun)
-                    }
-                    PartOfSpeech::Verb | PartOfSpeech::MotionVerb => {
-                        matches!(n.canonical_pos, PartOfSpeech::Verb | PartOfSpeech::MotionVerb)
-                    }
-                    other => n.canonical_pos == other,
-                })
-            })
-            .collect();
-        if !filtered.is_empty() {
-            cands = filtered;
-        }
-    }
+    let cands = collect_wic_candidate_senses(memory, &en, target, pos_hint);
 
     let multi_sense = cmp.multi_sense || cands.len() >= 2;
     let sense_bienc_sim = if cands.len() >= 2 {
@@ -3242,5 +3305,123 @@ mod tests {
             seen.len(),
             seen
         );
+    }
+
+    #[test]
+    fn m_speedup_wic_batched_gloss_cache_matches_incremental_exact() {
+        let dim = 32;
+        let dev = Device::flex();
+        let en = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let mk_vec = |seed: usize| -> Vec<f32> {
+            l2_normalize(&(0..dim).map(|d| (((d + 3) * (seed + 5)) % 17) as f32 - 8.0).collect::<Vec<_>>())
+        };
+        let c1 = mem
+            .insert_concept(
+                neuroaxis_core::SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("sloping land beside water".to_string()),
+                mk_vec(1),
+                None,
+                1,
+            )
+            .expect("c1");
+        let c2 = mem
+            .insert_concept(
+                neuroaxis_core::SemanticCategory::PhysicalObject,
+                PartOfSpeech::Noun,
+                Some("financial institution storing money".to_string()),
+                mk_vec(2),
+                None,
+                1,
+            )
+            .expect("c2");
+        let c3 = mem
+            .insert_concept(
+                neuroaxis_core::SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("tilt aircraft during a turn".to_string()),
+                mk_vec(3),
+                None,
+                1,
+            )
+            .expect("c3");
+        let c4 = mem
+            .insert_concept(
+                neuroaxis_core::SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                Some("deposit currency into account".to_string()),
+                mk_vec(4),
+                None,
+                1,
+            )
+            .expect("c4");
+        mem.bind_lexeme_hebbian("bank", en.clone(), c1, 1.0);
+        mem.bind_lexeme_hebbian("bank", en.clone(), c2, 1.0);
+        mem.bind_lexeme_hebbian("bank", en.clone(), c3, 1.0);
+        mem.bind_lexeme_hebbian("bank", en.clone(), c4, 1.0);
+
+        let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &dev);
+        let wl = build_word_embedding_lookup(&mem);
+        let queries = [
+            ("bank", Some(PartOfSpeech::Noun)),
+            ("bank", Some(PartOfSpeech::Verb)),
+            ("bank", None),
+        ];
+        let mut batched_cache =
+            precompute_wic_gloss_cache(&mem, &ctx_enc, &wl, &queries, &dev);
+        let mut lazy_cache = HashMap::new();
+        let z1 = mk_vec(10);
+        let z2 = mk_vec(11);
+        let t1 = vec!["river".to_string(), "bank".to_string()];
+        let t2 = vec!["money".to_string(), "bank".to_string()];
+        for &(tgt, pos) in &queries {
+            let b = score_wic_pair_components(
+                &mem,
+                &ctx_enc,
+                &wl,
+                tgt,
+                pos,
+                &t1,
+                Some(1),
+                &t2,
+                Some(1),
+                &z1,
+                &z2,
+                &mut batched_cache,
+                None,
+                &dev,
+            );
+            let l = score_wic_pair_components(
+                &mem,
+                &ctx_enc,
+                &wl,
+                tgt,
+                pos,
+                &t1,
+                Some(1),
+                &t2,
+                Some(1),
+                &z1,
+                &z2,
+                &mut lazy_cache,
+                None,
+                &dev,
+            );
+            assert!((b.0 - l.0).abs() <= 1e-5);
+            assert!((b.1 - l.1).abs() <= 1e-5);
+            assert!((b.2 - l.2).abs() <= 1e-5);
+            assert_eq!(b.3, l.3);
+        }
+        assert_eq!(batched_cache.len(), lazy_cache.len());
+        for (&cid, bv) in &batched_cache {
+            let lv = lazy_cache.get(&cid).expect("cid in lazy cache");
+            let max_diff = bv
+                .iter()
+                .zip(lv.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff <= 1e-5, "cid={cid:?} max_diff={max_diff}");
+        }
     }
 }

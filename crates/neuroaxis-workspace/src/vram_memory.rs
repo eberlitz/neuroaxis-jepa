@@ -28,7 +28,7 @@ const IVF_BASE_NPROBE: usize = 64;
 /// Centroid peakiness threshold below which adaptive `nprobe` widens to parallel quantized scan.
 const IVF_PEAKINESS_THRESHOLD: f32 = 0.04;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ModalityPrototypeTable {
     matrix: Tensor<2>,
     capacity: usize,
@@ -384,9 +384,58 @@ impl VramMemoryIndex {
         (Some(cent_t), centroids_flat, k, lists, row_to_cluster)
     }
 
+    /// Clones this index for an `EngineEvalSnapshot`, rebinding `quantized_slab` to
+    /// `bound_memory`'s freshly cloned slab handle when `slab_is_shared == true` so snapshot
+    /// rollbacks remain 100% isolated from subsequent mutations without rebuilding IVF k-means.
+    pub fn clone_for_memory(&self, bound_memory: &AssociativeMemory) -> Self {
+        let (quantized_slab, slab_is_shared) = if self.slab_is_shared {
+            if let Some(shared_handle) = bound_memory.shared_quantized_slab() {
+                (Some(shared_handle), true)
+            } else if let Some(existing) = self.quantized_slab.as_ref() {
+                let guard = existing.read().unwrap_or_else(|e| e.into_inner());
+                (Some(Arc::new(RwLock::new(guard.clone()))), false)
+            } else {
+                (None, false)
+            }
+        } else if let Some(existing) = self.quantized_slab.as_ref() {
+            let guard = existing.read().unwrap_or_else(|e| e.into_inner());
+            (Some(Arc::new(RwLock::new(guard.clone()))), false)
+        } else {
+            (None, false)
+        };
+
+        Self {
+            device: self.device.clone(),
+            dim: self.dim,
+            concept_matrix: self.concept_matrix.clone(),
+            capacity: self.capacity,
+            synced_concepts: self.synced_concepts,
+            row_to_concept: self.row_to_concept.clone(),
+            use_quantized_ivf: self.use_quantized_ivf,
+            quantized_slab,
+            slab_is_shared,
+            ivf_centroids: self.ivf_centroids.clone(),
+            ivf_centroids_host: self.ivf_centroids_host.clone(),
+            ivf_num_clusters: self.ivf_num_clusters,
+            ivf_lists: self.ivf_lists.clone(),
+            row_to_cluster: self.row_to_cluster.clone(),
+            modality_tables: self.modality_tables.clone(),
+            episode_matrix: self.episode_matrix.clone(),
+            episode_timestamps: self.episode_timestamps.clone(),
+            max_episodes: self.max_episodes,
+            episode_count: self.episode_count,
+            episode_cursor: self.episode_cursor,
+        }
+    }
+
     /// Returns `true` when this index is running in Quantized `i8` + Coarse-Centroid IVF mode (`M44`).
     pub fn is_quantized_ivf(&self) -> bool {
         self.use_quantized_ivf
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ivf_lists_snapshot(&self) -> (&[Vec<usize>], &[u16]) {
+        (&self.ivf_lists, &self.row_to_cluster)
     }
 
     /// Number of coarse IVF clusters (`0` in dense `f32` mode).

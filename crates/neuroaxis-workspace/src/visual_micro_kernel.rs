@@ -3702,6 +3702,7 @@ fn synthesize_micro_single_stage(
     prev_op: Option<ConceptId>,
     budget: usize,
     allow_p0_skills: bool,
+    precomputed_q512: Option<&[f32]>,
 ) -> (MicroSynthResult, Vec<(ConceptExpr, Vec<Grid>, f32)>) {
     let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
     let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
@@ -3729,8 +3730,14 @@ fn synthesize_micro_single_stage(
     let assoc_res = assoc_mem
         .filter(|(m, c)| c.enabled && !m.hopfield_step_bank().is_empty())
         .map(|(m, c)| {
-            let q512 = encode_residual_512d(&inputs, &outputs);
-            retrieve_associative_operators(m, &q512, prev_op, Some(&active_micro_skill_ids), c)
+            let owned_q512;
+            let q512 = if let Some(pq) = precomputed_q512 {
+                pq
+            } else {
+                owned_q512 = encode_residual_512d(&inputs, &outputs);
+                &owned_q512
+            };
+            retrieve_associative_operators(m, q512, prev_op, Some(&active_micro_skill_ids), c)
         });
     let assoc_conf = assoc_res.as_ref().map(|r| r.confidence).unwrap_or(0.0);
     let assoc_score = |cid: ConceptId| -> f32 {
@@ -5539,7 +5546,7 @@ pub(crate) fn synthesize_micro_vardim_expr(
             let rem = (max_nodes - nodes_used).min(per);
             let tail_prev = expr_tail_concept(&first_expr);
             let (sub, _) = synthesize_micro_single_stage(
-                &mid_train, reg, library, proposer, assoc_mem, tail_prev, rem, true,
+                &mid_train, reg, library, proposer, assoc_mem, tail_prev, rem, true, None,
             );
             nodes_used = (nodes_used + sub.nodes_used).min(max_nodes);
             if let Some(second_expr) = sub.expr {
@@ -5695,11 +5702,14 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         })
         .map(|p| p.concept_id)
         .collect();
+    let root_q512: Option<Vec<f32>> = assoc_mem
+        .filter(|(m, c)| c.enabled && !m.hopfield_step_bank().is_empty())
+        .map(|_| encode_residual_512d(&inputs, &outputs));
     let pre_assoc = assoc_mem
         .filter(|(m, c)| c.enabled && !m.hopfield_step_bank().is_empty())
-        .map(|(m, c)| {
-            let q512 = encode_residual_512d(&inputs, &outputs);
-            retrieve_associative_operators(m, &q512, prev_op, Some(&active_ms_skills), c)
+        .and_then(|(m, c)| {
+            let q512 = root_q512.as_deref()?;
+            Some(retrieve_associative_operators(m, q512, prev_op, Some(&active_ms_skills), c))
         });
 
     // M129k-3 associative fast path: when `allow_p0_skills` is enabled and Hopfield/CSLS/Hebbian
@@ -5772,7 +5782,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
                     let rem = (max_nodes - fast_nodes_used).min(10);
                     let tail_prev_f = expr_tail_concept(&expr);
                     let (sub, _) = synthesize_micro_single_stage(
-                        &mid_train, reg, library, proposer, assoc_mem, tail_prev_f, rem, false,
+                        &mid_train, reg, library, proposer, assoc_mem, tail_prev_f, rem, false, None,
                     );
                     fast_nodes_used = (fast_nodes_used + sub.nodes_used).min(max_nodes);
                     if let Some(second_expr) = sub.expr {
@@ -5815,8 +5825,14 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
             c.enabled && m.hopfield_step_bank().episode_count() > 0
         }) {
-            let q512_ep = encode_residual_512d(&inputs, &outputs);
-            let ep_hits = retrieve_associative_episodes(am, &q512_ep, acfg, 5);
+            let owned_ep_q512;
+            let q512_ep = if let Some(rq) = root_q512.as_deref() {
+                rq
+            } else {
+                owned_ep_q512 = encode_residual_512d(&inputs, &outputs);
+                &owned_ep_q512
+            };
+            let ep_hits = retrieve_associative_episodes(am, q512_ep, acfg, 5);
             let ep_cmodes = infer_witness_color_modes(train);
             let pre_cap = (fast_nodes_used + 3).min(max_nodes);
             let mut ep_seen_sigs: HashSet<String> = HashSet::new();
@@ -5895,6 +5911,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         prev_op,
         stage1_budget,
         allow_p0_skills,
+        root_q512.as_deref(),
     );
     best.nodes_used = (best.nodes_used + fast_nodes_used).min(max_nodes);
     if !best.train_exact {
@@ -5992,6 +6009,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
     intermediates.extend(episode_inters);
     // M141-3: Rank Stage-1 intermediates by monotone subset progress + Hopfield Value-to-Go
     // (`associative_value_to_go` over residual `(mid -> outputs)` in the `512d` Object-File space).
+    let mut res_q_cache: HashMap<(u64, u64), Vec<f32>> = HashMap::new();
     let vtg_cache: HashMap<String, f32> = if let Some((am, acfg)) = assoc_mem.filter(|(m, c)| {
         c.enabled && !m.hopfield_step_bank().is_empty()
     }) {
@@ -5999,8 +6017,11 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
             .iter()
             .take(14)
             .map(|(ex, mids, _)| {
-                let res_q = encode_residual_512d(mids, &outputs);
-                let v = associative_value_to_go(am, &res_q, acfg);
+                let mkey = grids_semantic_hash(mids);
+                let res_q = res_q_cache
+                    .entry(mkey)
+                    .or_insert_with(|| encode_residual_512d(mids, &outputs));
+                let v = associative_value_to_go(am, res_q, acfg);
                 (ex.canonical_signature(0), v)
             })
             .collect()
@@ -6036,6 +6057,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         if best.nodes_used >= prim_max_nodes {
             break;
         }
+        let mid_gkey = grids_semantic_hash(&mid_grids);
         let mid_train: Vec<GridPair> = mid_grids
             .into_iter()
             .zip(outputs.iter().cloned())
@@ -6044,7 +6066,15 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
         let rem = (prim_max_nodes - best.nodes_used).min(per_branch);
         let tail_prev = expr_tail_concept(&first_expr);
         let (sub, _) = synthesize_micro_single_stage(
-            &mid_train, reg, library, proposer, assoc_mem, tail_prev, rem, true,
+            &mid_train,
+            reg,
+            library,
+            proposer,
+            assoc_mem,
+            tail_prev,
+            rem,
+            true,
+            res_q_cache.get(&mid_gkey).map(Vec::as_slice),
         );
         best.nodes_used = (best.nodes_used + sub.nodes_used).min(max_nodes);
         if let Some(second_expr) = sub.expr {
@@ -6093,7 +6123,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
             let rem3 = (max_nodes - best.nodes_used).min(20);
             let tail_prev3 = expr_tail_concept(&s12_expr);
             let (sub3, _) = synthesize_micro_single_stage(
-                &mid2_train, reg, library, proposer, assoc_mem, tail_prev3, rem3, true,
+                &mid2_train, reg, library, proposer, assoc_mem, tail_prev3, rem3, true, None,
             );
             best.nodes_used = (best.nodes_used + sub3.nodes_used).min(max_nodes);
             if let Some(third_expr) = sub3.expr {
@@ -6141,7 +6171,7 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
             let rem = (max_nodes - best.nodes_used).min(16);
             let tail_prev_sk = expr_tail_concept(&first_expr);
             let (sub, _) = synthesize_micro_single_stage(
-                &mid_train, reg, library, proposer, assoc_mem, tail_prev_sk, rem, true,
+                &mid_train, reg, library, proposer, assoc_mem, tail_prev_sk, rem, true, None,
             );
             best.nodes_used = (best.nodes_used + sub.nodes_used).min(max_nodes);
             if let Some(second_expr) = sub.expr {

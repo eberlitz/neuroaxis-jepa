@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-mujoco = ["neuroaxis-mujoco/mujoco"]
+mujoco = ["dep:neuroaxis-mujoco", "neuroaxis-mujoco/mujoco"]
 rocm = ["burn/rocm"]
 cuda = ["burn/cuda"]
 
@@ -16,7 +16,7 @@ neuroaxis-memory = { path = "../neuroaxis-memory" }
 neuroaxis-ingest = { path = "../neuroaxis-ingest" }
 neuroaxis-grounding = { path = "../neuroaxis-grounding" }
 neuroaxis-workspace = { path = "../neuroaxis-workspace" }
-neuroaxis-mujoco = { path = "../neuroaxis-mujoco" }
+neuroaxis-mujoco = { path = "../neuroaxis-mujoco", optional = true }
 neuroaxis-treesitter = { path = "../neuroaxis-treesitter" }
 burn.workspace = true
 flate2.workspace = true

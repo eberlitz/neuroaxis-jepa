@@ -1901,6 +1901,93 @@ fn parse_lme_date_hours(date_str: &str) -> f64 {
     ((y * 365.25 + m * 30.44 + d) * 24.0) + hh + mm / 60.0
 }
 
+/// Build a reusable token -> turn-list inverted index for `HippoRAG` associative spreading
+/// over borrowed token sets (zero `HashSet` cloning).
+fn build_token_inv_index_refs<'a>(
+    turn_tokens: &[&'a HashSet<String>],
+    df: &HashMap<&str, usize>,
+    max_df_frac: f32,
+) -> HashMap<&'a str, Vec<usize>> {
+    let n_turns = turn_tokens.len();
+    let max_df = ((n_turns as f32) * max_df_frac).max(2.0) as usize;
+    let mut inv_index: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    for (ti, toks) in turn_tokens.iter().enumerate() {
+        for tok in toks.iter() {
+            let d = df.get(tok.as_str()).copied().unwrap_or(0);
+            if (1..=max_df).contains(&d) {
+                inv_index.entry(tok.as_str()).or_default().push(ti);
+            }
+        }
+    }
+    inv_index
+}
+
+/// Unsupervised 2-hop `HippoRAG`-style Personalized-PageRank associative spreading over borrowed
+/// token sets (`M132`, `R-311`, zero `HashSet` cloning).
+fn hipporag_turn_spread_with_index_refs(
+    turn_tokens: &[&HashSet<String>],
+    inv_index: &HashMap<&str, Vec<usize>>,
+    q_tokens: &[String],
+) -> Vec<f32> {
+    let n_turns = turn_tokens.len();
+    if n_turns == 0 || q_tokens.is_empty() {
+        return vec![0.0; n_turns];
+    }
+
+    let n_f = n_turns as f32;
+    let mean_len = (turn_tokens.iter().map(|s| s.len()).sum::<usize>() as f32 / n_f).max(1.0);
+    let len_norm = |ti: usize| -> f32 {
+        1.0 / (0.5 + 0.5 * (turn_tokens[ti].len() as f32 / mean_len))
+    };
+    let mut scores = vec![0.0f32; n_turns];
+    let mut hop1_turns: HashMap<usize, f32> = HashMap::new();
+
+    for qt in q_tokens {
+        let q_sing = singularize_en(qt);
+        let matches = inv_index
+            .get(qt.as_str())
+            .or_else(|| inv_index.get(q_sing.as_str()));
+        if let Some(list) = matches {
+            let idf = ((n_f + 1.0) / (list.len() as f32 + 1.0)).ln().max(0.1);
+            let w = idf / (list.len() as f32).sqrt();
+            for &ti in list {
+                let wn = w * len_norm(ti);
+                *hop1_turns.entry(ti).or_insert(0.0) += wn;
+                scores[ti] += wn;
+            }
+        }
+    }
+
+    let mut top_h1: Vec<(usize, f32)> = hop1_turns.into_iter().collect();
+    top_h1.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_h1.truncate(8);
+
+    let damping = 0.35f32;
+    for (src_ti, src_mass) in top_h1 {
+        for tok in turn_tokens[src_ti] {
+            if let Some(nbrs) = inv_index.get(tok.as_str()) {
+                if !(2..=6).contains(&nbrs.len()) {
+                    continue;
+                }
+                let share = damping * src_mass / (nbrs.len() as f32);
+                for &dst_ti in nbrs {
+                    if dst_ti != src_ti {
+                        scores[dst_ti] += share * len_norm(dst_ti);
+                    }
+                }
+            }
+        }
+    }
+
+    let max_s = scores.iter().copied().fold(0.0f32, f32::max);
+    if max_s > 1e-6 {
+        for s in &mut scores {
+            *s /= max_s;
+        }
+    }
+    scores
+}
+
 /// Build a reusable token -> turn-list inverted index for `HippoRAG` associative spreading.
 fn build_token_inv_index<'a>(
     turn_tokens: &'a [HashSet<String>],
@@ -2053,6 +2140,599 @@ impl PartCArm {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct LmeArmItemAcc {
+    answerable: usize,
+    abstention: usize,
+    r5_hits: usize,
+    ans5_hits: usize,
+    ku_total: usize,
+    ku_hits: usize,
+    tr_total: usize,
+    tr_hits: usize,
+    abs_correct: usize,
+    ans_non_abs: usize,
+    raw_id_leaks: usize,
+}
+
+impl LmeArmItemAcc {
+    fn add(&mut self, other: Self) {
+        self.answerable += other.answerable;
+        self.abstention += other.abstention;
+        self.r5_hits += other.r5_hits;
+        self.ans5_hits += other.ans5_hits;
+        self.ku_total += other.ku_total;
+        self.ku_hits += other.ku_hits;
+        self.tr_total += other.tr_total;
+        self.tr_hits += other.tr_hits;
+        self.abs_correct += other.abs_correct;
+        self.ans_non_abs += other.ans_non_abs;
+        self.raw_id_leaks += other.raw_id_leaks;
+    }
+
+    fn into_report(self, arm: PartCArm, elapsed_ms: f64) -> LongMemEvalArmReport {
+        let pct = |h: usize, d: usize| if d > 0 { 100.0 * h as f32 / d as f32 } else { 0.0 };
+        let abs_r = pct(self.abs_correct, self.abstention);
+        let ans_r = pct(self.ans_non_abs, self.answerable);
+        LongMemEvalArmReport {
+            arm: arm.label().to_string(),
+            total_items: self.answerable + self.abstention,
+            answerable_items: self.answerable,
+            abstention_items: self.abstention,
+            recall_at_5_pct: pct(self.r5_hits, self.answerable),
+            ans_in_top5_pct: pct(self.ans5_hits, self.answerable),
+            knowledge_update_pct: pct(self.ku_hits, self.ku_total),
+            temporal_reasoning_pct: pct(self.tr_hits, self.tr_total),
+            abstention_pct: abs_r,
+            balanced_abstention_pct: 0.5 * (abs_r + ans_r),
+            thought_ir_raw_id_leaks: self.raw_id_leaks,
+            elapsed_ms,
+        }
+    }
+}
+
+/// Evaluates all Part C LongMemEval arms in parallel while pre-tokenizing the distractor pool
+/// and sharing per-item tokenization, DF, lexical IDF ratios, trigram indices, and base shortlist
+/// features across arms (bit-for-bit identical scores to [`evaluate_longmemeval_full`]).
+fn evaluate_longmemeval_all_arms(
+    items: &[LmeItem],
+    distractor_pool: &[(usize, f64, &Vec<LmeTurn>)],
+    include_full: bool,
+    live_mem: Option<&AssociativeMemory>,
+    samples: &mut Vec<String>,
+) -> (LongMemEvalArmReport, LongMemEvalArmReport, Option<LongMemEvalArmReport>) {
+    let t0 = Instant::now();
+    let en = LanguageTag::en();
+    const ABS_EV_FLOOR: f32 = 0.35;
+    const ABS_BG_MARGIN: f32 = 0.11;
+    const NUM_DIST: usize = 12;
+
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16);
+
+    // 1. Pre-tokenize distractor pool sessions ONCE in parallel (only first 6 turns are ever used).
+    let pool_tokens: Vec<Vec<HashSet<String>>> = if distractor_pool.is_empty() {
+        Vec::new()
+    } else {
+        let w = n_workers.min(distractor_pool.len()).max(1);
+        let chunk_sz = distractor_pool.len().div_ceil(w);
+        std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            for chunk in distractor_pool.chunks(chunk_sz) {
+                handles.push(sc.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|&(_, _, sess)| {
+                            sess.iter()
+                                .take(6)
+                                .map(|turn| extract_tokens(&turn.content).into_iter().collect())
+                                .collect::<Vec<HashSet<String>>>()
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut out = Vec::with_capacity(distractor_pool.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    out.extend(part);
+                }
+            }
+            out
+        })
+    };
+
+    // 2. Evaluate all items in parallel, returning exact per-item counts in deterministic order.
+    type LmeItemAllArms = (LmeArmItemAcc, LmeArmItemAcc, LmeArmItemAcc, Option<String>);
+    let per_item: Vec<LmeItemAllArms> =
+        if items.is_empty() {
+            Vec::new()
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let w = n_workers.min(items.len()).max(1);
+            let pool_toks_ref = &pool_tokens;
+            let en_ref = &en;
+            let chunks: Vec<Vec<(usize, LmeItemAllArms)>> =
+                std::thread::scope(|sc| {
+                    let mut handles = Vec::with_capacity(w);
+                    for _ in 0..w {
+                        let next_ref = &next_idx;
+                        handles.push(sc.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let eval_pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if eval_pos >= items.len() {
+                                    break;
+                                }
+                                let item = &items[eval_pos];
+                                let res = eval_lme_single_item_all_arms(
+                                    eval_pos,
+                                    item,
+                                    distractor_pool,
+                                    pool_toks_ref,
+                                    include_full,
+                                    live_mem,
+                                    en_ref,
+                                    ABS_EV_FLOOR,
+                                    ABS_BG_MARGIN,
+                                    NUM_DIST,
+                                );
+                                local.push((eval_pos, res));
+                            }
+                            local
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(w);
+                    for h in handles {
+                        if let Ok(c) = h.join() {
+                            all.push(c);
+                        }
+                    }
+                    all
+                });
+            let mut flat: Vec<_> = chunks.into_iter().flatten().collect();
+            flat.sort_unstable_by_key(|(pos, _)| *pos);
+            flat.into_iter().map(|(_, r)| r).collect()
+        };
+
+    let mut acc_lex = LmeArmItemAcc::default();
+    let mut acc_s0 = LmeArmItemAcc::default();
+    let mut acc_full = LmeArmItemAcc::default();
+    for (al, as0, af, samp) in per_item {
+        acc_lex.add(al);
+        acc_s0.add(as0);
+        acc_full.add(af);
+        if let Some(s) = samp {
+            samples.push(s);
+        }
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let lex_rep = acc_lex.into_report(PartCArm::LexicalBm25, elapsed_ms);
+    let s0_rep = acc_s0.into_report(PartCArm::Step0Multiview, elapsed_ms);
+    let full_rep = include_full.then(|| acc_full.into_report(PartCArm::Pillar2Full, elapsed_ms));
+    (lex_rep, s0_rep, full_rep)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_lme_single_item_all_arms(
+    eval_pos: usize,
+    item: &LmeItem,
+    distractor_pool: &[(usize, f64, &Vec<LmeTurn>)],
+    pool_tokens: &[Vec<HashSet<String>>],
+    include_full: bool,
+    live_mem: Option<&AssociativeMemory>,
+    en: &LanguageTag,
+    abs_ev_floor: f32,
+    abs_bg_margin: f32,
+    num_dist: usize,
+) -> (LmeArmItemAcc, LmeArmItemAcc, LmeArmItemAcc, Option<String>) {
+    let is_abs = item.question_id.ends_with("_abs");
+    let answer_str = json_val_to_str(&item.answer);
+    let ans_tokens = extract_tokens(&answer_str);
+
+    let mut own_tokens_storage: Vec<HashSet<String>> = Vec::new();
+    let mut own_ts: Vec<f64> = Vec::new();
+    let mut own_meta: Vec<(bool, &str, f64, bool)> = Vec::new();
+    for (si, sess) in item.haystack_sessions.iter().enumerate() {
+        let ts = item
+            .haystack_dates
+            .get(si)
+            .map(|d| parse_lme_date_hours(d))
+            .unwrap_or(si as f64);
+        own_ts.push(ts);
+        for turn in sess {
+            own_tokens_storage.push(extract_tokens(&turn.content).into_iter().collect());
+            own_meta.push((
+                turn.role.eq_ignore_ascii_case("user"),
+                turn.content.as_str(),
+                ts,
+                turn.has_answer.unwrap_or(false),
+            ));
+        }
+    }
+
+    struct TurnRef<'a> {
+        is_user: bool,
+        text: &'a str,
+        ts_hours: f64,
+        is_gt: bool,
+        tokens: &'a HashSet<String>,
+    }
+
+    let mut turns: Vec<TurnRef<'_>> = Vec::with_capacity(own_meta.len() + num_dist * 6);
+    for (meta, toks) in own_meta.into_iter().zip(own_tokens_storage.iter()) {
+        turns.push(TurnRef {
+            is_user: meta.0,
+            text: meta.1,
+            ts_hours: meta.2,
+            is_gt: meta.3,
+            tokens: toks,
+        });
+    }
+    if !distractor_pool.is_empty() {
+        let mut picked = 0usize;
+        let mut probe = (eval_pos.wrapping_mul(131) + 17) % distractor_pool.len();
+        let mut attempts = 0usize;
+        while picked < num_dist && attempts < distractor_pool.len() {
+            let (owner, ts, sess) = distractor_pool[probe];
+            if owner != eval_pos {
+                for (turn, toks) in sess.iter().take(6).zip(pool_tokens[probe].iter()) {
+                    turns.push(TurnRef {
+                        is_user: turn.role.eq_ignore_ascii_case("user"),
+                        text: turn.content.as_str(),
+                        ts_hours: ts,
+                        is_gt: false,
+                        tokens: toks,
+                    });
+                }
+                picked += 1;
+            }
+            probe = (probe + 37) % distractor_pool.len();
+            attempts += 1;
+        }
+    }
+    if turns.is_empty() {
+        return (
+            LmeArmItemAcc::default(),
+            LmeArmItemAcc::default(),
+            LmeArmItemAcc::default(),
+            None,
+        );
+    }
+
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for t in &turns {
+        for tok in t.tokens {
+            *df.entry(tok.as_str()).or_insert(0) += 1;
+        }
+    }
+    let n_docs = turns.len() as f32;
+    let q_tokens = extract_tokens(&item.question);
+    let temp_pref = detect_temp_pref(&item.question);
+
+    let mut q_idf_total = 0.0f32;
+    for qt in &q_tokens {
+        let d = df.get(qt.as_str()).copied().unwrap_or(0) as f32;
+        q_idf_total += ((n_docs + 1.0) / (d + 1.0)).ln().max(0.2);
+    }
+    let q_idf_denom = q_idf_total.max(1.0);
+
+    let lex_ratios: Vec<f32> = turns
+        .iter()
+        .map(|t| lexical_idf_ratio(&q_tokens, t.tokens, &df, n_docs, q_idf_denom))
+        .collect();
+
+    let mut lex_idx: Vec<(usize, f32)> = lex_ratios.iter().copied().enumerate().collect();
+    lex_idx.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let lex_len = lex_idx.len().min(24);
+    let shortlist_lex: Vec<(usize, f32)> = lex_idx[..lex_len].to_vec();
+
+    // Shared trigram index for Step0Multiview & Pillar2Full (built once).
+    let trigram_scores = if temp_pref == TempPref::None {
+        let idx = ByteTrigramIndex::build(turns.iter().map(|t| t.text));
+        Some(idx.scores(&item.question))
+    } else {
+        None
+    };
+    let mut shortlist_mv: Vec<(usize, f32)> = shortlist_lex.clone();
+    if let Some(ref tri) = trigram_scores {
+        let mut tri_idx: Vec<(usize, f32)> = tri.iter().copied().enumerate().collect();
+        tri_idx.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let in_short: HashSet<usize> = shortlist_mv.iter().map(|&(i, _)| i).collect();
+        for (ti, sc) in tri_idx.into_iter().take(lex_len) {
+            if sc > 0.0 && !in_short.contains(&ti) {
+                shortlist_mv.push((ti, lex_ratios[ti]));
+            }
+        }
+    }
+
+    let min_ts = shortlist_mv[..lex_len]
+        .iter()
+        .map(|&(ti, _)| turns[ti].ts_hours)
+        .fold(f64::INFINITY, f64::min);
+    let max_ts = shortlist_mv[..lex_len]
+        .iter()
+        .map(|&(ti, _)| turns[ti].ts_hours)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let ts_span = (max_ts - min_ts).max(1.0);
+
+    let q_cids: HashSet<ConceptId> = live_mem
+        .map(|m| {
+            q_tokens
+                .iter()
+                .flat_map(|t| m.resolve_lexeme(en, t).into_iter().take(1).map(|(c, _)| c))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let q_vec = hash_tokens_vec(&q_tokens, DIM);
+
+    // Precompute shared (ti, abstention_ev, base_rank_for_abs) for shortlist_mv.
+    let mut mv_base: Vec<(usize, f32, f32)> = Vec::with_capacity(shortlist_mv.len());
+    for &(ti, lex_ratio) in &shortlist_mv {
+        let t_tok_vec: Vec<String> = turns[ti].tokens.iter().cloned().collect();
+        let t_vec = hash_tokens_vec(&t_tok_vec, DIM);
+        let dense_pos = cosine_sim(&q_vec, &t_vec).max(0.0);
+        let concept_bonus = if !q_cids.is_empty() {
+            if let Some(m) = live_mem {
+                let hits = turns[ti]
+                    .tokens
+                    .iter()
+                    .filter(|tok| {
+                        m.resolve_lexeme(en, tok)
+                            .first()
+                            .is_some_and(|(c, _)| q_cids.contains(c))
+                    })
+                    .count();
+                ((hits as f32) / (q_cids.len() as f32)).min(1.0) * 0.12
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let ts_norm = (((turns[ti].ts_hours - min_ts) / ts_span) as f32).clamp(0.0, 1.0);
+        let temp_bias = match temp_pref {
+            TempPref::Earliest => (1.0 - ts_norm) * 0.07,
+            TempPref::Latest => ts_norm * 0.10,
+            TempPref::None => ts_norm * 0.03,
+        };
+        let role_bias = if turns[ti].is_user { 0.03 } else { 0.0 };
+        let abstention_ev = 0.58 * lex_ratio + 0.30 * dense_pos + concept_bonus;
+        let base_rank_for_abs = abstention_ev + temp_bias + role_bias;
+        mv_base.push((ti, abstention_ev, base_rank_for_abs));
+    }
+
+    let score_arm_outcome = |arm_top5: &[usize],
+                             arm_base_ranked: &[(usize, f32, f32)],
+                             arm_is_full_sample: bool|
+     -> (LmeArmItemAcc, Option<String>) {
+        let mut acc = LmeArmItemAcc::default();
+        let mut base_sorted = arm_base_ranked[..lex_len].to_vec();
+        base_sorted.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        let top1_ev = base_sorted.first().map(|x| x.1).unwrap_or(0.0);
+        let bg_contrast_fail = if base_sorted.len() >= 8 {
+            let mut tail: Vec<f32> = base_sorted[5..].iter().map(|x| x.1).collect();
+            tail.sort_by(|a, b| a.total_cmp(b));
+            let med = tail[tail.len() / 2];
+            (top1_ev - med) < abs_bg_margin
+        } else {
+            false
+        };
+        let pred_abs = top1_ev < abs_ev_floor || bg_contrast_fail;
+        let ir = if pred_abs {
+            make_thought_ir_abstain(
+                "insufficient_grounded_evidence",
+                (1.0 - top1_ev).clamp(0.0, 1.0),
+                eval_pos as u64,
+            )
+        } else {
+            let spans: Vec<String> = arm_top5
+                .iter()
+                .take(2)
+                .map(|&ti| turns[ti].text.chars().take(60).collect::<String>())
+                .collect();
+            make_thought_ir_answer(
+                ConceptId(1),
+                "recalled_memory_evidence",
+                spans,
+                top1_ev.clamp(0.0, 1.0),
+                eval_pos as u64,
+            )
+        };
+        if has_raw_id_leak(&ir) {
+            acc.raw_id_leaks += 1;
+        }
+        let samp = if arm_is_full_sample && eval_pos == 0 {
+            Some(format!("PartC LME[0] ({}): {}", item.question_type, ir.to_sexpr()))
+        } else {
+            None
+        };
+        if is_abs {
+            acc.abstention += 1;
+            if pred_abs {
+                acc.abs_correct += 1;
+            }
+            return (acc, samp);
+        }
+        acc.answerable += 1;
+        if !pred_abs {
+            acc.ans_non_abs += 1;
+        }
+        let hit_r5 = arm_top5.iter().any(|&ti| turns[ti].is_gt);
+        let top5_lower = arm_top5
+            .iter()
+            .map(|&ti| turns[ti].text.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let hit_ans5 = if ans_tokens.is_empty() {
+            let needle = answer_str.trim().to_ascii_lowercase();
+            !needle.is_empty() && top5_lower.contains(&needle)
+        } else {
+            let m = ans_tokens
+                .iter()
+                .filter(|t| top5_lower.contains(t.as_str()))
+                .count();
+            (m as f32) / (ans_tokens.len() as f32) >= 0.50
+        };
+        if hit_r5 {
+            acc.r5_hits += 1;
+        }
+        if hit_ans5 {
+            acc.ans5_hits += 1;
+        }
+        if item.question_type == "knowledge-update" {
+            acc.ku_total += 1;
+            let latest_own = own_ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let latest_gt = arm_top5
+                .iter()
+                .any(|&ti| turns[ti].is_gt && turns[ti].ts_hours >= latest_own - 1e-3);
+            if latest_gt && hit_ans5 {
+                acc.ku_hits += 1;
+            }
+        } else if item.question_type == "temporal-reasoning" {
+            acc.tr_total += 1;
+            if hit_r5 {
+                acc.tr_hits += 1;
+            }
+        }
+        (acc, samp)
+    };
+
+    // Arm 1: LexicalBm25
+    let lex_ranked: Vec<(usize, f32, f32)> = shortlist_lex
+        .iter()
+        .map(|&(ti, lr)| (ti, lr, lr))
+        .collect();
+    let lex_top5: Vec<usize> = {
+        let mut order: Vec<(usize, f32)> = shortlist_lex.clone();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        order.into_iter().take(5).map(|(ti, _)| ti).collect()
+    };
+    let (acc_lex, _) = score_arm_outcome(&lex_top5, &lex_ranked, false);
+
+    // Arm 2: Step0Multiview
+    let s0_top5: Vec<usize> = if let Some(ref tri) = trigram_scores {
+        let v0: Vec<f32> = mv_base.iter().map(|r| r.2).collect();
+        let v1: Vec<f32> = shortlist_mv.iter().map(|&(ti, _)| tri[ti]).collect();
+        rrf_rank_weighted(&[v0, v1], &[1.0, 0.35])
+            .into_iter()
+            .take(5)
+            .map(|p| shortlist_mv[p].0)
+            .collect()
+    } else {
+        let mut order: Vec<(usize, f32)> = mv_base.iter().map(|&(ti, _, sc)| (ti, sc)).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        order.into_iter().take(5).map(|(ti, _)| ti).collect()
+    };
+    let (acc_s0, _) = score_arm_outcome(&s0_top5, &mv_base, false);
+
+    // Arm 3: Pillar2Full (optional)
+    let (acc_full, samp_full) = if include_full {
+        let tok_refs: Vec<&HashSet<String>> = turns.iter().map(|t| t.tokens).collect();
+        let inv_index = build_token_inv_index_refs(&tok_refs, &df, 0.25);
+        let spread_scores = hipporag_turn_spread_with_index_refs(&tok_refs, &inv_index, &q_tokens);
+
+        let mut agm_supersede_boost = vec![0.0f32; shortlist_mv.len()];
+        if temp_pref != TempPref::Earliest {
+            let q_tok_set: HashSet<&str> = q_tokens.iter().map(String::as_str).collect();
+            for p1 in 0..shortlist_mv.len() {
+                let (t1, l1) = shortlist_mv[p1];
+                if !turns[t1].is_user || l1 < 0.25 {
+                    continue;
+                }
+                let ts1 = turns[t1].ts_hours;
+                let s1 = turns[t1].tokens;
+                for p2 in 0..shortlist_mv.len() {
+                    if p1 == p2 {
+                        continue;
+                    }
+                    let (t2, l2) = shortlist_mv[p2];
+                    if !turns[t2].is_user || l2 < 0.25 {
+                        continue;
+                    }
+                    let ts2 = turns[t2].ts_hours;
+                    if ts2 <= ts1 + 0.5 {
+                        continue;
+                    }
+                    let s2 = turns[t2].tokens;
+                    let inter = s1.intersection(s2).count();
+                    let union = s1.len() + s2.len() - inter;
+                    let jaccard = if union > 0 { inter as f32 / union as f32 } else { 0.0 };
+                    let q_shared = s1
+                        .intersection(s2)
+                        .filter(|tok| q_tok_set.contains(tok.as_str()))
+                        .count();
+                    if jaccard >= 0.20 && q_shared >= 2 {
+                        agm_supersede_boost[p2] = agm_supersede_boost[p2].max(0.09);
+                    }
+                }
+            }
+        }
+
+        let rel_time_anchor: Option<(f64, f64)> = item.question_date.as_deref().and_then(|qd| {
+            let qh = parse_lme_date_hours(qd);
+            if qh <= 0.0 {
+                return None;
+            }
+            let ql = item.question.to_ascii_lowercase();
+            if ql.contains("yesterday") {
+                Some((qh - 24.0, 24.0))
+            } else if ql.contains("two weeks ago") || ql.contains("2 weeks ago") {
+                Some((qh - 336.0, 120.0))
+            } else if ql.contains("last week") || ql.contains("a week ago") {
+                Some((qh - 168.0, 96.0))
+            } else if ql.contains("last month") || ql.contains("a month ago") {
+                Some((qh - 720.0, 240.0))
+            } else {
+                None
+            }
+        });
+
+        let full_v0: Vec<f32> = shortlist_mv
+            .iter()
+            .enumerate()
+            .map(|(pos, &(ti, _))| {
+                let date_bonus = rel_time_anchor
+                    .map(|(target_h, win_h)| {
+                        let dist = (turns[ti].ts_hours - target_h).abs();
+                        if dist <= win_h {
+                            (0.04 * (1.0 - dist / win_h)) as f32
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                mv_base[pos].2 + agm_supersede_boost[pos] + date_bonus
+            })
+            .collect();
+
+        let full_top5: Vec<usize> = if let Some(ref tri) = trigram_scores {
+            let v1: Vec<f32> = shortlist_mv.iter().map(|&(ti, _)| tri[ti]).collect();
+            let v2: Vec<f32> = shortlist_mv.iter().map(|&(ti, _)| spread_scores[ti]).collect();
+            rrf_rank_weighted(&[full_v0, v1, v2], &[1.0, 0.35, 0.20])
+                .into_iter()
+                .take(5)
+                .map(|p| shortlist_mv[p].0)
+                .collect()
+        } else {
+            let v2: Vec<f32> = shortlist_mv.iter().map(|&(ti, _)| spread_scores[ti]).collect();
+            rrf_rank_weighted(&[full_v0, v2], &[1.0, 0.20])
+                .into_iter()
+                .take(5)
+                .map(|p| shortlist_mv[p].0)
+                .collect()
+        };
+        score_arm_outcome(&full_top5, &mv_base, true)
+    } else {
+        (LmeArmItemAcc::default(), None)
+    };
+
+    (acc_lex, acc_s0, acc_full, samp_full)
+}
+
+#[allow(dead_code)]
 fn evaluate_longmemeval_full(
     items: &[LmeItem],
     distractor_pool: &[(usize, f64, &Vec<LmeTurn>)],
@@ -2876,16 +3556,12 @@ pub fn run_pillar2_bench(cfg: &Pillar2BenchConfig) -> Result<Pillar2BenchReport,
                 }
             }
         }
-        let lex = evaluate_longmemeval_full(&items, &pool, PartCArm::LexicalBm25, live_mem.as_ref(), &mut samples);
-        let s0 = evaluate_longmemeval_full(&items, &pool, PartCArm::Step0Multiview, live_mem.as_ref(), &mut samples);
+        let (lex, s0, full) =
+            evaluate_longmemeval_all_arms(&items, &pool, !cfg.step0_only, live_mem.as_ref(), &mut samples);
         hygiene.raw_id_leaks_total += lex.thought_ir_raw_id_leaks + s0.thought_ir_raw_id_leaks;
-        let full = if cfg.step0_only {
-            None
-        } else {
-            let f = evaluate_longmemeval_full(&items, &pool, PartCArm::Pillar2Full, live_mem.as_ref(), &mut samples);
+        if let Some(ref f) = full {
             hygiene.raw_id_leaks_total += f.thought_ir_raw_id_leaks;
-            Some(f)
-        };
+        }
         (Some(lex), Some(s0), full)
     } else {
         (None, None, None)

@@ -10,6 +10,7 @@ neuroaxis-grounding = { path = "../neuroaxis-grounding" }
 neuroaxis-ingest = { path = "../neuroaxis-ingest" }
 neuroaxis-memory = { path = "../neuroaxis-memory" }
 burn.workspace = true
+ciborium.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true

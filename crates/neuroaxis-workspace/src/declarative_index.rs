@@ -10,7 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use neuroaxis_core::{SemanticRelationKind, singularize_en_lemma};
 use neuroaxis_ingest::{
@@ -18,11 +19,62 @@ use neuroaxis_ingest::{
     stream_atomic2020_edges, stream_vg_attributes, stream_vg_relationships,
 };
 use neuroaxis_memory::is_non_inducible_function_word;
+use serde::{Deserialize, Serialize};
 
 use crate::model::WorkspaceError;
 
+const DECLARATIVE_INDEX_CACHE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SourceFileStamp {
+    path: String,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DeclarativeIndexCacheEnvelope {
+    version: u32,
+    stamps: Vec<SourceFileStamp>,
+    index: DeclarativeMemoryIndex,
+}
+
+fn source_file_stamp(path: &Path) -> Option<SourceFileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Some(SourceFileStamp {
+        path: canon.display().to_string(),
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+    })
+}
+
+/// Returns the default on-disk cache path for [`DeclarativeMemoryIndex`] (`~/.cache/neuroaxis/declarative_index_v1.cbor`).
+pub fn default_declarative_index_cache_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("neuroaxis").join("declarative_index_v1.cbor"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| {
+        PathBuf::from(h)
+            .join(".cache")
+            .join("neuroaxis")
+            .join("declarative_index_v1.cbor")
+    })
+}
+
 /// Semantic relation type stored in `permissive_commonsense_en.tsv`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CommonsenseRel {
     AtLocation,
     UsedFor,
@@ -363,7 +415,7 @@ pub fn ensure_permissive_commonsense_cache(
     Ok(true)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CsProposition {
     rel: CommonsenseRel,
     weight: f32,
@@ -372,7 +424,7 @@ struct CsProposition {
 /// Read-only, leak-free long-term declarative memory index combining permissive commonsense
 /// assertions (`ATOMIC 2020`, `Visual Genome` graphs, `WordNet 3.0`) and permissive prose JSONLs
 /// (`art_idx % 10 != 0`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DeclarativeMemoryIndex {
     // Commonsense multi-word graph & cross-side proposition postings
     cn_edges_by_phrase: HashMap<String, Vec<(CommonsenseRel, String, f32)>>,
@@ -434,6 +486,86 @@ impl DeclarativeMemoryIndex {
             idx.wiki_postings = postings;
             idx.wiki_sent_len = sent_len;
             idx.wiki_avg_len = (total_len as f32) / n_docs;
+        }
+        Ok(idx)
+    }
+
+    /// Loads [`DeclarativeMemoryIndex`] via the default user cache (`~/.cache/neuroaxis/declarative_index_v1.cbor`),
+    /// rebuilding atomically whenever source file stamps differ or the cache is absent/corrupt.
+    pub fn load_from_paths_cached(
+        commonsense_tsv: Option<&Path>,
+        prose_jsonls: &[&Path],
+    ) -> Result<Self, WorkspaceError> {
+        let cache_path = default_declarative_index_cache_path();
+        Self::load_from_paths_with_cache(commonsense_tsv, prose_jsonls, cache_path.as_deref())
+    }
+
+    /// Loads [`DeclarativeMemoryIndex`] using an explicit CBOR cache file validated by version
+    /// and source file stamps `(canonical_path, len, mtime_secs, mtime_nanos)`.
+    pub fn load_from_paths_with_cache(
+        commonsense_tsv: Option<&Path>,
+        prose_jsonls: &[&Path],
+        cache_path: Option<&Path>,
+    ) -> Result<Self, WorkspaceError> {
+        let mut expected_stamps = Vec::new();
+        if let Some(p) = commonsense_tsv {
+            if p.is_file() {
+                if let Some(st) = source_file_stamp(p) {
+                    expected_stamps.push(st);
+                }
+            }
+        }
+        for &p in prose_jsonls {
+            if p.is_file() {
+                if let Some(st) = source_file_stamp(p) {
+                    expected_stamps.push(st);
+                }
+            }
+        }
+
+        if let Some(cp) = cache_path {
+            if cp.is_file() {
+                if let Ok(file) = File::open(cp) {
+                    let reader = BufReader::with_capacity(1024 * 1024, file);
+                    if let Ok(env) =
+                        ciborium::from_reader::<DeclarativeIndexCacheEnvelope, _>(reader)
+                    {
+                        if env.version == DECLARATIVE_INDEX_CACHE_VERSION
+                            && env.stamps == expected_stamps
+                        {
+                            return Ok(env.index);
+                        }
+                    }
+                }
+            }
+        }
+
+        let idx = Self::load_from_paths(commonsense_tsv, prose_jsonls)?;
+        if !idx.is_empty() {
+            if let Some(cp) = cache_path {
+                if let Some(parent) = cp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let tmp_path = cp.with_extension(format!("cbor.tmp.{}", std::process::id()));
+                let env = DeclarativeIndexCacheEnvelope {
+                    version: DECLARATIVE_INDEX_CACHE_VERSION,
+                    stamps: expected_stamps,
+                    index: idx,
+                };
+                let write_ok = File::create(&tmp_path).ok().and_then(|file| {
+                    let mut writer = BufWriter::with_capacity(1024 * 1024, file);
+                    ciborium::into_writer(&env, &mut writer).ok()?;
+                    writer.flush().ok()
+                });
+                if write_ok.is_some() {
+                    if fs::rename(&tmp_path, cp).is_err() {
+                        let _ = fs::remove_file(&tmp_path);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                return Ok(env.index);
+            }
         }
         Ok(idx)
     }
@@ -889,6 +1021,72 @@ mod tests {
             "mortuary",
         );
         assert!(cs_good > cs_bad && cs_good > 0.0, "good={cs_good} bad={cs_bad}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m_speedup_declarative_index_cbor_cache_roundtrip_and_invalidation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_decl_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let prose_p = tmp.join("prose.jsonl");
+        let cs_p = tmp.join("cs.tsv");
+        let cache_p = tmp.join("declarative_index_v1.cbor");
+
+        let prose_content = concat!(
+            "{\"title\":\"Holdout\",\"text\":\"Holdout holds hidden zebra_token values never indexed.\"}\n",
+            "{\"title\":\"Water\",\"content\":\"Water molecules evaporate into vapor when heated by sunlight energy over warm oceans.\"}\n",
+        );
+        fs::write(&prose_p, prose_content).expect("write prose");
+        fs::write(&cs_p, "1\trevolving door\tbank\t3.50\n").expect("write cs");
+
+        // 1. Miss -> builds & writes cache
+        let fresh = DeclarativeMemoryIndex::load_from_paths(Some(&cs_p), &[prose_p.as_path()])
+            .expect("fresh load");
+        let first = DeclarativeMemoryIndex::load_from_paths_with_cache(
+            Some(&cs_p),
+            &[prose_p.as_path()],
+            Some(&cache_p),
+        )
+        .expect("miss load");
+        assert!(cache_p.is_file(), "cache file should be created");
+
+        // 2. Hit -> bit-for-bit scoring parity
+        let cached = DeclarativeMemoryIndex::load_from_paths_with_cache(
+            Some(&cs_p),
+            &[prose_p.as_path()],
+            Some(&cache_p),
+        )
+        .expect("hit load");
+        assert_eq!(fresh.commonsense_edge_count(), first.commonsense_edge_count());
+        assert_eq!(fresh.commonsense_edge_count(), cached.commonsense_edge_count());
+        assert_eq!(fresh.prose_sentence_count(), cached.prose_sentence_count());
+        assert_eq!(
+            fresh.score_prose_coevidence("evaporate vapor", "sunlight energy oceans").to_bits(),
+            cached.score_prose_coevidence("evaporate vapor", "sunlight energy oceans").to_bits()
+        );
+        assert_eq!(
+            fresh.score_commonsense_support("revolving door", "revolving door", "bank").to_bits(),
+            cached.score_commonsense_support("revolving door", "revolving door", "bank").to_bits()
+        );
+
+        // 3. Source change -> invalidates cache and reloads updated content
+        fs::write(
+            &cs_p,
+            "1\trevolving door\tbank\t3.50\n1\tmagazine\tbookstore\t4.00\n",
+        )
+        .expect("rewrite cs");
+        let updated = DeclarativeMemoryIndex::load_from_paths_with_cache(
+            Some(&cs_p),
+            &[prose_p.as_path()],
+            Some(&cache_p),
+        )
+        .expect("stale rebuild");
+        assert_eq!(updated.commonsense_edge_count(), 2);
 
         let _ = fs::remove_dir_all(&tmp);
     }

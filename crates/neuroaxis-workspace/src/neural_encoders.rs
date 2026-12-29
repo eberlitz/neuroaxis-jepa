@@ -2520,6 +2520,108 @@ impl CocoValDataset {
         Ok(Self { train, test })
     }
 
+    /// Loads strictly held-out test records (`valid_idx % 5 == 0`) up to `max_test`, decoding
+    /// ONLY the selected test JPEGs in parallel without computing unused `raw_96` descriptors.
+    pub fn load_eval_only_sized(
+        coco_dir: &Path,
+        max_images: usize,
+        max_test: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<Vec<CocoImageRecord>, WorkspaceError> {
+        let ann_path = coco_dir.join("annotations").join("captions_val2017.json");
+        let img_dir = coco_dir.join("val2017");
+        let json_str = fs::read_to_string(&ann_path).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading COCO captions '{}': {e}", ann_path.display()))
+        })?;
+        let mut parsed: CocoCaptionsFile = serde_json::from_str(&json_str).map_err(|e| {
+            WorkspaceError::Store(format!("failed parsing COCO captions JSON: {e}"))
+        })?;
+        parsed.images.sort_by_key(|m| m.id);
+
+        let mut captions_by_id: HashMap<u64, Vec<String>> = HashMap::new();
+        for ann in parsed.annotations {
+            let trimmed = ann.caption.trim();
+            if !trimmed.is_empty() {
+                captions_by_id
+                    .entry(ann.image_id)
+                    .or_default()
+                    .push(trimmed.to_string());
+            }
+        }
+
+        let limit = max_images.max(1);
+        let test_cap = max_test;
+        let mut selected: Vec<(u64, PathBuf, Vec<String>)> = Vec::new();
+        let mut valid_idx = 0usize;
+        for meta in parsed.images {
+            if valid_idx >= limit || selected.len() >= test_cap {
+                break;
+            }
+            let Some(caps) = captions_by_id.remove(&meta.id) else {
+                continue;
+            };
+            if caps.is_empty() {
+                continue;
+            }
+            let image_path = img_dir.join(&meta.file_name);
+            if !image_path.is_file() {
+                continue;
+            }
+            if valid_idx.is_multiple_of(5) {
+                selected.push((meta.id, image_path, caps));
+            }
+            valid_idx += 1;
+        }
+        if selected.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "COCO val2017 eval-only loader produced empty test set".to_string(),
+            ));
+        }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(selected.len())
+            .max(1);
+        let chunk_sz = selected.len().div_ceil(workers);
+        let recs: Vec<CocoImageRecord> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in selected.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (image_id, image_path, caps) in chunk {
+                        if let Ok(frame) = RgbImageFrame::from_file(image_path) {
+                            let chw = rgb_frame_to_chw_sized(&frame, width, height);
+                            local.push(CocoImageRecord {
+                                image_id: *image_id,
+                                image_path: image_path.clone(),
+                                chw,
+                                raw_96: Vec::new(),
+                                captions: caps.clone(),
+                            });
+                        }
+                    }
+                    local
+                }));
+            }
+            let mut out = Vec::with_capacity(selected.len());
+            for h in handles {
+                if let Ok(local) = h.join() {
+                    out.extend(local);
+                }
+            }
+            out
+        });
+        if recs.is_empty() {
+            return Err(WorkspaceError::InvalidConfig(
+                "COCO val2017 eval-only loader failed to decode any test images".to_string(),
+            ));
+        }
+        Ok(recs)
+    }
+
     /// Loads up to `max_images` decoded natural photos directly from a `coco2017` directory.
     pub fn load_coco_dir(coco_dir: &Path, max_images: usize) -> Result<Self, WorkspaceError> {
         Self::load_coco_dir_sized(coco_dir, max_images, VISION_INPUT_SIZE, VISION_INPUT_SIZE)
@@ -2547,7 +2649,8 @@ pub struct Esc50Dataset {
 }
 
 impl Esc50Dataset {
-    /// Loads strictly held-out Fold 5 clips directly from `esc_dir` (zero dependency on Folds 1-4 WAVs).
+    /// Loads strictly held-out Fold 5 clips directly from `esc_dir` (zero dependency on Folds 1-4 WAVs),
+    /// decoding WAVs in parallel while preserving exact CSV row order.
     pub fn load_eval_only_dir(esc_dir: &Path) -> Result<Self, WorkspaceError> {
         let csv_path = esc_dir.join("meta").join("esc50.csv");
         let audio_dir = esc_dir.join("audio");
@@ -2555,7 +2658,7 @@ impl Esc50Dataset {
             WorkspaceError::Store(format!("failed reading ESC-50 CSV '{}': {e}", csv_path.display()))
         })?;
 
-        let mut test = Vec::new();
+        let mut jobs: Vec<(String, u8, usize, String, PathBuf)> = Vec::new();
         let mut cat_map: HashMap<usize, String> = HashMap::new();
 
         for (line_idx, line) in raw_csv.lines().enumerate() {
@@ -2580,19 +2683,7 @@ impl Esc50Dataset {
                 continue;
             }
             let audio_path = audio_dir.join(&filename);
-            let (samples, sr) = read_wav_mono(&audio_path)?;
-            let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
-            let raw_64 = l2_normalize(&extract_audio_descriptor_from_waveform(&samples, sr)?);
-
-            test.push(Esc50ClipRecord {
-                filename,
-                fold,
-                target,
-                category,
-                audio_path,
-                mel_40x64,
-                raw_64,
-            });
+            jobs.push((filename, fold, target, category, audio_path));
         }
 
         let max_target = cat_map.keys().copied().max().unwrap_or(0);
@@ -2602,12 +2693,179 @@ impl Esc50Dataset {
                 *slot = name;
             }
         }
-        if test.is_empty() || categories.iter().any(|c| c.is_empty()) {
+        if jobs.is_empty() || categories.iter().any(|c| c.is_empty()) {
             return Err(WorkspaceError::InvalidConfig(
                 "ESC-50 eval-only loader produced incomplete Fold 5 split or class labels"
                     .to_string(),
             ));
         }
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(jobs.len())
+            .max(1);
+        let chunk_sz = jobs.len().div_ceil(workers);
+        let test: Vec<Esc50ClipRecord> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in jobs.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || -> Result<Vec<Esc50ClipRecord>, WorkspaceError> {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (filename, fold, target, category, audio_path) in chunk {
+                        let (samples, sr) = read_wav_mono(audio_path)?;
+                        let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
+                        let raw_64 = l2_normalize(&extract_audio_descriptor_from_waveform(&samples, sr)?);
+                        local.push(Esc50ClipRecord {
+                            filename: filename.clone(),
+                            fold: *fold,
+                            target: *target,
+                            category: category.clone(),
+                            audio_path: audio_path.clone(),
+                            mel_40x64,
+                            raw_64,
+                        });
+                    }
+                    Ok(local)
+                }));
+            }
+            let mut out = Vec::with_capacity(jobs.len());
+            for h in handles {
+                let local = h
+                    .join()
+                    .map_err(|_| WorkspaceError::Store("ESC-50 decode worker panicked".to_string()))??;
+                out.extend(local);
+            }
+            Ok::<_, WorkspaceError>(out)
+        })?;
+
+        Ok(Self {
+            train: Vec::new(),
+            test,
+            categories,
+        })
+    }
+
+    /// Loads up to `limit` round-robin class-stratified Fold 5 clips directly from `esc_dir`,
+    /// selecting filenames before decoding WAVs in parallel and skipping unused `raw_64` descriptors.
+    pub fn load_eval_only_stratified_mels(
+        esc_dir: &Path,
+        limit: usize,
+    ) -> Result<Self, WorkspaceError> {
+        let csv_path = esc_dir.join("meta").join("esc50.csv");
+        let audio_dir = esc_dir.join("audio");
+        let raw_csv = fs::read_to_string(&csv_path).map_err(|e| {
+            WorkspaceError::Store(format!("failed reading ESC-50 CSV '{}': {e}", csv_path.display()))
+        })?;
+
+        let mut all_jobs: Vec<(String, u8, usize, String, PathBuf)> = Vec::new();
+        let mut cat_map: HashMap<usize, String> = HashMap::new();
+
+        for (line_idx, line) in raw_csv.lines().enumerate() {
+            if line_idx == 0 || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let filename = cols[0].trim().to_string();
+            let fold = cols[1].trim().parse::<u8>().map_err(|e| {
+                WorkspaceError::Store(format!("invalid ESC-50 fold in line {}: {e}", line_idx + 1))
+            })?;
+            let target = cols[2].trim().parse::<usize>().map_err(|e| {
+                WorkspaceError::Store(format!("invalid ESC-50 target in line {}: {e}", line_idx + 1))
+            })?;
+            let category = cols[3].trim().replace('_', " ");
+            cat_map.entry(target).or_insert_with(|| category.clone());
+            if fold != 5 {
+                continue;
+            }
+            let audio_path = audio_dir.join(&filename);
+            all_jobs.push((filename, fold, target, category, audio_path));
+        }
+
+        let max_target = cat_map.keys().copied().max().unwrap_or(0);
+        let mut categories = vec![String::new(); max_target + 1];
+        for (idx, name) in cat_map {
+            if let Some(slot) = categories.get_mut(idx) {
+                *slot = name;
+            }
+        }
+        if all_jobs.is_empty() || categories.iter().any(|c| c.is_empty()) {
+            return Err(WorkspaceError::InvalidConfig(
+                "ESC-50 eval-only loader produced incomplete Fold 5 split or class labels"
+                    .to_string(),
+            ));
+        }
+
+        type Esc50Job = (String, u8, usize, String, PathBuf);
+        let jobs: Vec<Esc50Job> = if limit >= all_jobs.len() {
+            all_jobs
+        } else {
+            let mut by_class: std::collections::BTreeMap<usize, Vec<Esc50Job>> =
+                std::collections::BTreeMap::new();
+            for job in all_jobs {
+                by_class.entry(job.2).or_default().push(job);
+            }
+            let mut selected = Vec::with_capacity(limit);
+            let mut round = 0usize;
+            while selected.len() < limit {
+                let mut added = false;
+                for group in by_class.values() {
+                    if selected.len() >= limit {
+                        break;
+                    }
+                    if let Some(item) = group.get(round) {
+                        selected.push(item.clone());
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+                round += 1;
+            }
+            selected
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(jobs.len())
+            .max(1);
+        let chunk_sz = jobs.len().div_ceil(workers);
+        let test: Vec<Esc50ClipRecord> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in jobs.chunks(chunk_sz) {
+                handles.push(scope.spawn(move || -> Result<Vec<Esc50ClipRecord>, WorkspaceError> {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (filename, fold, target, category, audio_path) in chunk {
+                        let (samples, sr) = read_wav_mono(audio_path)?;
+                        let mel_40x64 = waveform_to_log_mel_40x64(&samples, sr);
+                        local.push(Esc50ClipRecord {
+                            filename: filename.clone(),
+                            fold: *fold,
+                            target: *target,
+                            category: category.clone(),
+                            audio_path: audio_path.clone(),
+                            mel_40x64,
+                            raw_64: Vec::new(),
+                        });
+                    }
+                    Ok(local)
+                }));
+            }
+            let mut out = Vec::with_capacity(jobs.len());
+            for h in handles {
+                let local = h
+                    .join()
+                    .map_err(|_| WorkspaceError::Store("ESC-50 decode worker panicked".to_string()))??;
+                out.extend(local);
+            }
+            Ok::<_, WorkspaceError>(out)
+        })?;
 
         Ok(Self {
             train: Vec::new(),
@@ -4566,7 +4824,12 @@ impl SpeechCommandsDataset {
                 if jobs.is_empty() {
                     return Vec::new();
                 }
-                let workers = 4usize.min(jobs.len()).max(1);
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min(jobs.len())
+                    .max(1);
                 let chunk_sz = jobs.len().div_ceil(workers);
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
@@ -4695,7 +4958,12 @@ impl SpeechCommandsDataset {
                 if jobs.is_empty() {
                     return Vec::new();
                 }
-                let workers = 4usize.min(jobs.len()).max(1);
+                let workers = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(8)
+                    .min(jobs.len())
+                    .max(1);
                 let chunk_sz = jobs.len().div_ceil(workers);
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
@@ -7014,5 +7282,81 @@ mod tests {
             .expect("anchor vec");
         assert_eq!(anchor.len(), dim);
         assert!(anchor.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn m_speedup_esc50_stratified_loader_matches_full_fold5_selection() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neuroaxis_esc50_strat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let meta_dir = tmp.join("meta");
+        let audio_dir = tmp.join("audio");
+        fs::create_dir_all(&meta_dir).expect("mkdir meta");
+        fs::create_dir_all(&audio_dir).expect("mkdir audio");
+
+        let write_sine_wav = |path: &Path, freq: f32| {
+            let sr = 16_000u32;
+            let n = 4_000u32;
+            let mut bytes = Vec::with_capacity(44 + (n as usize) * 2);
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + n * 2).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes());
+            bytes.extend_from_slice(&sr.to_le_bytes());
+            bytes.extend_from_slice(&(sr * 2).to_le_bytes());
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&(n * 2).to_le_bytes());
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let s = ((2.0 * std::f32::consts::PI * freq * t).sin() * 12000.0) as i16;
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            fs::write(path, bytes).expect("write wav");
+        };
+
+        let mut csv = String::from("filename,fold,target,category,esc10,src_file,take\n");
+        let rows = [
+            ("c2_a.wav", 5, 2, "cat", 600.0f32),
+            ("c0_a.wav", 5, 0, "dog", 300.0),
+            ("c1_a.wav", 5, 1, "rain", 450.0),
+            ("c0_b.wav", 5, 0, "dog", 350.0),
+            ("c2_b.wav", 5, 2, "cat", 650.0),
+            ("c1_b.wav", 5, 1, "rain", 500.0),
+            ("train_skip.wav", 1, 0, "dog", 200.0),
+        ];
+        for (name, fold, tgt, cat, freq) in rows {
+            csv.push_str(&format!("{name},{fold},{tgt},{cat},0,1,A\n"));
+            if fold == 5 {
+                write_sine_wav(&audio_dir.join(name), freq);
+            }
+        }
+        fs::write(meta_dir.join("esc50.csv"), csv).expect("write csv");
+
+        let full = Esc50Dataset::load_eval_only_dir(&tmp).expect("full fold5");
+        let strat = Esc50Dataset::load_eval_only_stratified_mels(&tmp, 4).expect("strat 4");
+        assert_eq!(full.categories, strat.categories);
+        assert_eq!(strat.test.len(), 4);
+        // Round-robin over sorted targets 0,1,2 -> c0_a, c1_a, c2_a, c0_b
+        let got_names: Vec<&str> = strat.test.iter().map(|r| r.filename.as_str()).collect();
+        assert_eq!(got_names, vec!["c0_a.wav", "c1_a.wav", "c2_a.wav", "c0_b.wav"]);
+        for rec in &strat.test {
+            let full_rec = full
+                .test
+                .iter()
+                .find(|r| r.filename == rec.filename)
+                .expect("in full");
+            assert_eq!(rec.target, full_rec.target);
+            assert_eq!(rec.mel_40x64.len(), full_rec.mel_40x64.len());
+            for (a, b) in rec.mel_40x64.iter().zip(full_rec.mel_40x64.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

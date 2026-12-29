@@ -2877,26 +2877,26 @@ fn run_mujoco_eval_suite(
     eval_episodes: usize,
     enable_camera: bool,
 ) -> Result<neuroaxis_workspace::MujocoEvalStats, String> {
-    use neuroaxis_mujoco::{DmControlBenchConfig, MujocoTaskKind};
-
-    let tasks = if let Some(raw) = tasks_raw {
-        let mut parsed = Vec::new();
-        for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
-            parsed.push(
-                MujocoTaskKind::from_str_name(part)
-                    .map_err(|e| format!("invalid --mujoco-tasks entry '{part}': {e}"))?,
-            );
-        }
-        if parsed.is_empty() {
-            return Err("--mujoco-tasks cannot be empty".to_string());
-        }
-        parsed
-    } else {
-        MujocoTaskKind::all_dmcontrol().to_vec()
-    };
-
     #[cfg(feature = "mujoco")]
     {
+        use neuroaxis_mujoco::{DmControlBenchConfig, MujocoTaskKind};
+
+        let tasks = if let Some(raw) = tasks_raw {
+            let mut parsed = Vec::new();
+            for part in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                parsed.push(
+                    MujocoTaskKind::from_str_name(part)
+                        .map_err(|e| format!("invalid --mujoco-tasks entry '{part}': {e}"))?,
+                );
+            }
+            if parsed.is_empty() {
+                return Err("--mujoco-tasks cannot be empty".to_string());
+            }
+            parsed
+        } else {
+            MujocoTaskKind::all_dmcontrol().to_vec()
+        };
+
         let _ = data_root;
         let cfg = DmControlBenchConfig {
             tasks,
@@ -2914,7 +2914,20 @@ fn run_mujoco_eval_suite(
     {
         use std::process::Command;
 
-        let _ = DmControlBenchConfig::default();
+        let task_csv: Option<String> = if let Some(raw) = tasks_raw {
+            let parts: Vec<&str> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                return Err("--mujoco-tasks cannot be empty".to_string());
+            }
+            Some(parts.join(","))
+        } else {
+            None
+        };
+
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -2935,12 +2948,12 @@ fn run_mujoco_eval_suite(
             "neuroaxis_mujoco_eval_{}.json",
             std::process::id()
         ));
-        let task_csv: Vec<&str> = tasks.iter().map(|t| t.as_str()).collect();
         let mut cmd = Command::new(&bin_path);
-        cmd.arg("bench")
-            .arg("--tasks")
-            .arg(task_csv.join(","))
-            .arg("--train-episodes")
+        cmd.arg("bench");
+        if let Some(csv) = task_csv {
+            cmd.arg("--tasks").arg(csv);
+        }
+        cmd.arg("--train-episodes")
             .arg(train_episodes.to_string())
             .arg("--eval-episodes")
             .arg(eval_episodes.to_string())

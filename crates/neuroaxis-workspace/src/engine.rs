@@ -96,9 +96,9 @@ struct HostStepFastPath {
 
 /// In-memory snapshot of mutable cognitive state used to roll back [`CognitiveEngine`] cleanly
 /// between evaluation suites or benchmark stories so eval probes never contaminate memory (`M38`).
-#[derive(Clone)]
 pub struct EngineEvalSnapshot {
     memory: AssociativeMemory,
+    vram_index: VramMemoryIndex,
     epoch: u64,
     idle_streak: u64,
     affect: neuroaxis_core::AffectModule,
@@ -141,6 +141,59 @@ pub struct EngineEvalSnapshot {
     pending_hazard_contact: f32,
     pending_goal_progress: f32,
     pending_empowerment: f32,
+}
+
+impl Clone for EngineEvalSnapshot {
+    fn clone(&self) -> Self {
+        let memory = self.memory.clone();
+        let vram_index = self.vram_index.clone_for_memory(&memory);
+        Self {
+            memory,
+            vram_index,
+            epoch: self.epoch,
+            idle_streak: self.idle_streak,
+            affect: self.affect.clone(),
+            frame_learner: self.frame_learner.clone(),
+            last_step_clock_secs: self.last_step_clock_secs,
+            acoustic_detail_bank: self.acoustic_detail_bank.clone(),
+            language_learner: self.language_learner.clone(),
+            s2_demos: self.s2_demos.clone(),
+            online_micro_adapt_updates: self.online_micro_adapt_updates,
+            s1_nmi_handled: self.s1_nmi_handled,
+            text_detail_bank: self.text_detail_bank.clone(),
+            text_focus_activations: self.text_focus_activations,
+            pending_clarification: self.pending_clarification.clone(),
+            last_qa_result: self.last_qa_result.clone(),
+            last_relational_derivations: self.last_relational_derivations.clone(),
+            grammar_rules: self.grammar_rules.clone(),
+            deep_sleep_cycles: self.deep_sleep_cycles,
+            distilled_rules_count: self.distilled_rules_count,
+            self_model: self.self_model.clone(),
+            sleep_cycles: self.sleep_cycles,
+            preferred_lang: self.preferred_lang.clone(),
+            manual_clock_secs: self.manual_clock_secs,
+            last_user_unix_secs: self.last_user_unix_secs,
+            last_novel_unix_secs: self.last_novel_unix_secs,
+            last_sleep_unix_secs: self.last_sleep_unix_secs,
+            subjective_time_density: self.subjective_time_density,
+            last_think_steps: self.last_think_steps,
+            last_retention_report: self.last_retention_report.clone(),
+            rim_activation_counts: self.rim_activation_counts,
+            online_immersion_buffer: self.online_immersion_buffer.clone(),
+            last_thought_episode: self.last_thought_episode,
+            last_thought_trajectory: self.last_thought_trajectory,
+            concept_runtime: self.concept_runtime.clone(),
+            visual_reasoner: self.visual_reasoner.clone(),
+            physics_world: self.physics_world.clone(),
+            recent_active_abstractions: self.recent_active_abstractions.clone(),
+            last_jepa1_reflex: self.last_jepa1_reflex.clone(),
+            last_jepa1_fallback: self.last_jepa1_fallback.clone(),
+            discourse_memory: self.discourse_memory.clone(),
+            pending_hazard_contact: self.pending_hazard_contact,
+            pending_goal_progress: self.pending_goal_progress,
+            pending_empowerment: self.pending_empowerment,
+        }
+    }
 }
 
 /// Output of an adaptive multi-hop internal JEPA reasoning rollout (`StepJEPA` / `Metro-WM`).
@@ -1656,8 +1709,11 @@ impl CognitiveEngine {
     /// Captures a clean in-memory snapshot of mutable memory, epoch, affect, and frame learner
     /// state so benchmark suites or stories can be rolled back with zero cross-contamination (`M38`).
     pub fn snapshot_for_eval(&self) -> EngineEvalSnapshot {
+        let memory = self.memory.clone();
+        let vram_index = self.vram_index.clone_for_memory(&memory);
         EngineEvalSnapshot {
-            memory: self.memory.clone(),
+            memory,
+            vram_index,
             epoch: self.epoch,
             idle_streak: self.idle_streak,
             affect: self.affect.clone(),
@@ -2725,7 +2781,7 @@ impl CognitiveEngine {
     /// discourse memory, working activations, and VRAM indices back to the exact snapshot state.
     pub fn restore_from_eval_snapshot(&mut self, snap: EngineEvalSnapshot) {
         self.isolate_context_boundary();
-        self.replace_memory_and_resync(snap.memory);
+        self.apply_memory_and_vram(snap.memory, snap.vram_index);
         self.epoch = snap.epoch;
         self.idle_streak = snap.idle_streak;
         self.affect = snap.affect;
@@ -2773,11 +2829,9 @@ impl CognitiveEngine {
     }
 
     /// Replaces `memory` (e.g. from a saved session) and rebuilds the GPU VRAM index cleanly.
-    pub fn replace_memory_and_resync(&mut self, memory: AssociativeMemory) {
+    fn apply_memory_and_vram(&mut self, memory: AssociativeMemory, vram_index: VramMemoryIndex) {
         self.memory = memory;
-        let max_eps = 2048usize.max(self.memory.episode_count());
-        self.vram_index =
-            VramMemoryIndex::new_from_memory(&self.memory, max_eps, self.device.clone());
+        self.vram_index = vram_index;
         self.working_activations.clear();
         self.uncertain_encounters.clear();
         self.last_thought_episode = None;
@@ -2795,6 +2849,12 @@ impl CognitiveEngine {
             self.pending_restart_gap_secs = None;
             self.last_restart_gap_secs = 0.0;
         }
+    }
+
+    pub fn replace_memory_and_resync(&mut self, memory: AssociativeMemory) {
+        let max_eps = 2048usize.max(memory.episode_count());
+        let vram_index = VramMemoryIndex::new_from_memory(&memory, max_eps, self.device.clone());
+        self.apply_memory_and_vram(memory, vram_index);
     }
 
     /// Clears rolling coreference state and ephemeral lexical priming when starting a new thread.
@@ -13838,6 +13898,134 @@ mod tests {
                 .expect("step on");
             assert_eq!(t_off.affect, t_on.affect);
             assert_eq!(t_off.policy_probs, t_on.policy_probs);
+        }
+    }
+
+    #[test]
+    fn m_speedup_vram_eval_snapshot_isolates_ivf_dense_episodes_and_modalities() {
+        let dim = 32;
+        let vis = ModalityId::vision();
+        let mk_vec = |seed: usize| -> Vec<f32> {
+            l2_normalize(
+                &(0..dim)
+                    .map(|d| ((((d * 13 + seed * 29) % 41) as f32) - 20.0) / 20.0)
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        for use_ivf in [false, true] {
+            let dev = Device::flex();
+            let mut mem = AssociativeMemory::new(dim);
+            let mut first_cid = ConceptId(0);
+            for i in 0..48 {
+                let cid = mem
+                    .insert_concept(
+                        SemanticCategory::PhysicalObject,
+                        PartOfSpeech::Noun,
+                        Some("test object".to_string()),
+                        mk_vec(i + 1),
+                        None,
+                        1,
+                    )
+                    .expect("insert concept");
+                if i == 0 {
+                    first_cid = cid;
+                }
+                if i < 6 {
+                    mem.set_modality_prototype(cid, vis.clone(), mk_vec(100 + i))
+                        .expect("set modality proto");
+                }
+            }
+            mem.store_episodic_trace(mk_vec(200), vec![(first_cid, 1.0)], 0.5, 1_700_000_000);
+            if use_ivf {
+                mem.compact_to_quantized_i8();
+            }
+
+            let ws_cfg = WorkspaceConfig {
+                num_slots: 4,
+                dim,
+                ..Default::default()
+            };
+            let mut eng = CognitiveEngine::new(
+                WorkspaceModel::new(&ws_cfg, &dev),
+                mem,
+                ws_cfg,
+                dev,
+            );
+
+            let q_sem = mk_vec(1);
+            let q_vis = mk_vec(100);
+            let q_ep = mk_vec(200);
+            let base_sem = eng.vram_index().search_semantic_topk(&q_sem, 5, -1.0).expect("sem");
+            let base_vis = eng
+                .vram_index()
+                .search_modality_topk(&vis, &q_vis, 5, -1.0)
+                .expect("vis");
+            let base_ep = eng.vram_index().hopfield_retrieve(&q_ep, 8.0).expect("ep");
+            let base_synced = eng.vram_index().synced_concepts();
+            let (base_lists, base_r2c) = {
+                let (l, r) = eng.vram_index().ivf_lists_snapshot();
+                (l.to_vec(), r.to_vec())
+            };
+
+            let snap = eng.snapshot_for_eval();
+
+            // Mutate live memory AND vram_index across concepts, modified rows, modalities, and episodes.
+            let extra_cid = eng
+                .memory
+                .insert_concept(
+                    SemanticCategory::PhysicalObject,
+                    PartOfSpeech::Noun,
+                    Some("added".to_string()),
+                    mk_vec(1),
+                    None,
+                    2,
+                )
+                .expect("extra concept");
+            eng.memory.set_concept_embedding(first_cid, mk_vec(999));
+            eng.memory
+                .set_modality_prototype(extra_cid, vis.clone(), mk_vec(100))
+                .expect("set extra modality proto");
+            eng.memory
+                .set_modality_prototype(first_cid, vis.clone(), mk_vec(888))
+                .expect("overwrite modality proto");
+            eng.vram_index.sync_new_concepts(&eng.memory);
+            eng.vram_index.sync_modified_rows(&mut eng.memory);
+            eng.vram_index.push_episode_with_timestamp(&mk_vec(777), 1_700_000_100);
+
+            // Restore TWICE to verify `EngineEvalSnapshot::clone()` isolation too.
+            for pass in 0..2 {
+                eng.restore_from_eval_snapshot(snap.clone());
+                let sem = eng.vram_index().search_semantic_topk(&q_sem, 5, -1.0).expect("sem");
+                let vis_r = eng
+                    .vram_index()
+                    .search_modality_topk(&vis, &q_vis, 5, -1.0)
+                    .expect("vis");
+                let ep = eng.vram_index().hopfield_retrieve(&q_ep, 8.0).expect("ep");
+                let fresh = VramMemoryIndex::new_from_memory(
+                    eng.memory(),
+                    2048usize.max(eng.memory().episode_count()),
+                    eng.device().clone(),
+                );
+                let fresh_sem = fresh.search_semantic_topk(&q_sem, 5, -1.0).expect("fresh sem");
+                let (lists, r2c) = eng.vram_index().ivf_lists_snapshot();
+                assert_eq!(eng.vram_index().synced_concepts(), base_synced, "use_ivf={use_ivf} pass={pass}");
+                assert_eq!(lists, base_lists.as_slice(), "use_ivf={use_ivf} pass={pass} ivf_lists");
+                assert_eq!(r2c, base_r2c.as_slice(), "use_ivf={use_ivf} pass={pass} row_to_cluster");
+                assert_eq!(sem, base_sem, "use_ivf={use_ivf} pass={pass} sem vs base");
+                assert_eq!(sem, fresh_sem, "use_ivf={use_ivf} pass={pass} sem vs fresh");
+                assert_eq!(vis_r, base_vis, "use_ivf={use_ivf} pass={pass} vis vs base");
+                assert_eq!(ep.len(), base_ep.len());
+                for (a, b) in ep.iter().zip(base_ep.iter()) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "use_ivf={use_ivf} pass={pass} ep drift");
+                }
+                // Re-mutate after first restore to confirm `snap` itself was not aliased.
+                if pass == 0 {
+                    eng.memory.set_concept_embedding(first_cid, mk_vec(555));
+                    eng.vram_index.sync_modified_rows(&mut eng.memory);
+                    eng.vram_index.push_episode_with_timestamp(&mk_vec(666), 1_700_000_200);
+                }
+            }
         }
     }
 }
