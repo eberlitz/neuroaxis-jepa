@@ -311,8 +311,13 @@ def relative_pose_t2s(c2w_prev: np.ndarray, c2w_cur: np.ndarray) -> Optional[np.
 
 
 class M36dDataset(Dataset):
-    def __init__(self, root: str | Path, seq_len: int = SEQ_LEN):
-        self.files = sorted(str(p) for p in Path(root).rglob("*.m36d"))
+    def __init__(self, root: str | Path, seq_len: int = SEQ_LEN, photoreal_only: bool = False):
+        all_files = sorted(str(p) for p in Path(root).rglob("*.m36d"))
+        if photoreal_only:
+            # Exclude flat-shaded primitive synthetic sources (`mujoco`, `pinhole3d`).
+            keep_prefixes = ("movi_", "clevrer_", "tartanair_", "pointodyssey_")
+            all_files = [f for f in all_files if Path(f).name.startswith(keep_prefixes)]
+        self.files = all_files
         self.seq_len = seq_len
 
     def __len__(self) -> int:
@@ -1115,6 +1120,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--rebound-weight", type=float, default=0.0, help="0.0 = pure bottom-up photorealistic prediction")
     ap.add_argument("--cf-weight", type=float, default=0.35, help="Gentle foreground counterfactual margin weight")
+    ap.add_argument("--photoreal-only", action="store_true", help="Train only on photorealistic sources (movi/clevrer/tartanair/pointodyssey)")
     ap.add_argument("--verify-export-only", action="store_true")
     args = ap.parse_args()
 
@@ -1140,7 +1146,8 @@ def main() -> None:
         print(f"[verify] round-trip exact match: {b_in == b_out} ({len(b_out)} bytes)")
         return
 
-    ds = M36dDataset(args.train_dir, SEQ_LEN)
+    ds = M36dDataset(args.train_dir, SEQ_LEN, photoreal_only=args.photoreal_only)
+    print(f"[data] clips={len(ds)} photoreal_only={args.photoreal_only}", flush=True)
     dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
     total_steps = args.epochs * len(dl)
