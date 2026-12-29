@@ -69,10 +69,10 @@ DEPTH_HW = 64
 DEPTH_STATE_CH = 128
 POSE_DIM = 7
 
-# Frozen I-JEPA spatial tower constants
+# Frozen I-JEPA spatial tower constants (mirroring `vision_dual_tower.rs`)
 IJEPA_D_MODEL = 256
-IJEPA_N_HEADS = 8
-IJEPA_N_LAYERS = 4
+IJEPA_N_HEADS = 4
+IJEPA_N_LAYERS = 6
 IJEPA_D_FF = 1024
 
 M36D_FLAG_HAS_DEPTH_GT = 1 << 0
@@ -159,11 +159,20 @@ class NrubCheckpoint:
         magic, ver, meta_len = struct.unpack_from("<4sHI", raw, 0)
         if magic != b"NRUB" or ver != 1:
             raise ValueError(f"{path}: unexpected NRUB header magic={magic!r} ver={ver}")
-        self.data_start = 10 + meta_len
+        raw_end = 10 + meta_len
+        meta, _ = read_cbor(raw[10:raw_end])
+        # Burnpack NRUB v1 aligns tensor data start to a 256-byte boundary.
+        aligned_start = (raw_end + 255) & ~255
+        self.data_start = aligned_start
         self.header = raw[: self.data_start]
         self.payload = bytearray(raw[self.data_start :])
-        meta, _ = read_cbor(raw[10 : self.data_start])
         self.tensors: Dict[str, dict] = meta["tensors"]
+        max_end = max(v["data_offsets"][1] for v in self.tensors.values())
+        if len(self.payload) != max_end:
+            raise ValueError(
+                f"{path}: NRUB payload length mismatch {len(self.payload)} vs max_offset={max_end} "
+                f"(raw_end={raw_end}, aligned_start={aligned_start})"
+            )
 
     def get_numpy(self, name: str) -> np.ndarray:
         info = self.tensors[name]
