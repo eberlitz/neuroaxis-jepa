@@ -869,10 +869,25 @@ impl DorsalPose6DHead {
     }
 }
 
+/// Metadata-driven slot-binding normalization & background sink options (`M142-2a`, zero extra weights).
+///
+/// Defaults (`false`, `None`, `None`) match `M136`/`M139` Pass 12 checkpoints bit-for-bit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DorsalSlotBindConfig {
+    #[serde(default)]
+    pub spatial_demean: bool,
+    #[serde(default)]
+    pub qk_norm_tau: Option<f32>,
+    #[serde(default)]
+    pub null_sink_bias: Option<f32>,
+}
+
 /// Depth-guided 3D slot encoder (`SAVi++` `R-358`): binds `K=16` object-file slots from
 /// `[spatial_16 (320), log(d16) (1), sigma16 (1), ray_x (1), ray_y (1), c12 (12)] = 336` channels.
 #[derive(Module, Debug)]
 pub struct DorsalSlotEncoder3D {
+    #[module(skip)]
+    pub bind_cfg: DorsalSlotBindConfig,
     in_proj1: Linear,
     in_norm1: LayerNorm,
     in_proj2: Linear,
@@ -904,6 +919,7 @@ impl DorsalSlotEncoder3D {
         }
         let pq_init = vec![0.0_f32; PHYSICS_NUM_PATCHES * PHYSICS_DEC_DIM];
         Self {
+            bind_cfg: DorsalSlotBindConfig::default(),
             in_proj1: LinearConfig::new(PHYSICS_PATCH_DIM + 4 + 12, PHYSICS_SLOT_DIM).init(device),
             in_norm1: LayerNormConfig::new(PHYSICS_SLOT_DIM).init(device),
             in_proj2: LinearConfig::new(PHYSICS_SLOT_DIM, PHYSICS_SLOT_DIM).init(device),
@@ -945,10 +961,16 @@ impl DorsalSlotEncoder3D {
         let rx_t = grids.dx_256.clone() / f_px.clone();
         let ry_t = grids.dy_256.clone() / f_px;
 
+        let patches_in = if self.bind_cfg.spatial_demean {
+            let mean_p = patches_t.clone().mean_dim(1);
+            patches_t - mean_p
+        } else {
+            patches_t
+        };
         let c12_b = grids.c12.clone().repeat_dim(0, b);
         let inp = Tensor::cat(
             vec![
-                patches_t,
+                patches_in,
                 log_d,
                 sigma16_tok,
                 rx_t.clone(),
@@ -961,6 +983,17 @@ impl DorsalSlotEncoder3D {
         let h2 = self.in_norm2.forward(self.in_proj2.forward(h1));
         let k_feat = self.k_proj.forward(h2.clone());
         let v_feat = self.v_proj.forward(h2);
+        let kf_att = if self.bind_cfg.qk_norm_tau.is_some() {
+            let kn = k_feat
+                .clone()
+                .powf_scalar(2.0)
+                .sum_dim(2)
+                .sqrt()
+                .clamp_min(1e-6);
+            k_feat / kn
+        } else {
+            k_feat
+        };
 
         let mut slots = if let Some(ps) = prior_slots {
             self.slot_norm.forward(self.carry_proj.forward(ps))
@@ -971,8 +1004,24 @@ impl DorsalSlotEncoder3D {
         let mut last_masks = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, PHYSICS_NUM_PATCHES], &dev);
         for _ in 0..PHYSICS_SLOT_ITERS {
             let q = self.q_proj.forward(self.slot_norm.forward(slots.clone()));
-            let logits = q.matmul(k_feat.clone().swap_dims(1, 2)) * scale;
-            let attn = activation::softmax(logits, 1); // compete across K slots
+            let logits = if let Some(tau) = self.bind_cfg.qk_norm_tau {
+                let qn = q
+                    .clone()
+                    .powf_scalar(2.0)
+                    .sum_dim(2)
+                    .sqrt()
+                    .clamp_min(1e-6);
+                (q / qn).matmul(kf_att.clone().swap_dims(1, 2)) * tau
+            } else {
+                q.matmul(kf_att.clone().swap_dims(1, 2)) * scale
+            };
+            let attn = if let Some(sink_bias) = self.bind_cfg.null_sink_bias {
+                let sink = Tensor::<3>::full([b, 1, PHYSICS_NUM_PATCHES], sink_bias, &dev);
+                let full = activation::softmax(Tensor::cat(vec![logits, sink], 1), 1);
+                full.slice([0..b, 0..PHYSICS_NUM_SLOTS, 0..PHYSICS_NUM_PATCHES])
+            } else {
+                activation::softmax(logits, 1) // compete across K slots
+            };
             let w_norm = attn.clone() / (attn.clone().sum_dim(2) + 1e-5);
             let upd = w_norm.matmul(v_feat.clone());
             let cat = Tensor::cat(vec![upd, slots.clone()], 2);
@@ -1673,6 +1722,9 @@ impl Dorsal3dPhysicsWorldModel {
             "patch_dim": PHYSICS_PATCH_DIM,
             "num_slots": PHYSICS_NUM_SLOTS,
             "slot_dim": PHYSICS_SLOT_DIM,
+            "spatial_demean": self.slot_encoder.bind_cfg.spatial_demean,
+            "qk_norm_tau": self.slot_encoder.bind_cfg.qk_norm_tau,
+            "null_sink_bias": self.slot_encoder.bind_cfg.null_sink_bias,
             "params": self.param_count(),
             "refs": ["R-109", "R-182", "R-338", "R-339", "R-340", "R-348", "R-349", "R-353", "R-355", "R-356", "R-357", "R-358", "R-359"],
         });
@@ -1683,7 +1735,16 @@ impl Dorsal3dPhysicsWorldModel {
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+        let mut loaded = load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)?;
+        let meta_path = path.with_extension("meta.json");
+        if meta_path.is_file() {
+            let body = fs::read_to_string(&meta_path)
+                .map_err(|e| WorkspaceError::Store(format!("read {}: {e}", meta_path.display())))?;
+            let cfg: DorsalSlotBindConfig = serde_json::from_str(&body)
+                .map_err(|e| WorkspaceError::Store(format!("parse {}: {e}", meta_path.display())))?;
+            loaded.slot_encoder.bind_cfg = cfg;
+        }
+        Ok(loaded)
     }
 }
 
@@ -3499,5 +3560,114 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_lm <= 1e-6, "landmark desc max_diff={max_lm}");
+    }
+
+    #[test]
+    fn m142_2a_slot_bind_config_metadata_roundtrip_and_nullsink_math() {
+        let dev = Device::flex();
+        let grids = PhysicsStaticGrids::new(&dev);
+        let mut model = Dorsal3dPhysicsWorldModel::new(&dev);
+
+        let patches_raw: Vec<f32> = (0..(PHYSICS_NUM_PATCHES * PHYSICS_PATCH_DIM))
+            .map(|i| ((i as f32) * 0.037).sin() * 0.4)
+            .collect();
+        let patches_shifted: Vec<f32> = patches_raw.iter().map(|v| v + 3.7).collect();
+        let d16 = Tensor::<3>::full([1, PHYSICS_NUM_PATCHES, 1], 0.5, &dev);
+        let s16 = Tensor::<3>::full([1, PHYSICS_NUM_PATCHES, 1], 0.9, &dev);
+        let focal = Tensor::<2>::full([1, 1], 0.85, &dev);
+        let p_t = Tensor::<3>::from_data(
+            TensorData::new(patches_raw, [1, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM]),
+            &dev,
+        );
+        let p_shift_t = Tensor::<3>::from_data(
+            TensorData::new(patches_shifted, [1, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM]),
+            &dev,
+        );
+
+        // 1. Default config (Pass 12 compat): masks sum across K slots to 1.0 per patch.
+        let (_, _, masks_def) = model.slot_encoder.bind_3d_slots(
+            p_t.clone(),
+            d16.clone(),
+            s16.clone(),
+            None,
+            focal.clone(),
+            &grids,
+        );
+        let def_sums = masks_def
+            .sum_dim(1)
+            .try_into_data()
+            .expect("def sums")
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("def sums vec");
+        for &s in &def_sums {
+            assert!((s - 1.0).abs() <= 1e-5, "default mask sum={s}");
+        }
+
+        // 2. M142-2a config: sink absorbs mass (< 1.0) & spatial demean cancels constant +3.7 bias.
+        let cfg = DorsalSlotBindConfig {
+            spatial_demean: true,
+            qk_norm_tau: Some(20.0),
+            null_sink_bias: Some(10.0),
+        };
+        model.slot_encoder.bind_cfg = cfg;
+        let (sl1, xyz1, m1) = model.slot_encoder.bind_3d_slots(
+            p_t.clone(),
+            d16.clone(),
+            s16.clone(),
+            None,
+            focal.clone(),
+            &grids,
+        );
+        let (sl2, xyz2, m2) = model.slot_encoder.bind_3d_slots(
+            p_shift_t,
+            d16.clone(),
+            s16.clone(),
+            None,
+            focal.clone(),
+            &grids,
+        );
+        let m1_sums = m1
+            .clone()
+            .sum_dim(1)
+            .try_into_data()
+            .expect("m1 sums")
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("m1 sums vec");
+        assert!(
+            m1_sums.iter().all(|&s| s < 1.0 - 1e-4 && s > 0.0),
+            "expected NullSink to absorb mass, min={} max={}",
+            m1_sums.iter().copied().fold(f32::INFINITY, f32::min),
+            m1_sums.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+        );
+        let max_d = |a: Tensor<3>, b: Tensor<3>| -> f32 {
+            a.sub(b)
+                .abs()
+                .max()
+                .into_scalar()
+        };
+        let d_sl = max_d(sl1.clone(), sl2);
+        let d_xyz = max_d(xyz1.clone(), xyz2);
+        let d_m = max_d(m1.clone(), m2);
+        assert!(d_sl <= 2e-5, "spatial_demean slot invariance diff={d_sl}");
+        assert!(d_xyz <= 2e-5, "spatial_demean xyz invariance diff={d_xyz}");
+        assert!(d_m <= 2e-5, "spatial_demean mask invariance diff={d_m}");
+
+        // 3. save_checkpoint -> load_checkpoint roundtrip preserves bind_cfg & forward output.
+        let tmp_dir = std::env::temp_dir().join(format!("m142_2a_rt_{}", std::process::id()));
+        let ckpt = tmp_dir.join("dorsal_3d_physics_512d.bpk");
+        model.save_checkpoint(&ckpt).expect("save ckpt");
+        let reloaded = Dorsal3dPhysicsWorldModel::new(&dev)
+            .load_checkpoint(&ckpt)
+            .expect("load ckpt");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(reloaded.slot_encoder.bind_cfg, cfg);
+        let (sl_r, xyz_r, m_r) = reloaded
+            .slot_encoder
+            .bind_3d_slots(p_t, d16, s16, None, focal, &grids);
+        assert!(max_d(sl1, sl_r) <= 1e-5, "reloaded slot mismatch");
+        assert!(max_d(xyz1, xyz_r) <= 1e-5, "reloaded xyz mismatch");
+        assert!(max_d(m1, m_r) <= 1e-5, "reloaded mask mismatch");
     }
 }
