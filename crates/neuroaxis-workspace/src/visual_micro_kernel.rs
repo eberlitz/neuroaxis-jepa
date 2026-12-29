@@ -4412,7 +4412,7 @@ fn synthesize_micro_single_stage(
             }
             if let Some(ref ar) = assoc_res {
                 if assoc_conf > 1e-4 && mc.score < 0.98 {
-                    let op_a = expr_head_proposer_score(&mc.expr, &ar.scores);
+                    let op_a = expr_head_proposer_score(&mc.expr, &ar.scores).clamp(0.48, 0.92);
                     mc.score = (mc.score + 0.03 * assoc_conf * (op_a - 0.5)).min(0.975);
                 }
             }
@@ -5669,6 +5669,9 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
                     let Some(prog) = library.get(cid) else {
                         continue;
                     };
+                    if prog.support == 0 {
+                        continue;
+                    }
                     let expr = if prog.arity == 1 {
                         ConceptExpr::Call {
                             concept: prog.concept_id,

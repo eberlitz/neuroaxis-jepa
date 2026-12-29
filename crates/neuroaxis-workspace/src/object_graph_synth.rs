@@ -2786,7 +2786,11 @@ fn build_macro_arg_sets(
                 }
             }
         }
-        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        cands.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.canonical_signature(0).cmp(&b.1.canonical_signature(0)))
+        });
         cands.into_iter().take(12).map(|(_, e)| e).collect()
     };
 
@@ -2937,7 +2941,11 @@ fn build_macro_arg_sets(
                 },
             ));
         }
-        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        cands.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.1.canonical_signature(0).cmp(&b.1.canonical_signature(0)))
+        });
         cands.into_iter().take(12).map(|(_, e)| e).collect()
     };
 
@@ -3142,9 +3150,6 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
         });
     let root_assoc_conf = root_assoc.as_ref().map(|r| r.confidence).unwrap_or(0.0);
     let use_assoc = root_assoc.is_some();
-    let assoc_top_skill_set: Option<HashSet<ConceptId>> = root_assoc
-        .as_ref()
-        .map(|r| r.top_skills.iter().map(|&(c, _)| c).collect());
 
     let goal_fast_vecs: Vec<Vec<f32>> = train
         .iter()
@@ -3362,7 +3367,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
         let assoc_term = root_assoc
             .as_ref()
             .and_then(|r| r.scores.get(&p.concept_id).copied())
-            .map(|a| 0.55 * (a - 0.5))
+            .map(|a| 0.35 * (a.clamp(0.48, 0.92) - 0.5))
             .unwrap_or(0.0);
         let cos_delta = cosine_delta_prefix(&task_delta, &p.effect_delta_vec);
         let hjepa_gain = if use_jepa {
@@ -3385,9 +3390,9 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             + 0.06 * (p.abstraction_level as f32)
             + 0.01 * p.mdl_gain.min(20.0)
     };
-    let skill_admitted = |cid: ConceptId| -> bool {
-        match assoc_top_skill_set.as_ref() {
-            Some(set) => set.contains(&cid),
+    let micro_skill_admitted = |cid: ConceptId| -> bool {
+        match root_assoc.as_ref() {
+            Some(ra) => ra.scores.get(&cid).copied().unwrap_or(0.0) > 0.50,
             None => true,
         }
     };
@@ -3409,10 +3414,11 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             && !library.is_tombstoned(&p.canonical_signature())
             && p.arity == 1
             && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
-            && skill_admitted(p.concept_id)
         {
             if is_micro_prog(p) {
-                ranked_micro_a1.push((p.concept_id, score_macro(p)));
+                if micro_skill_admitted(p.concept_id) {
+                    ranked_micro_a1.push((p.concept_id, score_macro(p)));
+                }
             } else {
                 ranked_og_a1.push((p.concept_id, score_macro(p)));
             }
@@ -3436,10 +3442,11 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             && p.arity >= 2
             && p.arity <= 3
             && prog_return_kind(p, reg, library) == MacroReturnKind::Grid
-            && skill_admitted(p.concept_id)
         {
             if is_micro_prog(p) {
-                ranked_micro_param.push((p.concept_id, score_macro(p)));
+                if micro_skill_admitted(p.concept_id) {
+                    ranked_micro_param.push((p.concept_id, score_macro(p)));
+                }
             } else {
                 ranked_og_param.push((p.concept_id, score_macro(p)));
             }
@@ -3464,13 +3471,10 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
     top_macros.extend(
         ranked_og_param
             .into_iter()
-            .take(if use_assoc { 4 } else { 8 })
+            .take(8)
             .chain(ranked_micro_param.into_iter().take(2))
             .map(|(c, _)| c),
     );
-    if use_assoc {
-        top_macros.truncate(assoc_mem.map(|(_, c)| c.top_k_skills).unwrap_or(6));
-    }
     let mut ranked_obj_macros: Vec<(ConceptId, f32)> = library
         .programs
         .iter()
@@ -3480,7 +3484,6 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                 && p.arity >= 1
                 && p.arity <= 3
                 && prog_return_kind(p, reg, library) == MacroReturnKind::ObjList
-                && skill_admitted(p.concept_id)
         })
         .map(|p| (p.concept_id, score_macro(p)))
         .collect();
@@ -3529,7 +3532,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
         let cid = reg.cid(op);
         let p_mlp = prop_scores.get(&cid).copied().unwrap_or(0.5);
         if let Some(ref ra) = root_assoc {
-            let p_assoc = ra.scores.get(&cid).copied().unwrap_or(0.5);
+            let p_assoc = ra.scores.get(&cid).copied().unwrap_or(0.5).clamp(0.48, 0.92);
             if use_jepa {
                 0.75 * p_assoc + 0.25 * p_mlp
             } else {
@@ -3572,7 +3575,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
             } else {
                 0.0
             };
-            let w = if use_assoc { 0.06 } else { 0.025 };
+            let w = 0.025;
             val_term - w * steer_conf * (prior - 0.5)
         } else {
             0.0
@@ -3790,7 +3793,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         root_p
                     };
                     if let Some((ref amap, _)) = step_assoc_ref {
-                        let a_p = amap.get(&cid).copied().unwrap_or(0.5);
+                        let a_p = amap.get(&cid).copied().unwrap_or(0.5).clamp(0.48, 0.92);
                         if use_jepa {
                             0.75 * a_p + 0.25 * mlp_p
                         } else {
@@ -4223,8 +4226,11 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                         }
                     }
                     if !hit_cap {
-                        obj_macro_cands
-                            .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                        obj_macro_cands.sort_by(|a, b| {
+                            a.0.partial_cmp(&b.0)
+                                .unwrap_or(Ordering::Equal)
+                                .then_with(|| a.3.canonical_signature(0).cmp(&b.3.canonical_signature(0)))
+                        });
                         for (_, h_val, lists, expr, seg_m, prior) in
                             obj_macro_cands.into_iter().take(1)
                         {
@@ -4373,7 +4379,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                     let pr = step_op_prior(op);
                     let rk = h_next
                         - if use_assoc {
-                            0.06 * eff_step_conf * (pr - 0.5)
+                            0.025 * eff_step_conf * (pr - 0.5)
                         } else if use_jepa {
                             0.025 * step_trust * (pr - 0.5)
                         } else {
@@ -4417,8 +4423,11 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                 // M129g Pass 2: push at most 1 deferred non-exact Grid->Grid macro intermediate at
                 // depth 1 with priority depth 2 (zero frontier bloat).
                 if !pending_grid_macro_cands.is_empty() && exact_attempts.len() < 16 {
-                    pending_grid_macro_cands
-                        .sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+                    pending_grid_macro_cands.sort_by(|a, b| {
+                        a.0.partial_cmp(&b.0)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| a.2.canonical_signature(0).cmp(&b.2.canonical_signature(0)))
+                    });
                     for (_, next_gs, call, inv, prior) in
                         pending_grid_macro_cands.into_iter().take(1)
                     {
@@ -4515,7 +4524,7 @@ pub(crate) fn synthesize_concept_arc_expr_with_micro(
                     let cid = reg.cid(op);
                     let p_mlp = prop_scores.get(&cid).copied().unwrap_or(0.5);
                     if let Some(ref amap) = obj_assoc_map {
-                        let p_a = amap.get(&cid).copied().unwrap_or(0.5);
+                        let p_a = amap.get(&cid).copied().unwrap_or(0.5).clamp(0.48, 0.92);
                         if use_jepa {
                             0.75 * p_a + 0.25 * p_mlp
                         } else {

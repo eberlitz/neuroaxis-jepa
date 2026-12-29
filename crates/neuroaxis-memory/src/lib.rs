@@ -2247,13 +2247,13 @@ impl AssociativeMemory {
         let n_ex = bank.scales.len();
         let has_ex = n_ex > 0;
         let mut hopfield_scores: HashMap<ConceptId, f32> = HashMap::new();
-        let mut ex_top1_raw = 0.0f32;
-        let mut ex_top1_csls = 0.0f32;
+        let mut has_wake_ex = false;
+        let mut wake_top1_raw = f32::NEG_INFINITY;
+        let mut wake_op_cids: HashSet<ConceptId> = HashSet::new();
         let mut all_cids: HashSet<ConceptId> = HashSet::new();
 
         if has_ex {
             let prev_raw = prev_op.map(|c| c.0).unwrap_or(0);
-            let mut top_rk_q: Vec<f32> = Vec::with_capacity(11);
             let mut top_m: Vec<(f32, f32, f32, usize)> = Vec::with_capacity(65);
             for i in 0..n_ex {
                 let s = i * dim;
@@ -2262,11 +2262,14 @@ impl AssociativeMemory {
                     break;
                 }
                 let raw_sim = dot_i16_i8(q16, q_scale, &bank.keys_i8[s..e], bank.scales[i]);
-                if top_rk_q.len() < 10 || raw_sim > top_rk_q[top_rk_q.len() - 1] {
-                    let pos = top_rk_q.partition_point(|&v| v > raw_sim);
-                    top_rk_q.insert(pos, raw_sim);
-                    if top_rk_q.len() > 10 {
-                        top_rk_q.pop();
+                let is_wake = !bank.is_imagination.get(i).copied().unwrap_or(false);
+                if is_wake {
+                    has_wake_ex = true;
+                    if raw_sim > wake_top1_raw {
+                        wake_top1_raw = raw_sim;
+                    }
+                    if let Some(&nxt) = bank.next_ops.get(i) {
+                        wake_op_cids.insert(ConceptId(nxt));
                     }
                 }
                 let rk_e = if use_csls {
@@ -2291,15 +2294,6 @@ impl AssociativeMemory {
                         top_m.pop();
                     }
                 }
-            }
-            let rk_q = if top_rk_q.is_empty() {
-                0.0
-            } else {
-                top_rk_q.iter().sum::<f32>() / top_rk_q.len() as f32
-            };
-            if let Some(&(_, r1, rk1, _)) = top_m.first() {
-                ex_top1_raw = r1;
-                ex_top1_csls = 2.0 * r1 - rk_q - rk1;
             }
             if !top_m.is_empty() {
                 let b_eff = beta.clamp(0.5, 40.0);
@@ -2341,12 +2335,11 @@ impl AssociativeMemory {
         let n_pr = bank.proto_cids.len();
         let has_pr = n_pr > 0;
         let mut slab_scores: HashMap<ConceptId, f32> = HashMap::new();
-        let mut slab_top1_raw = 0.0f32;
-        let mut slab_top1_csls = 0.0f32;
         if has_pr {
             let mut raw_sims: Vec<(ConceptId, f32)> = Vec::with_capacity(n_pr);
             let mut top_rk_prim: Vec<f32> = Vec::with_capacity(11);
-            let mut top_rk_skill: Vec<f32> = Vec::with_capacity(11);
+            let mut top_rk_wake_skill: Vec<f32> = Vec::with_capacity(11);
+            let mut top_rk_dream_skill: Vec<f32> = Vec::with_capacity(11);
             for pi in 0..n_pr {
                 let s = pi * dim;
                 let e = s + dim;
@@ -2363,7 +2356,11 @@ impl AssociativeMemory {
                 raw_sims.push((cid, sim));
                 all_cids.insert(cid);
                 let target_rk = if skill_ids.is_some_and(|ss| ss.contains(&cid)) {
-                    &mut top_rk_skill
+                    if wake_op_cids.contains(&cid) {
+                        &mut top_rk_wake_skill
+                    } else {
+                        &mut top_rk_dream_skill
+                    }
                 } else {
                     &mut top_rk_prim
                 };
@@ -2385,17 +2382,24 @@ impl AssociativeMemory {
             } else {
                 top_rk_prim.iter().sum::<f32>() / top_rk_prim.len() as f32
             };
-            let rk_q_skill = if top_rk_skill.len() < 2 {
+            let rk_q_wake_skill = if top_rk_wake_skill.len() < 2 {
                 rk_q_prim
             } else {
-                top_rk_skill.iter().sum::<f32>() / top_rk_skill.len() as f32
+                top_rk_wake_skill.iter().sum::<f32>() / top_rk_wake_skill.len() as f32
             };
-            let mut best_csls = f32::NEG_INFINITY;
-            let mut best_raw = f32::NEG_INFINITY;
+            let rk_q_dream_skill = if top_rk_dream_skill.len() < 2 {
+                rk_q_prim
+            } else {
+                top_rk_dream_skill.iter().sum::<f32>() / top_rk_dream_skill.len() as f32
+            };
             for (cid, sim) in raw_sims {
                 let rk_c = if use_csls { bank.concept_rk_of(cid) } else { 0.0 };
                 let rk_q_use = if skill_ids.is_some_and(|ss| ss.contains(&cid)) {
-                    rk_q_skill
+                    if wake_op_cids.contains(&cid) {
+                        rk_q_wake_skill
+                    } else {
+                        rk_q_dream_skill
+                    }
                 } else {
                     rk_q_prim
                 };
@@ -2404,19 +2408,7 @@ impl AssociativeMemory {
                 } else {
                     sim
                 };
-                if sim > best_raw {
-                    best_raw = sim;
-                }
-                if csls > best_csls {
-                    best_csls = csls;
-                }
                 slab_scores.insert(cid, sigmoid(4.0 * csls));
-            }
-            if best_raw.is_finite() {
-                slab_top1_raw = best_raw;
-            }
-            if best_csls.is_finite() {
-                slab_top1_csls = best_csls;
             }
         }
 
@@ -2436,7 +2428,9 @@ impl AssociativeMemory {
                             *out.entry(tgt).or_insert(0.0) += w;
                         }
                     }
-                    out.into_iter().collect()
+                    let mut res: Vec<(ConceptId, f32)> = out.into_iter().collect();
+                    res.sort_by_key(|&(c, _)| c);
+                    res
                 };
                 let nbrs1 = collect_nbrs(p_cid);
                 let w1_sum: f32 = nbrs1.iter().map(|&(_, w)| w).sum();
@@ -2499,20 +2493,12 @@ impl AssociativeMemory {
             scores.insert(cid, sc);
         }
 
-        let confidence = if has_ex {
-            let margin = if use_csls {
-                ex_top1_csls
-            } else {
-                ex_top1_raw - 0.25
-            };
-            ((margin + 0.15) / 0.55).clamp(0.0, 1.0)
-        } else if has_pr {
-            let margin = if use_csls {
-                slab_top1_csls
-            } else {
-                slab_top1_raw - 0.25
-            };
-            ((margin + 0.15) / 0.55).clamp(0.0, 1.0)
+        // R-342 / R-329: Calibrate OOD search confidence strictly from real Wake exemplar cosine
+        // similarity (`!is_imagination`), mirroring `JepaProgramProposer::ood_trust`. CSLS remains
+        // active for operator ranking, while OOD trust is neither inflated by dreams nor crushed
+        // by dense in-distribution clusters.
+        let confidence = if has_wake_ex && wake_top1_raw.is_finite() {
+            ((wake_top1_raw - 0.50) / 0.35).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -2521,23 +2507,58 @@ impl AssociativeMemory {
         if top_k_skills > 0 {
             if let Some(sids) = skill_ids {
                 let thresh = 0.50f32;
+                let mut wake_cands: Vec<(ConceptId, f32)> = Vec::new();
+                let mut dream_cands: Vec<(ConceptId, f32)> = Vec::new();
                 for &sid in sids {
                     let sc = scores.get(&sid).copied().unwrap_or(0.0);
                     if sc > thresh {
-                        top_skills.push((sid, sc));
+                        if wake_op_cids.contains(&sid) {
+                            wake_cands.push((sid, sc));
+                        } else {
+                            dream_cands.push((sid, sc));
+                        }
                     }
                 }
-                top_skills.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                if top_skills.is_empty() && sids.len() <= 6 {
-                    let mut fallback: Vec<(ConceptId, f32)> = sids
-                        .iter()
-                        .map(|&sid| (sid, scores.get(&sid).copied().unwrap_or(0.0)))
-                        .collect();
-                    fallback.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    fallback.truncate(2.min(top_k_skills));
-                    top_skills = fallback;
+                let cmp_desc = |a: &(ConceptId, f32), b: &(ConceptId, f32)| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                };
+                wake_cands.sort_by(cmp_desc);
+                dream_cands.sort_by(cmp_desc);
+                if !wake_cands.is_empty() && !dream_cands.is_empty() {
+                    let wake_quota = ((top_k_skills * 2) / 3).max(1);
+                    let dream_quota = top_k_skills.saturating_sub(wake_quota);
+                    let w_take = wake_cands.len().min(wake_quota);
+                    let d_take = dream_cands.len().min(dream_quota);
+                    top_skills.extend_from_slice(&wake_cands[..w_take]);
+                    top_skills.extend_from_slice(&dream_cands[..d_take]);
+                    let mut rem = top_k_skills.saturating_sub(top_skills.len());
+                    if rem > 0 && w_take < wake_cands.len() {
+                        let extra = (wake_cands.len() - w_take).min(rem);
+                        top_skills.extend_from_slice(&wake_cands[w_take..w_take + extra]);
+                        rem -= extra;
+                    }
+                    if rem > 0 && d_take < dream_cands.len() {
+                        let extra = (dream_cands.len() - d_take).min(rem);
+                        top_skills.extend_from_slice(&dream_cands[d_take..d_take + extra]);
+                    }
+                    top_skills.sort_by(cmp_desc);
                 } else {
-                    top_skills.truncate(top_k_skills);
+                    top_skills = if !wake_cands.is_empty() {
+                        wake_cands
+                    } else {
+                        dream_cands
+                    };
+                    if top_skills.is_empty() && sids.len() <= 6 {
+                        let mut fallback: Vec<(ConceptId, f32)> = sids
+                            .iter()
+                            .map(|&sid| (sid, scores.get(&sid).copied().unwrap_or(0.0)))
+                            .collect();
+                        fallback.sort_by(cmp_desc);
+                        fallback.truncate(2.min(top_k_skills));
+                        top_skills = fallback;
+                    } else {
+                        top_skills.truncate(top_k_skills);
+                    }
                 }
             }
         }
@@ -17665,6 +17686,10 @@ mod m97_priming_tests {
         );
 
         let before = mem.retrieve_hopfield_operators(&q, Some(op_a), 12.0, true, true, None, 0);
+        assert_eq!(
+            before.confidence, 0.0,
+            "R-342: dream-only bank must yield 0.0 confidence"
+        );
         let tmp = std::env::temp_dir().join(format!(
             "neuroaxis_m129k2_cbor_{}.cbor",
             std::process::id()
@@ -17684,5 +17709,115 @@ mod m97_priming_tests {
         }
         assert!(reloaded.episodes.is_empty());
         assert!(reloaded.relations_for(op_a).is_empty());
+    }
+
+    #[test]
+    fn m129k_fix_wake_only_confidence_and_partitioned_skill_quota() {
+        let dim = 64;
+        let mut mem = AssociativeMemory::new(dim);
+        let mut skill_ids: HashSet<ConceptId> = HashSet::new();
+        let mut dream_skills: Vec<ConceptId> = Vec::new();
+        let mut wake_skills: Vec<ConceptId> = Vec::new();
+
+        let mut q = vec![0.0f32; dim];
+        q[0] = 1.0;
+        let mut q_ood = vec![0.0f32; dim];
+        q_ood[dim - 1] = 1.0;
+
+        // 8 Dream-only skills matching `q` closely (higher raw weight than Wake so unpartitioned
+        // top-K = 6 would evict all 3 Wake skills).
+        for i in 0..8usize {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Action,
+                    PartOfSpeech::Verb,
+                    None,
+                    deterministic_unit_vec(200 + i as u64, dim),
+                    None,
+                    1,
+                )
+                .expect("dream skill");
+            let mut v = q.clone();
+            v[1 + i] = 0.05;
+            let vn = l2_normalize(&v);
+            mem.set_operator_prototype(cid, &vn);
+            mem.record_hopfield_step(&vn, None, cid, 1.5, true);
+            skill_ids.insert(cid);
+            dream_skills.push(cid);
+        }
+        // Add orthogonal Dream background on a non-skill operator so CSLS cohort radii remain realistic.
+        let bg_op = mem
+            .insert_concept(
+                SemanticCategory::Action,
+                PartOfSpeech::Verb,
+                None,
+                deterministic_unit_vec(250, dim),
+                None,
+                1,
+            )
+            .expect("bg op");
+        for i in 0..16usize {
+            let mut bg = vec![0.0f32; dim];
+            bg[16 + (i % 32)] = 1.0;
+            mem.record_hopfield_step(&bg, None, bg_op, 0.25, true);
+        }
+        mem.rebuild_hopfield_csls_cohorts(6);
+
+        let dream_only =
+            mem.retrieve_hopfield_operators(&q, None, 12.0, true, false, Some(&skill_ids), 6);
+        assert_eq!(
+            dream_only.confidence, 0.0,
+            "R-342: dream-only bank must return 0.0 confidence even on near-exact match"
+        );
+
+        // 3 Wake-backed skills slightly further from `q` than the 8 Dream skills.
+        for i in 0..3usize {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Action,
+                    PartOfSpeech::Verb,
+                    None,
+                    deterministic_unit_vec(300 + i as u64, dim),
+                    None,
+                    1,
+                )
+                .expect("wake skill");
+            let mut v = q.clone();
+            v[9 + i] = 0.15;
+            let vn = l2_normalize(&v);
+            mem.set_operator_prototype(cid, &vn);
+            mem.record_hopfield_step(&vn, None, cid, 1.0, false);
+            skill_ids.insert(cid);
+            wake_skills.push(cid);
+        }
+        mem.rebuild_hopfield_csls_cohorts(6);
+
+        let id_res =
+            mem.retrieve_hopfield_operators(&q, None, 12.0, true, false, Some(&skill_ids), 6);
+        assert!(
+            id_res.confidence > 0.7,
+            "ID Wake query must have confidence > 0.7, got {}",
+            id_res.confidence
+        );
+        assert!(
+            id_res.top_skills.len() <= 6,
+            "top_skills must respect top_k_skills = 6, got {}",
+            id_res.top_skills.len()
+        );
+        for &ws in &wake_skills {
+            assert!(
+                id_res.top_skills.iter().any(|&(c, _)| c == ws),
+                "Wake-backed skill {ws:?} must survive partitioned top_k_skills = 6 quota alongside 8 Dream skills (got {:?})",
+                id_res.top_skills
+            );
+        }
+
+        let ood_res =
+            mem.retrieve_hopfield_operators(&q_ood, None, 12.0, true, false, Some(&skill_ids), 6);
+        assert_eq!(
+            ood_res.confidence, 0.0,
+            "Orthogonal OOD query must return 0.0 confidence, got {}",
+            ood_res.confidence
+        );
     }
 }

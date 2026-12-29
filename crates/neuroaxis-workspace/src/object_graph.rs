@@ -210,7 +210,7 @@ impl VisualObject {
     }
 
     pub fn from_cells_with_mode(
-        cells: Vec<(usize, usize, u8)>,
+        mut cells: Vec<(usize, usize, u8)>,
         grid_h: usize,
         grid_w: usize,
         bg: u8,
@@ -219,6 +219,7 @@ impl VisualObject {
         if cells.is_empty() {
             return None;
         }
+        cells.sort_unstable();
         let mut min_r = grid_h;
         let mut max_r = 0usize;
         let mut min_c = grid_w;
@@ -4974,14 +4975,15 @@ fn encode_grid_topo_summary(grid: &Grid, bg: u8) -> GridTopoSummary {
     }
 }
 
-/// Full `512d` residual & topological transformation descriptor (`M129k-1`).
+/// Full `512d` pure-delta residual & topological transformation descriptor (`M129k-1`, `R-329`).
 ///
 /// Shares one exact metric space across root tasks (`task_graph_delta_512d`), intermediate
 /// search residuals `(S_t -> Goal)`, Dream/Play step keys, and operator `effect_delta_vec` rows.
-/// Dims `0..128` store mean `z_out - z_in`, `128..256` store `0.45 * z_in`, `256..384` store
-/// `0.45 * z_out`, `384..396` store structural constraint flags, and `396..512` (116d) store
-/// L2-balanced Euler/enclosure, symmetry, ray-gap, 2D periodic autocorrelation, component
-/// count/size/color/quantile, and signed `4x4` spatial diff channels.
+/// Dims `0..120` store mean `z_out - z_in`, `120..128` store compact pure-delta structural
+/// constraint channels matching `task_pure_delta_128d`, `128..396` remain strictly `0.0`
+/// (excluding uncentered scene appearance so Hopfield retrieves by transformation delta, `R-329`),
+/// and `396..512` (116d) store L2-balanced Euler/enclosure, symmetry, ray-gap, 2D periodic
+/// autocorrelation, component count/size/color/quantile, and signed `4x4` spatial diff channels.
 pub fn encode_residual_512d(cur_grids: &[Grid], goal_grids: &[Grid]) -> Vec<f32> {
     let n = cur_grids.len().min(goal_grids.len());
     if n == 0 {
@@ -5003,11 +5005,12 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
     let mut ctx = vec![0.0f32; DEFAULT_CONCEPT_DIM];
     let mut tail = [0.0f32; 116];
 
-    let mut all_same_dims = true;
     let mut all_smaller = true;
     let mut all_larger = true;
     let mut all_1x1 = true;
-    let mut const_1x_w: Option<usize> = Some(pairs[0].1.width);
+    let mut all_height_1 = true;
+    let mut all_width_1 = true;
+    let mut fg_ratio_delta = 0.0f32;
     let mut any_new_color = false;
     let mut has_divider_all = true;
     let mut has_hollow_all = true;
@@ -5023,20 +5026,16 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
         let so = encode_grid_topo_summary(go, bg);
         for d in 0..120 {
             ctx[d] += (so.z120[d] - si.z120[d]) * inv;
-            ctx[128 + d] += 0.20 * si.z120[d] * inv;
-            ctx[256 + d] += 0.20 * so.z120[d] * inv;
         }
 
         let same_dim = gi.height == go.height && gi.width == go.width;
         let smaller = go.height < gi.height || go.width < gi.width;
         let larger = go.height > gi.height || go.width > gi.width;
-        all_same_dims &= same_dim;
         all_smaller &= smaller && !larger;
         all_larger &= larger && !smaller;
         all_1x1 &= go.height == 1 && go.width == 1;
-        if go.height != 1 || const_1x_w != Some(go.width) {
-            const_1x_w = None;
-        }
+        all_height_1 &= go.height == 1;
+        all_width_1 &= go.width == 1;
         has_divider_all &= si.has_divider;
         has_hollow_all &= si.has_hollow;
         let tile_h2 = go.height == gi.height && go.width == gi.width * 2;
@@ -5052,6 +5051,8 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
         }
         let in_fg = gi.fg_count(bg);
         let out_fg = go.fg_count(obg);
+        fg_ratio_delta +=
+            (out_fg as f32 - in_fg as f32) / (in_fg.max(out_fg).max(1) as f32) * inv;
         same_pal_drop &= same_dim && (so.color_mask & !si.color_mask) == 0 && out_fg < in_fg;
 
         // Same-dim cell diff stats
@@ -5276,19 +5277,17 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
         }
     }
 
-    // Slots 384..396: explicit structural constraint indicators (scaled so tail invariants lead).
-    ctx[384] = if all_same_dims { 0.35 } else { 0.0 };
-    ctx[385] = if all_smaller { 0.35 } else { 0.0 };
-    ctx[386] = if all_larger { 0.35 } else { 0.0 };
-    ctx[387] = if all_1x1 { 0.35 } else { 0.0 };
-    ctx[388] = if const_1x_w.is_some() { 0.35 } else { 0.0 };
-    ctx[389] = if any_new_color { 0.35 } else { 0.0 };
-    ctx[390] = if has_divider_all { 0.35 } else { 0.0 };
-    ctx[391] = if has_hollow_all { 0.35 } else { 0.0 };
-    ctx[392] = if all_tile_h2 { 0.35 } else { 0.0 };
-    ctx[393] = if all_tile_v2 { 0.35 } else { 0.0 };
-    ctx[394] = if all_tile_2x2 { 0.35 } else { 0.0 };
-    ctx[395] = if same_pal_drop { 0.35 } else { 0.0 };
+    // Slots 120..128: compact pure-delta structural constraints matching `task_pure_delta_128d`
+    // (`128..396` stays strictly zero so Hopfield retrieves by transformation delta, R-329).
+    ctx[120] = (all_smaller as i32 - all_larger as i32) as f32 * 0.35;
+    ctx[121] = if all_1x1 { 0.35 } else { 0.0 };
+    ctx[122] = if all_height_1 { 0.35 } else { 0.0 };
+    ctx[123] = if all_width_1 { 0.35 } else { 0.0 };
+    ctx[124] = if any_new_color { 0.35 } else { 0.0 };
+    ctx[125] = if same_pal_drop { 0.35 } else { 0.0 };
+    ctx[126] = if all_tile_h2 || all_tile_v2 || all_tile_2x2 { 0.35 } else { 0.0 };
+    ctx[127] = (if has_divider_all || has_hollow_all { 0.20 } else { 0.0 })
+        + fg_ratio_delta * 0.35;
 
     // Balance the 116d topological tail to norm 1.60 so transformation invariants lead cosine!
     let tnorm = tail.iter().map(|&x| x * x).sum::<f32>().sqrt();
@@ -5301,8 +5300,8 @@ fn encode_residual_512d_refs(pairs: &[(&Grid, &Grid)]) -> Vec<f32> {
     l2_normalize(&ctx)
 }
 
-/// Factorized `512d` task-context descriptor combining `z_in`, `z_out`, `z_out - z_in`,
-/// structural constraint indicators, and full `396..512` topological/relational residuals
+/// Pure-delta `512d` task descriptor combining `0..128` signed delta/structural channels
+/// and `396..512` topological/relational residuals (`128..396` strictly zero, `R-329`)
 /// strictly from `task.train` (`M129k-1`, zero eval leakage).
 pub fn task_graph_delta_512d(train: &[GridPair]) -> Vec<f32> {
     if train.is_empty() {
@@ -6509,6 +6508,10 @@ mod tests {
             assert!((norm - 1.0).abs() < 1e-4, "expected unit norm, got {norm}");
             let tail_l2: f32 = v[396..512].iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!(tail_l2 > 0.25, "expected active 396..512 tail, got {tail_l2}");
+            assert!(
+                v[128..396].iter().all(|&x| x == 0.0),
+                "R-329 pure-delta invariant: uncentered 128..396 dims must be 0.0"
+            );
         }
 
         let fams = [
