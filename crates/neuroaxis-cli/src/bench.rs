@@ -5945,13 +5945,25 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     let warmup_steps = parse_usize_flag(args, "--warmup-steps", 100)?;
     let resume_ckpt = parse_optional_path_flag(args, "--resume")?;
     let mirror_dir = parse_optional_path_flag(args, "--checkpoint-mirror-dir")?;
+    let photoreal_only = args.iter().any(|a| a == "--photoreal-only");
+    let rebound_weight = parse_nonneg_f32_flag(args, "--rebound-weight", 0.0)?;
+    let cf_weight = parse_nonneg_f32_flag(args, "--cf-weight", 0.35)?;
     let lr = args
         .windows(2)
         .find(|w| w[0] == "--lr")
         .and_then(|w| w[1].parse::<f64>().ok())
         .unwrap_or(3e-4);
 
-    let files = list_m36d_files(&shards_dir);
+    let mut files = list_m36d_files(&shards_dir);
+    if photoreal_only {
+        files.retain(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            name.starts_with("movi_")
+                || name.starts_with("clevrer_")
+                || name.starts_with("tartanair_")
+                || name.starts_with("pointodyssey_")
+        });
+    }
     if files.is_empty() {
         return Err(format!("no .m36d shards found in '{}'", shards_dir.display()));
     }
@@ -5991,7 +6003,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
         println!("[M136 train] resumed from {}", rp.display());
     }
     println!(
-        "[M136 train dorsal-3d] dtype={dtype_label} params={} clips={} epochs={} B={batch_size} seq=10 lr={lr:.2e} opt=NorMuon(blocks)",
+        "[M136 train dorsal-3d] dtype={dtype_label} params={} clips={} photoreal_only={photoreal_only} epochs={} B={batch_size} seq=10 lr={lr:.2e} rebound_w={rebound_weight:.2} cf_w={cf_weight:.2} opt=NorMuon(blocks)",
         model.param_count(),
         files.len(),
         epochs
@@ -6369,20 +6381,22 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 l_roll_acc = l_roll_acc + (e_pl.clone().mean() + slot_l * 0.70 + pres_l * 0.25).reshape([1]) * step_w;
 
                 if step_k == 0 {
-                    // Solidity rebound margin vs linear coasting on high-acceleration contact slots.
-                    let gt_x = states[t_tgt].obs_xyz.clone().detach();
-                    let lin_x = (states[t_tgt - 1].xyz.clone() + states[t_tgt - 1].vel_xyz.clone()).detach();
-                    let contact_mask = (states[t_tgt].vel_xyz.clone() - states[t_tgt - 1].vel_xyz.clone())
-                        .abs()
-                        .sum_dim(2)
-                        .greater_elem(0.05)
-                        .float()
-                        .detach();
-                    let d_pred = (px.clone() - gt_x.clone()).abs().mean_dim(2);
-                    let d_lin = (lin_x - gt_x).abs().mean_dim(2);
-                    let rebound_m = (activation::relu((d_pred - d_lin).add_scalar(0.08)) * contact_mask.clone()).sum()
-                        / contact_mask.sum().clamp_min(1.0);
-                    l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * 0.85;
+                    if rebound_weight > 0.0 {
+                        // Solidity rebound margin vs linear coasting on high-acceleration contact slots.
+                        let gt_x = states[t_tgt].obs_xyz.clone().detach();
+                        let lin_x = (states[t_tgt - 1].xyz.clone() + states[t_tgt - 1].vel_xyz.clone()).detach();
+                        let contact_mask = (states[t_tgt].vel_xyz.clone() - states[t_tgt - 1].vel_xyz.clone())
+                            .abs()
+                            .sum_dim(2)
+                            .greater_elem(0.05)
+                            .float()
+                            .detach();
+                        let d_pred = (px.clone() - gt_x.clone()).abs().mean_dim(2);
+                        let d_lin = (lin_x - gt_x).abs().mean_dim(2);
+                        let rebound_m = (activation::relu((d_pred - d_lin).add_scalar(0.08)) * contact_mask.clone()).sum()
+                            / contact_mask.sum().clamp_min(1.0);
+                        l_roll_acc = l_roll_acc + rebound_m.reshape([1]) * rebound_weight;
+                    }
                     e8_pl_saved = Some(e_pl);
                     pm8_saved = Some(pm.clone());
                     vm8_saved = Some(vm);
@@ -6444,7 +6458,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                 + activation::relu((e8_pl.clone() - e8_cf_vanish).add_scalar(0.25)).mean()
                 + activation::relu((e8_pl - e8_cf_shift).add_scalar(0.25)).mean())
                 / 4.0;
-            total_loss = total_loss + l_cf.clone() * 1.50;
+            total_loss = total_loss + l_cf.clone() * cf_weight;
 
             // Only stall the GPU pipeline for scalar diagnostics on step 1 or every 25 steps!
             let log_now = ep_steps == 0 || (ep_steps + 1).is_multiple_of(25);
