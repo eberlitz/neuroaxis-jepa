@@ -323,6 +323,18 @@ fn print_telemetry(t: &EpochTelemetry) {
                     output.trim()
                 );
             }
+            CognitiveAction::EmitMotorReflex {
+                concept_id,
+                expert_id,
+                action,
+                latency_us,
+            } => {
+                println!(
+                    "           action=EmitMotorReflex({concept_id} expert='{expert_id}' dim={} latency={}us)",
+                    action.len(),
+                    latency_us
+                );
+            }
         }
     }
 }
@@ -998,23 +1010,32 @@ pub(crate) fn run_mcp(args: &[String]) -> Result<(), String> {
 fn parse_chat_code_command(
     rest: &str,
     allow_file_path: bool,
-) -> Result<(neuroaxis_workspace::CodeLang, String, Vec<String>, String, String), String> {
+) -> Result<(String, String, Vec<String>, String, String), String> {
+    let verifier = neuroaxis_workspace::SandboxedCodeVerifier::new();
     let mut parts = rest.splitn(4, '|').map(str::trim);
     let head = parts
         .next()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "usage: /code <rust|python> <goal> | <sym1,sym2> | <code_or_template> [| <tests>]".to_string())?;
+        .ok_or_else(|| "usage: /code <lang> <goal> | <sym1,sym2> | <code_or_template> [| <tests>]".to_string())?;
     let mut head_iter = head.splitn(2, char::is_whitespace);
     let lang_tok = head_iter.next().unwrap_or("");
     let goal = head_iter.next().unwrap_or("").trim().to_string();
     if goal.is_empty() {
-        return Err("missing goal after language (`rust` or `python`)".to_string());
+        return Err("missing goal after language".to_string());
     }
-    let lang = match lang_tok.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => neuroaxis_workspace::CodeLang::Rust,
-        "python" | "py" => neuroaxis_workspace::CodeLang::Python,
-        other => return Err(format!("unsupported language '{other}' (use rust|python)")),
+    let Some(spec) = verifier.registry().get(lang_tok) else {
+        let supported: Vec<&str> = verifier
+            .registry()
+            .specs()
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        return Err(format!(
+            "unsupported language '{lang_tok}' (registered: {})",
+            supported.join("|")
+        ));
     };
+    let lang = spec.id.to_ascii_lowercase();
     let syms_raw = parts.next().unwrap_or("");
     let symbols: Vec<String> = syms_raw
         .split(',')
@@ -1387,7 +1408,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             };
             match parse_chat_code_command(rest, false) {
                 Ok((lang, goal, syms, tmpl, tests)) => {
-                    match cr.synthesize_code("chat_code", lang, &goal, &tmpl, &syms, &tests) {
+                    match cr.synthesize_code("chat_code", &lang, &goal, &tmpl, &syms, &tests) {
                         Ok(out) => print_code_outcome(&out),
                         Err(e) => println!("Code synthesis failed: {e}"),
                     }
@@ -1403,7 +1424,7 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             };
             match parse_chat_code_command(rest, true) {
                 Ok((lang, goal, syms, broken, tests)) => {
-                    match cr.repair_code("chat_repair", lang, &goal, &broken, &syms, &tests) {
+                    match cr.repair_code("chat_repair", &lang, &goal, &broken, &syms, &tests) {
                         Ok(out) => print_code_outcome(&out),
                         Err(e) => println!("Code repair failed: {e}"),
                     }
@@ -1870,42 +1891,64 @@ pub(crate) fn run_chat(args: &[String]) -> Result<(), String> {
             if let Some(ref realizer) = broca_realizer {
                 let mut parts: Vec<String> = Vec::new();
                 let mut last_ut: Option<neuroaxis_workspace::RealizedUtterance> = None;
-                let stream_res = realizer.realize_speak_plan_streaming(
-                    &plan,
-                    &mut |idx, _intent, ut| {
-                        let fb = ut
-                            .fallback_reason
-                            .as_deref()
-                            .map(|r| format!(" [fallback: {r}]"))
-                            .unwrap_or_default();
-                        if idx == 0 {
-                            print!("  [Broca/{:?} {:.0}ms]{fb}: {}", ut.backend, ut.latency_ms, ut.text);
-                        } else {
-                            print!(" {}", ut.text);
-                        }
-                        let _ = std::io::Write::flush(&mut std::io::stdout());
-                        if !ut.faithfulness.faithful {
-                            println!(
-                                "\n  [Faithfulness WARN]: {}",
-                                ut.faithfulness.warnings.join("; ")
+                let mut on_sent = |idx: usize, _intent: &neuroaxis_core::SpeakIntent, ut: &neuroaxis_workspace::RealizedUtterance| {
+                    let fb = ut
+                        .fallback_reason
+                        .as_deref()
+                        .map(|r| format!(" [fallback: {r}]"))
+                        .unwrap_or_default();
+                    if idx == 0 {
+                        print!("  [Broca/{:?} {:.0}ms]{fb}: {}", ut.backend, ut.latency_ms, ut.text);
+                    } else {
+                        print!(" {}", ut.text);
+                    }
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    if !ut.faithfulness.faithful {
+                        println!(
+                            "\n  [Faithfulness WARN]: {}",
+                            ut.faithfulness.warnings.join("; ")
+                        );
+                    }
+                    if !ut.text.trim().is_empty() {
+                        parts.push(ut.text.trim().to_string());
+                        if voice_enabled && voice_synth.is_some() {
+                            speak_chat_reply(
+                                voice_synth.as_ref(),
+                                &engine,
+                                &session_dir,
+                                &thought,
+                                ut.text.trim(),
+                                true,
                             );
                         }
-                        if !ut.text.trim().is_empty() {
-                            parts.push(ut.text.trim().to_string());
-                            if voice_enabled && voice_synth.is_some() {
-                                speak_chat_reply(
-                                    voice_synth.as_ref(),
-                                    &engine,
-                                    &session_dir,
-                                    &thought,
-                                    ut.text.trim(),
-                                    true,
-                                );
-                            }
-                        }
-                        last_ut = Some(ut.clone());
-                    },
-                );
+                    }
+                    last_ut = Some(ut.clone());
+                };
+                let plan_is_direct_ack = plan.speak_intents().any(|it| {
+                    matches!(
+                        it.act,
+                        neuroaxis_core::SpeakAct::AcknowledgeTeach
+                            | neuroaxis_core::SpeakAct::AcknowledgeCorrection
+                    )
+                });
+                let stream_res = if engine.discourse_director().is_some()
+                    && !plan_is_direct_ack
+                    && engine.last_qa_result().is_some()
+                {
+                    neuroaxis_workspace::plan_and_realize_turn_reentrant_readonly(
+                        &engine,
+                        &thought,
+                        trimmed,
+                        None,
+                        None,
+                        None,
+                        realizer.as_ref(),
+                        &mut on_sent,
+                    )
+                    .map(|inter| inter.utterances)
+                } else {
+                    realizer.realize_speak_plan_streaming(&plan, &mut on_sent)
+                };
                 match stream_res {
                     Ok(_) => {
                         println!();

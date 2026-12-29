@@ -106,6 +106,18 @@ pub struct EpistemicWorldState {
     agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
 }
 
+/// Read-only structural evidence bundle `(false_belief, consensus, conflict, unknown)` for `M140-4`.
+pub type EpistemicMotifEvidence = (
+    Vec<ConceptId>,
+    usize,
+    Vec<ConceptId>,
+    usize,
+    Vec<ConceptId>,
+    usize,
+    Vec<ConceptId>,
+    usize,
+);
+
 impl EpistemicWorldState {
     /// Returns `true` when no epistemic beliefs, agents, or trust profiles have been recorded.
     pub fn is_empty(&self) -> bool {
@@ -1016,6 +1028,99 @@ impl EpistemicWorldState {
             return Some(true);
         }
         None
+    }
+
+    /// Read-only structural evidence counts and anchor `ConceptId`s for `M140-4` Invariant-4-safe
+    /// epistemic / ToM abstract concept induction (zero `AffectModule` reads).
+    pub fn epistemic_motif_evidence(&self) -> EpistemicMotifEvidence {
+        let mut false_belief_anchors: BTreeSet<ConceptId> = BTreeSet::new();
+        let mut false_belief_support = 0usize;
+        let mut by_fact_targets: HashMap<(ConceptId, SemanticRelationKind), BTreeMap<ConceptId, BTreeSet<ConceptId>>> =
+            HashMap::new();
+        let mut conflict_anchors: BTreeSet<ConceptId> = BTreeSet::new();
+        let mut conflict_support = 0usize;
+
+        for entry in self.scoped_beliefs.values() {
+            if let BeliefScope::Agent(agent) = entry.scope {
+                if let Some(wt) = self.world_truth.get(&(entry.subject, entry.relation)) {
+                    if wt.target != entry.target {
+                        false_belief_support += 1;
+                        false_belief_anchors.insert(agent);
+                        false_belief_anchors.insert(entry.subject);
+                        false_belief_anchors.insert(entry.target);
+                        false_belief_anchors.insert(wt.target);
+                    }
+                }
+                by_fact_targets
+                    .entry((entry.subject, entry.relation))
+                    .or_default()
+                    .entry(entry.target)
+                    .or_default()
+                    .insert(agent);
+            }
+        }
+
+        let mut consensus_anchors: BTreeSet<ConceptId> = BTreeSet::new();
+        let mut consensus_support = 0usize;
+        for ((subj, _rel), tgt_map) in &by_fact_targets {
+            for (tgt, agents) in tgt_map {
+                if agents.len() >= 2 {
+                    consensus_support += 1;
+                    consensus_anchors.insert(*subj);
+                    consensus_anchors.insert(*tgt);
+                    for &ag in agents {
+                        consensus_anchors.insert(ag);
+                    }
+                }
+            }
+        }
+
+        for (&(subj, _rel), wt) in &self.world_truth {
+            if wt.conflict_detected {
+                conflict_support += 1;
+                conflict_anchors.insert(subj);
+                conflict_anchors.insert(wt.target);
+            }
+        }
+        for (&(subj, _rel), claims) in &self.speaker_claims {
+            let distinct_targets: BTreeSet<ConceptId> =
+                claims.iter().map(|c| c.1).collect();
+            let distinct_speakers: BTreeSet<ConceptId> =
+                claims.iter().map(|c| c.0).collect();
+            if distinct_targets.len() >= 2 && distinct_speakers.len() >= 2 {
+                conflict_support += 1;
+                conflict_anchors.insert(subj);
+                for t in distinct_targets {
+                    conflict_anchors.insert(t);
+                }
+                for s in distinct_speakers {
+                    conflict_anchors.insert(s);
+                }
+            }
+        }
+
+        let mut unknown_anchors: BTreeSet<ConceptId> = BTreeSet::new();
+        let mut unknown_support = 0usize;
+        for (&agent, cids) in &self.agent_unknown_concepts {
+            if !cids.is_empty() {
+                unknown_anchors.insert(agent);
+                for &cid in cids {
+                    unknown_anchors.insert(cid);
+                    unknown_support += 1;
+                }
+            }
+        }
+
+        (
+            false_belief_anchors.into_iter().take(16).collect(),
+            false_belief_support,
+            consensus_anchors.into_iter().take(16).collect(),
+            consensus_support,
+            conflict_anchors.into_iter().take(16).collect(),
+            conflict_support,
+            unknown_anchors.into_iter().take(16).collect(),
+            unknown_support,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

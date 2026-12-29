@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use neuroaxis_core::{
-    CognitiveAction, ConceptId, EpisodeActionRole, LanguageTag, PartOfSpeech,
-    RelationalAbstraction, RelationalDerivation, RelationalMotif, SemanticCategory,
+    CognitiveAction, ConceptId, EpisodeActionRole, EpistemicMotifKind, LanguageTag, PartOfSpeech,
+    RelationalAbstraction, RelationalDerivation, RelationalMotif, SelfModel, SemanticCategory,
     SemanticRelationKind, SpatialRelationCue, cosine_similarity, l2_norm, l2_normalize,
     tokenize_words,
 };
@@ -2202,7 +2202,9 @@ impl AbstractReasoner {
                 RelationalMotif::Chain2Hop { .. } | RelationalMotif::ComposedChain { .. } => {
                     Some((a.concept_id, a.abstraction_level, a.motif.clone()))
                 }
-                RelationalMotif::PropertyBundle { .. } => None,
+                RelationalMotif::PropertyBundle { .. }
+                | RelationalMotif::RoleGraphSchema { .. }
+                | RelationalMotif::EpistemicMotif { .. } => None,
             })
             .collect();
         binary_abs.sort_by_key(|&(_, lvl, _)| lvl);
@@ -2260,7 +2262,9 @@ impl AbstractReasoner {
                             }
                         }
                     }
-                    RelationalMotif::PropertyBundle { .. } => {}
+                    RelationalMotif::PropertyBundle { .. }
+                    | RelationalMotif::RoleGraphSchema { .. }
+                    | RelationalMotif::EpistemicMotif { .. } => {}
                 }
             }
 
@@ -2431,13 +2435,14 @@ impl AbstractReasoner {
         }
 
         type ChainKey = (SemanticRelationKind, SemanticRelationKind);
-        type AnalogyStats = (
+        type ChainStats = (
             HashSet<(ConceptId, ConceptId)>,
             HashSet<ConceptId>,
             HashSet<ConceptId>,
             HashSet<u8>,
+            Vec<(ConceptId, ConceptId, ConceptId)>,
         );
-        let mut stats: HashMap<ChainKey, AnalogyStats> = HashMap::new();
+        let mut stats: HashMap<ChainKey, ChainStats> = HashMap::new();
         for &(x, r1, y) in &all_rels {
             let known_cat_x = memory.concept(x).and_then(|n| {
                 if n.category == neuroaxis_core::SemanticCategory::Unknown {
@@ -2458,19 +2463,83 @@ impl AbstractReasoner {
                     if let Some(cat) = known_cat_x {
                         entry.3.insert(cat);
                     }
+                    if entry.4.len() < 32 {
+                        entry.4.push((x, y, z));
+                    }
                 }
             }
         }
 
-        let mut candidates: Vec<(ChainKey, usize, f32)> = stats
+        let dim = memory.dim();
+        let build_chain_grounding = |mem: &AssociativeMemory,
+                                     triples: &[(ConceptId, ConceptId, ConceptId)]|
+         -> (Vec<ConceptId>, Option<Vec<f32>>) {
+            let mut sorted = triples.to_vec();
+            sorted.sort_by_key(|&(x, y, z)| (x.0, y.0, z.0));
+            let mut anchors: Vec<ConceptId> = Vec::new();
+            let mut delta_acc = vec![0.0f32; dim];
+            let mut mid_acc = vec![0.0f32; dim];
+            let mut delta_n = 0usize;
+            let mut mid_n = 0usize;
+            for &(x, y, z) in &sorted {
+                for cid in [y, x, z] {
+                    if !anchors.contains(&cid) && anchors.len() < 16 {
+                        anchors.push(cid);
+                    }
+                }
+                if let (Some(ex), Some(ez)) = (mem.concept_embedding(x), mem.concept_embedding(z)) {
+                    if ex.len() == dim && ez.len() == dim {
+                        for d in 0..dim {
+                            delta_acc[d] += ez[d] - ex[d];
+                        }
+                        delta_n += 1;
+                    }
+                }
+                if let Some(ey) = mem.concept_embedding(y) {
+                    if ey.len() == dim {
+                        for d in 0..dim {
+                            mid_acc[d] += ey[d];
+                        }
+                        mid_n += 1;
+                    }
+                }
+            }
+            let d_norm = if delta_n > 0 && l2_norm(&delta_acc) > 1e-6 {
+                Some(l2_normalize(&delta_acc))
+            } else {
+                None
+            };
+            let m_norm = if mid_n > 0 && l2_norm(&mid_acc) > 1e-6 {
+                Some(l2_normalize(&mid_acc))
+            } else {
+                None
+            };
+            let comp = match (d_norm, m_norm) {
+                (Some(dv), Some(mv)) => {
+                    let mut blended = vec![0.0f32; dim];
+                    for d in 0..dim {
+                        blended[d] = 0.7 * dv[d] + 0.3 * mv[d];
+                    }
+                    (l2_norm(&blended) > 1e-6).then(|| l2_normalize(&blended))
+                }
+                (Some(dv), None) => Some(dv),
+                (None, Some(mv)) => Some(mv),
+                (None, None) => None,
+            };
+            anchors.sort_by_key(|c| c.0);
+            (anchors, comp)
+        };
+
+        type ChainCand = (ChainKey, usize, f32, Vec<(ConceptId, ConceptId, ConceptId)>);
+        let mut candidates: Vec<ChainCand> = stats
             .into_iter()
-            .filter_map(|(key, (pairs, mids, targets, cats))| {
+            .filter_map(|(key, (pairs, mids, targets, cats, triples))| {
                 if cats.len() < 2 || pairs.len() < 2 || mids.len() < 2 || targets.len() < 2 {
                     return None;
                 }
                 let mdl_gain = (cats.len() as f32 * 1.5) + (pairs.len() as f32) - 2.5;
                 if mdl_gain > 0.0 {
-                    Some((key, pairs.len(), mdl_gain))
+                    Some((key, pairs.len(), mdl_gain, triples))
                 } else {
                     None
                 }
@@ -2483,7 +2552,7 @@ impl AbstractReasoner {
         });
 
         let mut minted = Vec::new();
-        for ((rel1, rel2), support, mdl_gain) in
+        for ((rel1, rel2), support, mdl_gain, triples) in
             candidates.into_iter().take(MAX_ANALOGIES_PER_PASS)
         {
             if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
@@ -2497,7 +2566,216 @@ impl AbstractReasoner {
             {
                 continue;
             }
-            if let Ok(cid) = memory.mint_abstraction_concept(&[], None, epoch) {
+            let (anchors, comp_vec) = build_chain_grounding(memory, &triples);
+            if let Ok(cid) = memory.mint_abstraction_concept(&anchors, comp_vec.as_deref(), epoch) {
+                let abs = RelationalAbstraction {
+                    concept_id: cid,
+                    motif,
+                    abstraction_level: 1,
+                    support,
+                    mdl_gain,
+                    created_epoch: epoch,
+                };
+                if memory.register_relational_abstraction(abs.clone()) {
+                    minted.push(abs);
+                }
+            }
+        }
+
+        // Cross-domain structural role-graph anti-unification (`M140-4`): distinct non-Unknown
+        // categories sharing the same sorted pair of confirmed outgoing relation kinds `(r_a, r_b)`.
+        type RolePairStats = (
+            HashSet<ConceptId>,
+            HashSet<ConceptId>,
+            HashSet<ConceptId>,
+            HashSet<u8>,
+            Vec<(ConceptId, ConceptId)>,
+        );
+        let mut role_stats: HashMap<(SemanticRelationKind, SemanticRelationKind), RolePairStats> =
+            HashMap::new();
+        for (&subj, edges) in &outgoing {
+            let Some(cat) = memory.concept(subj).and_then(|n| {
+                (n.category != SemanticCategory::Unknown).then_some(n.category as u8)
+            }) else {
+                continue;
+            };
+            let mut by_rel: HashMap<SemanticRelationKind, Vec<ConceptId>> = HashMap::new();
+            for &(rel, tgt) in edges {
+                if !matches!(
+                    rel,
+                    SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
+                ) {
+                    by_rel.entry(rel).or_default().push(tgt);
+                }
+            }
+            let mut rel_kinds: Vec<SemanticRelationKind> = by_rel.keys().copied().collect();
+            rel_kinds.sort_by_key(|r| *r as u8);
+            for i in 0..rel_kinds.len() {
+                for j in (i + 1)..rel_kinds.len() {
+                    let ra = rel_kinds[i];
+                    let rb = rel_kinds[j];
+                    let entry = role_stats.entry((ra, rb)).or_default();
+                    entry.0.insert(subj);
+                    entry.3.insert(cat);
+                    if let Some(ts) = by_rel.get(&ra) {
+                        for &t in ts {
+                            entry.1.insert(t);
+                            if entry.4.len() < 32 {
+                                entry.4.push((subj, t));
+                            }
+                        }
+                    }
+                    if let Some(ts) = by_rel.get(&rb) {
+                        for &t in ts {
+                            entry.2.insert(t);
+                            if entry.4.len() < 32 {
+                                entry.4.push((subj, t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        type RoleCand = (
+            (SemanticRelationKind, SemanticRelationKind),
+            usize,
+            f32,
+            Vec<(ConceptId, ConceptId)>,
+        );
+        let mut role_cands: Vec<RoleCand> =
+            role_stats
+                .into_iter()
+                .filter_map(|(pair, (subjects, ta, tb, cats, edges))| {
+                    if cats.len() < 2 || subjects.len() < 2 || ta.len() < 2 || tb.len() < 2 {
+                        return None;
+                    }
+                    let mdl_gain = (cats.len() as f32 * 1.5) + (subjects.len() as f32) - 2.5;
+                    (mdl_gain > 0.0).then_some((pair, subjects.len(), mdl_gain, edges))
+                })
+                .collect();
+        role_cands.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| (a.0.0 as u8).cmp(&(b.0.0 as u8)))
+                .then_with(|| (a.0.1 as u8).cmp(&(b.0.1 as u8)))
+        });
+        for ((ra, rb), support, mdl_gain, edges) in role_cands.into_iter().take(4) {
+            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+                break;
+            }
+            let motif = RelationalMotif::RoleGraphSchema {
+                relations: vec![ra, rb],
+            };
+            if memory
+                .relational_abstractions()
+                .iter()
+                .any(|a| a.motif == motif)
+            {
+                continue;
+            }
+            let mut sorted_edges = edges;
+            sorted_edges.sort_by_key(|&(s, t)| (s.0, t.0));
+            let mut anchors: Vec<ConceptId> = Vec::new();
+            let mut delta_acc = vec![0.0f32; dim];
+            let mut delta_n = 0usize;
+            for &(s, t) in &sorted_edges {
+                for cid in [s, t] {
+                    if !anchors.contains(&cid) && anchors.len() < 16 {
+                        anchors.push(cid);
+                    }
+                }
+                if let (Some(es), Some(et)) = (memory.concept_embedding(s), memory.concept_embedding(t)) {
+                    if es.len() == dim && et.len() == dim {
+                        for d in 0..dim {
+                            delta_acc[d] += et[d] - es[d];
+                        }
+                        delta_n += 1;
+                    }
+                }
+            }
+            anchors.sort_by_key(|c| c.0);
+            let comp_vec = (delta_n > 0 && l2_norm(&delta_acc) > 1e-6)
+                .then(|| l2_normalize(&delta_acc));
+            if let Ok(cid) = memory.mint_abstraction_concept(&anchors, comp_vec.as_deref(), epoch) {
+                let abs = RelationalAbstraction {
+                    concept_id: cid,
+                    motif,
+                    abstraction_level: 1,
+                    support,
+                    mdl_gain,
+                    created_epoch: epoch,
+                };
+                if memory.register_relational_abstraction(abs.clone()) {
+                    minted.push(abs);
+                }
+            }
+        }
+        minted
+    }
+
+    /// Induces Invariant-4-safe `SemanticCategory::Abstract` concepts from recurring `M62`
+    /// `EpistemicWorldState` and `SelfModel` structural motifs (`ΔMDL > 0`, **zero `AffectModule`
+    /// reads**, `M140-4`).
+    pub fn invent_epistemic_abstractions(
+        memory: &mut AssociativeMemory,
+        self_model: Option<&SelfModel>,
+        epoch: u64,
+    ) -> Vec<RelationalAbstraction> {
+        const MAX_RELATIONAL_ABSTRACTIONS: usize = 128;
+        let (fb_anc, fb_sup, con_anc, con_sup, conf_anc, conf_sup, unk_anc, unk_sup) =
+            memory.epistemic_state().epistemic_motif_evidence();
+        let (failed_cal, _inactive_caps) = self_model
+            .map(SelfModel::abstention_gap_summary)
+            .unwrap_or((0, 0));
+        let gap_support = unk_sup.saturating_add(failed_cal);
+
+        let dim = memory.dim();
+        let candidates = [
+            (EpistemicMotifKind::FalseBeliefDivergence, fb_anc, fb_sup),
+            (EpistemicMotifKind::MultiAgentConsensus, con_anc, con_sup),
+            (EpistemicMotifKind::TestimonyConflict, conf_anc, conf_sup),
+            (EpistemicMotifKind::SelfModelAbstentionGap, unk_anc, gap_support),
+        ];
+
+        let mut minted = Vec::new();
+        for (kind, anchors, support) in candidates {
+            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+                break;
+            }
+            if support < 2 {
+                continue;
+            }
+            let mdl_gain = (support as f32 * 1.2) - 1.5;
+            if mdl_gain <= 0.0 {
+                continue;
+            }
+            let motif = RelationalMotif::EpistemicMotif { kind };
+            if memory
+                .relational_abstractions()
+                .iter()
+                .any(|a| a.motif == motif)
+            {
+                continue;
+            }
+            let valid_anchors: Vec<ConceptId> = anchors
+                .into_iter()
+                .filter(|c| memory.concept(*c).is_some())
+                .collect();
+            let mut sum = vec![0.0f32; dim];
+            let mut count = 0usize;
+            for &cid in &valid_anchors {
+                if let Some(emb) = memory.concept_embedding(cid) {
+                    if emb.len() == dim {
+                        for d in 0..dim {
+                            sum[d] += emb[d];
+                        }
+                        count += 1;
+                    }
+                }
+            }
+            let comp = (count > 0 && l2_norm(&sum) > 1e-6).then(|| l2_normalize(&sum));
+            if let Ok(cid) =
+                memory.mint_abstraction_concept(&valid_anchors, comp.as_deref(), epoch)
+            {
                 let abs = RelationalAbstraction {
                     concept_id: cid,
                     motif,
@@ -2676,6 +2954,34 @@ impl AbstractReasoner {
                     }
                 }
             }
+            RelationalMotif::RoleGraphSchema { relations } => {
+                if relations.is_empty() {
+                    visiting.remove(&abs.concept_id);
+                    return results;
+                }
+                let rels = memory.all_relations_for(subject);
+                let mut min_weight = 1.0f32;
+                let mut all_present = true;
+                for &rel in relations {
+                    let found = rels.iter().find(|r| {
+                        r.is_confirmed()
+                            && r.source != RelationSource::ThoughtHypothesis
+                            && r.weight >= 0.25
+                            && memory.canonical_id(r.subject) == subject
+                            && r.relation == rel
+                    });
+                    if let Some(r) = found {
+                        min_weight = min_weight.min(r.weight.clamp(0.1, 1.0));
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                if all_present {
+                    results.push((None, Vec::new(), min_weight));
+                }
+            }
+            RelationalMotif::EpistemicMotif { .. } => {}
         }
 
         visiting.remove(&abs.concept_id);
@@ -4496,5 +4802,145 @@ mod tests {
         let node = mem.concept(cid).expect("minted concept exists");
         assert_eq!(node.category, SemanticCategory::Abstract);
         assert!(node.nameless, "cross-domain analogy should start nameless");
+    }
+
+    #[test]
+    fn m140_4_cross_domain_analogy_grounds_embeddings_and_edges() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let en = LanguageTag::en();
+        let make = |mem: &mut AssociativeMemory, word: &str, cat: SemanticCategory, seed: u64| {
+            let cid = mem
+                .insert_concept(
+                    cat,
+                    PartOfSpeech::Noun,
+                    None,
+                    neuroaxis_core::deterministic_unit_vec(seed, dim),
+                    None,
+                    1,
+                )
+                .expect("insert");
+            mem.bind_lexeme_hebbian(word, en.clone(), cid, 0.95);
+            cid
+        };
+
+        // Two distinct non-Unknown domains sharing Chain2Hop(Causes, Causes) + RoleGraphSchema(Causes, HasProperty).
+        let p_x = make(&mut mem, "storm", SemanticCategory::PhysicalObject, 10);
+        let p_y = make(&mut mem, "flood", SemanticCategory::PhysicalObject, 11);
+        let p_z = make(&mut mem, "erosion", SemanticCategory::PhysicalObject, 12);
+        let p_prop = make(&mut mem, "wet", SemanticCategory::Property, 13);
+        let a_x = make(&mut mem, "fatigue", SemanticCategory::Action, 20);
+        let a_y = make(&mut mem, "delay", SemanticCategory::Action, 21);
+        let a_z = make(&mut mem, "failure", SemanticCategory::Action, 22);
+        let a_prop = make(&mut mem, "costly", SemanticCategory::Property, 23);
+
+        for (x, y, z, pr) in [(p_x, p_y, p_z, p_prop), (a_x, a_y, a_z, a_prop)] {
+            mem.learn_relation_with_source(x, SemanticRelationKind::Causes, y, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(y, SemanticRelationKind::Causes, z, 0.0, 1, RelationSource::HumanDirect);
+            mem.learn_relation_with_source(x, SemanticRelationKind::HasProperty, pr, 0.0, 1, RelationSource::HumanDirect);
+        }
+
+        let minted = AbstractReasoner::invent_cross_domain_analogies(&mut mem, 5);
+        assert!(minted.iter().any(|a| matches!(a.motif, RelationalMotif::Chain2Hop { .. })));
+        assert!(minted.iter().any(|a| matches!(a.motif, RelationalMotif::RoleGraphSchema { .. })));
+        for abs in &minted {
+            let deps = mem
+                .all_relations_for(abs.concept_id)
+                .into_iter()
+                .filter(|r| r.subject == abs.concept_id && r.relation == SemanticRelationKind::DependsOn)
+                .count();
+            let hols = mem
+                .all_relations_for(abs.concept_id)
+                .into_iter()
+                .filter(|r| r.subject == abs.concept_id && r.relation == SemanticRelationKind::Holonym)
+                .count();
+            assert!(deps >= 2 && hols >= 2, "expected grounded child DependsOn/Holonym edges on {:?}", abs.motif);
+            let emb = mem.concept_embedding(abs.concept_id).expect("emb");
+            assert!(l2_norm(emb) > 0.9);
+        }
+        // Single-category noise must mint zero abstractions.
+        let mut mono = AssociativeMemory::new(dim);
+        let m1 = make(&mut mono, "n1", SemanticCategory::PhysicalObject, 101);
+        let m2 = make(&mut mono, "n2", SemanticCategory::PhysicalObject, 102);
+        let m3 = make(&mut mono, "n3", SemanticCategory::PhysicalObject, 103);
+        let m4 = make(&mut mono, "n4", SemanticCategory::PhysicalObject, 104);
+        mono.learn_relation_with_source(m1, SemanticRelationKind::PartOf, m2, 0.0, 1, RelationSource::HumanDirect);
+        mono.learn_relation_with_source(m2, SemanticRelationKind::PartOf, m3, 0.0, 1, RelationSource::HumanDirect);
+        mono.learn_relation_with_source(m3, SemanticRelationKind::PartOf, m4, 0.0, 1, RelationSource::HumanDirect);
+        assert!(AbstractReasoner::invent_cross_domain_analogies(&mut mono, 2).is_empty());
+    }
+
+    #[test]
+    fn m140_4_epistemic_tom_motifs_induce_abstract_concepts_zero_affect_reads() {
+        let dim = 32;
+        let mut mem = AssociativeMemory::new(dim);
+        let mk = |mem: &mut AssociativeMemory, seed: u64| {
+            mem.insert_concept(
+                SemanticCategory::LivingBeing,
+                PartOfSpeech::Noun,
+                None,
+                neuroaxis_core::deterministic_unit_vec(seed, dim),
+                None,
+                1,
+            )
+            .expect("concept")
+        };
+        let alice = mk(&mut mem, 1);
+        let bob = mk(&mut mem, 2);
+        let room_a = mk(&mut mem, 3);
+        let room_b = mk(&mut mem, 4);
+        let box_1 = mk(&mut mem, 5);
+        let box_2 = mk(&mut mem, 6);
+        let marble = mk(&mut mem, 7);
+        let key = mk(&mut mem, 8);
+        let coin = mk(&mut mem, 9);
+        let ring = mk(&mut mem, 10);
+        let lamp = mk(&mut mem, 11);
+        let book = mk(&mut mem, 12);
+        let unknown_x = mk(&mut mem, 13);
+        let unknown_y = mk(&mut mem, 14);
+
+        {
+            let ep = mem.epistemic_state_mut();
+            // False-belief divergence on marble & key (isolated from consensus/testimony).
+            ep.observe_agent_enter(alice, room_a, 1);
+            ep.observe_object_event(Some(alice), marble, box_1, Some(room_a), false, 1);
+            ep.observe_agent_exit(alice, 2);
+            ep.observe_object_event(None, marble, box_2, Some(room_a), false, 3);
+            ep.observe_agent_enter(bob, room_a, 4);
+            ep.observe_object_event(Some(bob), key, box_1, Some(room_a), false, 4);
+            ep.observe_agent_exit(bob, 5);
+            ep.observe_object_event(None, key, box_2, Some(room_a), false, 6);
+            // Multi-agent consensus on two fresh objects (coin, ring) inside room_b.
+            ep.observe_agent_enter(alice, room_b, 7);
+            ep.observe_agent_enter(bob, room_b, 7);
+            ep.observe_object_event(Some(alice), coin, box_2, Some(room_b), false, 7);
+            ep.observe_object_event(Some(alice), ring, box_2, Some(room_b), false, 7);
+            // Testimony conflict across two speakers on two fresh objects (lamp, book).
+            ep.observe_testimony(alice, None, lamp, SemanticRelationKind::LocatedIn, box_1, 8, false);
+            ep.observe_testimony(bob, None, lamp, SemanticRelationKind::LocatedIn, box_2, 9, false);
+            ep.observe_testimony(alice, None, book, SemanticRelationKind::LocatedIn, box_1, 10, false);
+            ep.observe_testimony(bob, None, book, SemanticRelationKind::LocatedIn, box_2, 11, false);
+            // Epistemic abstention unknown concept gaps.
+            ep.record_agent_lacks_concept(alice, unknown_x);
+            ep.record_agent_lacks_concept(bob, unknown_y);
+        }
+        let mut self_model = SelfModel::default();
+        self_model.record_outcome(0.2, false);
+        self_model.record_outcome(0.3, false);
+
+        let minted = AbstractReasoner::invent_epistemic_abstractions(&mut mem, Some(&self_model), 12);
+        assert!(
+            minted.len() >= 3,
+            "expected >=3 epistemic abstractions minted, got {:?}",
+            minted.iter().map(|a| &a.motif).collect::<Vec<_>>()
+        );
+        for abs in &minted {
+            assert_eq!(
+                mem.concept(abs.concept_id).expect("node").category,
+                SemanticCategory::Abstract
+            );
+            assert!(abs.mdl_gain > 0.0);
+        }
     }
 }

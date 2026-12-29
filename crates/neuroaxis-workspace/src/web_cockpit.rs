@@ -25,8 +25,6 @@ use neuroaxis_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::code_sandbox::CodeLang;
-
 use crate::daemon::{DaemonMetricSample, DaemonStatus, read_metrics_history};
 use crate::ipc::IpcClient;
 use crate::model::WorkspaceError;
@@ -697,6 +695,12 @@ fn summarize_action(a: &CognitiveAction) -> String {
             expected_free_energy,
             ..
         } => format!("InvokeTool('{program}', allowed={allowed}, G={expected_free_energy:.2})"),
+        CognitiveAction::EmitMotorReflex {
+            concept_id,
+            expert_id,
+            latency_us,
+            ..
+        } => format!("EmitMotorReflex({concept_id}, '{expert_id}', {latency_us}us)"),
         other => format!("{other:?}"),
     }
 }
@@ -1261,16 +1265,27 @@ fn handle_http_connection(
                     return;
                 }
             };
-            let lang = match parsed
+            let verifier = crate::code_sandbox::SandboxedCodeVerifier::new();
+            let raw_lang = parsed
                 .lang
                 .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("python") | Some("py") => CodeLang::Python,
-                Some("rust") | Some("rs") | None | Some("") => CodeLang::Rust,
-                Some(other) => {
-                    let body = json!({ "ok": false, "error": format!("unsupported lang '{other}' (use rust|python)") }).to_string();
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("rust");
+            let lang = match verifier.registry().get(raw_lang) {
+                Some(spec) => spec.id.to_ascii_lowercase(),
+                None => {
+                    let supported: Vec<&str> = verifier
+                        .registry()
+                        .specs()
+                        .iter()
+                        .map(|s| s.id.as_str())
+                        .collect();
+                    let body = json!({
+                        "ok": false,
+                        "error": format!("unsupported lang '{raw_lang}' (registered: {})", supported.join("|"))
+                    })
+                    .to_string();
                     let _ = write_http_response(
                         &mut stream,
                         400,

@@ -275,6 +275,34 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
                         fallback_descriptor: Some("composed relational concept".to_string()),
                     });
                 }
+                RelationalMotif::RoleGraphSchema { relations } => {
+                    let labels: Vec<&str> = relations
+                        .iter()
+                        .map(|r| {
+                            if lang.as_str().eq_ignore_ascii_case("pt") {
+                                r.label_pt()
+                            } else {
+                                r.label_en()
+                            }
+                        })
+                        .collect();
+                    return Some(ConceptUnfoldDefinition {
+                        abstraction_level,
+                        args: Vec::new(),
+                        component_steps,
+                        definitional_relations,
+                        fallback_descriptor: Some(format!("role schema ({})", labels.join(", "))),
+                    });
+                }
+                RelationalMotif::EpistemicMotif { kind } => {
+                    return Some(ConceptUnfoldDefinition {
+                        abstraction_level,
+                        args: Vec::new(),
+                        component_steps,
+                        definitional_relations,
+                        fallback_descriptor: Some(kind.label().replace('_', " ")),
+                    });
+                }
             }
         }
 
@@ -374,7 +402,9 @@ fn expected_relational_via_len(
     }
     let res = match memory.relational_abstraction_by_concept_id(pred_id).map(|a| &a.motif) {
         Some(RelationalMotif::Chain2Hop { .. }) => Some(1),
-        Some(RelationalMotif::PropertyBundle { .. }) => Some(0),
+        Some(RelationalMotif::PropertyBundle { .. })
+        | Some(RelationalMotif::RoleGraphSchema { .. })
+        | Some(RelationalMotif::EpistemicMotif { .. }) => Some(0),
         Some(RelationalMotif::ComposedChain {
             first_predicate,
             second_predicate,
@@ -567,6 +597,25 @@ fn expand_relational_derivation_node(
                     max_depth.saturating_sub(depth + 1),
                 ));
             }
+        }
+        RelationalMotif::RoleGraphSchema { relations } => {
+            let joined = relations
+                .iter()
+                .map(|r| rel_label_for_lang(*r, lang))
+                .collect::<Vec<_>>()
+                .join("+");
+            children.push(ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.2,
+                gap: Some(joined),
+            });
+        }
+        RelationalMotif::EpistemicMotif { kind, .. } => {
+            children.push(ThoughtNode::EpistemicState {
+                known: true,
+                uncertainty: 0.25,
+                gap: Some(kind.label().to_string()),
+            });
         }
     }
 
@@ -1483,53 +1532,120 @@ fn try_recall_novel_elaboration_clause(
     engine: &CognitiveEngine,
     lang: &LanguageTag,
     preferred_subj: Option<ConceptId>,
-    recalled_cid: ConceptId,
+    z_pred: &[f32],
+    recalled_hits: &[(ConceptId, f32)],
     used_spans: &[String],
 ) -> Option<(PlannedThoughtClause, (ConceptId, SemanticRelationKind, ConceptId))> {
     let mem = engine.memory();
-    let subj_cid = preferred_subj
-        .map(|c| mem.canonical_id(c))
-        .unwrap_or_else(|| mem.canonical_id(recalled_cid));
-    let subj_lbl = clean_exact_lang_label(mem, subj_cid, lang)?;
-    for r in mem.all_relations_for(subj_cid) {
-        if !r.is_confirmed()
-            || mem.canonical_id(r.subject) != subj_cid
-            || !matches!(
-                r.relation,
-                SemanticRelationKind::Hypernym
-                    | SemanticRelationKind::HasProperty
-                    | SemanticRelationKind::LocatedIn
-                    | SemanticRelationKind::UsedFor
-                    | SemanticRelationKind::PartOf
-                    | SemanticRelationKind::Causes
-            )
-        {
+    let dim = engine.workspace_config().dim.max(1);
+    let zp_norm = if z_pred.len() == dim && l2_norm(z_pred) > 1e-6 {
+        Some(l2_normalize(z_pred))
+    } else {
+        None
+    };
+
+    let mut candidate_subjects: Vec<ConceptId> = Vec::new();
+    if let Some(p) = preferred_subj {
+        candidate_subjects.push(mem.canonical_id(p));
+    }
+    for &(rcid, _) in recalled_hits {
+        let canon = mem.canonical_id(rcid);
+        if candidate_subjects.contains(&canon) {
             continue;
         }
-        let tid = mem.canonical_id(r.target);
-        if tid == subj_cid {
-            continue;
+        if let Some(ps) = preferred_subj {
+            let ps_canon = mem.canonical_id(ps);
+            let linked = mem.all_relations_for(ps_canon).into_iter().any(|r| {
+                r.is_confirmed()
+                    && ((mem.canonical_id(r.subject) == ps_canon
+                        && mem.canonical_id(r.target) == canon)
+                        || (mem.canonical_id(r.target) == ps_canon
+                            && mem.canonical_id(r.subject) == canon))
+            });
+            if !linked {
+                continue;
+            }
         }
-        if engine.discourse_memory().was_triple_spoken(subj_cid, r.relation, tid) {
-            continue;
+        candidate_subjects.push(canon);
+        if candidate_subjects.len() >= 4 {
+            break;
         }
-        let Some(tgt_lbl) = clean_exact_lang_label(mem, tid, lang) else {
+    }
+
+    let mut best: Option<(
+        f32,
+        ConceptId,
+        ConceptId,
+        SemanticRelationKind,
+        String,
+        String,
+        f32,
+    )> = None;
+    for subj_cid in candidate_subjects {
+        let Some(subj_lbl) = clean_exact_lang_label(mem, subj_cid, lang) else {
             continue;
         };
-        if used_spans.iter().any(|s| s.eq_ignore_ascii_case(&tgt_lbl)) {
-            continue;
+        for r in mem.all_relations_for(subj_cid) {
+            if !r.is_confirmed()
+                || mem.canonical_id(r.subject) != subj_cid
+                || !matches!(
+                    r.relation,
+                    SemanticRelationKind::Hypernym
+                        | SemanticRelationKind::HasProperty
+                        | SemanticRelationKind::LocatedIn
+                        | SemanticRelationKind::UsedFor
+                        | SemanticRelationKind::PartOf
+                        | SemanticRelationKind::Causes
+                )
+            {
+                continue;
+            }
+            let tid = mem.canonical_id(r.target);
+            if tid == subj_cid || mem.is_quarantined(tid) {
+                continue;
+            }
+            if engine
+                .discourse_memory()
+                .was_triple_spoken(subj_cid, r.relation, tid)
+            {
+                continue;
+            }
+            let Some(tgt_lbl) = clean_exact_lang_label(mem, tid, lang) else {
+                continue;
+            };
+            if used_spans.iter().any(|s| s.eq_ignore_ascii_case(&tgt_lbl)) {
+                continue;
+            }
+            let z_cos = match (zp_norm.as_deref(), mem.concept_embedding(tid)) {
+                (Some(zp), Some(emb)) if emb.len() == dim && l2_norm(emb) > 1e-6 => {
+                    neuroaxis_core::cosine_similarity(zp, emb)
+                }
+                _ => 0.0,
+            };
+            let w = r.weight.clamp(0.3, 1.0);
+            let score = 0.75 * z_cos + 0.25 * w;
+            let replace = match &best {
+                None => true,
+                Some((b_sc, _, b_tid, _, _, _, _)) => {
+                    score > *b_sc + 1e-6 || ((score - *b_sc).abs() <= 1e-6 && tid.0 < b_tid.0)
+                }
+            };
+            if replace {
+                best = Some((score, subj_cid, tid, r.relation, subj_lbl.clone(), tgt_lbl, w));
+            }
         }
-        let clause = build_proposition_clause(
-            engine,
-            lang,
-            (subj_cid, &subj_lbl),
-            r.relation,
-            (tid, &tgt_lbl),
-            r.weight.clamp(0.3, 1.0),
-        );
-        return Some((clause, (subj_cid, r.relation, tid)));
     }
-    None
+
+    let (_, subj_cid, tid, rel, subj_lbl, tgt_lbl, w) = best?;
+    let clause = build_proposition_clause(
+        engine,
+        lang,
+        (subj_cid, &subj_lbl),
+        rel,
+        (tid, &tgt_lbl),
+        w,
+    );
+    Some((clause, (subj_cid, rel, tid)))
 }
 
 fn finish_trajectory_from_intents(
@@ -1587,8 +1703,73 @@ fn finish_trajectory_from_intents(
     }
 }
 
+/// Outcome of interleaved mid-turn `DiscourseDirector` planning + re-entrant `InnerVoice`
+/// realization (`M140-3`). Realized sentence `k` is quarantined-encoded and advances `live_slots`
+/// **before** `DiscourseDirector` predicts `(z_pred, action)` for step `k + 1`.
+pub struct InterleavedTurnRealization {
+    pub trajectory: PlannedThoughtTrajectory,
+    pub utterances: Vec<crate::thought_realizer::RealizedUtterance>,
+    pub inner_voice_anchors: Vec<Vec<f32>>,
+    pub final_live_slots: Vec<Vec<f32>>,
+    pub step_z_preds: Vec<Vec<f32>>,
+}
+
+/// Plans and realizes a turn with true mid-turn re-entrant `InnerVoice` slot steering (`M140-3`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_and_realize_turn_reentrant_readonly(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    raw_user_text: &str,
+    listener_id: Option<ConceptId>,
+    sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
+    sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
+    realizer: &dyn crate::thought_realizer::ThoughtIrRealizer,
+    on_sentence: &mut dyn FnMut(usize, &SpeakIntent, &crate::thought_realizer::RealizedUtterance),
+) -> Result<InterleavedTurnRealization, crate::WorkspaceError> {
+    let mut hook = Some((realizer, on_sentence));
+    let mut utterances = Vec::new();
+    let mut inner_voice_anchors = Vec::new();
+    let mut final_live_slots = Vec::new();
+    let mut step_z_preds = Vec::new();
+    let traj = plan_thought_ir_trajectory_core(
+        engine,
+        thought,
+        raw_user_text,
+        listener_id,
+        sketchpad_opt,
+        sketch_renderer_opt,
+        &mut hook,
+        &mut utterances,
+        &mut inner_voice_anchors,
+        &mut final_live_slots,
+        &mut step_z_preds,
+    )?;
+    if utterances.is_empty() && traj.plan.speak_intents().next().is_some() {
+        let (uts, anchors) = crate::thought_realizer::realize_speak_plan_reentrant_readonly(
+            realizer,
+            engine,
+            &traj.plan,
+            hook.take().map(|(_, cb)| cb).unwrap_or(&mut |_, _, _| {}),
+        )?;
+        utterances = uts;
+        inner_voice_anchors = anchors;
+    }
+    Ok(InterleavedTurnRealization {
+        trajectory: traj,
+        utterances,
+        inner_voice_anchors,
+        final_live_slots,
+        step_z_preds,
+    })
+}
+
 /// Plans a clean, unflattened [`TurnSpeechPlan`] (`ThinkMore` -> `Speak(SpeakIntent)` -> `Yield`)
 /// for a single turn, keeping `DiscourseDirector`'s sequential loop unflattened (`M138`).
+type RealizerHook<'a, 'b> = (
+    &'a dyn crate::thought_realizer::ThoughtIrRealizer,
+    &'b mut dyn FnMut(usize, &SpeakIntent, &crate::thought_realizer::RealizedUtterance),
+);
+
 pub fn plan_thought_ir_trajectory_for_thought(
     engine: &CognitiveEngine,
     thought: &ThoughtState,
@@ -1597,6 +1778,48 @@ pub fn plan_thought_ir_trajectory_for_thought(
     sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
     sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
 ) -> PlannedThoughtTrajectory {
+    let mut no_hook: Option<RealizerHook<'_, '_>> = None;
+    let mut utterances = Vec::new();
+    let mut anchors = Vec::new();
+    let mut final_slots = Vec::new();
+    let mut step_z_preds = Vec::new();
+    match plan_thought_ir_trajectory_core(
+        engine,
+        thought,
+        raw_user_text,
+        listener_id,
+        sketchpad_opt,
+        sketch_renderer_opt,
+        &mut no_hook,
+        &mut utterances,
+        &mut anchors,
+        &mut final_slots,
+        &mut step_z_preds,
+    ) {
+        Ok(traj) => traj,
+        Err(_) => PlannedThoughtTrajectory {
+            ir: ThoughtIR::default(),
+            plan: TurnSpeechPlan::default(),
+            summary: ThoughtTrajectorySummary::default(),
+            last_sketch: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_thought_ir_trajectory_core(
+    engine: &CognitiveEngine,
+    thought: &ThoughtState,
+    raw_user_text: &str,
+    listener_id: Option<ConceptId>,
+    sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
+    sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
+    realizer_hook: &mut Option<RealizerHook<'_, '_>>,
+    out_utterances: &mut Vec<crate::thought_realizer::RealizedUtterance>,
+    out_anchors: &mut Vec<Vec<f32>>,
+    out_final_slots: &mut Vec<Vec<f32>>,
+    out_step_z_preds: &mut Vec<Vec<f32>>,
+) -> Result<PlannedThoughtTrajectory, crate::WorkspaceError> {
     let mem = engine.memory();
     let lang = thought.preferred_lang.clone();
     let affect = &thought.telemetry.affect;
@@ -1608,13 +1831,13 @@ pub fn plan_thought_ir_trajectory_for_thought(
     // 1. Structured contrast belief correction (never emits empty IR!).
     if let Some(ref corr) = thought.telemetry.contrast_correction {
         let intents = build_correction_intents(corr, &lang, affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None));
     }
 
     // 2. Meta-dialogue recap ("What did we just talk about?", PT/ES/DE equivalents).
     if detect_meta_dialogue_recap(&lang, user_trim, engine.grammar_rules()) {
         let it = build_meta_dialogue_recap_intent(mem, engine.discourse_memory(), &lang, affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
     }
 
     // 3. First-person speaker self-fact questions ("Where do I live?", "What is my name?").
@@ -1718,7 +1941,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 build_clean_abstain_intent("missing-fact", "where you live", &lang, affect, user_trim, epoch)
             }
         };
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![intent], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![intent], vec![], has_director, None));
     }
 
     // 4. First-person personal/emotional statements -> Empathize (zero WordNet hypernym fallback!).
@@ -1726,13 +1949,13 @@ pub fn plan_thought_ir_trajectory_for_thought(
         detect_personal_statement(&lang, user_trim, engine.grammar_rules())
     {
         let it = build_empathize_intent(&lang, &feeling, topic.as_deref(), affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
     }
 
     // 5. Explicit compare queries across EN/PT/ES/DE (even if QA didn't match German phrasing).
     if let Some((a_surf, b_surf)) = detect_compare_query(&lang, user_trim, engine.grammar_rules()) {
         let intents = build_compare_intents(mem, &lang, &a_surf, None, &b_surf, None, affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None));
     }
 
     // 6. Compound greeting + affect check inside single utterance/paragraph.
@@ -1744,15 +1967,15 @@ pub fn plan_thought_ir_trajectory_for_thought(
             build_greet_intent(&lang, affect, user_trim, epoch),
             build_share_affect_intent(&lang, affect, DiscourseLink::Continue, user_trim, epoch),
         ];
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, intents, vec![], has_director, None));
     }
     if has_affect_q {
         let it = build_share_affect_intent(&lang, affect, DiscourseLink::Start, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
     }
     if has_greet {
         let it = build_greet_intent(&lang, affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
     }
 
     // 7. Follow-up elaboration ("Tell me more about it.") with HARD spoken-triple exclusion!
@@ -1838,7 +2061,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
         } else {
             build_clean_abstain_intent("exhausted-topic", "", &lang, affect, user_trim, epoch)
         };
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![intent], topic_cid.into_iter().collect(), has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![intent], topic_cid.into_iter().collect(), has_director, None));
     }
 
     // 8. Check explicit AskQuestion actions with sentence-gap scrubbing.
@@ -1846,7 +2069,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
         if let neuroaxis_core::CognitiveAction::AskQuestion { question, .. } = action {
             if let Some(ent) = extract_clean_gap_entity(question, user_trim) {
                 let it = build_clean_clarification_intent(&ent, &lang, affect, user_trim, epoch);
-                return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+                return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
             }
         }
     }
@@ -1904,7 +2127,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                             }
                         })
                         .collect();
-                    return run_director_speak_loop_with_min(
+                    return run_director_speak_loop_core(
                         engine,
                         thought,
                         &lang,
@@ -1917,9 +2140,14 @@ pub fn plan_thought_ir_trajectory_for_thought(
                         Some(true),
                         sketchpad_opt,
                         sketch_renderer_opt,
+                        realizer_hook,
+                        out_utterances,
+                        out_anchors,
+                        out_final_slots,
+                        out_step_z_preds,
                     );
                 }
-                return finish_trajectory_from_intents(
+                return Ok(finish_trajectory_from_intents(
                     engine,
                     listener_id,
                     user_trim,
@@ -1927,7 +2155,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                     vec![],
                     has_director,
                     None,
-                );
+                ));
             }
         }
         let base_ir = build_thought_ir_from_qa(
@@ -1962,7 +2190,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                     .unwrap_or_default();
                 it = build_clean_abstain_intent("missing-fact", &topic, &lang, affect, user_trim, epoch);
             }
-            return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], qa.target_concept.into_iter().collect(), has_director, None);
+            return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], qa.target_concept.into_iter().collect(), has_director, None));
         }
 
         // Unflattened M109 DiscourseDirector sequential ThinkMore -> SpeakIntent -> Yield loop!
@@ -2031,7 +2259,7 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 min_req = 2;
             }
         }
-        return run_director_speak_loop_with_min(
+        return run_director_speak_loop_core(
             engine,
             thought,
             &lang,
@@ -2044,17 +2272,30 @@ pub fn plan_thought_ir_trajectory_for_thought(
             base_ir.expected_polarity,
             sketchpad_opt,
             sketch_renderer_opt,
+            realizer_hook,
+            out_utterances,
+            out_anchors,
+            out_final_slots,
+            out_step_z_preds,
         );
     }
 
-    // 10. Active concept fallback -> gather up to 3 novel facts and run DiscourseDirector /
-    // halting_prefs loop when active (never empty!).
+    // 10. Active concept fallback -> when the Director loop is active, seed ONLY Clause 0 as
+    // the primary anchor so subsequent clauses are dynamically retrieved step-by-step from
+    // `z_pred -> Hippocampus` against the evolving 16 live_slots (`M140-3`).
     if let Some((cid, _, _)) = thought.telemetry.active_concepts.first() {
         let canon = mem.canonical_id(*cid);
+        let use_loop = !engine.is_corpus_study_mode()
+            && (has_director
+                || engine.halting_prefs().mode_for(lang.as_str())
+                    != crate::style_consolidation::HaltingStyleMode::Balanced
+                || sketch_renderer_opt.is_some()
+                || engine.has_think_more_sketch_renderer());
+        let seed_cap = if use_loop { 1 } else { 3 };
         let mut skip = HashSet::new();
         let mut active_clauses: Vec<PlannedThoughtClause> = Vec::new();
         let mut last_w = 0.7f32;
-        for _ in 0..3 {
+        for _ in 0..seed_cap {
             let Some((rel, tid, subj_lbl, tgt_lbl, w)) =
                 next_novel_fact_for_subject(mem, engine.discourse_memory(), canon, &lang, &skip)
             else {
@@ -2100,14 +2341,8 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 last_w,
                 honest_affect_mood_label(affect),
             );
-            let use_loop = !engine.is_corpus_study_mode()
-                && (has_director
-                    || engine.halting_prefs().mode_for(lang.as_str())
-                        != crate::style_consolidation::HaltingStyleMode::Balanced
-                    || sketch_renderer_opt.is_some()
-                    || engine.has_think_more_sketch_renderer());
             if use_loop {
-                return run_director_speak_loop(
+                return run_director_speak_loop_core(
                     engine,
                     thought,
                     &lang,
@@ -2115,10 +2350,16 @@ pub fn plan_thought_ir_trajectory_for_thought(
                     user_trim,
                     Some(canon),
                     active_clauses,
+                    1,
                     tone,
                     Some(true),
                     sketchpad_opt,
                     sketch_renderer_opt,
+                    realizer_hook,
+                    out_utterances,
+                    out_anchors,
+                    out_final_slots,
+                    out_step_z_preds,
                 );
             }
             let first = active_clauses.remove(0);
@@ -2137,52 +2378,22 @@ pub fn plan_thought_ir_trajectory_for_thought(
                 },
                 ..SpeakIntent::default()
             };
-            return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![canon], has_director, None);
+            return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![canon], has_director, None));
         }
     }
 
     if let Some(ent) = extract_clean_gap_entity("", user_trim) {
         let it = build_clean_clarification_intent(&ent, &lang, affect, user_trim, epoch);
-        return finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None);
+        return Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None));
     }
 
     let fallback_topic = extract_abstain_topic("", user_trim).unwrap_or_default();
     let it = build_clean_abstain_intent("missing-fact", &fallback_topic, &lang, affect, user_trim, epoch);
-    finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None)
+    Ok(finish_trajectory_from_intents(engine, listener_id, user_trim, vec![it], vec![], has_director, None))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_director_speak_loop(
-    engine: &CognitiveEngine,
-    thought: &ThoughtState,
-    lang: &LanguageTag,
-    listener_id: Option<ConceptId>,
-    user_trim: &str,
-    primary_subj_cid: Option<ConceptId>,
-    active_clauses: Vec<PlannedThoughtClause>,
-    affect_tone_hint: AffectToneHint,
-    expected_polarity: Option<bool>,
-    sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
-    sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
-) -> PlannedThoughtTrajectory {
-    run_director_speak_loop_with_min(
-        engine,
-        thought,
-        lang,
-        listener_id,
-        user_trim,
-        primary_subj_cid,
-        active_clauses,
-        1,
-        affect_tone_hint,
-        expected_polarity,
-        sketchpad_opt,
-        sketch_renderer_opt,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_director_speak_loop_with_min(
+fn run_director_speak_loop_core(
     engine: &CognitiveEngine,
     thought: &ThoughtState,
     lang: &LanguageTag,
@@ -2195,7 +2406,12 @@ fn run_director_speak_loop_with_min(
     expected_polarity: Option<bool>,
     mut sketchpad_opt: Option<&mut crate::multimodal_monitor::MentalSketchpad>,
     mut sketch_renderer_opt: Option<&mut crate::discourse_director::ThinkMoreSketchRenderer>,
-) -> PlannedThoughtTrajectory {
+    realizer_hook: &mut Option<RealizerHook<'_, '_>>,
+    out_utterances: &mut Vec<crate::thought_realizer::RealizedUtterance>,
+    out_anchors: &mut Vec<Vec<f32>>,
+    out_final_slots: &mut Vec<Vec<f32>>,
+    out_step_z_preds: &mut Vec<Vec<f32>>,
+) -> Result<PlannedThoughtTrajectory, crate::WorkspaceError> {
     let mem = engine.memory();
     let epoch = thought.epoch;
     let dim = engine.workspace_config().dim.max(1);
@@ -2242,11 +2458,11 @@ fn run_director_speak_loop_with_min(
         }
     }
     let mut spoken_intents: Vec<SpeakIntent> = Vec::new();
+    let mut prev_spoken: Vec<String> = Vec::new();
+    let mut prev_act: Option<SpeakAct> = None;
+    let resolver = MemoryTomUnfoldResolver::new(mem);
 
     for step in 0..crate::discourse_director::DISCOURSE_DIRECTOR_MAX_HORIZON {
-        if clause_idx >= active_clauses.len() && emitted_clauses >= effective_clause_cap {
-            break;
-        }
         if emitted_clauses >= effective_clause_cap {
             summary.halted_by_yield = true;
             steps.push(ThoughtStepAction::Yield);
@@ -2284,6 +2500,8 @@ fn run_director_speak_loop_with_min(
             (z_curr.clone(), steered)
         };
 
+        out_step_z_preds.push(z_pred.clone());
+
         if action == crate::discourse_director::DirectorAction::ThinkMore
             && consecutive_think >= crate::discourse_director::DISCOURSE_DIRECTOR_MAX_THINK_CONSECUTIVE
         {
@@ -2301,27 +2519,25 @@ fn run_director_speak_loop_with_min(
                 consecutive_think += 1;
                 summary.think_more_count = summary.think_more_count.saturating_add(1);
                 let mut sketch_accepted = false;
-                let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
+                let hits = engine.recall_semantic_readonly(&z_pred, 5, 0.15);
                 let focus: Vec<ConceptId> = hits.iter().map(|&(c, _)| mem.canonical_id(c)).collect();
-                if allow_elab {
-                    if let Some(&(cid, _)) = hits.first() {
-                        if active_clauses.len() < effective_clause_cap
-                            && clause_idx + 1 >= active_clauses.len()
-                        {
-                            if let Some((extra, _)) = try_recall_novel_elaboration_clause(
-                                engine,
-                                lang,
-                                primary_subj_cid,
-                                cid,
-                                &used_spans,
-                            ) {
-                                for sp in &extra.copy_spans {
-                                    push_unique_span_ci(&mut used_spans, sp);
-                                }
-                                active_clauses.push(extra);
-                                summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
-                            }
+                if allow_elab
+                    && active_clauses.len() < effective_clause_cap
+                    && clause_idx + 1 >= active_clauses.len()
+                {
+                    if let Some((extra, _)) = try_recall_novel_elaboration_clause(
+                        engine,
+                        lang,
+                        primary_subj_cid,
+                        &z_pred,
+                        &hits,
+                        &used_spans,
+                    ) {
+                        for sp in &extra.copy_spans {
+                            push_unique_span_ci(&mut used_spans, sp);
                         }
+                        active_clauses.push(extra);
+                        summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
                     }
                 }
                 if let Some(pad) = sketchpad_opt.as_deref_mut() {
@@ -2377,21 +2593,20 @@ fn run_director_speak_loop_with_min(
                     && clause_idx >= active_clauses.len()
                     && emitted_clauses < effective_clause_cap
                 {
-                    let hits = engine.recall_semantic_readonly(&z_pred, 3, 0.15);
-                    if let Some(&(cid, _)) = hits.first() {
-                        if let Some((extra, _)) = try_recall_novel_elaboration_clause(
-                            engine,
-                            lang,
-                            primary_subj_cid,
-                            cid,
-                            &used_spans,
-                        ) {
-                            for sp in &extra.copy_spans {
-                                push_unique_span_ci(&mut used_spans, sp);
-                            }
-                            active_clauses.push(extra);
-                            summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
+                    let hits = engine.recall_semantic_readonly(&z_pred, 5, 0.15);
+                    if let Some((extra, _)) = try_recall_novel_elaboration_clause(
+                        engine,
+                        lang,
+                        primary_subj_cid,
+                        &z_pred,
+                        &hits,
+                        &used_spans,
+                    ) {
+                        for sp in &extra.copy_spans {
+                            push_unique_span_ci(&mut used_spans, sp);
                         }
+                        active_clauses.push(extra);
+                        summary.dynamic_elaborations = summary.dynamic_elaborations.saturating_add(1);
                     }
                 }
                 if clause_idx >= active_clauses.len() {
@@ -2431,12 +2646,64 @@ fn run_director_speak_loop_with_min(
                 };
                 enforce_non_empty_speak_intent(&mut it, user_trim);
                 spoken_intents.push(it.clone());
-                steps.push(ThoughtStepAction::Speak(it));
+                steps.push(ThoughtStepAction::Speak(it.clone()));
 
-                let zen = cl
-                    .anchor_vec
+                // M140-3: When running interleaved with a realizer, realize sentence `k` NOW,
+                // quarantined-encode `utterance_k` via `InnerVoice`, and advance `live_slots`
+                // **before** `DiscourseDirector::predict_step` predicts step `k + 1`!
+                let mut reentrant_anchor: Option<Vec<f32>> = None;
+                if let Some((realizer, on_sentence)) = realizer_hook.as_mut() {
+                    let unfolded_one = unfold_turn_speech_plan(
+                        &TurnSpeechPlan {
+                            steps: vec![ThoughtStepAction::Speak(it)],
+                        },
+                        &resolver,
+                        DEFAULT_UNFOLD_MAX_DEPTH,
+                    );
+                    let first_cur = unfolded_one.speak_intents().next().cloned();
+                    if let Some(mut cur_it) = first_cur {
+                        let suppress_carryover = cur_it.act == SpeakAct::AcknowledgeTeach
+                            && prev_act == Some(SpeakAct::AcknowledgeTeach);
+                        if !suppress_carryover && !prev_spoken.is_empty() {
+                            for s in &prev_spoken {
+                                if cur_it.context.prev_spoken.last() != Some(s) {
+                                    cur_it.context.prev_spoken.push(s.clone());
+                                }
+                            }
+                            if cur_it.context.prev_spoken.len() > 2 {
+                                let drop_n = cur_it.context.prev_spoken.len() - 2;
+                                cur_it.context.prev_spoken.drain(..drop_n);
+                            }
+                        }
+                        let ut = realizer.realize_speak_intent(&cur_it)?;
+                        if !ut.text.trim().is_empty() {
+                            prev_spoken.push(ut.text.trim().to_string());
+                            if prev_spoken.len() > 2 {
+                                prev_spoken.remove(0);
+                            }
+                        }
+                        prev_act = Some(cur_it.act);
+                        // Deliver sentence `k` immediately before running step `k + 1`
+                        // quarantined `InnerVoice` encoding so streaming TTFS is unblocked (`M140-3`).
+                        on_sentence(emitted_clauses, &cur_it, &ut);
+                        reentrant_anchor =
+                            crate::thought_realizer::encode_inner_voice_quarantined_anchor(
+                                engine, &cur_it, &ut,
+                            );
+                        if let Some(ref z_iv) = reentrant_anchor {
+                            out_anchors.push(z_iv.clone());
+                        }
+                        out_utterances.push(ut);
+                    }
+                }
+
+                let zen = reentrant_anchor
                     .filter(|v| v.len() == dim && l2_norm(v) > 1e-6)
-                    .map(|v| l2_normalize(&v))
+                    .or_else(|| {
+                        cl.anchor_vec
+                            .filter(|v| v.len() == dim && l2_norm(v) > 1e-6)
+                            .map(|v| l2_normalize(&v))
+                    })
                     .unwrap_or_else(|| z_curr.clone());
                 crate::discourse_director::advance_clause_slots_quarantined(
                     &mut live_slots,
@@ -2460,15 +2727,15 @@ fn run_director_speak_loop_with_min(
     if !matches!(steps.last(), Some(ThoughtStepAction::Yield)) {
         steps.push(ThoughtStepAction::Yield);
     }
-    let resolver = MemoryTomUnfoldResolver::new(mem);
+    *out_final_slots = live_slots;
     let plan = unfold_turn_speech_plan(&TurnSpeechPlan { steps }, &resolver, DEFAULT_UNFOLD_MAX_DEPTH);
     let ir = plan.primary_thought_ir();
-    PlannedThoughtTrajectory {
+    Ok(PlannedThoughtTrajectory {
         ir,
         plan,
         summary,
         last_sketch,
-    }
+    })
 }
 
 pub fn build_thought_ir_for_thought(
@@ -2944,5 +3211,226 @@ mod tests {
         let cl = conseq.unwrap();
         assert_eq!(cl.explicit_act, Some(SpeakAct::ExplainCause));
         assert_eq!(cl.explicit_link, Some(DiscourseLink::Cause));
+    }
+
+    #[test]
+    fn m140_3_mid_turn_reentrant_inner_voice_steers_subsequent_director_step_zero_leaks() {
+        use crate::thought_realizer::{
+            FaithfulnessReport, RealizedUtterance, ThoughtIrRealizer, ThoughtRealizerBackend,
+        };
+
+        struct SteerableMockRealizer {
+            first_word: &'static str,
+        }
+        impl ThoughtIrRealizer for SteerableMockRealizer {
+            fn name(&self) -> &str {
+                "steerable_mock"
+            }
+            fn backend_kind(&self) -> ThoughtRealizerBackend {
+                ThoughtRealizerBackend::DebugSexpr
+            }
+            fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, crate::WorkspaceError> {
+                Ok(RealizedUtterance {
+                    text: self.first_word.to_string(),
+                    language: ir.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::DebugSexpr,
+                    latency_ms: 0.5,
+                    faithfulness: FaithfulnessReport {
+                        faithful: true,
+                        polarity_ok: true,
+                        missing_spans: Vec::new(),
+                        extra_entities: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    fallback_reason: None,
+                })
+            }
+            fn realize_speak_intent(
+                &self,
+                intent: &SpeakIntent,
+            ) -> Result<RealizedUtterance, crate::WorkspaceError> {
+                let text = if intent.link == DiscourseLink::Start {
+                    self.first_word.to_string()
+                } else {
+                    "consequence".to_string()
+                };
+                Ok(RealizedUtterance {
+                    text,
+                    language: intent.target_lang.clone(),
+                    backend: ThoughtRealizerBackend::DebugSexpr,
+                    latency_ms: 0.5,
+                    faithfulness: FaithfulnessReport {
+                        faithful: true,
+                        polarity_ok: true,
+                        missing_spans: Vec::new(),
+                        extra_entities: Vec::new(),
+                        warnings: Vec::new(),
+                    },
+                    fallback_reason: None,
+                })
+            }
+        }
+
+        let dev = burn::prelude::Device::flex();
+        dev.seed(1403);
+        let dim = 32usize;
+        let en = LanguageTag::en();
+        let mut mem = AssociativeMemory::new(dim);
+        let add = |mem: &mut AssociativeMemory, word: &str, seed: u64| -> ConceptId {
+            let cid = mem
+                .insert_concept(
+                    SemanticCategory::Abstract,
+                    PartOfSpeech::Noun,
+                    None,
+                    deterministic_unit_vec(seed, dim),
+                    None,
+                    0,
+                )
+                .expect("concept");
+            mem.bind_lexeme_hebbian(word, en.clone(), cid, 0.95);
+            mem.set_canonical_label(cid, en.clone(), word);
+            cid
+        };
+        let winter = add(&mut mem, "winter", 101);
+        let scarcity = add(&mut mem, "scarcity", 202);
+        let migration = add(&mut mem, "migration", 303);
+        let _alpha = add(&mut mem, "volcano", 404);
+        let _beta = add(&mut mem, "glacier", 505);
+        mem.learn_relation_with_source(
+            winter,
+            SemanticRelationKind::Causes,
+            scarcity,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        mem.learn_relation_with_source(
+            scarcity,
+            SemanticRelationKind::Causes,
+            migration,
+            0.0,
+            0,
+            RelationSource::HumanDirect,
+        );
+        let wcfg = WorkspaceConfig {
+            dim,
+            num_slots: 4,
+            ..WorkspaceConfig::default()
+        };
+        let dcfg = crate::discourse_director::DiscourseDirectorConfig {
+            dim,
+            num_slots: 4,
+            hidden_dim: 32,
+            max_horizon: 6,
+            num_actions: crate::discourse_director::DISCOURSE_DIRECTOR_NUM_ACTIONS,
+        };
+        let director = crate::discourse_director::DiscourseDirector::new(&dcfg, &dev);
+        let mut engine = CognitiveEngine::new(
+            crate::model::WorkspaceModel::new(&wcfg, &dev),
+            mem,
+            wcfg,
+            dev,
+        )
+        .with_discourse_director(director);
+        let tel = engine
+            .step(neuroaxis_core::SensoryInput::Utterance {
+                lang: en.clone(),
+                text: "tell me about winter".to_string(),
+            })
+            .expect("qa step");
+        let thought = ThoughtState {
+            epoch: tel.epoch,
+            elapsed_ms: 0,
+            step_latency_ms: 0.0,
+            preferred_lang: en.clone(),
+            is_idle: false,
+            idle_streak: 0,
+            sleep_cycles: 0,
+            telemetry: tel,
+            context_state: engine.context_state().to_vec(),
+            memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+        };
+
+        let c0 = engine.memory().concept_count();
+        let r0 = engine.memory().relations().len();
+        let s0 = engine.memory().total_synapse_count();
+        let e0 = engine.memory().episode_count();
+
+        let r_a = SteerableMockRealizer { first_word: "volcano" };
+        let r_b = SteerableMockRealizer { first_word: "glacier" };
+        let res_a = plan_and_realize_turn_reentrant_readonly(
+            &engine,
+            &thought,
+            "tell me about winter",
+            None,
+            None,
+            None,
+            &r_a,
+            &mut |_, _, _| {},
+        )
+        .expect("interleaved A");
+        let res_b = plan_and_realize_turn_reentrant_readonly(
+            &engine,
+            &thought,
+            "tell me about winter",
+            None,
+            None,
+            None,
+            &r_b,
+            &mut |_, _, _| {},
+        )
+        .expect("interleaved B");
+
+        assert!(
+            res_a.trajectory.summary.used_director && !res_a.final_live_slots.is_empty(),
+            "expected interleaved Director loop to populate final_live_slots, summary={:?}",
+            res_a.trajectory.summary
+        );
+        assert!(res_a.trajectory.summary.reanchored_count >= 1);
+
+        assert!(!res_a.inner_voice_anchors.is_empty());
+        assert!(!res_b.inner_voice_anchors.is_empty());
+        let anchor_diff: f32 = res_a.inner_voice_anchors[0]
+            .iter()
+            .zip(res_b.inner_voice_anchors[0].iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            anchor_diff > 1e-3,
+            "expected altered sentence 0 wording to shift inner_voice_anchors[0], diff={anchor_diff}"
+        );
+        let slot_diff: f32 = res_a
+            .final_live_slots
+            .iter()
+            .flatten()
+            .zip(res_b.final_live_slots.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(
+            slot_diff > 1e-3,
+            "expected inner-voice re-entry to steer live_slots, diff={slot_diff}"
+        );
+        // If Director ran >= 2 steps, step_z_preds at the next step after Speak(0) must diverge.
+        if res_a.step_z_preds.len() >= 2 && res_b.step_z_preds.len() >= 2 {
+            let max_z_diff: f32 = res_a
+                .step_z_preds
+                .iter()
+                .zip(res_b.step_z_preds.iter())
+                .map(|(za, zb)| {
+                    za.iter()
+                        .zip(zb.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .sum::<f32>()
+                })
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_z_diff > 1e-4,
+                "expected sentence 0 re-entry to steer subsequent Director z_pred, max_z_diff={max_z_diff}"
+            );
+        }
+        assert_eq!(engine.memory().concept_count(), c0, "zero_mem_writes concepts");
+        assert_eq!(engine.memory().relations().len(), r0, "zero_mem_writes relations");
+        assert_eq!(engine.memory().total_synapse_count(), s0, "zero_mem_writes synapses");
+        assert_eq!(engine.memory().episode_count(), e0, "zero_mem_writes episodes");
     }
 }

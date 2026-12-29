@@ -303,6 +303,18 @@ impl Default for SelfModel {
 }
 
 impl SelfModel {
+    /// Read-only count of failed calibration observations and inactive capabilities for
+    /// Invariant-4-safe `SelfModelAbstentionGap` abstraction induction (`M140-4`).
+    pub fn abstention_gap_summary(&self) -> (usize, usize) {
+        let failed_cal = self
+            .history
+            .iter()
+            .filter(|(conf, ok)| !*ok || *conf < 1.0 - self.abstain_uncertainty_threshold)
+            .count();
+        let inactive_caps = self.capabilities.values().filter(|c| !c.active).count();
+        (failed_cal, inactive_caps)
+    }
+
     /// Registers or updates the liveness status of a named sensor, decoder, or tool capability.
     pub fn set_capability(
         &mut self,

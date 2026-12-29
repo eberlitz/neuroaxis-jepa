@@ -214,6 +214,12 @@ pub enum GrammarRuleKind {
         phrase: String,
         intent: String,
     },
+    /// Cross-lingual derivational suffix bridge seeded via `GrammarRuleStore` (`M140-4`),
+    /// retiring hardcoded Indo-European arrays from `neuroaxis-memory`.
+    CrossLingualSuffixBridgeRule {
+        src_suffix: String,
+        dst_suffix: String,
+    },
     /// Declarative / learned abstract nominal cues (suffixes, optional bootstrap stems, and
     /// concrete exceptions) retiring hardcoded EN/PT arrays from `frame_learner.rs` (`M137`).
     AbstractNominalCueRule {
@@ -1053,6 +1059,7 @@ impl GrammarRuleStore {
         );
 
         store.seed_conversational_pragmatic_cues(false);
+        store.seed_cross_lingual_suffix_bridges(false);
         store
     }
 
@@ -1313,6 +1320,7 @@ impl GrammarRuleStore {
             }
         }
         self.seed_conversational_pragmatic_cues(true);
+        self.seed_cross_lingual_suffix_bridges(true);
     }
 
     /// Seeds declarative EN/PT (and when `include_multilingual`, ES/DE) conversational
@@ -1433,6 +1441,90 @@ impl GrammarRuleStore {
         push_many(&pt, "compare_pattern", &["compare | e ", "comparar | e ", "diferença entre | e "]);
         push_many(&es, "compare_pattern", &["compara | y ", "comparar | y ", "diferencia entre | y "]);
         push_many(&de, "compare_pattern", &["vergleiche | und ", "vergleich | und ", "unterschied zwischen | und "]);
+    }
+
+    /// Seeds declarative cross-lingual derivational suffix bridges (`M140-4`), keeping
+    /// ES/DE rules strictly behind `include_multilingual == true` so EN/PT defaults never leak L3.
+    pub fn seed_cross_lingual_suffix_bridges(&mut self, include_multilingual: bool) {
+        let pt = LanguageTag::pt();
+        for &(src, dst) in &[
+            ("cao", "tion"),
+            ("sao", "sion"),
+            ("idade", "ity"),
+            ("dade", "ty"),
+            ("ismo", "ism"),
+            ("encia", "ence"),
+            ("ancia", "ance"),
+            ("mento", "ment"),
+            ("logia", "logy"),
+            ("cracia", "cracy"),
+            ("grafia", "graphy"),
+            ("ia", "y"),
+            ("ica", "ic"),
+            ("ica", "ics"),
+        ] {
+            self.add_seeded_rule(
+                pt.clone(),
+                GrammarRuleKind::CrossLingualSuffixBridgeRule {
+                    src_suffix: src.to_string(),
+                    dst_suffix: dst.to_string(),
+                },
+            );
+        }
+        if include_multilingual {
+            let es = LanguageTag::new("es");
+            for &(src, dst) in &[
+                ("cion", "tion"),
+                ("sion", "sion"),
+                ("idad", "ity"),
+                ("dad", "ty"),
+                ("miento", "ment"),
+            ] {
+                self.add_seeded_rule(
+                    es.clone(),
+                    GrammarRuleKind::CrossLingualSuffixBridgeRule {
+                        src_suffix: src.to_string(),
+                        dst_suffix: dst.to_string(),
+                    },
+                );
+            }
+            let de = LanguageTag::new("de");
+            for &(src, dst) in &[("heit", "ness"), ("keit", "ty"), ("ung", "tion")] {
+                self.add_seeded_rule(
+                    de.clone(),
+                    GrammarRuleKind::CrossLingualSuffixBridgeRule {
+                        src_suffix: src.to_string(),
+                        dst_suffix: dst.to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Extracts all active declarative cross-lingual suffix bridges (`M140-4`).
+    pub fn cross_lingual_suffix_bridges(&self) -> Vec<neuroaxis_memory::CrossLingualSuffixBridge> {
+        let mut out = Vec::new();
+        for r in &self.rules {
+            if r.retracted {
+                continue;
+            }
+            if let GrammarRuleKind::CrossLingualSuffixBridgeRule {
+                src_suffix,
+                dst_suffix,
+            } = &r.kind
+            {
+                if !out.iter().any(|e: &neuroaxis_memory::CrossLingualSuffixBridge| {
+                    e.src_suffix == *src_suffix && e.dst_suffix == *dst_suffix
+                }) {
+                    out.push(neuroaxis_memory::CrossLingualSuffixBridge {
+                        src_suffix: src_suffix.clone(),
+                        dst_suffix: dst_suffix.clone(),
+                        support: 0,
+                    });
+                }
+            }
+        }
+        out
     }
 
     fn add_seeded_rule(&mut self, lang: LanguageTag, kind: GrammarRuleKind) {

@@ -234,6 +234,7 @@ pub struct SymbolicPlanOutcome {
     pub solved: bool,
     pub actions: Vec<GroundedActionStep>,
     pub skill_invocations: usize,
+    pub used_skill_concepts: Vec<ConceptId>,
     pub nodes_expanded: usize,
     pub match_checks: usize,
     pub total_deliberation_cost: f32,
@@ -246,6 +247,7 @@ struct SearchNode {
     state: BTreeSet<GroundedAtom>,
     trace: Vec<GroundedActionStep>,
     skills_used: Vec<(u64, usize)>,
+    used_skill_concepts: Vec<ConceptId>,
 }
 
 impl PartialEq for SearchNode {
@@ -466,6 +468,7 @@ fn plan_symbolic_task_inner(
         state: initial_state.clone(),
         trace: Vec::new(),
         skills_used: Vec::new(),
+        used_skill_concepts: Vec::new(),
     });
 
     while let Some(cur) = open.pop() {
@@ -479,6 +482,7 @@ fn plan_symbolic_task_inner(
                 solved: true,
                 actions: cur.trace,
                 skill_invocations: cur.skills_used.len(),
+                used_skill_concepts: cur.used_skill_concepts,
                 nodes_expanded,
                 match_checks: total_match_checks,
                 total_deliberation_cost: cur.g_cost,
@@ -552,12 +556,19 @@ fn plan_symbolic_task_inner(
                 }
                 let mut next_skills = cur.skills_used.clone();
                 next_skills.push((inst.skill_id, k.saturating_sub(1)));
+                let mut next_skill_cids = cur.used_skill_concepts.clone();
+                if let Some(scid) = inst.skill_concept_id {
+                    if !next_skill_cids.contains(&scid) {
+                        next_skill_cids.push(scid);
+                    }
+                }
                 open.push(SearchNode {
                     f_score: next_g + h_weight * h,
                     g_cost: next_g,
                     state: inst.next_state,
                     trace: next_trace,
                     skills_used: next_skills,
+                    used_skill_concepts: next_skill_cids,
                 });
             }
         }
@@ -588,6 +599,7 @@ fn plan_symbolic_task_inner(
                 state: next,
                 trace: next_trace,
                 skills_used: cur.skills_used.clone(),
+                used_skill_concepts: cur.used_skill_concepts.clone(),
             });
         }
     }
@@ -596,6 +608,7 @@ fn plan_symbolic_task_inner(
         solved: false,
         actions: Vec::new(),
         skill_invocations: 0,
+        used_skill_concepts: Vec::new(),
         nodes_expanded,
         match_checks: total_match_checks,
         total_deliberation_cost: f32::INFINITY,

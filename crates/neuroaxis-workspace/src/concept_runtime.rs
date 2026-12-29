@@ -399,6 +399,88 @@ impl ConceptRuntimeState {
         }
     }
 
+    /// Selects a compiled read-only CPU `JEPA-1` reflex ONLY when `frame_emb` / `obs` is
+    /// in-distribution for that expert (`M140-4`, replacing `.concept_to_expert.keys().min()`).
+    pub fn select_in_distribution_reflex(
+        &self,
+        library: &ConceptProgramLibrary,
+        memory: &AssociativeMemory,
+        frame_emb: &[f32],
+        obs: &Jepa1Observation,
+        min_proposer_cos: f32,
+        min_expert_cos: f32,
+    ) -> Option<(ConceptId, f32)> {
+        if self.concept_to_expert.is_empty() {
+            return None;
+        }
+        let f_norm = l2_normalize(frame_emb);
+        let frame_z64 = to_latent_64(&f_norm);
+        let obs_z = crate::jepa1::encode_obs_to_latent(obs);
+        let mut pairs: Vec<(ConceptId, &Jepa1ExpertId)> = self
+            .concept_to_expert
+            .iter()
+            .map(|(&cid, eid)| (cid, eid))
+            .collect();
+        pairs.sort_by_key(|(cid, _)| cid.0);
+
+        let mut best: Option<(ConceptId, f32)> = None;
+        for (cid, eid) in pairs {
+            let mut prop_sim = -1.0f32;
+            if let Some(prog) = library.get(cid) {
+                if prog.effect_delta_vec.len() == f_norm.len() && !f_norm.is_empty() {
+                    prop_sim = prop_sim.max(cosine_similarity(&f_norm, &prog.effect_delta_vec));
+                }
+            }
+            if let Some(emb) = memory.concept_embedding(cid) {
+                if emb.len() == f_norm.len() && !f_norm.is_empty() {
+                    prop_sim = prop_sim.max(cosine_similarity(&f_norm, emb));
+                }
+            }
+            let mut expert_sim = -1.0f32;
+            if let Some(exp) = self.jepa1_bank.experts.iter().find(|e| &e.id == eid) {
+                if exp.prototype_z.len() == JEPA1_LATENT_DIM {
+                    let s_obs = cosine_sim_slice(&obs_z, &exp.prototype_z);
+                    let s_frm = cosine_sim_slice(&frame_z64, &exp.prototype_z);
+                    expert_sim = s_obs.max(s_frm);
+                }
+            }
+            if prop_sim >= min_proposer_cos || expert_sim >= min_expert_cos {
+                let score = prop_sim.max(expert_sim);
+                if best.is_none_or(|(_, bs)| score > bs) {
+                    best = Some((cid, score));
+                }
+            }
+        }
+        best
+    }
+
+    /// Logs a DAgger recovery record when a live `JEPA-1` reflex de-automatizes via NMI (`M140-4`).
+    pub fn record_nmi_dagger_sample(
+        &mut self,
+        concept_id: ConceptId,
+        obs: &Jepa1Observation,
+        goal_z: [f32; JEPA1_LATENT_DIM],
+        reason: NmiReason,
+    ) {
+        let Some(expert_id) = self.concept_to_expert.get(&concept_id).cloned() else {
+            return;
+        };
+        let z_t = crate::jepa1::encode_obs_to_latent(obs);
+        self.jepa1_sleep_buffer.record_dagger_recovery(DaggerRecoveryRecord {
+            obs_features: obs.sanitized_features(),
+            z_t,
+            goal_z,
+            target_chunk: Jepa1ActionChunk {
+                horizon: 1,
+                action_dim: self.jepa1_bank.config.action_dim.clamp(1, neuroaxis_core::JEPA1_MAX_ACTION_DIM),
+                steps: [[0.0; neuroaxis_core::JEPA1_MAX_ACTION_DIM]; neuroaxis_core::JEPA1_CHUNK_LEN],
+            },
+            next_z: z_t,
+            expert_id,
+            nmi_reason: reason,
+        });
+    }
+
     /// Remaps `from -> to` across compiled expert mappings, buffered demos, and H-JEPA predictors
     /// when `unify_concepts_in_sleep` merges an invented abstraction into a named concept (`M137`).
     pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {

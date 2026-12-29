@@ -1596,6 +1596,85 @@ pub struct ThoughtIrDecoderStats {
 /// threading `prev_spoken` into `<ctx>` AND re-encoding each emitted clause as quarantined
 /// [`InnerVoiceInputPipeline::encode_clause_imagination`] (`is_imagination = true`, `M67`)
 /// to advance a read-only `16`-slot `JEPA-2` working-memory trace (`zero_mem_writes = true`).
+/// Quarantined read-only `InnerVoice` re-entry encoding for a single realized clause (`M140-3`).
+///
+/// Always passes through [`InnerVoiceInputPipeline::encode_clause_imagination`] and checks
+/// `is_imagination == true && modality == ModalityId::inner_voice()`. Prefers the frozen
+/// `ContextualTextEncoder` on the realized prose, falling back to a read-only centroid of
+/// resolved utterance tokens (so wording differences steer `live_slots` even in compact CPU
+/// tests without an external encoder) and finally `intent.collect_grounding_spans()`.
+pub fn encode_inner_voice_quarantined_anchor(
+    engine: &CognitiveEngine,
+    intent: &SpeakIntent,
+    ut: &RealizedUtterance,
+) -> Option<Vec<f32>> {
+    let trimmed = ut.text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dim = engine.workspace_config().dim.max(1);
+    let iv_in = crate::inner_voice::InnerVoiceInputPipeline::new();
+    let iv_input = iv_in.encode_clause_imagination(ut.language.clone(), trimmed.to_string(), dim);
+    let is_quarantined = matches!(
+        &iv_input,
+        neuroaxis_core::SensoryInput::PerceptualFrame(f)
+            if f.is_imagination && f.modality == neuroaxis_core::ModalityId::inner_voice()
+    );
+    if !is_quarantined {
+        return None;
+    }
+    let z_enc = engine
+        .contextual_text_encoder()
+        .and_then(|enc| {
+            enc.encode_sentences(&[trimmed.to_string()], engine.device())
+                .ok()
+        })
+        .and_then(|mut vs| vs.pop())
+        .filter(|v| v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6)
+        .map(|v| neuroaxis_core::l2_normalize(&v));
+    if z_enc.is_some() {
+        return z_enc;
+    }
+    let mem = engine.memory();
+    let mut acc = vec![0.0f32; dim];
+    let mut hits = 0usize;
+    for raw_tok in trimmed.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(&(cid, _)) = mem.resolve_lexeme(&ut.language, tok).first() {
+            if let Some(emb) = mem.concept_embedding(mem.canonical_id(cid)) {
+                if emb.len() == dim && neuroaxis_core::l2_norm(emb) > 1e-6 {
+                    for (a, &e) in acc.iter_mut().zip(emb.iter()) {
+                        *a += e;
+                    }
+                    hits += 1;
+                }
+            }
+        }
+    }
+    if hits > 0 && neuroaxis_core::l2_norm(&acc) > 1e-6 {
+        return Some(neuroaxis_core::l2_normalize(&acc));
+    }
+    let mut span_acc = vec![0.0f32; dim];
+    let mut span_hits = 0usize;
+    for sp in intent.collect_grounding_spans() {
+        if let Some(&(cid, _)) = mem.resolve_lexeme(&intent.target_lang, &sp).first() {
+            if let Some(emb) = mem.concept_embedding(mem.canonical_id(cid)) {
+                if emb.len() == dim && neuroaxis_core::l2_norm(emb) > 1e-6 {
+                    for (a, &e) in span_acc.iter_mut().zip(emb.iter()) {
+                        *a += e;
+                    }
+                    span_hits += 1;
+                }
+            }
+        }
+    }
+    (span_hits > 0 && neuroaxis_core::l2_norm(&span_acc) > 1e-6)
+        .then(|| neuroaxis_core::l2_normalize(&span_acc))
+}
+
 pub fn realize_speak_plan_reentrant_readonly(
     realizer: &dyn ThoughtIrRealizer,
     engine: &CognitiveEngine,
@@ -1616,63 +1695,16 @@ pub fn realize_speak_plan_reentrant_readonly(
             }
         })
         .collect();
-    let iv_in = crate::inner_voice::InnerVoiceInputPipeline::new();
     let mut anchors: Vec<Vec<f32>> = Vec::new();
     let uts = realizer.realize_speak_plan_streaming(plan, &mut |idx, intent, ut| {
-        let trimmed = ut.text.trim();
-        if !trimmed.is_empty() {
-            let iv_input = iv_in.encode_clause_imagination(
-                ut.language.clone(),
-                trimmed.to_string(),
-                dim,
+        if let Some(zen) = encode_inner_voice_quarantined_anchor(engine, intent, ut) {
+            crate::discourse_director::advance_clause_slots_quarantined(
+                &mut live_slots,
+                &zen,
+                Some(engine.model()),
+                engine.device(),
             );
-            let is_quarantined = matches!(
-                &iv_input,
-                neuroaxis_core::SensoryInput::PerceptualFrame(f)
-                    if f.is_imagination && f.modality == neuroaxis_core::ModalityId::inner_voice()
-            );
-            if is_quarantined {
-                let mut z_inner: Option<Vec<f32>> = engine
-                    .contextual_text_encoder()
-                    .and_then(|enc| {
-                        enc.encode_sentences(&[trimmed.to_string()], engine.device())
-                            .ok()
-                    })
-                    .and_then(|mut vs| vs.pop())
-                    .filter(|v| v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6)
-                    .map(|v| neuroaxis_core::l2_normalize(&v));
-                if z_inner.is_none() {
-                    let mem = engine.memory();
-                    let mut acc = vec![0.0f32; dim];
-                    let mut hits = 0usize;
-                    for sp in intent.collect_grounding_spans() {
-                        if let Some(&(cid, _)) =
-                            mem.resolve_lexeme(&intent.target_lang, &sp).first()
-                        {
-                            if let Some(emb) = mem.concept_embedding(mem.canonical_id(cid)) {
-                                if emb.len() == dim && neuroaxis_core::l2_norm(emb) > 1e-6 {
-                                    for (a, &e) in acc.iter_mut().zip(emb.iter()) {
-                                        *a += e;
-                                    }
-                                    hits += 1;
-                                }
-                            }
-                        }
-                    }
-                    if hits > 0 && neuroaxis_core::l2_norm(&acc) > 1e-6 {
-                        z_inner = Some(neuroaxis_core::l2_normalize(&acc));
-                    }
-                }
-                if let Some(zen) = z_inner {
-                    crate::discourse_director::advance_clause_slots_quarantined(
-                        &mut live_slots,
-                        &zen,
-                        Some(engine.model()),
-                        engine.device(),
-                    );
-                    anchors.push(zen);
-                }
-            }
+            anchors.push(zen);
         }
         on_sentence(idx, intent, ut);
     })?;
@@ -1820,7 +1852,65 @@ impl RoutedDecoder for ThoughtIrRoutedDecoder {
             self.stats.silent_skips = self.stats.silent_skips.saturating_add(1);
             return;
         }
-        let realized_res = if let Some(ref plan) = packet.thought.telemetry.turn_speech_plan {
+        let plan_is_direct_ack = packet
+            .thought
+            .telemetry
+            .turn_speech_plan
+            .as_ref()
+            .is_some_and(|p| {
+                p.speak_intents().any(|it| {
+                    matches!(
+                        it.act,
+                        neuroaxis_core::SpeakAct::AcknowledgeTeach
+                            | neuroaxis_core::SpeakAct::AcknowledgeCorrection
+                    )
+                })
+            });
+        let use_interleaved = engine.discourse_director().is_some()
+            && !plan_is_direct_ack
+            && (packet.thought.telemetry.turn_speech_plan.is_none()
+                || engine.last_qa_result().is_some());
+        let realized_res = if use_interleaved {
+            crate::discourse_planner::plan_and_realize_turn_reentrant_readonly(
+                engine,
+                &packet.thought,
+                "",
+                self.listener_id,
+                Some(&mut self.mental_sketchpad),
+                self.sketch_renderer.as_mut(),
+                self.realizer.as_ref(),
+                &mut |_, _, _| {},
+            )
+            .map(|inter| {
+                if inter.trajectory.summary.steps_taken > 1
+                    || inter.trajectory.summary.think_more_count > 0
+                {
+                    self.stats.multi_step_trajectories =
+                        self.stats.multi_step_trajectories.saturating_add(1);
+                }
+                self.stats.think_more_sketches_accepted = self
+                    .stats
+                    .think_more_sketches_accepted
+                    .saturating_add(inter.trajectory.summary.sketches_accepted as u64);
+                self.stats.inner_voice_reentries = self
+                    .stats
+                    .inner_voice_reentries
+                    .saturating_add(inter.inner_voice_anchors.len() as u64);
+                self.last_inner_voice_anchors = inter.inner_voice_anchors;
+                self.last_trajectory = Some(inter.trajectory.summary);
+                if !inter.utterances.is_empty() {
+                    combine_realized_utterances(inter.utterances, &packet.thought.preferred_lang)
+                } else {
+                    match self.realizer.realize(&inter.trajectory.ir) {
+                        Ok(u) => u,
+                        Err(_) => combine_realized_utterances(
+                            Vec::new(),
+                            &packet.thought.preferred_lang,
+                        ),
+                    }
+                }
+            })
+        } else if let Some(ref plan) = packet.thought.telemetry.turn_speech_plan {
             if plan.speak_intents().next().is_some() {
                 if let Some(summary) = engine.last_thought_trajectory() {
                     if summary.steps_taken > 1 || summary.think_more_count > 0 {

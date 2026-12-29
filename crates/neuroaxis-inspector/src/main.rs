@@ -720,6 +720,11 @@ impl InspectorApp {
                 CognitiveAction::InvokeTool {
                     program, allowed, ..
                 } => notes.push(format!("+InvokeTool('{program}', allowed={allowed})")),
+                CognitiveAction::EmitMotorReflex {
+                    expert_id,
+                    latency_us,
+                    ..
+                } => notes.push(format!("+EmitMotorReflex('{expert_id}', {latency_us}us)")),
                 _ => {}
             }
         }

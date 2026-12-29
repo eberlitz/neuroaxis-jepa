@@ -399,7 +399,7 @@ impl DaemonConfig {
             modality_dropout_prob: default_modality_dropout_prob(),
             talker_endpoint: None,
             broca_realizer_endpoint: None,
-            enable_inner_voice: false,
+            enable_inner_voice: true,
             inner_voice_config: InnerVoiceConfig::default(),
             use_host_fast_path: true,
             prefetch_workers: default_prefetch_workers(),
@@ -1547,23 +1547,17 @@ impl NeuroaxisDaemon {
                                 vocos,
                                 infer_dev.clone(),
                             );
-                        let aud_enc_path = dir.join(format!(
-                            "audio_encoder_{}d.bpk",
-                            engine.workspace_config().dim.max(1)
-                        ));
-                        if aud_enc_path.is_file() {
-                            if let Ok(aud_enc) =
-                                crate::neural_encoders::NeuralAudioEncoder::new(
-                                    engine.workspace_config().dim.max(1),
-                                    &infer_dev,
-                                )
-                                .load_checkpoint(&aud_enc_path)
-                            {
-                                dec = dec.with_self_monitor(
-                                    aud_enc,
-                                    crate::multimodal_monitor::MultimodalSelfMonitor::default(),
-                                );
-                            }
+                        if let Ok((aud_enc, _aud_ckpt)) =
+                            crate::multimodal_monitor::AudioMonitorEncoder::load_preferred(
+                                dir,
+                                engine.workspace_config().dim.max(1),
+                                &infer_dev,
+                            )
+                        {
+                            dec = dec.with_self_monitor(
+                                aud_enc,
+                                crate::multimodal_monitor::MultimodalSelfMonitor::default(),
+                            );
                         }
                         shared_sound_imagination = Some(Arc::new(Mutex::new(dec)));
                     }
@@ -1815,6 +1809,9 @@ impl NeuroaxisDaemon {
         let runtime = CognitiveRuntime::spawn(engine, runtime_cfg, vec![Box::new(reg)])?;
         let handle = runtime.handle();
         let concept_dim = handle.engine_snapshot()?.concept_dim.max(1);
+        if cfg.enable_agent_commands {
+            let _ = handle.set_agent_commands_enabled(true);
+        }
         if let Some(realizer_arc) = shared_code_realizer {
             let pipe = CodeRealizerPipeline::new(realizer_arc);
             if let Err(e) = handle.attach_code_realizer(pipe) {

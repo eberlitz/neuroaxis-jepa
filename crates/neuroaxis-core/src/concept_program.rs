@@ -1675,6 +1675,24 @@ impl ConceptProgram {
                 ]),
                 "composed_chain".to_string(),
             ),
+            RelationalMotif::RoleGraphSchema { relations } => (
+                1u8,
+                ConceptExpr::And(
+                    relations
+                        .iter()
+                        .map(|rk| ConceptExpr::RelMatch {
+                            predicate: rel_kind_to_concept(*rk),
+                            args: vec![ConceptExpr::Var(0), ConceptExpr::Var(1)],
+                        })
+                        .collect(),
+                ),
+                "role_graph_schema".to_string(),
+            ),
+            RelationalMotif::EpistemicMotif { kind } => (
+                1u8,
+                ConceptExpr::Const(ConceptValue::Bool(true)),
+                kind.label().to_string(),
+            ),
         };
         let dependencies = body.referenced_concepts();
         Self {

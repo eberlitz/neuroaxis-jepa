@@ -349,42 +349,6 @@ pub struct CrossLingualSuffixBridge {
     pub support: u32,
 }
 
-/// Default Romance/Germanic derivational suffix bridges (pure data, extensible online in sleep).
-fn default_cross_lingual_suffix_bridges() -> Vec<CrossLingualSuffixBridge> {
-    const SEEDS: &[(&str, &str)] = &[
-        ("cao", "tion"),
-        ("cion", "tion"),
-        ("sao", "sion"),
-        ("sion", "sion"),
-        ("idade", "ity"),
-        ("idad", "ity"),
-        ("dade", "ty"),
-        ("dad", "ty"),
-        ("ismo", "ism"),
-        ("encia", "ence"),
-        ("ancia", "ance"),
-        ("mento", "ment"),
-        ("miento", "ment"),
-        ("logia", "logy"),
-        ("cracia", "cracy"),
-        ("grafia", "graphy"),
-        ("ia", "y"),
-        ("ica", "ic"),
-        ("ica", "ics"),
-        ("heit", "ness"),
-        ("keit", "ty"),
-        ("ung", "tion"),
-    ];
-    SEEDS
-        .iter()
-        .map(|&(src, dst)| CrossLingualSuffixBridge {
-            src_suffix: src.to_string(),
-            dst_suffix: dst.to_string(),
-            support: 0,
-        })
-        .collect()
-}
-
 fn strip_pt_accents(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -440,10 +404,7 @@ pub fn bilingual_abstract_candidates_with_bridges(
     out
 }
 
-/// Compatibility helper using only the declarative derivational suffix bridges (zero dictionary!).
-pub fn bilingual_abstract_en_candidates(pt_surface: &str) -> Vec<String> {
-    bilingual_abstract_candidates_with_bridges(pt_surface, &default_cross_lingual_suffix_bridges())
-}
+
 
 /// Captured syntactic frame context around a concept occurrence, retained for
 /// offline replay when sleep materializes a new emergent category.
@@ -1409,7 +1370,7 @@ impl AssociativeMemory {
             speaker_memory: SpeakerMemory::default(),
             relational_abstractions: Vec::new(),
             concept_programs: ConceptProgramLibrary::default(),
-            cross_lingual_suffix_bridges: default_cross_lingual_suffix_bridges(),
+            cross_lingual_suffix_bridges: Vec::new(),
             hopfield_step_bank: HopfieldStepBank {
                 dim,
                 ..HopfieldStepBank::default()
@@ -6667,6 +6628,25 @@ impl AssociativeMemory {
     }
 
     /// Exposes active cross-lingual derivational suffix bridges (`M137`).
+/// Registers declarative or bootstrap cross-lingual suffix bridges (e.g. synced from
+/// `GrammarRuleStore`, `M140-4`), merging without dropping sleep-induced support counts.
+    pub fn register_cross_lingual_suffix_bridges(
+        &mut self,
+        bridges: Vec<CrossLingualSuffixBridge>,
+    ) {
+        for b in bridges {
+            if let Some(existing) = self
+                .cross_lingual_suffix_bridges
+                .iter_mut()
+                .find(|e| e.src_suffix == b.src_suffix && e.dst_suffix == b.dst_suffix)
+            {
+                existing.support = existing.support.max(b.support);
+            } else {
+                self.cross_lingual_suffix_bridges.push(b);
+            }
+        }
+    }
+
     pub fn cross_lingual_suffix_bridges(&self) -> &[CrossLingualSuffixBridge] {
         &self.cross_lingual_suffix_bridges
     }
@@ -10206,11 +10186,7 @@ impl AssociativeMemory {
             speaker_memory: snap.speaker_memory.unwrap_or_default(),
             relational_abstractions: snap.relational_abstractions,
             concept_programs: snap.concept_programs.unwrap_or_default(),
-            cross_lingual_suffix_bridges: if snap.cross_lingual_suffix_bridges.is_empty() {
-                default_cross_lingual_suffix_bridges()
-            } else {
-                snap.cross_lingual_suffix_bridges
-            },
+            cross_lingual_suffix_bridges: snap.cross_lingual_suffix_bridges,
             hopfield_step_bank: snap.hopfield_step_bank.unwrap_or(HopfieldStepBank {
                 dim: snap.dim,
                 ..HopfieldStepBank::default()
@@ -14749,6 +14725,27 @@ mod tests {
     fn sleep_cross_lingual_abstract_alignment_unifies_pt_to_en_without_merging_loanwords() {
         let dim = 32;
         let mut mem = AssociativeMemory::new(dim);
+        assert!(
+            mem.cross_lingual_suffix_bridges().is_empty(),
+            "AssociativeMemory::new must start with zero hardcoded suffix bridges (M140-4)"
+        );
+        mem.register_cross_lingual_suffix_bridges(vec![
+            CrossLingualSuffixBridge {
+                src_suffix: "dade".to_string(),
+                dst_suffix: "ty".to_string(),
+                support: 0,
+            },
+            CrossLingualSuffixBridge {
+                src_suffix: "ia".to_string(),
+                dst_suffix: "y".to_string(),
+                support: 0,
+            },
+            CrossLingualSuffixBridge {
+                src_suffix: "ica".to_string(),
+                dst_suffix: "ic".to_string(),
+                support: 0,
+            },
+        ]);
         let en = LanguageTag::en();
         let pt = LanguageTag::pt();
 
@@ -15212,6 +15209,27 @@ mod tests {
     fn sleep_reconciles_overfissioned_senses_with_shared_neighbors() {
         let dim = 32;
         let mut mem = AssociativeMemory::new(dim);
+        assert!(
+            mem.cross_lingual_suffix_bridges().is_empty(),
+            "AssociativeMemory::new must start with zero hardcoded suffix bridges (M140-4)"
+        );
+        mem.register_cross_lingual_suffix_bridges(vec![
+            CrossLingualSuffixBridge {
+                src_suffix: "dade".to_string(),
+                dst_suffix: "ty".to_string(),
+                support: 0,
+            },
+            CrossLingualSuffixBridge {
+                src_suffix: "ia".to_string(),
+                dst_suffix: "y".to_string(),
+                support: 0,
+            },
+            CrossLingualSuffixBridge {
+                src_suffix: "ica".to_string(),
+                dst_suffix: "ic".to_string(),
+                support: 0,
+            },
+        ]);
         let en = LanguageTag::en();
 
         let rain_base = mem

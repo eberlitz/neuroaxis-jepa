@@ -219,7 +219,8 @@ pub use discourse_director::{
     run_anchored_discourse_rollout, train_discourse_director,
 };
 pub use discourse_planner::{
-    PlannedThoughtTrajectory, ThoughtTrajectorySummary, plan_thought_ir_trajectory_for_thought,
+    InterleavedTurnRealization, PlannedThoughtTrajectory, ThoughtTrajectorySummary,
+    plan_and_realize_turn_reentrant_readonly, plan_thought_ir_trajectory_for_thought,
 };
 pub use speak_planner::{
     SpeakerSelfFacts, SpeakerSelfQuery, build_clean_abstain_intent,
@@ -565,8 +566,8 @@ pub use camera::{
 };
 pub use m64_bench::{M64BenchReport, print_m64_bench_report, run_m64_bench};
 pub use multimodal_monitor::{
-    MentalSketchConfig, MentalSketchOutcome, MentalSketchStats, MentalSketchpad,
-    MultimodalCandidateScore, MultimodalMonitorConfig, MultimodalMonitorDecision,
+    AudioMonitorEncoder, MentalSketchConfig, MentalSketchOutcome, MentalSketchStats,
+    MentalSketchpad, MultimodalCandidateScore, MultimodalMonitorConfig, MultimodalMonitorDecision,
     MultimodalSelfMonitor, SketchModality, VisualMonitorEncoder,
 };
 pub use neural_voice::{

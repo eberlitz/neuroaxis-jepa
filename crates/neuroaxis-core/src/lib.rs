@@ -49,7 +49,8 @@ pub use epistemic::{
     MetacognitiveDecision, SelfModel, SubjectiveOpinion,
 };
 pub use scientist::{
-    CausalHypothesis, CausalPosterior, GroundedActionStep, GroundedAtom, InterventionAction,
+    CausalHypothesis, CausalPosterior, EpistemicMotifKind, GroundedActionStep, GroundedAtom,
+    InterventionAction,
     MAX_WAKE_TRACE_BUFFER, ProceduralSkill, ProceduralSkillLibrary, RelationalAbstraction,
     RelationalDerivation, RelationalMotif, SkillArg, SkillInstantiation, SkillStep,
     SkillUtilityStats, SymbolicAtom, expected_information_gain, interventional_outcome_prob,
@@ -884,6 +885,13 @@ pub enum CognitiveAction {
         allowed: bool,
         output: String,
         expected_free_energy: f32,
+    },
+    /// Fast read-only CPU `JEPA-1` motor reflex executed on a live embodied frame (`M140-4`).
+    EmitMotorReflex {
+        concept_id: ConceptId,
+        expert_id: String,
+        action: Vec<f32>,
+        latency_us: u64,
     },
 }
 

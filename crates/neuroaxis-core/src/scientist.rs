@@ -1765,6 +1765,27 @@ fn default_rel_abstraction_level() -> u8 {
     1
 }
 
+/// Non-affective structural epistemic / Theory-of-Mind motif kind (`M140-4`, Invariant 4 safe:
+/// zero `AffectModule` reads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EpistemicMotifKind {
+    FalseBeliefDivergence,
+    MultiAgentConsensus,
+    TestimonyConflict,
+    SelfModelAbstentionGap,
+}
+
+impl EpistemicMotifKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FalseBeliefDivergence => "false_belief_divergence",
+            Self::MultiAgentConsensus => "multi_agent_consensus",
+            Self::TestimonyConflict => "testimony_conflict",
+            Self::SelfModelAbstentionGap => "self_model_abstention_gap",
+        }
+    }
+}
+
 /// Compositional relational motif compressed into a newly invented `ConceptId` (`M125-6`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RelationalMotif {
@@ -1782,6 +1803,15 @@ pub enum RelationalMotif {
         first_predicate: ConceptId,
         second_predicate: ConceptId,
     },
+    /// Cross-domain structural role-graph anti-unification schema (`M140-4`): entity carries
+    /// confirmed outgoing edges matching all relation kinds in `relations` across `>= 2` domains.
+    RoleGraphSchema {
+        relations: Vec<SemanticRelationKind>,
+    },
+    /// Recurring non-affective `M62` epistemic / ToM / `SelfModel` structural motif (`M140-4`).
+    EpistemicMotif {
+        kind: EpistemicMotifKind,
+    },
 }
 
 impl RelationalMotif {
@@ -1790,7 +1820,7 @@ impl RelationalMotif {
             return;
         }
         match self {
-            Self::Chain2Hop { .. } => {}
+            Self::Chain2Hop { .. } | Self::RoleGraphSchema { .. } | Self::EpistemicMotif { .. } => {}
             Self::PropertyBundle { properties } => {
                 for (_, cid) in properties.iter_mut() {
                     if *cid == from {

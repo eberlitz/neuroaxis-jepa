@@ -908,46 +908,82 @@ pub fn run_dialogue_fluid_bench(
                 let mut turn_tag_leak = false;
                 let mut turn_warnings: Vec<String> = Vec::new();
                 let mut streamed_texts: Vec<String> = Vec::new();
-                let streamed = r
-                    .realize_speak_plan_streaming(&plan, &mut |idx, cur_intent, ut| {
-                        let elapsed = t_turn.elapsed().as_secs_f32() * 1000.0;
-                        if idx == 0 && first_sent_ms.is_none() {
-                            first_sent_ms = Some(elapsed);
-                        }
-                        sent_latencies.push(ut.latency_ms);
-                        realizer_m.total_sentences += 1;
-                        streamed_texts.push(ut.text.clone());
-                        all_sentences.push(ut.text.clone());
-                        let rep = crate::thought_realizer::verify_speak_intent_faithfulness(
-                            cur_intent, &ut.text,
-                        );
-                        if !rep.faithful {
-                            turn_faithful = false;
-                        }
-                        if !rep.polarity_ok {
-                            turn_pol_ok = false;
-                        }
-                        turn_extra += rep.extra_entities.len();
-                        turn_warnings.extend(rep.warnings);
-                        let copy_spans = cur_intent.collect_grounding_spans();
-                        let gib = LeveltSelfMonitor::unknown_gibberish_words(
-                            &ut.text,
-                            &sc.lang,
-                            &copy_spans,
-                            &cur_intent.strict_verbatim,
-                            surface_lexicon.as_ref(),
-                            Some(engine.memory()),
-                        );
-                        turn_gib.extend(gib);
-                        if is_degenerate(&ut.text) {
-                            turn_degen = true;
-                        }
-                        if has_leaked_tag(&ut.text) {
-                            turn_tag_leak = true;
-                        }
-                    })
-                    .map_err(|e| format!("realize_speak_plan_streaming failed ({} t{turn_idx}): {e}", sc.id))?;
-                let _ = streamed;
+                let mut on_sent = |idx: usize, cur_intent: &neuroaxis_core::SpeakIntent, ut: &crate::thought_realizer::RealizedUtterance| {
+                    let elapsed = t_turn.elapsed().as_secs_f32() * 1000.0;
+                    if idx == 0 && first_sent_ms.is_none() {
+                        first_sent_ms = Some(elapsed);
+                    }
+                    sent_latencies.push(ut.latency_ms);
+                    realizer_m.total_sentences += 1;
+                    streamed_texts.push(ut.text.clone());
+                    all_sentences.push(ut.text.clone());
+                    let rep = crate::thought_realizer::verify_speak_intent_faithfulness(
+                        cur_intent, &ut.text,
+                    );
+                    if !rep.faithful {
+                        turn_faithful = false;
+                    }
+                    if !rep.polarity_ok {
+                        turn_pol_ok = false;
+                    }
+                    turn_extra += rep.extra_entities.len();
+                    turn_warnings.extend(rep.warnings);
+                    let copy_spans = cur_intent.collect_grounding_spans();
+                    let gib = LeveltSelfMonitor::unknown_gibberish_words(
+                        &ut.text,
+                        &sc.lang,
+                        &copy_spans,
+                        &cur_intent.strict_verbatim,
+                        surface_lexicon.as_ref(),
+                        Some(engine.memory()),
+                    );
+                    turn_gib.extend(gib);
+                    if is_degenerate(&ut.text) {
+                        turn_degen = true;
+                    }
+                    if has_leaked_tag(&ut.text) {
+                        turn_tag_leak = true;
+                    }
+                };
+                let plan_is_direct_ack = plan.speak_intents().any(|it| {
+                    matches!(
+                        it.act,
+                        neuroaxis_core::SpeakAct::AcknowledgeTeach
+                            | neuroaxis_core::SpeakAct::AcknowledgeCorrection
+                    )
+                });
+                if engine.discourse_director().is_some()
+                    && !plan_is_direct_ack
+                    && engine.last_qa_result().is_some()
+                {
+                    let thought = neuroaxis_core::ThoughtState {
+                        epoch: tel.epoch,
+                        elapsed_ms: 0,
+                        step_latency_ms: 0.0,
+                        preferred_lang: lang.clone(),
+                        is_idle: false,
+                        idle_streak: 0,
+                        sleep_cycles: 0,
+                        telemetry: tel.clone(),
+                        context_state: engine.context_state().to_vec(),
+                        memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+                    };
+                    let _ = crate::discourse_planner::plan_and_realize_turn_reentrant_readonly(
+                        engine,
+                        &thought,
+                        &turn_spec.user_text,
+                        None,
+                        None,
+                        None,
+                        r,
+                        &mut on_sent,
+                    )
+                    .map_err(|e| format!("plan_and_realize_turn_reentrant_readonly failed ({} t{turn_idx}): {e}", sc.id))?;
+                } else {
+                    let _ = r
+                        .realize_speak_plan_streaming(&plan, &mut on_sent)
+                        .map_err(|e| format!("realize_speak_plan_streaming failed ({} t{turn_idx}): {e}", sc.id))?;
+                }
                 total_ms = t_turn.elapsed().as_secs_f32() * 1000.0;
                 ttfs_ms = first_sent_ms.unwrap_or(total_ms);
                 reply = streamed_texts.join(" ");
