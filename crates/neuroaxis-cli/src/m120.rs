@@ -20,9 +20,9 @@ use neuroaxis_workspace::neural_encoders::{
 };
 use neuroaxis_workspace::vision_dual_tower::{
     DualTowerSigLipConfig, DualTowerSigLipSample, IJepaTrainConfig,
-    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
-    collect_unlabeled_rgb_u8, evaluate_dual_tower_val, generate_simworld_rgb_frames_u8,
-    merge_vision_dual_tower, train_dual_tower_siglip,
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerConfig, VisionDualTowerEncoder,
+    VisionDualTowerMeta, collect_unlabeled_rgb_u8, evaluate_dual_tower_val,
+    generate_simworld_rgb_frames_u8, merge_vision_dual_tower, train_dual_tower_siglip,
 };
 use neuroaxis_workspace::{
     AlignedEncoderBridge, AnchorPair, build_word_embedding_lookup, build_word_pos_map,
@@ -327,7 +327,192 @@ fn parse_input_hw_flag(args: &[String]) -> Result<(usize, usize), String> {
     Ok((h, w))
 }
 
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let exp_half = exp - 127 + 15;
+    if exp_half >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp_half <= 0 {
+        if exp_half < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - exp_half) as u32;
+        let rounded = (m + ((1u32 << (shift - 1)) - 1) + ((m >> shift) & 1)) >> shift;
+        return sign | (rounded as u16);
+    }
+    let rounded_m = mant + 0x0000_0fff + ((mant >> 13) & 1);
+    if (rounded_m & 0x0080_0000) != 0 {
+        let eh = exp_half + 1;
+        if eh >= 31 {
+            return sign | 0x7c00;
+        }
+        return sign | ((eh as u16) << 10);
+    }
+    sign | ((exp_half as u16) << 10) | ((rounded_m >> 13) as u16)
+}
+
+#[derive(Serialize)]
+struct SigLipTargetIndexEntry {
+    image: String,
+    pos_offset: usize,
+    pos_count: usize,
+    neg_offset: usize,
+    neg_count: usize,
+}
+
+fn export_siglip_targets_fp16(
+    out_dir: &Path,
+    records: &[FlickrImageRecord],
+    samples: &[DualTowerSigLipSample],
+    dim: usize,
+) -> Result<(), String> {
+    if records.len() != samples.len() {
+        return Err(format!(
+            "record/sample count mismatch: {} vs {}",
+            records.len(),
+            samples.len()
+        ));
+    }
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed creating targets dir '{}': {e}", out_dir.display()))?;
+    let mut pos_bytes: Vec<u8> = Vec::with_capacity(samples.len() * 2 * dim * 2);
+    let mut neg_bytes: Vec<u8> = Vec::with_capacity(samples.len() * 10 * dim * 2);
+    let mut index: Vec<SigLipTargetIndexEntry> = Vec::with_capacity(samples.len());
+    let mut pos_cursor = 0usize;
+    let mut neg_cursor = 0usize;
+    for (rec, samp) in records.iter().zip(samples.iter()) {
+        let path_str = rec.image_path.to_string_lossy().replace('\\', "/");
+        let rel_pos = path_str.find("images/").ok_or_else(|| {
+            format!("record image path does not contain 'images/': {path_str}")
+        })?;
+        let rel = path_str[rel_pos..].to_string();
+        if !rel.starts_with("images/") {
+            return Err(format!("expected 'images/' prefix, got '{rel}'"));
+        }
+        let pos_count = samp.pos_embs.len();
+        let neg_count = samp.neg_embs.len();
+        for v in &samp.pos_embs {
+            if v.len() != dim {
+                return Err(format!("pos emb dim mismatch: {} vs {dim}", v.len()));
+            }
+            for &x in v {
+                if !x.is_finite() {
+                    return Err(format!("non-finite pos target value in '{rel}'"));
+                }
+                pos_bytes.extend_from_slice(&f32_to_f16_bits(x).to_le_bytes());
+            }
+        }
+        for v in &samp.neg_embs {
+            if v.len() != dim {
+                return Err(format!("neg emb dim mismatch: {} vs {dim}", v.len()));
+            }
+            for &x in v {
+                if !x.is_finite() {
+                    return Err(format!("non-finite neg target value in '{rel}'"));
+                }
+                neg_bytes.extend_from_slice(&f32_to_f16_bits(x).to_le_bytes());
+            }
+        }
+        index.push(SigLipTargetIndexEntry {
+            image: rel,
+            pos_offset: pos_cursor,
+            pos_count,
+            neg_offset: neg_cursor,
+            neg_count,
+        });
+        pos_cursor += pos_count;
+        neg_cursor += neg_count;
+    }
+    let pos_path = out_dir.join("siglip_targets_pos.f16");
+    let neg_path = out_dir.join("siglip_targets_neg.f16");
+    let idx_path = out_dir.join("siglip_targets_index.json");
+    fs::write(&pos_path, &pos_bytes)
+        .map_err(|e| format!("write '{}' failed: {e}", pos_path.display()))?;
+    fs::write(&neg_path, &neg_bytes)
+        .map_err(|e| format!("write '{}' failed: {e}", neg_path.display()))?;
+    let idx_json = serde_json::to_string(&index)
+        .map_err(|e| format!("serialize targets index failed: {e}"))?;
+    fs::write(&idx_path, &idx_json)
+        .map_err(|e| format!("write '{}' failed: {e}", idx_path.display()))?;
+    println!(
+        "Exported SigLIP FP16 targets to '{}': images={}, pos={} ({:.2} MiB), neg={} ({:.2} MiB), index={:.2} MiB",
+        out_dir.display(),
+        index.len(),
+        pos_cursor,
+        pos_bytes.len() as f64 / (1024.0 * 1024.0),
+        neg_cursor,
+        neg_bytes.len() as f64 / (1024.0 * 1024.0),
+        idx_json.len() as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
 pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
+    let arch_name = parse_string_flag(args, "--arch")?.unwrap_or_else(|| "legacy".to_string());
+    let arch_cfg = match arch_name.as_str() {
+        "legacy" => VisionDualTowerConfig::default(),
+        "19m" => VisionDualTowerConfig::m142_19m(),
+        other => {
+            return Err(format!(
+                "invalid --arch '{other}': expected 'legacy' or '19m'"
+            ));
+        }
+    };
+    if let Some(template_dir) = parse_string_flag(args, "--init-template")? {
+        let out_dir = PathBuf::from(template_dir);
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("failed creating template dir '{}': {e}", out_dir.display()))?;
+        let (device, adapter_desc) = init_gpu_device()?;
+        print_hardware_report(&adapter_desc);
+        let infer_dev = device.without_autodiff();
+        let dim = DEFAULT_CONCEPT_DIM;
+        let dual = VisionDualTowerEncoder::new_with_config(dim, arch_cfg, &infer_dev);
+        let params = dual.param_count();
+        let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
+        if !(10_000_000..=20_000_000).contains(&params) || fp32_mib > 80.0 {
+            return Err(format!(
+                "parameter budget violated: {params} params ({fp32_mib:.2} MiB FP32)"
+            ));
+        }
+        let ckpt_path = out_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        dual.save_checkpoint(&ckpt_path)
+            .map_err(|e| format!("save template checkpoint failed: {e}"))?;
+        let meta = VisionDualTowerMeta {
+            dim,
+            param_count: params,
+            fp32_mib,
+            corpus: "template".to_string(),
+            synthetic_distillable_captions: true,
+            ijepa_epochs: 0,
+            siglip_epochs: 0,
+            seed: 42,
+            alpha_gains: dual.fusion.alpha_gains().unwrap_or([1.0, 0.5]),
+            siglip_temp: 10.0,
+            siglip_bias: -10.0,
+            best_val_r1: 0.0,
+            best_val_r10: 0.0,
+            best_val_negclip_acc: 0.0,
+            default_input_size: [256, 256],
+            arch_cfg,
+        };
+        let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
+        meta.save(&meta_path)
+            .map_err(|e| format!("save template meta failed: {e}"))?;
+        println!(
+            "Saved VisionDualTower template (arch={arch_name}): {} ({params} params, {fp32_mib:.2} MiB FP32)",
+            ckpt_path.display()
+        );
+        return Ok(());
+    }
+    let export_targets_dir = parse_string_flag(args, "--export-siglip-targets")?.map(PathBuf::from);
     let corpus = parse_string_flag(args, "--corpus")?
         .unwrap_or_else(|| "permissive".to_string());
     if corpus != "permissive" {
@@ -406,11 +591,11 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     };
     let mut dual = if let Some(ref reuse_path) = reuse_ijepa {
         println!("Reusing Stage-1 I-JEPA spatial weights from '{}'", reuse_path.display());
-        VisionDualTowerEncoder::new(dim, &infer_dev)
+        VisionDualTowerEncoder::new_with_config(dim, arch_cfg, &infer_dev)
             .load_checkpoint(reuse_path)
             .map_err(|e| format!("load --reuse-ijepa failed: {e}"))?
     } else {
-        VisionDualTowerEncoder::new(dim, &infer_dev)
+        VisionDualTowerEncoder::new_with_config(dim, arch_cfg, &infer_dev)
     };
     let params = dual.param_count();
     let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
@@ -438,7 +623,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     }
 
     // Stage 1: Unlabeled I-JEPA spatial SSL (PD12M/permissive images + procedural SimWorld2D).
-    if ijepa_epochs > 0 && reuse_ijepa.is_none() {
+    if ijepa_epochs > 0 && reuse_ijepa.is_none() && export_targets_dir.is_none() {
         let ssl_records = if !perm_corpus.stage1.is_empty() {
             &perm_corpus.stage1
         } else {
@@ -500,6 +685,9 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         dim,
         seed,
     )?;
+    if let Some(ref targets_dir) = export_targets_dir {
+        return export_siglip_targets_fp16(targets_dir, &stage2_records, &all_samples, dim);
+    }
 
     // Deterministic 5% held-out validation slice (capped at 512).
     let val_n = (all_samples.len() / 20).clamp(16, 512);
@@ -583,6 +771,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         best_val_r10: best_rep.map(|r| r.val_r10).unwrap_or(0.0),
         best_val_negclip_acc: best_rep.map(|r| r.val_negclip_acc).unwrap_or(0.0),
         default_input_size: [input_hw.0, input_hw.1],
+        arch_cfg: trained_dual.arch_cfg,
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)
@@ -782,6 +971,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         best_val_r10: best_r10,
         best_val_negclip_acc: best_neg5,
         default_input_size: [128, 128],
+        arch_cfg: best_model.arch_cfg,
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)

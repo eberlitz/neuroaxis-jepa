@@ -277,8 +277,66 @@ pub struct ConvNeXtPicoTower {
     dim: usize,
 }
 
+/// Metadata-driven architecture configuration for [`VisionDualTowerEncoder`] (`M142-2b`).
+///
+/// Defaults match the `M120` `10.77M` checkpoint (`41.07 MiB` FP32) bit-for-bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisionDualTowerConfig {
+    #[serde(default = "default_ijepa_d_model")]
+    pub ijepa_d_model: usize,
+    #[serde(default = "default_ijepa_n_heads")]
+    pub ijepa_n_heads: usize,
+    #[serde(default = "default_ijepa_n_layers")]
+    pub ijepa_n_layers: usize,
+    #[serde(default = "default_ijepa_d_ff")]
+    pub ijepa_d_ff: usize,
+    #[serde(default = "default_convnext_blocks")]
+    pub convnext_blocks: [usize; 3],
+}
+
+fn default_ijepa_d_model() -> usize {
+    IJEPA_D_MODEL
+}
+fn default_ijepa_n_heads() -> usize {
+    IJEPA_N_HEADS
+}
+fn default_ijepa_n_layers() -> usize {
+    IJEPA_N_LAYERS
+}
+fn default_ijepa_d_ff() -> usize {
+    IJEPA_D_FF
+}
+fn default_convnext_blocks() -> [usize; 3] {
+    [2, 3, 4]
+}
+
+impl Default for VisionDualTowerConfig {
+    fn default() -> Self {
+        Self {
+            ijepa_d_model: IJEPA_D_MODEL,
+            ijepa_n_heads: IJEPA_N_HEADS,
+            ijepa_n_layers: IJEPA_N_LAYERS,
+            ijepa_d_ff: IJEPA_D_FF,
+            convnext_blocks: [2, 3, 4],
+        }
+    }
+}
+
+impl VisionDualTowerConfig {
+    /// Scaled `M142-2b` Option A backbone (`19,418,546` params, `74.08 MiB` FP32).
+    pub fn m142_19m() -> Self {
+        Self {
+            ijepa_d_model: 384,
+            ijepa_n_heads: 6,
+            ijepa_n_layers: 7,
+            ijepa_d_ff: 1536,
+            convnext_blocks: [3, 3, 5],
+        }
+    }
+}
+
 impl ConvNeXtPicoTower {
-    pub fn new(dim: usize, device: &Device) -> Self {
+    pub fn new_with_blocks(dim: usize, blocks: [usize; 3], device: &Device) -> Self {
         let c0 = 64usize;
         let c1 = 96usize;
         let c2 = 192usize;
@@ -290,23 +348,33 @@ impl ConvNeXtPicoTower {
             stem_gn: GroupNormConfig::new(groups_for(c0), c0).init(device),
             s1_down: Conv2dConfig::new([c0, c1], [1, 1]).init(device),
             s1_gn: GroupNormConfig::new(groups_for(c1), c1).init(device),
-            s1_blocks: (0..2).map(|_| ConvNeXtBlock::new(c1, 3, device)).collect(),
+            s1_blocks: (0..blocks[0])
+                .map(|_| ConvNeXtBlock::new(c1, 3, device))
+                .collect(),
             s2_down: Conv2dConfig::new([c1, c2], [2, 2])
                 .with_stride([2, 2])
                 .init(device),
             s2_gn: GroupNormConfig::new(groups_for(c2), c2).init(device),
-            s2_blocks: (0..3).map(|_| ConvNeXtBlock::new(c2, 3, device)).collect(),
+            s2_blocks: (0..blocks[1])
+                .map(|_| ConvNeXtBlock::new(c2, 3, device))
+                .collect(),
             s3_down: Conv2dConfig::new([c2, c3], [2, 2])
                 .with_stride([2, 2])
                 .init(device),
             s3_gn: GroupNormConfig::new(groups_for(c3), c3).init(device),
-            s3_blocks: (0..4).map(|_| ConvNeXtBlock::new(c3, 3, device)).collect(),
+            s3_blocks: (0..blocks[2])
+                .map(|_| ConvNeXtBlock::new(c3, 3, device))
+                .collect(),
             se3: DualSeBlock::new(c3, device),
             fc_hidden: LinearConfig::new(c3 * 2, dim).init(device),
             spatial_fc: LinearConfig::new(c3 * 2, dim).with_bias(false).init(device),
             proj: LinearConfig::new(dim, dim).init(device),
             dim,
         }
+    }
+
+    pub fn new(dim: usize, device: &Device) -> Self {
+        Self::new_with_blocks(dim, [2, 3, 4], device)
     }
 
     /// Read-only multi-scale pyramid forward tap (`M136-2`): returns `(s1 [B, 96, H/4, W/4], s2 [B, 192, H/8, W/8], feat_s3 [B, 320, H/16, W/16])`.
@@ -465,29 +533,48 @@ pub struct IJepaSpatialTower {
     fc_hidden: Linear,
     proj: Linear,
     d_model: usize,
+    n_heads: usize,
     dim: usize,
 }
 
 impl IJepaSpatialTower {
-    pub fn new(dim: usize, device: &Device) -> Self {
+    pub fn new_with_dims(
+        dim: usize,
+        d_model: usize,
+        n_heads: usize,
+        n_layers: usize,
+        d_ff: usize,
+        device: &Device,
+    ) -> Self {
         Self {
-            patch_embed: Conv2dConfig::new([3, IJEPA_D_MODEL], [16, 16])
+            patch_embed: Conv2dConfig::new([3, d_model], [16, 16])
                 .with_stride([16, 16])
                 .init(device),
-            blocks: (0..IJEPA_N_LAYERS)
-                .map(|_| DualVitBlock::new(IJEPA_D_MODEL, IJEPA_N_HEADS, IJEPA_D_FF, device))
+            blocks: (0..n_layers)
+                .map(|_| DualVitBlock::new(d_model, n_heads, d_ff, device))
                 .collect(),
-            ln_final: LayerNormConfig::new(IJEPA_D_MODEL).init(device),
-            spatial_proj: LinearConfig::new(IJEPA_D_MODEL, DUAL_TOWER_SPATIAL_CHANNELS)
-                .init(device),
-            fc_hidden: LinearConfig::new(IJEPA_D_MODEL * 2, dim).init(device),
+            ln_final: LayerNormConfig::new(d_model).init(device),
+            spatial_proj: LinearConfig::new(d_model, DUAL_TOWER_SPATIAL_CHANNELS).init(device),
+            fc_hidden: LinearConfig::new(d_model * 2, dim).init(device),
             proj: LinearConfig::new(dim, dim).init(device),
-            d_model: IJEPA_D_MODEL,
+            d_model,
+            n_heads,
             dim,
         }
     }
 
-    /// Encodes all patches -> `(tokens [B, gh*gw, 256], gh, gw)`.
+    pub fn new(dim: usize, device: &Device) -> Self {
+        Self::new_with_dims(
+            dim,
+            IJEPA_D_MODEL,
+            IJEPA_N_HEADS,
+            IJEPA_N_LAYERS,
+            IJEPA_D_FF,
+            device,
+        )
+    }
+
+    /// Encodes all patches -> `(tokens [B, gh*gw, d_model], gh, gw)`.
     pub fn forward_tokens_with_grid(&self, images: Tensor<4>) -> (Tensor<3>, usize, usize) {
         let device = images.device();
         let feat = self.patch_embed.forward(images);
@@ -496,7 +583,7 @@ impl IJepaSpatialTower {
             .reshape([b, self.d_model, gh * gw])
             .swap_dims(1, 2);
         let coords = build_2d_grid_coords_xy(gh, gw);
-        let head_dim = self.d_model / IJEPA_N_HEADS;
+        let head_dim = self.d_model / self.n_heads;
         let (cos, sin) = build_2d_rope_cos_sin(&coords, head_dim, &device);
         for blk in &self.blocks {
             x = blk.forward(x, &cos, &sin);
@@ -504,12 +591,12 @@ impl IJepaSpatialTower {
         (self.ln_final.forward(x), gh, gw)
     }
 
-    /// Encodes all patches -> `tokens [B, gh*gw, 256]`.
+    /// Encodes all patches -> `tokens [B, gh*gw, d_model]`.
     pub fn forward_tokens(&self, images: Tensor<4>) -> Tensor<3> {
         self.forward_tokens_with_grid(images).0
     }
 
-    /// Encodes only the given visible context token indices `[N_ctx]` -> `[B, N_ctx, 256]`.
+    /// Encodes only the given visible context token indices `[N_ctx]` -> `[B, N_ctx, d_model]`.
     pub fn forward_context_tokens(&self, images: Tensor<4>, ctx_indices: &[usize]) -> Tensor<3> {
         let device = images.device();
         let feat = self.patch_embed.forward(images);
@@ -526,7 +613,7 @@ impl IJepaSpatialTower {
             .iter()
             .map(|&i| all_coords.get(i).copied().unwrap_or((0.0, 0.0)))
             .collect();
-        let head_dim = self.d_model / IJEPA_N_HEADS;
+        let head_dim = self.d_model / self.n_heads;
         let (cos, sin) = build_2d_rope_cos_sin(&ctx_coords, head_dim, &device);
         for blk in &self.blocks {
             x = blk.forward(x, &cos, &sin);
@@ -657,18 +744,30 @@ pub struct DualTowerFusionHead {
 }
 
 impl DualTowerFusionHead {
-    pub fn new(dim: usize, private_dim: usize, device: &Device) -> Self {
+    pub fn new_with_spatial_dim(
+        dim: usize,
+        private_dim: usize,
+        spatial_d_model: usize,
+        device: &Device,
+    ) -> Self {
         let init_raw = vec![raw_from_alpha(1.0), raw_from_alpha(0.5)];
         Self {
-            alpha_raw: Param::from_tensor(Tensor::<1>::from_data(TensorData::new(init_raw, [2]), device)),
+            alpha_raw: Param::from_tensor(Tensor::<1>::from_data(
+                TensorData::new(init_raw, [2]),
+                device,
+            )),
             shared_fc1: LinearConfig::new(dim, dim).init(device),
             shared_fc2: LinearConfig::new(dim, dim).init(device),
             private_enc: LinearConfig::new(dim, private_dim).init(device),
-            private_recon: LinearConfig::new(private_dim, IJEPA_D_MODEL).init(device),
+            private_recon: LinearConfig::new(private_dim, spatial_d_model).init(device),
             dim,
             private_dim,
             eps: DEFAULT_RMS_EPS,
         }
+    }
+
+    pub fn new(dim: usize, private_dim: usize, device: &Device) -> Self {
+        Self::new_with_spatial_dim(dim, private_dim, IJEPA_D_MODEL, device)
     }
 
     /// Returns the learned positive scalar gains `[alpha_sem, alpha_spat]`.
@@ -741,9 +840,11 @@ impl DualTowerFusionHead {
     }
 }
 
-/// Complete Compact Vision Dual-Tower encoder (`~12.5M` params, `<= 80 MiB` FP32).
+/// Complete Compact Vision Dual-Tower encoder (`10.77M` legacy or `19.42M` `M142-2b`, `<= 80 MiB` FP32).
 #[derive(Module, Debug)]
 pub struct VisionDualTowerEncoder {
+    #[module(skip)]
+    pub arch_cfg: VisionDualTowerConfig,
     pub semantic: ConvNeXtPicoTower,
     pub spatial: IJepaSpatialTower,
     pub fusion: DualTowerFusionHead,
@@ -754,13 +855,30 @@ pub struct VisionDualTowerEncoder {
 pub type DualTowerStreamBatch = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
 
 impl VisionDualTowerEncoder {
-    pub fn new(dim: usize, device: &Device) -> Self {
+    pub fn new_with_config(dim: usize, cfg: VisionDualTowerConfig, device: &Device) -> Self {
         Self {
-            semantic: ConvNeXtPicoTower::new(dim, device),
-            spatial: IJepaSpatialTower::new(dim, device),
-            fusion: DualTowerFusionHead::new(dim, DEFAULT_PRIVATE_DIM, device),
+            arch_cfg: cfg,
+            semantic: ConvNeXtPicoTower::new_with_blocks(dim, cfg.convnext_blocks, device),
+            spatial: IJepaSpatialTower::new_with_dims(
+                dim,
+                cfg.ijepa_d_model,
+                cfg.ijepa_n_heads,
+                cfg.ijepa_n_layers,
+                cfg.ijepa_d_ff,
+                device,
+            ),
+            fusion: DualTowerFusionHead::new_with_spatial_dim(
+                dim,
+                DEFAULT_PRIVATE_DIM,
+                cfg.ijepa_d_model,
+                device,
+            ),
             dim,
         }
+    }
+
+    pub fn new(dim: usize, device: &Device) -> Self {
+        Self::new_with_config(dim, VisionDualTowerConfig::default(), device)
     }
 
     pub fn dim(&self) -> usize {
@@ -1050,7 +1168,15 @@ impl VisionDualTowerEncoder {
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        neuroaxis_grounding::load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)
+        let meta_path = VisionDualTowerMeta::meta_path_for(path);
+        let model = match VisionDualTowerMeta::load(&meta_path) {
+            Some(meta) if meta.arch_cfg != self.arch_cfg => {
+                let device = self.fusion.alpha_raw.val().device();
+                Self::new_with_config(self.dim, meta.arch_cfg, &device)
+            }
+            _ => self,
+        };
+        neuroaxis_grounding::load_module_checkpoint_cast(model, path).map_err(WorkspaceError::Store)
     }
 }
 
@@ -1129,6 +1255,8 @@ pub struct VisionDualTowerMeta {
     pub best_val_negclip_acc: f32,
     #[serde(default = "default_dual_input_size")]
     pub default_input_size: [usize; 2],
+    #[serde(default)]
+    pub arch_cfg: VisionDualTowerConfig,
 }
 
 impl VisionDualTowerMeta {
@@ -2304,5 +2432,92 @@ mod tests {
         let pred = IJepaPredictor::new(&dev);
         let pred_tgt = pred.predict_targets(ctx_toks, &ctx_idx, &tgt_idx, gh, gw);
         assert_eq!(pred_tgt.dims(), [1, tgt_idx.len(), IJEPA_D_MODEL]);
+    }
+
+    #[test]
+    fn m142_2b_vision_dual_tower_19m_config_param_budget_and_meta_roundtrip() {
+        let dev = cpu_device();
+        let cfg = VisionDualTowerConfig::m142_19m();
+        let enc = VisionDualTowerEncoder::new_with_config(512, cfg, &dev);
+        let params = enc.param_count();
+        let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
+        assert_eq!(
+            params, 19_418_546,
+            "19m Rust param count must match PyTorch trainer exactly"
+        );
+        assert!((10_000_000..=20_000_000).contains(&params) && fp32_mib <= 80.0);
+
+        let img = Tensor::<4>::ones([1, 3, 256, 256], &dev).mul_scalar(0.25);
+        let fwd = enc.forward_all(img.clone());
+        assert_eq!(fwd.z_shared.dims(), [1, 512]);
+        let pyr = enc.forward_dorsal_pyramid(img.clone());
+        assert_eq!(pyr.s1_64.dims(), [1, 96, 64, 64]);
+        assert_eq!(pyr.s2_32.dims(), [1, 192, 32, 32]);
+        assert_eq!(pyr.spatial_16.dims(), [1, 320, 16, 16]);
+        let z_ref = fwd
+            .z_shared
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(z_ref.iter().all(|v| v.is_finite()) && z_ref.iter().any(|v| v.abs() > 1e-6));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "m142_2b_dual_19m_{}_{}.bpk",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let meta_p = VisionDualTowerMeta::meta_path_for(&tmp);
+        enc.save_checkpoint(&tmp).expect("save 19m checkpoint");
+        let meta = VisionDualTowerMeta {
+            dim: 512,
+            param_count: params,
+            fp32_mib,
+            corpus: "test".to_string(),
+            synthetic_distillable_captions: true,
+            ijepa_epochs: 0,
+            siglip_epochs: 0,
+            seed: 42,
+            alpha_gains: enc.fusion.alpha_gains().unwrap(),
+            siglip_temp: 10.0,
+            siglip_bias: -10.0,
+            best_val_r1: 0.0,
+            best_val_r10: 0.0,
+            best_val_negclip_acc: 0.0,
+            default_input_size: [256, 256],
+            arch_cfg: cfg,
+        };
+        meta.save(&meta_p).expect("save 19m meta");
+
+        // Reload through default (legacy-shaped) encoder; must auto-rebuild from meta.arch_cfg.
+        let reloaded = VisionDualTowerEncoder::new(512, &dev)
+            .load_checkpoint(&tmp)
+            .expect("auto-rebuild reload 19m checkpoint");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&meta_p);
+        assert_eq!(reloaded.arch_cfg, cfg);
+        let z_got = reloaded
+            .forward(img)
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let max_diff = z_ref
+            .iter()
+            .zip(z_got.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-5, "roundtrip max_diff={max_diff}");
+
+        // Legacy JSON omitting arch_cfg must default to legacy architecture.
+        let legacy_json = r#"{"dim":512,"param_count":10765618,"fp32_mib":41.07,"corpus":"permissive","synthetic_distillable_captions":true,"ijepa_epochs":10,"siglip_epochs":24,"seed":42,"alpha_gains":[1.0,0.5],"siglip_temp":10.0,"siglip_bias":-10.0,"best_val_r1":0.1,"best_val_r10":0.5,"best_val_negclip_acc":0.8}"#;
+        let parsed: VisionDualTowerMeta =
+            serde_json::from_str(legacy_json).expect("legacy meta deserialize");
+        assert_eq!(parsed.arch_cfg, VisionDualTowerConfig::default());
     }
 }
