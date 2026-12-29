@@ -373,10 +373,29 @@ def load_m36d_clip(
     else:
         out["depth"] = np.zeros((seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32)
         out["depth_mask"] = np.zeros((seq_len, 1, DEPTH_HW, DEPTH_HW), dtype=np.float32)
+    rel_pose = np.zeros((seq_len - 1, POSE_DIM), dtype=np.float32)
+    rel_pose_valid = np.zeros((seq_len - 1, 1), dtype=np.float32)
+    rel_pose_rev87 = np.zeros((POSE_DIM,), dtype=np.float32)
+    rel_pose_rev87_valid = np.float32(0.0)
     if has_pose and c2ws is not None:
-        out["c2w"] = np.stack(c2ws[start : start + seq_len], axis=0)
+        c2w_slice = np.stack(c2ws[start : start + seq_len], axis=0)
+        out["c2w"] = c2w_slice
+        for i in range(1, seq_len):
+            rp = relative_pose_t2s(c2w_slice[i - 1], c2w_slice[i])
+            if rp is not None:
+                rel_pose[i - 1] = rotate_relative_pose_inplane(rp, float(roll_rad))
+                rel_pose_valid[i - 1, 0] = 1.0
+            if i == 8:
+                rev = relative_pose_t2s(c2w_slice[i], c2w_slice[i - 1])
+                if rev is not None:
+                    rel_pose_rev87 = rotate_relative_pose_inplane(rev, float(roll_rad))
+                    rel_pose_rev87_valid = np.float32(1.0)
     else:
         out["c2w"] = np.zeros((seq_len, 13), dtype=np.float32)
+    out["rel_pose"] = rel_pose
+    out["rel_pose_valid"] = rel_pose_valid
+    out["rel_pose_rev87"] = rel_pose_rev87
+    out["rel_pose_rev87_valid"] = rel_pose_rev87_valid
     return out
 
 
@@ -472,6 +491,10 @@ class M36dDataset(Dataset):
             "has_pose": False,
             "is_metric": False,
             "roll_rad": np.float32(0.0),
+            "rel_pose": np.zeros((self.seq_len - 1, POSE_DIM), dtype=np.float32),
+            "rel_pose_valid": np.zeros((self.seq_len - 1, 1), dtype=np.float32),
+            "rel_pose_rev87": np.zeros((POSE_DIM,), dtype=np.float32),
+            "rel_pose_rev87_valid": np.float32(0.0),
         }
 
 
@@ -889,8 +912,11 @@ if torch is not None:
             )
 
     class DorsalSlotEncoder3D(nn.Module):
-        def __init__(self):
+        def __init__(self, spatial_demean: bool = False, null_sink_bias: Optional[float] = None, qk_norm_tau: Optional[float] = None):
             super().__init__()
+            self.spatial_demean = bool(spatial_demean)
+            self.null_sink_bias = None if null_sink_bias is None else float(null_sink_bias)
+            self.qk_norm_tau = None if qk_norm_tau is None else float(qk_norm_tau)
             self.in_proj1 = nn.Linear(PATCH_DIM + 16, SLOT_DIM)
             self.in_norm1 = nn.LayerNorm(SLOT_DIM)
             self.in_proj2 = nn.Linear(SLOT_DIM, SLOT_DIM)
@@ -916,8 +942,9 @@ if torch is not None:
             dy, dx = torch.meshgrid(ys, xs, indexing="ij")
             rx = dx.reshape(1, NUM_PATCHES, 1) / f_px
             ry = dy.reshape(1, NUM_PATCHES, 1) / f_px
+            patches_in = patches_t - patches_t.mean(dim=1, keepdim=True) if self.spatial_demean else patches_t
             inp = torch.cat(
-                [patches_t, d16_tok.clamp_min(1e-3).log(), s16_tok, rx, ry, c12.expand(b, -1, -1)],
+                [patches_in, d16_tok.clamp_min(1e-3).log(), s16_tok, rx, ry, c12.expand(b, -1, -1)],
                 dim=2,
             )
             h1 = F.gelu(self.in_norm1(self.in_proj1(inp)))
@@ -929,10 +956,31 @@ if torch is not None:
                 else self.slot_init.expand(b, -1, -1)
             )
             scale = SLOT_DIM ** -0.5
+            kf_att = F.normalize(kf, dim=-1, eps=1e-6) if self.qk_norm_tau is not None else kf
             last_masks = None
+            last_sink_mask = None
+            last_masks_full = None
             for _ in range(SLOT_ITERS):
                 q = self.q_proj(self.slot_norm(slots))
-                attn = F.softmax((q @ kf.transpose(1, 2)) * scale, dim=1)
+                if self.qk_norm_tau is not None:
+                    q_att = F.normalize(q, dim=-1, eps=1e-6)
+                    logits = (q_att @ kf_att.transpose(1, 2)) * float(self.qk_norm_tau)
+                else:
+                    logits = (q @ kf_att.transpose(1, 2)) * scale
+                if self.null_sink_bias is not None:
+                    sink = torch.full(
+                        (b, 1, NUM_PATCHES),
+                        float(self.null_sink_bias),
+                        device=logits.device,
+                        dtype=logits.dtype,
+                    )
+                    attn_full = F.softmax(torch.cat([logits, sink], dim=1), dim=1)
+                    attn = attn_full[:, :NUM_SLOTS, :]
+                    sink_mask = attn_full[:, NUM_SLOTS:, :]
+                else:
+                    attn_full = F.softmax(logits, dim=1)
+                    attn = attn_full
+                    sink_mask = None
                 w_norm = attn / (attn.sum(dim=2, keepdim=True) + 1e-5)
                 upd = w_norm @ vf
                 cat = torch.cat([upd, slots], dim=2)
@@ -940,10 +988,12 @@ if torch is not None:
                 cand = F.gelu(self.upd_fc2(F.gelu(self.upd_fc1(cat))))
                 slots = self.slot_norm(slots * (1.0 - g) + cand * g)
                 last_masks = attn
+                last_sink_mask = sink_mask
+                last_masks_full = attn_full
             w_pool = last_masks / (last_masks.sum(dim=2, keepdim=True) + 1e-5)
             z_map = d16_tok.clamp(0.04, 20.0).reciprocal()
             obs_xyz = torch.cat([w_pool @ (rx * z_map), w_pool @ (ry * z_map), w_pool @ z_map], dim=2)
-            return slots, obs_xyz, last_masks
+            return slots, obs_xyz, last_masks, last_sink_mask, last_masks_full
 
     class SlotPhysicsBlock(nn.Module):
         def __init__(self):
@@ -1042,11 +1092,11 @@ if torch is not None:
             return f0 * (1.0 - fg_gate) + (readout + fine) * fg_gate
 
     class Dorsal3dPhysicsWorldModel(nn.Module):
-        def __init__(self):
+        def __init__(self, spatial_demean: bool = False, null_sink_bias: Optional[float] = None, qk_norm_tau: Optional[float] = None):
             super().__init__()
             self.depth_head = DorsalDepthHead()
             self.pose_head = DorsalPose6DHead()
-            self.slot_encoder = DorsalSlotEncoder3D()
+            self.slot_encoder = DorsalSlotEncoder3D(spatial_demean=spatial_demean, null_sink_bias=null_sink_bias, qk_norm_tau=qk_norm_tau)
             self.pose_proj = nn.Linear(POSE_DIM, SLOT_DIM)
             self.xyz_vel_proj = nn.Linear(6, SLOT_DIM)
             self.depth_contact_proj = nn.Linear(4, SLOT_DIM)
@@ -1150,7 +1200,7 @@ if torch is not None:
             template_ck.save(out_path)
             meta_path = Path(out_path).with_suffix(".meta.json")
             meta = {
-                "milestone": "M139",
+                "milestone": "M142-2a",
                 "version": 1,
                 "metric": "voe_3d_pred_err",
                 "control": "ctrl_6d_depth_warped_copy_last",
@@ -1159,6 +1209,9 @@ if torch is not None:
                 "patch_dim": PATCH_DIM,
                 "num_slots": NUM_SLOTS,
                 "slot_dim": SLOT_DIM,
+                "spatial_demean": bool(self.slot_encoder.spatial_demean),
+                "null_sink_bias": self.slot_encoder.null_sink_bias,
+                "qk_norm_tau": self.slot_encoder.qk_norm_tau,
                 "params": sum(p.numel() for p in self.parameters()),
             }
             meta_path.write_text(json.dumps(meta, indent=2))
@@ -1176,7 +1229,7 @@ if torch is not None:
             patches_tok = s3.flatten(2).transpose(1, 2)
             d16_tok = d16.flatten(2).transpose(1, 2)
             s16_tok = s16.flatten(2).transpose(1, 2)
-            obs_slots, obs_xyz, obs_masks = self.slot_encoder.bind_3d_slots(
+            obs_slots, obs_xyz, obs_masks, obs_sink_mask, obs_masks_full = self.slot_encoder.bind_3d_slots(
                 patches_tok, d16_tok, s16_tok, prior["slots"] if prior else None, focal_t, self.c12
             )
             obs_mass = obs_masks.mean(dim=2, keepdim=True)
@@ -1217,7 +1270,7 @@ if torch is not None:
             pres = torch.sigmoid(self.presence_head(torch.cat([slots, obs_mass, learned_vis, occ_s, prior_pres], dim=2)))
             st = {
                 "slots": slots, "obs_slots": obs_slots, "slot_app": slot_app, "xyz": xyz, "obs_xyz": obs_xyz,
-                "obs_masks": obs_masks, "obs_app": obs_app, "obs_mass": obs_mass,
+                "obs_masks": obs_masks, "obs_sink_mask": obs_sink_mask, "obs_masks_full": obs_masks_full, "obs_app": obs_app, "obs_mass": obs_mass,
                 "learned_vis": learned_vis, "prior_pres": prior_pres,
                 "vel": vel, "rad": rad, "pres": pres, "occ": occ_s, "h": h_next, "d16": d16, "s16": s16,
             }
@@ -1458,6 +1511,10 @@ def main() -> None:
     ap.add_argument("--rebound-weight", type=float, default=0.0, help="0.0 = pure bottom-up photorealistic prediction")
     ap.add_argument("--cf-weight", type=float, default=0.35, help="Gentle foreground counterfactual margin weight")
     ap.add_argument("--slot-discovery", action="store_true", help="Enable pure self-supervised 3D slot-discovery losses (L1-L5)")
+    ap.add_argument("--spatial-demean", action="store_true", help="Subtract per-frame spatial mean from patches entering DorsalSlotEncoder3D")
+    ap.add_argument("--null-sink-bias", type=float, default=None, help="Constant R-216 NullSink logit bias appended before slot softmax (e.g. 2.5)")
+    ap.add_argument("--qk-norm-tau", type=float, default=None, help="L2-normalize Q and K in bind_3d_slots and scale cosine dot product by tau (e.g. 20.0)")
+    ap.add_argument("--sink-band-weight", type=float, default=0.25, help="Penalty weight keeping mean NullSink mass inside [0.15, 0.80]")
     ap.add_argument("--align-obs-targets", action="store_true", help="Supervise slot_l/pres_l/L4 directly toward unblended obs_slots/obs_pres matching dorsal_3d.rs")
     ap.add_argument("--uncollapse-slots", action="store_true", help="One-shot symmetry break for collapsed Slot Attention weights")
     ap.add_argument("--geom-lr-scale", type=float, default=None, help="LR multiplier for depth_head/pose_head (default 0.3 with --slot-discovery else 1.0)")
@@ -1475,14 +1532,17 @@ def main() -> None:
         raise RuntimeError("PyTorch is required to run training")
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} rebound={args.rebound_weight}", flush=True)
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.benchmark = True
+    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} rebound={args.rebound_weight} spatial_demean={args.spatial_demean} null_sink_bias={args.null_sink_bias} qk_norm_tau={args.qk_norm_tau} sink_band_weight={args.sink_band_weight}", flush=True)
 
     vis = FrozenVisionPyramid().to(dev).eval()
     vis.load_nrub(args.vis_ckpt)
     for p in vis.parameters():
         p.requires_grad_(False)
 
-    model = Dorsal3dPhysicsWorldModel().to(dev)
+    model = Dorsal3dPhysicsWorldModel(spatial_demean=args.spatial_demean, null_sink_bias=args.null_sink_bias, qk_norm_tau=args.qk_norm_tau).to(dev)
     tpl_ck = model.load_nrub(args.dorsal_ckpt)
     print(f"[init] loaded {sum(p.numel() for p in model.parameters())} dorsal params from {args.dorsal_ckpt}", flush=True)
 
@@ -1520,7 +1580,10 @@ def main() -> None:
         roll_prob=args.roll_prob,
     )
     print(f"[data] clips={len(ds)} photoreal_only={args.photoreal_only} roll_aug={not args.no_roll_aug} roll_prob={args.roll_prob}", flush=True)
-    dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True, persistent_workers=(args.workers > 0))
+    dl_kwargs = dict(batch_size=args.batch_size, shuffle=True, num_workers=args.workers, pin_memory=True, drop_last=True, persistent_workers=(args.workers > 0))
+    if args.workers > 0:
+        dl_kwargs["prefetch_factor"] = 4
+    dl = DataLoader(ds, **dl_kwargs)
     geom_params, main_params = [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
@@ -1644,36 +1707,22 @@ def main() -> None:
                 l_depth_val = float(l_depth.detach().cpu())
 
             # 3. Supervised SE(3) relative pose + reverse p_rev_87 + exact SE(3) cycle loss (2.2x).
-            c2w = batch["c2w"].numpy()
-            has_p = batch["has_pose"].numpy()
-            rolls = batch["roll_rad"].numpy()
+            gpm = batch["has_pose"].to(dev, non_blocking=True).float().view(b, 1)
             l_pose_val = 0.0
-            if has_p.any():
+            if gpm.sum() > 0:
                 lp = torch.zeros((), device=dev)
-                gpm = torch.tensor(has_p, device=dev, dtype=torch.float32).view(b, 1)
                 gpm_s = gpm.sum() + 1e-4
-                gp_rev_np = np.zeros((b, POSE_DIM), dtype=np.float32)
+                rel_pose_all = batch["rel_pose"].to(dev, non_blocking=True).float()
+                rel_valid_all = batch["rel_pose_valid"].to(dev, non_blocking=True).float()
+                gp_rev = batch["rel_pose_rev87"].to(dev, non_blocking=True).float()
                 for i in range(1, t_len):
-                    gp = np.zeros((b, POSE_DIM), dtype=np.float32)
-                    valid_i = np.zeros((b, 1), dtype=np.float32)
-                    for bi in range(b):
-                        if has_p[bi]:
-                            rp = relative_pose_t2s(c2w[bi, i - 1], c2w[bi, i])
-                            if rp is not None:
-                                gp[bi] = rotate_relative_pose_inplane(rp, float(rolls[bi]))
-                                valid_i[bi, 0] = 1.0
-                            if i == 8:
-                                rev = relative_pose_t2s(c2w[bi, i], c2w[bi, i - 1])
-                                if rev is not None:
-                                    gp_rev_np[bi] = rotate_relative_pose_inplane(rev, float(rolls[bi]))
-                    gp_t = torch.from_numpy(gp).to(dev)
-                    vm = torch.from_numpy(valid_i).to(dev) * gpm
+                    gp_t = rel_pose_all[:, i - 1]
+                    vm = rel_valid_all[:, i - 1] * gpm
                     diff = (poses_f[i] - gp_t).abs()
                     et = (diff[:, 0:3].mean(1, keepdim=True) * vm).sum() / gpm_s
                     er = (diff[:, 3:6].mean(1, keepdim=True) * vm).sum() / gpm_s
                     ef = (diff[:, 6:7].mean(1, keepdim=True) * vm).sum() / gpm_s
                     lp = lp + (et * 2.5 + er * 4.0 + ef)
-                gp_rev = torch.from_numpy(gp_rev_np).to(dev)
                 dr = (p_rev_87_f - gp_rev).abs()
                 ert = (dr[:, 0:3].mean(1, keepdim=True) * gpm).sum() / gpm_s
                 err = (dr[:, 3:6].mean(1, keepdim=True) * gpm).sum() / gpm_s
@@ -1766,9 +1815,12 @@ def main() -> None:
                 sd_l4 = torch.zeros((), device=dev)
                 sd_hp = torch.zeros((), device=dev)
                 sd_hu = torch.zeros((), device=dev)
+                sd_sink = torch.zeros((), device=dev)
                 for t_sd in (1, 4, 7, 10):
                     st_t = states[t_sd]
                     m_t = st_t["obs_masks"].float()  # [B, K, N]
+                    sink_t = st_t["obs_sink_mask"]
+                    m_full_t = st_t["obs_masks_full"].float()
                     obs_app_t = st_t["obs_app"].float()  # [B, K, C]
                     obs_xyz_t = st_t["obs_xyz"].float()  # [B, K, 3]
                     obs_mass_t = st_t["obs_mass"].float()  # [B, K, 1]
@@ -1784,21 +1836,40 @@ def main() -> None:
                     patch_xyz = torch.cat([rx * z_map, ry * z_map, z_map], dim=2).detach()  # [B, N, 3]
 
                     # L1: DINOSAUR cosine feature recon + 0.60x bounded normalized 3D-geometry recon.
-                    rec_feat = m_t.transpose(1, 2) @ obs_app_t
-                    l_feat = (1.0 - F.cosine_similarity(rec_feat, patches_t, dim=-1, eps=1e-6)).mean()
                     d_log = d16_t_det.flatten(2).transpose(1, 2).clamp_min(1e-3).log()
                     d_log_norm = (d_log - d_log.mean(dim=1, keepdim=True)) / (d_log.std(dim=1, keepdim=True, unbiased=False) + 1e-3)
                     patch_geom = torch.cat([rx, ry, d_log_norm * 0.5], dim=2).detach()
                     obs_geom = w_pool_t @ patch_geom
-                    rec_geom = m_t.transpose(1, 2) @ obs_geom
+                    if sink_t is not None:
+                        sink_f = sink_t.float()  # [B, 1, N]
+                        s_pool = sink_f / (sink_f.sum(dim=2, keepdim=True) + 1e-5)
+                        bg_app = s_pool @ patches_t
+                        rec_feat = m_t.transpose(1, 2) @ obs_app_t + sink_f.transpose(1, 2) @ bg_app
+                        bg_geom = s_pool @ patch_geom
+                        rec_geom = m_t.transpose(1, 2) @ obs_geom + sink_f.transpose(1, 2) @ bg_geom
+                    else:
+                        rec_feat = m_t.transpose(1, 2) @ obs_app_t
+                        rec_geom = m_t.transpose(1, 2) @ obs_geom
+                    l_feat = (1.0 - F.cosine_similarity(rec_feat, patches_t, dim=-1, eps=1e-6)).mean()
                     l_geom = (rec_geom - patch_geom).abs().mean()
                     sd_l1 = sd_l1 + (l_feat + 0.60 * l_geom)
 
-                    # L2: crisp per-patch assignment + balanced slot usage entropy.
-                    h_patch = -(m_t * m_t.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
-                    usage = m_t.mean(dim=2)
-                    h_usage = -(usage * usage.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
-                    sd_l2 = sd_l2 + (0.70 * h_patch + 0.30 * (1.0 - h_usage))
+                    # L2: crisp per-patch assignment + balanced active-slot usage entropy (+ NullSink band).
+                    if sink_t is not None:
+                        sink_f = sink_t.float()
+                        h_patch = -(m_full_t * m_full_t.clamp_min(1e-6).log()).sum(dim=1).mean() / math.log(float(NUM_SLOTS + 1))
+                        usage = m_t.mean(dim=2)
+                        usage_norm = usage / (usage.sum(dim=1, keepdim=True) + 1e-5)
+                        h_usage = -(usage_norm * usage_norm.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
+                        sink_mass_b = sink_f.mean(dim=(1, 2))
+                        l_sink_band = (F.relu(0.15 - sink_mass_b) + F.relu(sink_mass_b - 0.80)).mean()
+                        sd_l2 = sd_l2 + (0.70 * h_patch + 0.30 * (1.0 - h_usage) + args.sink_band_weight * l_sink_band)
+                        sd_sink = sd_sink + sink_mass_b.mean().detach()
+                    else:
+                        h_patch = -(m_t * m_t.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
+                        usage = m_t.mean(dim=2)
+                        h_usage = -(usage * usage.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
+                        sd_l2 = sd_l2 + (0.70 * h_patch + 0.30 * (1.0 - h_usage))
                     sd_hp = sd_hp + h_patch.detach()
                     sd_hu = sd_hu + h_usage.detach()
 
@@ -1864,7 +1935,7 @@ def main() -> None:
                 sd_dbg = (
                     f" slot_disc={l_slot_disc_val:.4f}"
                     f"(l1={float(sd_l1.detach()):.3f},hp={float(sd_hp.detach())/4.0:.3f},"
-                    f"hu={float(sd_hu.detach())/4.0:.3f},l3={float(sd_l3.detach()):.3f},"
+                    f"hu={float(sd_hu.detach())/4.0:.3f},{(f'sink={float(sd_sink.detach())/4.0:.3f},' if args.null_sink_bias is not None else '')}l3={float(sd_l3.detach()):.3f},"
                     f"div={float(sd_div.detach()):.3f},l4={float(sd_l4.detach()):.3f},fn={float(l_fine.detach()):.3f})"
                 )
 
