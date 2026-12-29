@@ -8311,7 +8311,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{
         CocoValDataset, DEFAULT_FLOW_STEPS, Esc50Dataset, IMAGINATION_SPATIAL_CHANNELS,
         IMAGINATION_SPATIAL_SIZE, MentalSketchConfig, MentalSketchOutcome,
-        MentalSketchpad, MultimodalMonitorConfig, MultimodalSelfMonitor, NeuralAudioEncoder,
+        MentalSketchpad, MultimodalMonitorConfig, MultimodalSelfMonitor,
         RefGuidedImaginationRenderer, SOUND_IMAG_CHUNK_PCM_SAMPLES,
         SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_MEL_FRAMES, SimWorld2D, SketchModality,
         SoundImaginationConfig, SoundImaginationRenderer, VISION_INPUT_SIZE, VoiceVocosConfig,
@@ -8397,9 +8397,22 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         &infer_dev,
     )
     .map_err(|e| format!("load vision encoder: {e}"))?;
+    let (aud_enc, aud_ckpt) = neuroaxis_workspace::AudioMonitorEncoder::load_preferred(
+        &ckpt_dir,
+        DEFAULT_CONCEPT_DIM,
+        &infer_dev,
+    )
+    .map_err(|e| format!("load audio encoder: {e}"))?;
+    println!(
+        "  monitors: visual={} ({}), audio={} ({})",
+        vis_enc.label(),
+        vis_ckpt.display(),
+        aud_enc.label(),
+        aud_ckpt.display()
+    );
     let frozen_paths = [
         vis_ckpt,
-        ckpt_dir.join(ckpt_name("audio_encoder", DEFAULT_CONCEPT_DIM)),
+        aud_ckpt,
         ckpt_dir.join("imagination_arm_b_512d.bpk"),
         ckpt_dir.join("imagination_arm_c_ref_512d.bpk"),
         ckpt_dir.join("sound_imagination_512d.bpk"),
@@ -8415,9 +8428,6 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let aud_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &infer_dev)
-        .load_checkpoint(&frozen_paths[1])
-        .map_err(|e| format!("load audio_encoder: {e}"))?;
     let ref_ren = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &infer_dev)
         .load_checkpoint(&frozen_paths[3])
         .map_err(|e| format!("load imagination_arm_c_ref: {e}"))?;

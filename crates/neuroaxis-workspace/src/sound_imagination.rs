@@ -812,7 +812,7 @@ pub struct SoundImaginationRoutedDecoder {
     channel: DecoderChannelKind,
     renderer: SoundImaginationRenderer,
     vocos: VoiceVocosModel,
-    audio_encoder: Option<crate::neural_encoders::NeuralAudioEncoder>,
+    audio_encoder: Option<crate::multimodal_monitor::AudioMonitorEncoder>,
     monitor: Option<crate::multimodal_monitor::MultimodalSelfMonitor>,
     device: Device,
     steps: usize,
@@ -863,12 +863,16 @@ impl SoundImaginationRoutedDecoder {
     /// emitted audio imagination clips on signal health and cycle consistency (`R-241`).
     pub fn with_self_monitor(
         mut self,
-        audio_encoder: crate::neural_encoders::NeuralAudioEncoder,
+        audio_encoder: impl Into<crate::multimodal_monitor::AudioMonitorEncoder>,
         monitor: crate::multimodal_monitor::MultimodalSelfMonitor,
     ) -> Self {
-        self.audio_encoder = Some(audio_encoder);
+        self.audio_encoder = Some(audio_encoder.into());
         self.monitor = Some(monitor);
         self
+    }
+
+    pub fn audio_monitor_encoder_label(&self) -> Option<&'static str> {
+        self.audio_encoder.as_ref().map(|e| e.label())
     }
 }
 
@@ -1145,5 +1149,198 @@ mod tests {
         assert!(seq.pcm.iter().all(|v| v.is_finite()));
         assert_eq!(seq.boundary_pcm_indices.len(), 1);
         assert_eq!(seq.boundary_mel_frames.len(), 1);
+    }
+
+    #[test]
+    fn m140_2_audio_monitor_encoder_prefers_env_htsat_and_monitors_m93_sound() {
+        use crate::audio_dual_stream::EnvironmentalAudioEncoder;
+        use crate::model::{WorkspaceConfig, WorkspaceModel};
+        use crate::multimodal_monitor::{
+            AudioMonitorEncoder, MultimodalMonitorConfig, MultimodalSelfMonitor,
+        };
+        use crate::neural_encoders::NeuralAudioEncoder;
+        use crate::output_pipeline::RoutedDecoder;
+        use neuroaxis_core::{
+            DecoderChannelKind, EpochTelemetry, ThoughtState,
+        };
+        use neuroaxis_memory::AssociativeMemory;
+
+        let dev = Device::flex();
+        dev.seed(1402);
+        let dim = 32usize;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_m140_2_audio_mon_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create tmp ckpt dir");
+
+        let env_only_dir = tmp_dir.join("both");
+        let env_meta_dir = tmp_dir.join("env_meta");
+        let speech_only_dir = tmp_dir.join("speech_only");
+        let env_fallback_dir = tmp_dir.join("env_fallback");
+        std::fs::create_dir_all(&env_only_dir).expect("both dir");
+        std::fs::create_dir_all(&env_meta_dir).expect("env meta dir");
+        std::fs::create_dir_all(&speech_only_dir).expect("speech dir");
+        std::fs::create_dir_all(&env_fallback_dir).expect("env fallback dir");
+
+        let env_enc = EnvironmentalAudioEncoder::new(dim, &dev);
+        let speech_enc = NeuralAudioEncoder::new(dim, &dev);
+        env_enc
+            .save_checkpoint(&env_only_dir.join("audio_env_encoder_32d.bpk"))
+            .expect("save env enc");
+        speech_enc
+            .save_checkpoint(&env_only_dir.join("audio_encoder_32d.bpk"))
+            .expect("save speech enc in both");
+        env_enc
+            .save_checkpoint(&env_meta_dir.join("audio_env_encoder_32d.bpk"))
+            .expect("save env enc meta");
+        speech_enc
+            .save_checkpoint(&env_meta_dir.join("audio_encoder_32d.bpk"))
+            .expect("save speech enc meta");
+        std::fs::write(
+            env_meta_dir.join("sound_imagination_32d.meta.json"),
+            r#"{"audio_encoder": "audio_env_encoder"}"#,
+        )
+        .expect("write env meta sidecar");
+        speech_enc
+            .save_checkpoint(&speech_only_dir.join("audio_encoder_32d.bpk"))
+            .expect("save speech enc fallback");
+        env_enc
+            .save_checkpoint(&env_fallback_dir.join("audio_env_encoder_32d.bpk"))
+            .expect("save env enc only");
+
+        // 1. Without an env-audio sidecar, load_preferred matches current M93 (BcResNet).
+        let (matched, matched_path) =
+            AudioMonitorEncoder::load_preferred(&env_only_dir, dim, &dev).expect("load matched");
+        assert!(!matched.is_env_htsat());
+        assert_eq!(matched.label(), "speech_bcresnet");
+        assert!(matched_path.ends_with("audio_encoder_32d.bpk"));
+
+        // 2. When sound_imagination_{dim}d.meta.json declares audio_env_encoder (or via
+        //    load_env_preferred), load_preferred selects HTS-AT-Tiny.
+        let (meta_env, meta_env_path) =
+            AudioMonitorEncoder::load_preferred(&env_meta_dir, dim, &dev).expect("load meta env");
+        assert!(meta_env.is_env_htsat());
+        assert_eq!(meta_env.label(), "env_hts_at");
+        assert!(meta_env_path.ends_with("audio_env_encoder_32d.bpk"));
+
+        let (pref, pref_path) =
+            AudioMonitorEncoder::load_env_preferred(&env_only_dir, dim, &dev)
+                .expect("load env preferred");
+        assert!(pref.is_env_htsat());
+        assert_eq!(pref.label(), "env_hts_at");
+        assert!(pref_path.ends_with("audio_env_encoder_32d.bpk"));
+
+        // 3. When only audio_env_encoder_32d.bpk exists, load_preferred falls back cleanly.
+        let (env_fb, env_fb_path) =
+            AudioMonitorEncoder::load_preferred(&env_fallback_dir, dim, &dev)
+                .expect("load env fallback");
+        assert!(env_fb.is_env_htsat());
+        assert_eq!(env_fb.label(), "env_hts_at");
+        assert!(env_fb_path.ends_with("audio_env_encoder_32d.bpk"));
+
+        // 4. When only audio_encoder_32d.bpk exists, load_env_preferred falls back cleanly.
+        let (fb, fb_path) =
+            AudioMonitorEncoder::load_env_preferred(&speech_only_dir, dim, &dev)
+                .expect("load speech fallback");
+        assert!(!fb.is_env_htsat());
+        assert_eq!(fb.label(), "speech_bcresnet");
+        assert!(fb_path.ends_with("audio_encoder_32d.bpk"));
+
+        // 3. SoundImaginationRoutedDecoder uses EnvHtsAt monitor with 0 M67 memory mutations.
+        let mut s_cfg = SoundImaginationConfig::tiny_for_test();
+        s_cfg.latent_dim = dim;
+        let renderer = SoundImaginationRenderer::new(&s_cfg, &dev);
+        let vocos = VoiceVocosModel::new(&VoiceVocosConfig::tiny_for_test(), &dev);
+        let monitor = MultimodalSelfMonitor::new(MultimodalMonitorConfig {
+            min_audio_cycle_cosine: -1.0,
+            fast_accept_audio_cosine: Some(-1.0),
+            max_candidates: 1,
+            min_audio_rms: 0.0,
+            max_audio_peak: 100.0,
+            ..Default::default()
+        });
+        let mut dec = SoundImaginationRoutedDecoder::new("m140_2_test", renderer, vocos, dev.clone())
+            .with_steps(2)
+            .with_self_monitor(pref, monitor);
+        assert_eq!(dec.audio_monitor_encoder_label(), Some("env_hts_at"));
+
+        let wcfg = WorkspaceConfig {
+            dim,
+            ..WorkspaceConfig::default()
+        };
+        let engine = CognitiveEngine::new(
+            WorkspaceModel::new(&wcfg, &dev),
+            AssociativeMemory::new(dim),
+            wcfg,
+            dev,
+        );
+        let c0 = engine.memory().concept_count();
+        let r0 = engine.memory().relations().len();
+        let s0 = engine.memory().total_synapse_count();
+        let e0 = engine.memory().episode_count();
+
+        let pkt = neuroaxis_core::RoutedOutputPacket {
+            epoch: 1,
+            decoder_id: DecoderId::new("m140_2_test"),
+            channel: DecoderChannelKind::SoundImagination,
+            gate_prob: 1.0,
+            workspace_summary: deterministic_unit_vec(7, dim),
+            context_state: vec![0.0; dim],
+            active_concepts: Vec::new(),
+            recalled_associations: Vec::new(),
+            thought: ThoughtState {
+                epoch: 1,
+                elapsed_ms: 0,
+                step_latency_ms: 0.0,
+                preferred_lang: neuroaxis_core::LanguageTag::en(),
+                is_idle: false,
+                idle_streak: 0,
+                sleep_cycles: 0,
+                telemetry: EpochTelemetry {
+                    epoch: 1,
+                    input_summary: "m140_2_test".to_string(),
+                    active_concepts: Vec::new(),
+                    recalled_associations: Vec::new(),
+                    workspace_energy: 0.0,
+                    slot_energies: Vec::new(),
+                    prediction_surprise: 0.0,
+                    active_specialists: Vec::new(),
+                    active_dynamic_specialists: Vec::new(),
+                    policy_probs: [
+                        (neuroaxis_core::PolicyActionKind::EmitConceptualResponse, 0.25),
+                        (neuroaxis_core::PolicyActionKind::FocusAssociation, 0.25),
+                        (neuroaxis_core::PolicyActionKind::InternalRuminate, 0.25),
+                        (neuroaxis_core::PolicyActionKind::StoreEpisode, 0.25),
+                    ],
+                    free_energy: 0.0,
+                    epistemic_dispersion: 0.0,
+                    elapsed_dt_secs: 0.1,
+                    subjective_time_density: 0.0,
+                    timestamp_unix_secs: 1_700_000_000,
+                    router_gates: Vec::new(),
+                    is_inner_voice: false,
+                    is_imagination: true,
+                    affect: neuroaxis_core::AffectSnapshot::default(),
+                    thought_ir: None,
+                    turn_speech_plan: None,
+                    contrast_correction: None,
+                    actions: Vec::new(),
+                },
+                context_state: vec![0.0; dim],
+                memory_stats: neuroaxis_core::RuntimeMemoryStats::default(),
+            },
+        };
+        dec.on_routed(&pkt, &engine);
+        assert_eq!(dec.total_accepted_renders + dec.total_rejected_renders, 1);
+        if let Some(frame) = &dec.last_rendered_frame {
+            assert!(frame.is_imagination, "M67 imagination tag must remain true");
+        }
+        assert_eq!(engine.memory().concept_count(), c0);
+        assert_eq!(engine.memory().relations().len(), r0);
+        assert_eq!(engine.memory().total_synapse_count(), s0);
+        assert_eq!(engine.memory().episode_count(), e0);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

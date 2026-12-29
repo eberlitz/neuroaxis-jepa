@@ -106,6 +106,132 @@ impl VisualMonitorEncoder {
     }
 }
 
+/// Frozen audio encoder used by [`MultimodalSelfMonitor`] for cycle-consistency checks (`M140-2`).
+pub enum AudioMonitorEncoder {
+    /// Preferred M117/M93 HTS-AT-Tiny environmental encoder (`audio_env_encoder_512d.bpk`).
+    EnvHtsAt(Box<crate::audio_dual_stream::EnvironmentalAudioEncoder>),
+    /// Speech-domain BcResNet fallback (`audio_encoder_512d.bpk`).
+    SpeechBcResNet(Box<NeuralAudioEncoder>),
+}
+
+impl From<crate::audio_dual_stream::EnvironmentalAudioEncoder> for AudioMonitorEncoder {
+    fn from(enc: crate::audio_dual_stream::EnvironmentalAudioEncoder) -> Self {
+        Self::EnvHtsAt(Box::new(enc))
+    }
+}
+
+impl From<NeuralAudioEncoder> for AudioMonitorEncoder {
+    fn from(enc: NeuralAudioEncoder) -> Self {
+        Self::SpeechBcResNet(Box::new(enc))
+    }
+}
+
+impl AudioMonitorEncoder {
+    /// Returns `true` when `sound_imagination_{dim}d.meta.json` explicitly declares an
+    /// `HTS-AT-Tiny` / `audio_env_encoder` conditioning space (`M142-1` forward compatibility).
+    fn sidecar_requests_env_htsat(ckpt_dir: &std::path::Path, dim: usize) -> bool {
+        let meta_path = ckpt_dir.join(format!("sound_imagination_{dim}d.meta.json"));
+        let Ok(raw) = std::fs::read_to_string(meta_path) else {
+            return false;
+        };
+        let lc = raw.to_ascii_lowercase();
+        lc.contains("audio_env_encoder") || lc.contains("env_hts_at")
+    }
+
+    /// Loads the frozen audio encoder matching `M93` Sound Imagination's trained latent space
+    /// (`M140-2`). Checks `sound_imagination_{dim}d.meta.json` first: if it declares
+    /// `audio_env_encoder` / `env_hts_at` (post-`M142-1`), prefers `audio_env_encoder_{dim}d.bpk`;
+    /// otherwise matches the current `M93` checkpoint (`train.rs:3478`) by preferring
+    /// `audio_encoder_{dim}d.bpk` (`BcResNet`), falling back to the alternate encoder if absent.
+    pub fn load_preferred(
+        ckpt_dir: &std::path::Path,
+        dim: usize,
+        infer_dev: &Device,
+    ) -> Result<(Self, std::path::PathBuf), WorkspaceError> {
+        if Self::sidecar_requests_env_htsat(ckpt_dir, dim) {
+            return Self::load_env_preferred(ckpt_dir, dim, infer_dev);
+        }
+        let speech_path = ckpt_dir.join(format!("audio_encoder_{dim}d.bpk"));
+        if speech_path.is_file() {
+            let speech_enc = NeuralAudioEncoder::new(dim, infer_dev)
+                .load_checkpoint(&speech_path)
+                .map_err(|e| WorkspaceError::Store(format!("load audio_encoder: {e}")))?;
+            return Ok((Self::SpeechBcResNet(Box::new(speech_enc)), speech_path));
+        }
+        let env_path = ckpt_dir.join(format!(
+            "{}_{dim}d.bpk",
+            crate::audio_dual_stream::AUDIO_ENV_CKPT_BASENAME
+        ));
+        if env_path.is_file() {
+            let env_enc = crate::audio_dual_stream::EnvironmentalAudioEncoder::new(dim, infer_dev)
+                .load_checkpoint(&env_path)
+                .map_err(|e| WorkspaceError::Store(format!("load audio_env_encoder: {e}")))?;
+            return Ok((Self::EnvHtsAt(Box::new(env_enc)), env_path));
+        }
+        Err(WorkspaceError::Store(format!(
+            "missing audio encoder checkpoint in '{}' (expected '{}' or '{}')",
+            ckpt_dir.display(),
+            speech_path.display(),
+            env_path.display()
+        )))
+    }
+
+    /// Loads `EnvironmentalAudioEncoder` (`HTS-AT-Tiny`, `audio_env_encoder_{dim}d.bpk`) first,
+    /// falling back to speech `NeuralAudioEncoder` (`audio_encoder_{dim}d.bpk`) if absent.
+    pub fn load_env_preferred(
+        ckpt_dir: &std::path::Path,
+        dim: usize,
+        infer_dev: &Device,
+    ) -> Result<(Self, std::path::PathBuf), WorkspaceError> {
+        let env_path = ckpt_dir.join(format!(
+            "{}_{dim}d.bpk",
+            crate::audio_dual_stream::AUDIO_ENV_CKPT_BASENAME
+        ));
+        if env_path.is_file() {
+            let env_enc = crate::audio_dual_stream::EnvironmentalAudioEncoder::new(dim, infer_dev)
+                .load_checkpoint(&env_path)
+                .map_err(|e| WorkspaceError::Store(format!("load audio_env_encoder: {e}")))?;
+            return Ok((Self::EnvHtsAt(Box::new(env_enc)), env_path));
+        }
+        let speech_path = ckpt_dir.join(format!("audio_encoder_{dim}d.bpk"));
+        if speech_path.is_file() {
+            let speech_enc = NeuralAudioEncoder::new(dim, infer_dev)
+                .load_checkpoint(&speech_path)
+                .map_err(|e| WorkspaceError::Store(format!("load audio_encoder: {e}")))?;
+            return Ok((Self::SpeechBcResNet(Box::new(speech_enc)), speech_path));
+        }
+        Err(WorkspaceError::Store(format!(
+            "missing audio encoder checkpoint in '{}' (expected '{}' or '{}')",
+            ckpt_dir.display(),
+            env_path.display(),
+            speech_path.display()
+        )))
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::EnvHtsAt(_) => "env_hts_at",
+            Self::SpeechBcResNet(_) => "speech_bcresnet",
+        }
+    }
+
+    pub fn is_env_htsat(&self) -> bool {
+        matches!(self, Self::EnvHtsAt(_))
+    }
+
+    pub fn encode_mel_batch(
+        &self,
+        flat_mel: &[f32],
+        batch_n: usize,
+        infer_dev: &Device,
+    ) -> Result<Vec<f32>, WorkspaceError> {
+        match self {
+            Self::EnvHtsAt(enc) => enc.encode_mel_batch(flat_mel, batch_n, infer_dev),
+            Self::SpeechBcResNet(enc) => enc.encode_mel_batch(flat_mel, batch_n, infer_dev),
+        }
+    }
+}
+
 type Device = burn::prelude::Device;
 
 const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
@@ -417,7 +543,7 @@ impl MultimodalSelfMonitor {
 
     /// Re-encodes a `16 kHz` mono PCM audio clip through the frozen `NeuralAudioEncoder`.
     pub fn encode_audio_pcm_16k(
-        audio_enc: &NeuralAudioEncoder,
+        audio_enc: &AudioMonitorEncoder,
         pcm: &[f32],
         device: &Device,
     ) -> Result<Vec<f32>, WorkspaceError> {
@@ -520,7 +646,7 @@ impl MultimodalSelfMonitor {
         &self,
         target_z: &[f32],
         base_seed: u64,
-        audio_enc: &NeuralAudioEncoder,
+        audio_enc: &AudioMonitorEncoder,
         device: &Device,
         mut render_fn: F,
     ) -> MultimodalMonitorDecision<(Vec<f32>, Vec<f32>)>
