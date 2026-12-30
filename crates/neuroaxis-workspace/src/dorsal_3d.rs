@@ -25,10 +25,11 @@ use std::path::Path;
 use burn::module::Param;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{
-    GroupNorm, GroupNormConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig, PaddingConfig2d,
+    GroupNorm, GroupNormConfig, Initializer, LayerNorm, LayerNormConfig, Linear, LinearConfig,
+    PaddingConfig2d,
 };
 use burn::prelude::*;
-use burn::tensor::{TensorData, activation};
+use burn::tensor::{DType, TensorData, activation};
 use neuroaxis_grounding::{load_module_checkpoint_cast, save_module_checkpoint_fp32};
 use serde::{Deserialize, Serialize};
 
@@ -156,6 +157,57 @@ pub fn pool_inv_depth_64_to_16(d64: Tensor<4>, sigma64: Tensor<4>) -> (Tensor<4>
     let d16 = wd / w_sum;
     let s16 = ws.mean_dim(4).reshape([b, 1, gh, gw]);
     (d16, s16)
+}
+
+/// Pools `[B, 1, 64, 64]` inverse depth to `[B, 1, 32, 32]` via `2×2` average pooling
+/// (matching PyTorch `F.avg_pool2d(d64, 2, 2)` bit-for-bit).
+pub fn pool_inv_depth_64_to_32(d64: Tensor<4>) -> Tensor<4> {
+    let [b, c, h, w] = d64.dims();
+    let gh = h / 2;
+    let gw = w / 2;
+    d64.reshape([b, c, gh, 2, gw, 2])
+        .mean_dim(5)
+        .mean_dim(3)
+        .reshape([b, c, gh, gw])
+}
+
+/// Computes median `focal_norm` over `poses[1..]` (falling back to `0.85`).
+pub fn median_focal_norm(poses: &[Pose6DDelta]) -> f32 {
+    if poses.len() <= 1 {
+        return 0.85;
+    }
+    let mut fs: Vec<f32> = poses[1..]
+        .iter()
+        .map(|p| p.focal_norm)
+        .filter(|f| f.is_finite() && *f > 0.1)
+        .collect();
+    if fs.is_empty() {
+        return 0.85;
+    }
+    fs.sort_by(|a, b| a.total_cmp(b));
+    fs[fs.len() / 2]
+}
+
+fn compute_in_frustum_inner(xyz: &Tensor<3>, focal_t: &Tensor<2>) -> Tensor<3> {
+    let [b, k, _] = xyz.dims();
+    let f_px = focal_t.clone().clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
+    let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+    let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+    let z = xyz.clone().slice([0..b, 0..k, 2..3]).clamp(0.05, 25.0);
+    let u = xyz.clone().slice([0..b, 0..k, 0..1]) / z.clone() * f_px.clone() + cx;
+    let v = xyz.clone().slice([0..b, 0..k, 1..2]) / z * f_px + cy;
+    (u.clone().greater_equal_elem(0.0).float()
+        * u.clone()
+            .lower_equal_elem(PHYSICS_GRID_W as f32 - 1.0)
+            .float())
+        * (v.clone().greater_equal_elem(0.0).float()
+            * v.clone()
+                .lower_equal_elem(PHYSICS_GRID_H as f32 - 1.0)
+                .float())
+        * activation::sigmoid((u.clone() - 0.75) * 4.0)
+        * activation::sigmoid((u.neg() + (PHYSICS_GRID_W as f32 - 1.75)) * 4.0)
+        * activation::sigmoid((v.clone() - 0.75) * 4.0)
+        * activation::sigmoid((v.neg() + (PHYSICS_GRID_H as f32 - 1.75)) * 4.0)
 }
 
 /// Damped least-squares background scale-shift stabilization (`R-353`) aligning `d_cur` to
@@ -559,20 +611,73 @@ pub fn ordinal_zbuffer_occlusion_scalar(d_surf: f32, d_coast: f32, gamma: f32, t
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Looped `ConvNeXt V2` (`7×7` depthwise + FP32 `GRN` + `LayerScale`) context block for
+/// `DorsalDepthHead` (`Phase 3C Stage 2`), matching `vision_dual_tower.rs::ConvNeXtBlock` bit-for-bit.
+#[derive(Module, Debug)]
+struct DepthConvNeXtV2Block {
+    dw_conv: Conv2d,
+    gn: GroupNorm,
+    pw_expand: Conv2d,
+    pw_proj: Conv2d,
+    grn_gamma: Param<Tensor<4>>,
+    grn_beta: Param<Tensor<4>>,
+    layer_scale: Param<Tensor<4>>,
+}
+
+impl DepthConvNeXtV2Block {
+    fn new(channels: usize, device: &Device) -> Self {
+        let mid = channels * 4;
+        Self {
+            dw_conv: Conv2dConfig::new([channels, channels], [7, 7])
+                .with_groups(channels)
+                .with_padding(PaddingConfig2d::Explicit(3, 3, 3, 3))
+                .init(device),
+            gn: GroupNormConfig::new(groups_for(channels), channels).init(device),
+            pw_expand: Conv2dConfig::new([channels, mid], [1, 1]).init(device),
+            pw_proj: Conv2dConfig::new([mid, channels], [1, 1]).init(device),
+            grn_gamma: Param::from_tensor(Tensor::<4>::zeros([1, mid, 1, 1], device)),
+            grn_beta: Param::from_tensor(Tensor::<4>::zeros([1, mid, 1, 1], device)),
+            layer_scale: Param::from_tensor(Tensor::<4>::full([1, channels, 1, 1], 0.1, device)),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let h = self.gn.forward(self.dw_conv.forward(x.clone()));
+        let h = activation::gelu(self.pw_expand.forward(h));
+        let hf = h.cast(DType::F32);
+        let gx = (hf.clone() * hf.clone())
+            .sum_dim(3)
+            .sum_dim(2)
+            .clamp_min(1e-12)
+            .sqrt();
+        let nx = gx.clone() / gx.mean_dim(1).add_scalar(1e-6);
+        let g_out = self.grn_gamma.val().cast(DType::F32) * (hf.clone() * nx)
+            + self.grn_beta.val().cast(DType::F32)
+            + hf;
+        let out = self.pw_proj.forward(g_out.cast(x.dtype()))
+            * self.layer_scale.val().cast(x.dtype());
+        x + out
+    }
+}
+
 /// *Lite-Mono*-style compact dilated local-global monocular inverse-depth head (`~0.87M` params,
-/// `R-349`, `R-357`) with gated recurrent scene state `h_depth [B, 128, 16, 16]`.
+/// `R-349`, `R-357`) with gated recurrent scene state `h_depth [B, 128, 16, 16]`, optionally
+/// upgraded to a looped `ConvNeXt V2` (`7×7` + FP32 `GRN` + `LayerScale`) bottleneck (`Phase 3C Stage 2`).
 #[derive(Module, Debug)]
 pub struct DorsalDepthHead {
+    #[module(skip)]
+    looped_v2_passes: usize,
     s1_proj: Conv2d,
     s1_gn: GroupNorm,
     s2_proj: Conv2d,
     s2_gn: GroupNorm,
     s3_proj: Conv2d,
     s3_gn: GroupNorm,
-    s3_dil1: Conv2d,
-    s3_dil1_gn: GroupNorm,
-    s3_dil2: Conv2d,
-    s3_dil2_gn: GroupNorm,
+    s3_dil1: Option<Conv2d>,
+    s3_dil1_gn: Option<GroupNorm>,
+    s3_dil2: Option<Conv2d>,
+    s3_dil2_gn: Option<GroupNorm>,
+    s3_loop_v2: Option<DepthConvNeXtV2Block>,
     gru_gate: Conv2d,
     gru_cand: Conv2d,
     up32_conv: Conv2d,
@@ -587,24 +692,47 @@ pub struct DorsalDepthHead {
 }
 
 impl DorsalDepthHead {
-    pub fn new(device: &Device) -> Self {
+    pub fn new_with_opts(looped_v2_passes: usize, device: &Device) -> Self {
         let st = DORSAL_DEPTH_STATE_CH;
+        let (s3_dil1, s3_dil1_gn, s3_dil2, s3_dil2_gn, s3_loop_v2) = if looped_v2_passes > 0 {
+            (
+                None,
+                None,
+                None,
+                None,
+                Some(DepthConvNeXtV2Block::new(st, device)),
+            )
+        } else {
+            (
+                Some(
+                    Conv2dConfig::new([st, st], [3, 3])
+                        .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                        .init(device),
+                ),
+                Some(GroupNormConfig::new(groups_for(st), st).init(device)),
+                Some(
+                    Conv2dConfig::new([st, st], [3, 3])
+                        .with_dilation([2, 2])
+                        .with_padding(PaddingConfig2d::Explicit(2, 2, 2, 2))
+                        .init(device),
+                ),
+                Some(GroupNormConfig::new(groups_for(st), st).init(device)),
+                None,
+            )
+        };
         Self {
+            looped_v2_passes,
             s1_proj: Conv2dConfig::new([96, 64], [1, 1]).init(device),
             s1_gn: GroupNormConfig::new(groups_for(64), 64).init(device),
             s2_proj: Conv2dConfig::new([192, 96], [1, 1]).init(device),
             s2_gn: GroupNormConfig::new(groups_for(96), 96).init(device),
             s3_proj: Conv2dConfig::new([PHYSICS_PATCH_DIM, st], [1, 1]).init(device),
             s3_gn: GroupNormConfig::new(groups_for(st), st).init(device),
-            s3_dil1: Conv2dConfig::new([st, st], [3, 3])
-                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
-                .init(device),
-            s3_dil1_gn: GroupNormConfig::new(groups_for(st), st).init(device),
-            s3_dil2: Conv2dConfig::new([st, st], [3, 3])
-                .with_dilation([2, 2])
-                .with_padding(PaddingConfig2d::Explicit(2, 2, 2, 2))
-                .init(device),
-            s3_dil2_gn: GroupNormConfig::new(groups_for(st), st).init(device),
+            s3_dil1,
+            s3_dil1_gn,
+            s3_dil2,
+            s3_dil2_gn,
+            s3_loop_v2,
             gru_gate: Conv2dConfig::new([st * 2, st], [1, 1]).init(device),
             gru_cand: Conv2dConfig::new([st * 2, st], [1, 1]).init(device),
             up32_conv: Conv2dConfig::new([st + 96, 96], [3, 3])
@@ -627,6 +755,10 @@ impl DorsalDepthHead {
         }
     }
 
+    pub fn new(device: &Device) -> Self {
+        Self::new_with_opts(0, device)
+    }
+
     /// Returns `(d64 [B,1,64,64], sigma64 [B,1,64,64], d16 [B,1,16,16], sigma16 [B,1,16,16], next_h [B,128,16,16])`.
     pub fn forward_with_grids(
         &self,
@@ -639,8 +771,23 @@ impl DorsalDepthHead {
         let p1 = activation::gelu(self.s1_gn.forward(self.s1_proj.forward(tap.s1_64.clone())));
         let p2 = activation::gelu(self.s2_gn.forward(self.s2_proj.forward(tap.s2_32.clone())));
         let p3 = activation::gelu(self.s3_gn.forward(self.s3_proj.forward(tap.spatial_16.clone())));
-        let d1 = activation::gelu(self.s3_dil1_gn.forward(self.s3_dil1.forward(p3.clone()))) + p3;
-        let d2 = activation::gelu(self.s3_dil2_gn.forward(self.s3_dil2.forward(d1.clone()))) + d1;
+        let d2 = if let Some(ref blk) = self.s3_loop_v2 {
+            let mut ctx = p3;
+            for _ in 0..self.looped_v2_passes.max(1) {
+                ctx = blk.forward(ctx);
+            }
+            ctx
+        } else if let (Some(dil1), Some(dil1_gn), Some(dil2), Some(dil2_gn)) = (
+            self.s3_dil1.as_ref(),
+            self.s3_dil1_gn.as_ref(),
+            self.s3_dil2.as_ref(),
+            self.s3_dil2_gn.as_ref(),
+        ) {
+            let d1 = activation::gelu(dil1_gn.forward(dil1.forward(p3.clone()))) + p3;
+            activation::gelu(dil2_gn.forward(dil2.forward(d1.clone()))) + d1
+        } else {
+            p3
+        };
 
         let h_prev = prev_h.cloned().unwrap_or_else(|| {
             Tensor::<4>::zeros([b, DORSAL_DEPTH_STATE_CH, PHYSICS_GRID_H, PHYSICS_GRID_W], &dev)
@@ -706,8 +853,52 @@ impl DorsalDepthHead {
     }
 }
 
+/// Zero-initialized 2nd-pass 3D-warped residual pose refinement head (`Phase 3C Stage 2`).
+#[derive(Module, Debug)]
+struct PoseRefineHead {
+    s2_res_conv: Conv2d,
+    s2_res_gn: GroupNorm,
+    in_proj: Conv2d,
+    in_gn: GroupNorm,
+    down1: Conv2d,
+    down1_gn: GroupNorm,
+    down2: Conv2d,
+    down2_gn: GroupNorm,
+    fc1: Linear,
+    fc_out: Linear,
+}
+
+impl PoseRefineHead {
+    fn new(device: &Device) -> Self {
+        let in_ch = PHYSICS_PATCH_DIM * 2 + 1 + 1 + 48 + 2; // 692
+        Self {
+            s2_res_conv: Conv2dConfig::new([192, 48], [2, 2])
+                .with_stride([2, 2])
+                .init(device),
+            s2_res_gn: GroupNormConfig::new(groups_for(48), 48).init(device),
+            in_proj: Conv2dConfig::new([in_ch, 96], [1, 1]).init(device),
+            in_gn: GroupNormConfig::new(groups_for(96), 96).init(device),
+            down1: Conv2dConfig::new([96, 96], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            down1_gn: GroupNormConfig::new(groups_for(96), 96).init(device),
+            down2: Conv2dConfig::new([96, 96], [3, 3])
+                .with_stride([2, 2])
+                .with_padding(PaddingConfig2d::Explicit(1, 1, 1, 1))
+                .init(device),
+            down2_gn: GroupNormConfig::new(groups_for(96), 96).init(device),
+            fc1: LinearConfig::new(96 * 4 * 4 + DORSAL_POSE_DIM, 192).init(device),
+            fc_out: LinearConfig::new(192, DORSAL_POSE_DIM)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+        }
+    }
+}
+
 /// Multi-scale coordinate-augmented quadrant-preserving 6-DoF ego-motion + focal-scale head
-/// (`~1.05M` params, `R-109`, `R-356`, `R-359`).
+/// (`~1.05M` params, `R-109`, `R-356`, `R-359`), with optional 2-pass coarse-to-fine 3D-warped
+/// residual refinement (`Phase 3C Stage 2`).
 /// Fuses strided high-res `s1_64` (`[B,96,64,64]`) and `s2_32` (`[B,192,32,32]`) temporal
 /// differences alongside `spatial_16` (`[B,320,16,16]`) to resolve subtle `1–3 px` parallax & roll.
 #[derive(Module, Debug)]
@@ -724,10 +915,11 @@ pub struct DorsalPose6DHead {
     down2_gn: GroupNorm,
     fc1: Linear,
     fc_out: Linear,
+    refine: Option<PoseRefineHead>,
 }
 
 impl DorsalPose6DHead {
-    pub fn new(device: &Device) -> Self {
+    pub fn new_with_opts(two_pass: bool, device: &Device) -> Self {
         let in_ch = PHYSICS_PATCH_DIM * 3 + 48 + 48 + 2; // 960 + 96 + 2 = 1058
         Self {
             s1_diff_conv: Conv2dConfig::new([96, 48], [4, 4])
@@ -752,7 +944,156 @@ impl DorsalPose6DHead {
             down2_gn: GroupNormConfig::new(groups_for(128), 128).init(device),
             fc1: LinearConfig::new(128 * 4 * 4, 256).init(device),
             fc_out: LinearConfig::new(256, DORSAL_POSE_DIM).init(device),
+            refine: if two_pass {
+                Some(PoseRefineHead::new(device))
+            } else {
+                None
+            },
         }
+    }
+
+    pub fn new(device: &Device) -> Self {
+        Self::new_with_opts(false, device)
+    }
+
+    /// 2-pass coarse-to-fine pose estimate using 3D pinhole warping of `prev_tap` into `cur_tap`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_pyramid_with_depth(
+        &self,
+        prev_tap: &DorsalPyramidTap,
+        cur_tap: &DorsalPyramidTap,
+        tgt_d16: &Tensor<4>,
+        tgt_d64: Option<&Tensor<4>>,
+        use_highres: bool,
+        grids: Option<&PhysicsStaticGrids>,
+    ) -> Tensor<2> {
+        let p1 = self.forward_pyramid_with_grids(prev_tap, cur_tap, use_highres, grids);
+        let Some(ref refine) = self.refine else {
+            return p1;
+        };
+        let [b, _c, h, w] = cur_tap.spatial_16.dims();
+        let dev = cur_tap.spatial_16.device();
+        let eye_3 = grids
+            .map(|g| g.eye_3.clone())
+            .unwrap_or_else(|| {
+                Tensor::<3>::from_data(
+                    TensorData::new(
+                        vec![1.0_f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                        [1, 3, 3],
+                    ),
+                    &dev,
+                )
+            });
+        let (dx_16, dy_16, uv_t) = if let Some(g) = grids {
+            (
+                g.dx_16.clone(),
+                g.dy_16.clone(),
+                g.pose_uv_16.clone().repeat_dim(0, b),
+            )
+        } else {
+            let cx = (w as f32 - 1.0) * 0.5;
+            let cy = (h as f32 - 1.0) * 0.5;
+            let mut dx_v = Vec::with_capacity(h * w);
+            let mut dy_v = Vec::with_capacity(h * w);
+            let mut u_v = Vec::with_capacity(2 * h * w);
+            let mut v_v = Vec::with_capacity(h * w);
+            for r in 0..h {
+                let vf = (r as f32 / (h - 1).max(1) as f32) * 2.0 - 1.0;
+                for col in 0..w {
+                    dx_v.push(col as f32 - cx);
+                    dy_v.push(r as f32 - cy);
+                    u_v.push((col as f32 / (w - 1).max(1) as f32) * 2.0 - 1.0);
+                    v_v.push(vf);
+                }
+            }
+            u_v.extend_from_slice(&v_v);
+            (
+                Tensor::<4>::from_data(TensorData::new(dx_v, [1, 1, h, w]), &dev),
+                Tensor::<4>::from_data(TensorData::new(dy_v, [1, 1, h, w]), &dev),
+                Tensor::<4>::from_data(TensorData::new(u_v, [1, 2, h, w]), &dev).repeat_dim(0, b),
+            )
+        };
+        let p1_d = p1.clone().detach();
+        let d16_d = tgt_d16.clone().detach();
+        let t1_d = p1_d.clone().slice([0..b, 0..3]);
+        let r1_d = rodrigues_so3_batched_with_eye(p1_d.clone().slice([0..b, 3..6]), &eye_3);
+        let f1_d = p1_d.clone().slice([0..b, 6..7]);
+
+        let w16 = pinhole_warp_3d_batched_core(
+            prev_tap.spatial_16.clone(),
+            d16_d.clone(),
+            r1_d.clone(),
+            t1_d.clone(),
+            f1_d.clone(),
+            dx_16,
+            dy_16,
+        );
+        let res16 = (cur_tap.spatial_16.clone() - w16.warped) * w16.valid_mask.clone();
+        let s2_res = if use_highres {
+            if let Some(d64) = tgt_d64 {
+                let d32 = pool_inv_depth_64_to_32(d64.clone().detach());
+                let (dx_32, dy_32) = if let Some(g) = grids {
+                    (g.dx_32.clone(), g.dy_32.clone())
+                } else {
+                    let cx32 = 15.5_f32;
+                    let cy32 = 15.5_f32;
+                    let mut dx_v = Vec::with_capacity(32 * 32);
+                    let mut dy_v = Vec::with_capacity(32 * 32);
+                    for r in 0..32usize {
+                        for col in 0..32usize {
+                            dx_v.push(col as f32 - cx32);
+                            dy_v.push(r as f32 - cy32);
+                        }
+                    }
+                    (
+                        Tensor::<4>::from_data(TensorData::new(dx_v, [1, 1, 32, 32]), &dev),
+                        Tensor::<4>::from_data(TensorData::new(dy_v, [1, 1, 32, 32]), &dev),
+                    )
+                };
+                let w32 = pinhole_warp_3d_batched_core(
+                    prev_tap.s2_32.clone(),
+                    d32,
+                    r1_d,
+                    t1_d,
+                    f1_d,
+                    dx_32,
+                    dy_32,
+                );
+                let res32 = (cur_tap.s2_32.clone() - w32.warped) * w32.valid_mask;
+                activation::gelu(refine.s2_res_gn.forward(refine.s2_res_conv.forward(res32)))
+            } else {
+                Tensor::<4>::zeros([b, 48, h, w], &dev)
+            }
+        } else {
+            Tensor::<4>::zeros([b, 48, h, w], &dev)
+        };
+        let log_d16 = d16_d.clamp_min(1e-3).log();
+        let x2 = Tensor::cat(
+            vec![
+                cur_tap.spatial_16.clone(),
+                res16,
+                w16.valid_mask,
+                log_d16,
+                s2_res,
+                uv_t,
+            ],
+            1,
+        );
+        let h0 = activation::gelu(refine.in_gn.forward(refine.in_proj.forward(x2)));
+        let h1 = activation::gelu(refine.down1_gn.forward(refine.down1.forward(h0)));
+        let h2 = activation::gelu(refine.down2_gn.forward(refine.down2.forward(h1)));
+        let flat = Tensor::cat(vec![h2.reshape([b, 96 * 4 * 4]), p1_d], 1);
+        let raw2 = refine.fc_out.forward(activation::gelu(refine.fc1.forward(flat)));
+        let dt = activation::tanh(raw2.clone().slice([0..b, 0..3])) * 0.75;
+        let domega = activation::tanh(raw2.clone().slice([0..b, 3..6])) * 0.4;
+        let df = activation::tanh(raw2.slice([0..b, 6..7])) * 0.25;
+        let r1 = rodrigues_so3_batched_with_eye(p1.clone().slice([0..b, 3..6]), &eye_3);
+        let t2 = (r1.matmul(dt.reshape([b, 3, 1])).reshape([b, 3])
+            + p1.clone().slice([0..b, 0..3]))
+        .clamp(-1.5, 1.5);
+        let omega2 = (p1.clone().slice([0..b, 3..6]) + domega).clamp(-0.8, 0.8);
+        let f2 = (p1.slice([0..b, 6..7]) + df).clamp(0.5, 2.0);
+        Tensor::cat(vec![t2, omega2, f2], 1)
     }
 
     /// Full multi-scale pyramid forward pass returning `[B, 7]`:
@@ -869,9 +1210,20 @@ impl DorsalPose6DHead {
     }
 }
 
-/// Metadata-driven slot-binding normalization & background sink options (`M142-2a`, zero extra weights).
+/// Structural architecture configuration for [`Dorsal3dPhysicsWorldModel`] (`Phase 3C Stage 2`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dorsal3dArchConfig {
+    #[serde(default)]
+    pub depth_looped_v2_passes: usize,
+    #[serde(default)]
+    pub pose_two_pass: bool,
+}
+
+/// Metadata-driven slot-binding normalization & background sink options (`M142-2a` / `Phase 3A+`,
+/// zero extra weights).
 ///
-/// Defaults (`false`, `None`, `None`) match `M136`/`M139` Pass 12 checkpoints bit-for-bit.
+/// Defaults (`false`, `None`, `None`, `false`, `false`, `false`) match `M136`/`M139` Pass 12
+/// checkpoints bit-for-bit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DorsalSlotBindConfig {
     #[serde(default)]
@@ -880,6 +1232,20 @@ pub struct DorsalSlotBindConfig {
     pub qk_norm_tau: Option<f32>,
     #[serde(default)]
     pub null_sink_bias: Option<f32>,
+    #[serde(default)]
+    pub d64_zbuf: bool,
+    #[serde(default)]
+    pub mass_gated_slots: bool,
+    #[serde(default)]
+    pub bidir_pres_drop: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Dorsal3dMetaPatch {
+    #[serde(flatten)]
+    bind_cfg: DorsalSlotBindConfig,
+    #[serde(flatten)]
+    arch_cfg: Dorsal3dArchConfig,
 }
 
 /// Depth-guided 3D slot encoder (`SAVi++` `R-358`): binds `K=16` object-file slots from
@@ -976,10 +1342,34 @@ impl DorsalSlotEncoder3D {
         pose_t2s: Option<(Tensor<2>, Tensor<3>)>,
         grids: &PhysicsStaticGrids,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        self.bind_3d_slots_with_pose_and_d64(
+            patches_t,
+            d16_tok,
+            sigma16_tok,
+            prior_slots,
+            focal_norm,
+            pose_t2s,
+            None,
+            grids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_3d_slots_with_pose_and_d64(
+        &self,
+        patches_t: Tensor<3>,
+        d16_tok: Tensor<3>,
+        sigma16_tok: Tensor<3>,
+        prior_slots: Option<Tensor<3>>,
+        focal_norm: Tensor<2>,
+        pose_t2s: Option<(Tensor<2>, Tensor<3>)>,
+        d64_opt: Option<&Tensor<4>>,
+        grids: &PhysicsStaticGrids,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
         let [b, _n, _c] = patches_t.dims();
         let dev = patches_t.device();
         let log_d = d16_tok.clone().clamp_min(1e-3).log();
-        let f_px = focal_norm.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
+        let f_px = focal_norm.clone().clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
         let rx_t = grids.dx_256.clone() / f_px.clone();
         let ry_t = grids.dy_256.clone() / f_px.clone();
 
@@ -1109,7 +1499,12 @@ impl DorsalSlotEncoder3D {
             let w_norm = attn.clone() / (attn.clone().sum_dim(2) + 1e-5);
             let upd = w_norm.matmul(v_feat.clone());
             let cat = Tensor::cat(vec![upd, slots.clone()], 2);
-            let g = activation::sigmoid(self.upd_gate.forward(cat.clone()));
+            let mut g = activation::sigmoid(self.upd_gate.forward(cat.clone()));
+            if self.bind_cfg.mass_gated_slots {
+                let m_it = attn.clone().mean_dim(2);
+                let g_mass = m_it.clone() / (m_it + 0.004);
+                g = g * g_mass;
+            }
             let cand = activation::gelu(
                 self.upd_fc2
                     .forward(activation::gelu(self.upd_fc1.forward(cat))),
@@ -1120,18 +1515,39 @@ impl DorsalSlotEncoder3D {
             last_masks = attn;
         }
         let w_pool = last_masks.clone() / (last_masks.clone().sum_dim(2) + 1e-5);
-        // Phase 3A ray-centroid + bilinear inverse-depth readout (eliminates Jensen 1/d wall bleed).
+        // Phase 3A ray-centroid + bilinear inverse-depth readout (optionally directly on `d64`).
         let e_rx = w_pool.clone().matmul(rx_t); // [B, K, 1]
         let e_ry = w_pool.clone().matmul(ry_t); // [B, K, 1]
-        let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
-        let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
-        let e_u = e_rx.clone() * f_px.clone() + cx;
-        let e_v = e_ry.clone() * f_px + cy;
-        let d16_map = d16_tok
-            .clone()
-            .swap_dims(1, 2)
-            .reshape([b, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]);
-        let (d_bil, _in_fr) = sample_scalar_map_bilinear(d16_map, e_u, e_v);
+        let (d_bil, _in_fr) = if self.bind_cfg.d64_zbuf {
+            if let Some(d64) = d64_opt {
+                let f_px64 =
+                    focal_norm.clone().clamp(0.35, 3.0).reshape([b, 1, 1]) * (DORSAL_DEPTH_HW as f32);
+                let c64 = (DORSAL_DEPTH_HW as f32 - 1.0) * 0.5;
+                let e_u64 = e_rx.clone() * f_px64.clone() + c64;
+                let e_v64 = e_ry.clone() * f_px64 + c64;
+                sample_scalar_map_bilinear(d64.clone(), e_u64, e_v64)
+            } else {
+                let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+                let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+                let e_u = e_rx.clone() * f_px.clone() + cx;
+                let e_v = e_ry.clone() * f_px + cy;
+                let d16_map = d16_tok
+                    .clone()
+                    .swap_dims(1, 2)
+                    .reshape([b, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]);
+                sample_scalar_map_bilinear(d16_map, e_u, e_v)
+            }
+        } else {
+            let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+            let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+            let e_u = e_rx.clone() * f_px.clone() + cx;
+            let e_v = e_ry.clone() * f_px + cy;
+            let d16_map = d16_tok
+                .clone()
+                .swap_dims(1, 2)
+                .reshape([b, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]);
+            sample_scalar_map_bilinear(d16_map, e_u, e_v)
+        };
         let d_cent = (d_bil * 0.7 + w_pool.matmul(d16_tok) * 0.3).clamp(0.04, 20.0);
         let z_cent = d_cent.recip();
         let obs_xyz = Tensor::cat(
@@ -1156,11 +1572,14 @@ pub struct PersistentSlotState3D {
     pub vis_gate: Tensor<3>,     // [B, K, 1]
     pub obs_mass: Tensor<3>,     // [B, K, 1]
     pub occ_score: Tensor<3>,    // [B, K, 1]
-    pub obs_slots: Tensor<3>,    // [B, K, 256] (unblended current-frame observation)
-    pub in_frustum: Tensor<3>,   // [B, K, 1]
-    pub depth_state: Tensor<4>,  // [B, 128, 16, 16]
-    pub inv_depth_16: Tensor<4>, // [B, 1, 16, 16]
-    pub sigma_16: Tensor<4>,     // [B, 1, 16, 16]
+    pub obs_slots: Tensor<3>,      // [B, K, 256] (unblended current-frame observation)
+    pub in_frustum: Tensor<3>,     // [B, K, 1]   (coasted centroid interior frustum mask)
+    pub obs_in_frustum: Tensor<3>, // [B, K, 1]   (observed centroid interior frustum mask)
+    pub depth_state: Tensor<4>,    // [B, 128, 16, 16]
+    pub inv_depth_16: Tensor<4>,   // [B, 1, 16, 16]
+    pub sigma_16: Tensor<4>,       // [B, 1, 16, 16]
+    pub inv_depth_64: Tensor<4>,   // [B, 1, 64, 64]
+    pub sigma_64: Tensor<4>,       // [B, 1, 64, 64]
 }
 
 /// Two-stream modular Dorsal-3D patch dynamics predictor using pure 3D `pinhole_warp_3d_batched`
@@ -1241,6 +1660,8 @@ impl SpatialPatchDynamics3D {
 /// Complete Unified Two-Stream Modular Dorsal-3D Vision & Physics Cortex (`M136`, `~8.4M` params).
 #[derive(Module, Debug)]
 pub struct Dorsal3dPhysicsWorldModel {
+    #[module(skip)]
+    pub arch_cfg: Dorsal3dArchConfig,
     pub depth_head: DorsalDepthHead,
     pub pose_head: DorsalPose6DHead,
     pub slot_encoder: DorsalSlotEncoder3D,
@@ -1260,13 +1681,14 @@ pub struct Dorsal3dPhysicsWorldModel {
 }
 
 impl Dorsal3dPhysicsWorldModel {
-    pub fn new(device: &Device) -> Self {
+    pub fn new_with_config(arch_cfg: Dorsal3dArchConfig, device: &Device) -> Self {
         let blocks = (0..(PHYSICS_NUM_BLOCKS + 2))
             .map(|_| SlotPhysicsBlock::new(device))
             .collect();
         Self {
-            depth_head: DorsalDepthHead::new(device),
-            pose_head: DorsalPose6DHead::new(device),
+            arch_cfg,
+            depth_head: DorsalDepthHead::new_with_opts(arch_cfg.depth_looped_v2_passes, device),
+            pose_head: DorsalPose6DHead::new_with_opts(arch_cfg.pose_two_pass, device),
             slot_encoder: DorsalSlotEncoder3D::new(device),
             pose_proj: LinearConfig::new(DORSAL_POSE_DIM, PHYSICS_SLOT_DIM).init(device),
             xyz_vel_proj: LinearConfig::new(6, PHYSICS_SLOT_DIM).init(device),
@@ -1282,6 +1704,10 @@ impl Dorsal3dPhysicsWorldModel {
             presence_head: LinearConfig::new(PHYSICS_SLOT_DIM + 4, 1).init(device),
             patch_dynamics: SpatialPatchDynamics3D::new(device),
         }
+    }
+
+    pub fn new(device: &Device) -> Self {
+        Self::new_with_config(Dorsal3dArchConfig::default(), device)
     }
 
     pub fn param_count(&self) -> usize {
@@ -1308,11 +1734,29 @@ impl Dorsal3dPhysicsWorldModel {
             .forward_with_grids(tap, prior.map(|p| &p.depth_state), Some(grids));
 
         let pose_t = if let Some(pt) = prev_tap {
-            self.pose_head
-                .forward_pyramid_with_grids(pt, tap, use_highres_pose, Some(grids))
+            self.pose_head.forward_pyramid_with_depth(
+                pt,
+                tap,
+                &d16,
+                Some(&d64),
+                use_highres_pose,
+                Some(grids),
+            )
         } else if let Some(prev_s) = prev_spatial_16 {
-            self.pose_head
-                .forward_with_grids(prev_s.clone(), tap.spatial_16.clone(), Some(grids))
+            let p1 = self
+                .pose_head
+                .forward_with_grids(prev_s.clone(), tap.spatial_16.clone(), Some(grids));
+            if self.pose_head.refine.is_some() {
+                let dummy = DorsalPyramidTap {
+                    s1_64: tap.s1_64.clone(),
+                    s2_32: tap.s2_32.clone(),
+                    spatial_16: prev_s.clone(),
+                };
+                self.pose_head
+                    .forward_pyramid_with_depth(&dummy, tap, &d16, None, false, Some(grids))
+            } else {
+                p1
+            }
         } else {
             let mut z = vec![0.0_f32; b * DORSAL_POSE_DIM];
             for bi in 0..b {
@@ -1333,18 +1777,20 @@ impl Dorsal3dPhysicsWorldModel {
         let s16_tok = sigma16.clone().reshape([b, 1, h * w]).swap_dims(1, 2);
 
         let rot_d_opt = prior.map(|_| rodrigues_so3_batched_with_eye(rot_omega, &grids.eye_3));
-        let (obs_slots, obs_xyz, obs_masks) = self.slot_encoder.bind_3d_slots_with_pose(
+        let (obs_slots, obs_xyz, obs_masks) = self.slot_encoder.bind_3d_slots_with_pose_and_d64(
             patches_tok.clone(),
             d16_tok,
             s16_tok,
             prior.map(|p| p.slots.clone()),
             focal_t.clone(),
             rot_d_opt.as_ref().map(|r| (trans_t.clone(), r.clone())),
+            Some(&d64),
             grids,
         );
         let obs_mass = obs_masks.clone().mean_dim(2); // [B, K, 1]
         let w_pool = obs_masks.clone() / (obs_masks.clone().sum_dim(2) + 1e-5);
         let obs_app = w_pool.matmul(patches_tok);
+        let obs_in_frustum = compute_in_frustum_inner(&obs_xyz, &focal_t);
 
         let (slots, slot_app, xyz, vel_xyz, vis_gate, occ_score, prior_pres, in_frustum_out) =
             if let (Some(pr), Some(rot_d)) = (prior, rot_d_opt) {
@@ -1368,14 +1814,34 @@ impl Dorsal3dPhysicsWorldModel {
                     .clamp(0.05, 25.0);
                 let d_coast = z_coast.clone().recip();
 
-                // Ray-aligned depth sampling directly at projected `(u_coast, v_coast)` on `d16`.
-                let f_px = focal_t.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
+                // Ray-aligned depth sampling directly at projected `(u_coast, v_coast)` (`d64` when enabled).
+                let f_px = focal_t.clone().clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
                 let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
                 let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
-                let u_coast = x_coast / z_coast.clone() * f_px.clone() + cx;
-                let v_coast = y_coast / z_coast * f_px + cy;
-                let (d_surf_at_coast, in_frustum) =
-                    sample_scalar_map_bilinear(d16.clone(), u_coast.clone(), v_coast.clone());
+                let u_coast = x_coast.clone() / z_coast.clone() * f_px.clone() + cx;
+                let v_coast = y_coast.clone() / z_coast.clone() * f_px + cy;
+                let (d_surf_at_coast, in_frustum) = if self.slot_encoder.bind_cfg.d64_zbuf {
+                    let f_px64 =
+                        focal_t.clamp(0.35, 3.0).reshape([b, 1, 1]) * (DORSAL_DEPTH_HW as f32);
+                    let c64 = (DORSAL_DEPTH_HW as f32 - 1.0) * 0.5;
+                    let u_coast64 = x_coast / z_coast.clone() * f_px64.clone() + c64;
+                    let v_coast64 = y_coast / z_coast * f_px64 + c64;
+                    let (ds64, _ifr64) =
+                        sample_scalar_map_bilinear(d64.clone(), u_coast64, v_coast64);
+                    let in_u16 = u_coast.clone().greater_equal_elem(0.0).float()
+                        * u_coast
+                            .clone()
+                            .lower_equal_elem(PHYSICS_GRID_W as f32 - 1.0)
+                            .float();
+                    let in_v16 = v_coast.clone().greater_equal_elem(0.0).float()
+                        * v_coast
+                            .clone()
+                            .lower_equal_elem(PHYSICS_GRID_H as f32 - 1.0)
+                            .float();
+                    (ds64, in_u16 * in_v16)
+                } else {
+                    sample_scalar_map_bilinear(d16.clone(), u_coast.clone(), v_coast.clone())
+                };
                 let in_u_inner = activation::sigmoid((u_coast.clone() - 0.75) * 4.0)
                     * activation::sigmoid((u_coast.neg() + (PHYSICS_GRID_W as f32 - 1.75)) * 4.0);
                 let in_v_inner = activation::sigmoid((v_coast.clone() - 0.75) * 4.0)
@@ -1420,8 +1886,13 @@ impl Dorsal3dPhysicsWorldModel {
                 );
                 let learned_vis = activation::sigmoid(self.vis_gate_head.forward(gate_in));
                 // Physical line-of-sight floor: unobstructed in-frustum foreground slots cannot
-                // hide behind zero visibility (so vanishing exposes a crisp permanence residual).
-                let unocc_floor = in_frustum.clone() * (occ_s.clone().neg() + 1.0) * 0.55;
+                // hide behind zero visibility (mass-gated in Phase 3A+ so NullSink-drained slots coast).
+                let unocc_floor = if self.slot_encoder.bind_cfg.mass_gated_slots {
+                    let g_mass_obs = obs_mass.clone() / (obs_mass.clone() + 0.004);
+                    in_frustum.clone() * (occ_s.clone().neg() + 1.0) * 0.55 * g_mass_obs
+                } else {
+                    in_frustum.clone() * (occ_s.clone().neg() + 1.0) * 0.55
+                };
                 let vis_fg = (learned_vis.clone() * (occ_s.clone().neg() + 1.0))
                     .max_pair(unocc_floor)
                     .clamp(0.0, 1.0);
@@ -1456,30 +1927,7 @@ impl Dorsal3dPhysicsWorldModel {
                 let vel = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, 3], &dev);
                 let vis = Tensor::<3>::ones([b, PHYSICS_NUM_SLOTS, 1], &dev);
                 let occ = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, 1], &dev);
-                let f_px0 = focal_t.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
-                let cx0 = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
-                let cy0 = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
-                let z0 = obs_xyz
-                    .clone()
-                    .slice([0..b, 0..PHYSICS_NUM_SLOTS, 2..3])
-                    .clamp(0.05, 25.0);
-                let u0 = obs_xyz.clone().slice([0..b, 0..PHYSICS_NUM_SLOTS, 0..1]) / z0.clone()
-                    * f_px0.clone()
-                    + cx0;
-                let v0 = obs_xyz.clone().slice([0..b, 0..PHYSICS_NUM_SLOTS, 1..2]) / z0 * f_px0
-                    + cy0;
-                let ifr = (u0.clone().greater_equal_elem(0.0).float()
-                    * u0.clone()
-                        .lower_equal_elem(PHYSICS_GRID_W as f32 - 1.0)
-                        .float())
-                    * (v0.clone().greater_equal_elem(0.0).float()
-                        * v0.clone()
-                            .lower_equal_elem(PHYSICS_GRID_H as f32 - 1.0)
-                            .float())
-                    * activation::sigmoid((u0.clone() - 0.75) * 4.0)
-                    * activation::sigmoid((u0.neg() + (PHYSICS_GRID_W as f32 - 1.75)) * 4.0)
-                    * activation::sigmoid((v0.clone() - 0.75) * 4.0)
-                    * activation::sigmoid((v0.neg() + (PHYSICS_GRID_H as f32 - 1.75)) * 4.0);
+                let ifr = obs_in_frustum.clone();
                 let pr_p = if self.slot_encoder.bind_cfg.null_sink_bias.is_some() {
                     activation::sigmoid((obs_mass.clone() - 0.004) * 500.0)
                 } else {
@@ -1514,9 +1962,12 @@ impl Dorsal3dPhysicsWorldModel {
             occ_score,
             obs_slots,
             in_frustum: in_frustum_out,
+            obs_in_frustum,
             depth_state: next_h,
             inv_depth_16: d16,
             sigma_16: sigma16,
+            inv_depth_64: d64.clone(),
+            sigma_64: sigma64.clone(),
         };
         (state, pose_t, d64, sigma64)
     }
@@ -1549,6 +2000,34 @@ impl Dorsal3dPhysicsWorldModel {
         next_pose_t: Tensor<2>, // [B, 7]
         prev_d16: Tensor<4>,
         sigma16: Tensor<4>,
+        grids: &PhysicsStaticGrids,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        self.predict_next_slots_only_batched_with_d64(
+            slot_win,
+            xyz_win,
+            vel_win,
+            pose_win,
+            next_pose_t,
+            prev_d16,
+            sigma16,
+            None,
+            None,
+            grids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_next_slots_only_batched_with_d64(
+        &self,
+        slot_win: Tensor<4>,
+        xyz_win: Tensor<4>,
+        vel_win: Tensor<4>,
+        pose_win: Tensor<3>,
+        next_pose_t: Tensor<2>, // [B, 7]
+        prev_d16: Tensor<4>,
+        sigma16: Tensor<4>,
+        prev_d64_opt: Option<&Tensor<4>>,
+        sigma64_opt: Option<&Tensor<4>>,
         grids: &PhysicsStaticGrids,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
         let [b, w, k, d] = slot_win.dims();
@@ -1589,20 +2068,23 @@ impl Dorsal3dPhysicsWorldModel {
             .slice([0..b, (w - 1)..w, 0..k, 0..3])
             .reshape([b, k, 3]);
 
-        // Strictly causal prior-frame 3D ray-depth surface clearance conditioning (`prev_d16`,
-        // `M139-1` Pass 4): sample obstacles visible BEFORE impact so the learned Transformer
-        // predicts elastic barrier rebound instead of linear pass-through.
+        // Strictly causal prior-frame 3D ray-depth surface clearance conditioning (`prev_d64` when
+        // `d64_zbuf` is enabled, else `prev_d16`).
         let next_focal = next_pose_t.slice([0..b, 6..7]);
-        let f_px_c = next_focal.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
-        let cx_c = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
-        let cy_c = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+        let (clr_d_map, clr_s_map, clr_hw) = match (self.slot_encoder.bind_cfg.d64_zbuf, prev_d64_opt, sigma64_opt) {
+            (true, Some(d64), Some(s64)) => (d64.clone(), s64.clone(), DORSAL_DEPTH_HW),
+            _ => (prev_d16, sigma16, PHYSICS_GRID_H),
+        };
+        let f_px_c = next_focal.clamp(0.35, 3.0).reshape([b, 1, 1]) * (clr_hw as f32);
+        let cx_c = (clr_hw as f32 - 1.0) * 0.5;
+        let cy_c = (clr_hw as f32 - 1.0) * 0.5;
         let project_sample = |pts: Tensor<3>| -> (Tensor<3>, Tensor<3>, Tensor<3>) {
             let px_c = pts.clone().slice([0..b, 0..k, 0..1]);
             let py_c = pts.clone().slice([0..b, 0..k, 1..2]);
             let pz_c = pts.slice([0..b, 0..k, 2..3]).clamp(0.05, 25.0);
             let u = px_c / pz_c.clone() * f_px_c.clone() + cx_c;
             let v = py_c / pz_c.clone() * f_px_c.clone() + cy_c;
-            let (d_surf, in_fr) = sample_scalar_map_bilinear(prev_d16.clone(), u, v);
+            let (d_surf, in_fr) = sample_scalar_map_bilinear(clr_d_map.clone(), u, v);
             let d_slot = pz_c.recip();
             let log_clr = ((d_surf.clone().clamp_min(1e-3) / d_slot.clamp_min(1e-3))
                 .clamp(0.05, 20.0))
@@ -1616,8 +2098,8 @@ impl Dorsal3dPhysicsWorldModel {
         let pz_a = ahead_xyz.slice([0..b, 0..k, 2..3]).clamp(0.05, 25.0);
         let ua = px_a / pz_a.clone() * f_px_c.clone() + cx_c;
         let va = py_a / pz_a.clone() * f_px_c + cy_c;
-        let (d_surf_a, in_fr_a) = sample_scalar_map_bilinear(prev_d16, ua.clone(), va.clone());
-        let (sig_a, _) = sample_scalar_map_bilinear(sigma16, ua, va);
+        let (d_surf_a, in_fr_a) = sample_scalar_map_bilinear(clr_d_map, ua.clone(), va.clone());
+        let (sig_a, _) = sample_scalar_map_bilinear(clr_s_map, ua, va);
         let clr_ahead = ((d_surf_a.clamp_min(1e-3) / pz_a.recip().clamp_min(1e-3))
             .clamp(0.05, 20.0))
         .log();
@@ -1653,8 +2135,46 @@ impl Dorsal3dPhysicsWorldModel {
         prev2_map: Tensor<4>,
         grids: &PhysicsStaticGrids,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<4>, Tensor<4>, Tensor<4>) {
+        self.predict_next_3d_batched_with_warp0_and_d64(
+            slot_win,
+            xyz_win,
+            vel_win,
+            pose_win,
+            next_pose_t,
+            prev_d16,
+            d16,
+            sigma16,
+            None,
+            None,
+            slot_app,
+            cur_map,
+            prev1_map,
+            prev2_map,
+            grids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_next_3d_batched_with_warp0_and_d64(
+        &self,
+        slot_win: Tensor<4>,
+        xyz_win: Tensor<4>,
+        vel_win: Tensor<4>,
+        pose_win: Tensor<3>,
+        next_pose_t: Tensor<2>, // [B, 7]
+        prev_d16: Tensor<4>,
+        d16: Tensor<4>,
+        sigma16: Tensor<4>,
+        prev_d64_opt: Option<&Tensor<4>>,
+        sigma64_opt: Option<&Tensor<4>>,
+        slot_app: Tensor<3>,
+        cur_map: Tensor<4>,
+        prev1_map: Tensor<4>,
+        prev2_map: Tensor<4>,
+        grids: &PhysicsStaticGrids,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<4>, Tensor<4>, Tensor<4>) {
         let [b, w, _k, _d] = slot_win.dims();
-        let (next_slots, next_xyz, next_pres) = self.predict_next_slots_only_batched(
+        let (next_slots, next_xyz, next_pres) = self.predict_next_slots_only_batched_with_d64(
             slot_win,
             xyz_win,
             vel_win,
@@ -1662,6 +2182,8 @@ impl Dorsal3dPhysicsWorldModel {
             next_pose_t.clone(),
             prev_d16,
             sigma16.clone(),
+            prev_d64_opt,
+            sigma64_opt,
             grids,
         );
         let next_rad = activation::softplus(self.radius_head.forward(next_slots.clone()), 1.0)
@@ -1843,6 +2365,55 @@ impl Dorsal3dPhysicsWorldModel {
         )
     }
 
+    /// Single-pose convenience wrapper with optional `d64`/`sigma64` contact sampling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn predict_next_3d_with_d64(
+        &self,
+        slot_win: Tensor<4>,
+        xyz_win: Tensor<4>,
+        vel_win: Tensor<4>,
+        pose_win: Tensor<3>,
+        next_pose: &Pose6DDelta,
+        prev_d16: Tensor<4>,
+        d16: Tensor<4>,
+        sigma16: Tensor<4>,
+        prev_d64_opt: Option<&Tensor<4>>,
+        sigma64_opt: Option<&Tensor<4>>,
+        slot_app: Tensor<3>,
+        cur_map: Tensor<4>,
+        prev1_map: Tensor<4>,
+        prev2_map: Tensor<4>,
+        grids: &PhysicsStaticGrids,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>, Tensor<4>, Tensor<4>) {
+        let [b, _, _, _] = slot_win.dims();
+        let dev = slot_win.device();
+        let np_vec = vec![
+            next_pose.trans[0], next_pose.trans[1], next_pose.trans[2],
+            next_pose.rot_axis_angle[0], next_pose.rot_axis_angle[1], next_pose.rot_axis_angle[2],
+            next_pose.focal_norm,
+        ];
+        let next_pose_t = Tensor::<2>::from_data(TensorData::new(np_vec, [1, DORSAL_POSE_DIM]), &dev)
+            .repeat_dim(0, b);
+        let (ns, nx, np, pm, vm, _w0) = self.predict_next_3d_batched_with_warp0_and_d64(
+            slot_win,
+            xyz_win,
+            vel_win,
+            pose_win,
+            next_pose_t,
+            prev_d16,
+            d16,
+            sigma16,
+            prev_d64_opt,
+            sigma64_opt,
+            slot_app,
+            cur_map,
+            prev1_map,
+            prev2_map,
+            grids,
+        );
+        (ns, nx, np, pm, vm)
+    }
+
     pub fn save_checkpoint(&self, path: &Path) -> Result<(), WorkspaceError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1853,7 +2424,11 @@ impl Dorsal3dPhysicsWorldModel {
         save_module_checkpoint_fp32(self, path).map_err(WorkspaceError::Store)?;
         let meta_path = path.with_extension("meta.json");
         let meta = serde_json::json!({
-            "milestone": "M136",
+            "milestone": if self.arch_cfg.depth_looped_v2_passes > 0 || self.arch_cfg.pose_two_pass {
+                "M142-p3a-p3c2"
+            } else {
+                "M136"
+            },
             "version": 1,
             "metric": DORSAL_SINGLE_VOE_METRIC,
             "control": DORSAL_3D_CONTROL_NAME,
@@ -1865,6 +2440,11 @@ impl Dorsal3dPhysicsWorldModel {
             "spatial_demean": self.slot_encoder.bind_cfg.spatial_demean,
             "qk_norm_tau": self.slot_encoder.bind_cfg.qk_norm_tau,
             "null_sink_bias": self.slot_encoder.bind_cfg.null_sink_bias,
+            "d64_zbuf": self.slot_encoder.bind_cfg.d64_zbuf,
+            "mass_gated_slots": self.slot_encoder.bind_cfg.mass_gated_slots,
+            "bidir_pres_drop": self.slot_encoder.bind_cfg.bidir_pres_drop,
+            "depth_looped_v2_passes": self.arch_cfg.depth_looped_v2_passes,
+            "pose_two_pass": self.arch_cfg.pose_two_pass,
             "params": self.param_count(),
             "refs": ["R-109", "R-182", "R-338", "R-339", "R-340", "R-348", "R-349", "R-353", "R-355", "R-356", "R-357", "R-358", "R-359"],
         });
@@ -1875,14 +2455,26 @@ impl Dorsal3dPhysicsWorldModel {
     }
 
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, WorkspaceError> {
-        let mut loaded = load_module_checkpoint_cast(self, path).map_err(WorkspaceError::Store)?;
         let meta_path = path.with_extension("meta.json");
-        if meta_path.is_file() {
+        let meta_patch = if meta_path.is_file() {
             let body = fs::read_to_string(&meta_path)
                 .map_err(|e| WorkspaceError::Store(format!("read {}: {e}", meta_path.display())))?;
-            let cfg: DorsalSlotBindConfig = serde_json::from_str(&body)
+            let parsed: Dorsal3dMetaPatch = serde_json::from_str(&body)
                 .map_err(|e| WorkspaceError::Store(format!("parse {}: {e}", meta_path.display())))?;
-            loaded.slot_encoder.bind_cfg = cfg;
+            Some(parsed)
+        } else {
+            None
+        };
+        let model = match meta_patch {
+            Some(ref meta) if meta.arch_cfg != self.arch_cfg => {
+                let device = self.final_norm.gamma.val().device();
+                Self::new_with_config(meta.arch_cfg, &device)
+            }
+            _ => self,
+        };
+        let mut loaded = load_module_checkpoint_cast(model, path).map_err(WorkspaceError::Store)?;
+        if let Some(meta) = meta_patch {
+            loaded.slot_encoder.bind_cfg = meta.bind_cfg;
         }
         Ok(loaded)
     }
@@ -2332,7 +2924,7 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
                     break;
                 }
                 let next_pose_t = pose_to_t(&states[tt].1);
-                let (pred_slots, pred_xyz, pred_pres) = model.predict_next_slots_only_batched(
+                let (pred_slots, pred_xyz, pred_pres) = model.predict_next_slots_only_batched_with_d64(
                     Tensor::cat(sw_h.clone(), 1),
                     Tensor::cat(xw_h.clone(), 1),
                     Tensor::cat(vw_h.clone(), 1),
@@ -2340,11 +2932,13 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
                     next_pose_t.clone(),
                     states[tt - 1].0.inv_depth_16.clone(),
                     states[tt].0.sigma_16.clone(),
+                    Some(&states[tt - 1].0.inv_depth_64),
+                    Some(&states[tt].0.sigma_64),
                     grids,
                 );
                 let occ_t = states[tt].0.occ_score.clone();
-                let unocc = (occ_t.neg() + 1.0) * states[tt].0.in_frustum.clone();
-                let w_pu = pred_pres.clone() * unocc;
+                let unocc = (occ_t.clone().neg() + 1.0) * states[tt].0.in_frustum.clone();
+                let w_pu = pred_pres.clone() * unocc.clone();
                 let slot_err_t = (pred_slots.clone() - states[tt].0.obs_slots.clone())
                     .abs()
                     .mean_dim(2);
@@ -2354,7 +2948,19 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
 
                 if sk == 0 {
                     let slot_l1_t = s_w.mean().into_scalar::<f32>();
-                    let pres_drop_t = if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                    let pres_drop_t = if model.slot_encoder.bind_cfg.bidir_pres_drop {
+                        let obs_pres = (states[tt].0.obs_mass.clone() * 80.0).clamp(0.0, 1.0);
+                        let unocc_obs =
+                            (occ_t.neg() + 1.0) * states[tt].0.obs_in_frustum.clone();
+                        let pos_drop = (pred_pres.clone() - obs_pres.clone()).clamp(0.0, 1.0)
+                            * pred_pres.clone()
+                            * unocc.clone();
+                        let neg_drop = (obs_pres.clone() - pred_pres.clone()).clamp(0.0, 1.0)
+                            * obs_pres.clone()
+                            * unocc_obs.clone();
+                        let w_bidir = pred_pres.max_pair(obs_pres) * unocc.max_pair(unocc_obs);
+                        ((pos_drop + neg_drop).sum() / (w_bidir.sum() + 0.5)).into_scalar::<f32>()
+                    } else if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
                         let obs_pres = (states[tt].0.obs_mass.clone() * 80.0).clamp(0.0, 1.0);
                         (((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu.clone()).sum()
                             / (w_pu.sum() + 0.5))
@@ -2933,7 +3539,7 @@ pub fn evaluate_batched_trajectories(
             if tt >= nf {
                 break;
             }
-            let (pred_slots, pred_xyz, pred_pres) = model.predict_next_slots_only_batched(
+            let (pred_slots, pred_xyz, pred_pres) = model.predict_next_slots_only_batched_with_d64(
                 Tensor::cat(sw_h.clone(), 1),
                 Tensor::cat(xw_h.clone(), 1),
                 Tensor::cat(vw_h.clone(), 1),
@@ -2941,11 +3547,13 @@ pub fn evaluate_batched_trajectories(
                 pose_ts[tt].clone(),
                 states[tt - 1].inv_depth_16.clone(),
                 states[tt].sigma_16.clone(),
+                Some(&states[tt - 1].inv_depth_64),
+                Some(&states[tt].sigma_64),
                 grids,
             );
             let occ_t = states[tt].occ_score.clone();
-            let unocc = (occ_t.neg() + 1.0) * states[tt].in_frustum.clone();
-            let w_pu = pred_pres.clone() * unocc;
+            let unocc = (occ_t.clone().neg() + 1.0) * states[tt].in_frustum.clone();
+            let w_pu = pred_pres.clone() * unocc.clone();
             let slot_err_t = (pred_slots.clone() - states[tt].obs_slots.clone())
                 .abs()
                 .mean_dim(2);
@@ -2954,7 +3562,18 @@ pub fn evaluate_batched_trajectories(
 
             if sk == 0 {
                 slot_l1_b = s_w.mean_dim(1).reshape([b, 1]);
-                pres_drop_b = if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                pres_drop_b = if model.slot_encoder.bind_cfg.bidir_pres_drop {
+                    let obs_pres = (states[tt].obs_mass.clone() * 80.0).clamp(0.0, 1.0);
+                    let unocc_obs = (occ_t.neg() + 1.0) * states[tt].obs_in_frustum.clone();
+                    let pos_drop = (pred_pres.clone() - obs_pres.clone()).clamp(0.0, 1.0)
+                        * pred_pres.clone()
+                        * unocc.clone();
+                    let neg_drop = (obs_pres.clone() - pred_pres.clone()).clamp(0.0, 1.0)
+                        * obs_pres.clone()
+                        * unocc_obs.clone();
+                    let w_bidir = pred_pres.max_pair(obs_pres) * unocc.max_pair(unocc_obs);
+                    ((pos_drop + neg_drop).sum_dim(1) / (w_bidir.sum_dim(1) + 0.5)).reshape([b, 1])
+                } else if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
                     let obs_pres = (states[tt].obs_mass.clone() * 80.0).clamp(0.0, 1.0);
                     (((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu.clone()).sum_dim(1)
                         / (w_pu.sum_dim(1) + 0.5))
@@ -3197,13 +3816,19 @@ pub fn evaluate_batched_trajectories(
                     .copy_from_slice(&fg_slice[src_off..src_off + fg_frame_b]);
             }
             let md = mid_d16_slice[bi * PHYSICS_NUM_PATCHES..(bi + 1) * PHYSICS_NUM_PATCHES].to_vec();
+            let focal_scene =
+                if model.slot_encoder.bind_cfg.d64_zbuf || model.slot_encoder.bind_cfg.bidir_pres_drop {
+                    median_focal_norm(&poses_out[bi])
+                } else {
+                    0.85
+                };
             scenes_out.push(build_scene_from_flat_fg_pack(
                 bi as u64,
                 nf,
                 &per_traj_fg,
                 &poses_out[bi],
                 md,
-                0.85,
+                focal_scene,
             ));
         }
     }
@@ -3751,6 +4376,7 @@ mod tests {
             spatial_demean: false,
             qk_norm_tau: Some(20.0),
             null_sink_bias: Some(4.0),
+            ..Default::default()
         };
         let grids = PhysicsStaticGrids::new(&dev);
         let nf = PHYSICS_WINDOW_FRAMES + 3; // 11 frames -> 3 prediction steps
@@ -3934,6 +4560,7 @@ mod tests {
             spatial_demean: true,
             qk_norm_tau: Some(20.0),
             null_sink_bias: Some(10.0),
+            ..Default::default()
         };
         model.slot_encoder.bind_cfg = cfg;
         let (sl1, xyz1, m1) = model.slot_encoder.bind_3d_slots(
@@ -4032,6 +4659,7 @@ mod tests {
                 spatial_demean: false,
                 null_sink_bias: Some(5.75),
                 qk_norm_tau: Some(20.0),
+                ..Default::default()
             },
         ] {
             let mut enc = DorsalSlotEncoder3D::new(&dev);
@@ -4086,5 +4714,230 @@ mod tests {
                 assert!(vals.iter().all(|v| v.is_finite()), "{name} produced non-finite value");
             }
         }
+    }
+
+    #[test]
+    fn m142_p3a_p3c2_arch_param_budget_grad_and_bpk_roundtrip() {
+        let base_dev = Device::flex();
+        let dev = base_dev.clone().autodiff();
+        dev.seed(14_230);
+        let grids = PhysicsStaticGrids::new(&dev);
+        let arch = Dorsal3dArchConfig {
+            depth_looped_v2_passes: 3,
+            pose_two_pass: true,
+        };
+        let bind = DorsalSlotBindConfig {
+            spatial_demean: false,
+            qk_norm_tau: Some(20.0),
+            null_sink_bias: Some(5.75),
+            d64_zbuf: true,
+            mass_gated_slots: true,
+            bidir_pres_drop: true,
+        };
+        let mut model = Dorsal3dPhysicsWorldModel::new_with_config(arch, &dev);
+        model.slot_encoder.bind_cfg = bind;
+        let params = model.param_count();
+        assert!(params < 9_500_000, "Phase 3C2 param budget exceeded: {params}");
+
+        let make_tap = |seed: f32| DorsalPyramidTap {
+            s1_64: Tensor::<4>::from_data(
+                TensorData::new(
+                    (0..(96 * 64 * 64))
+                        .map(|i| ((i as f32) * 0.011 + seed).sin() * 0.25)
+                        .collect::<Vec<_>>(),
+                    [1, 96, 64, 64],
+                ),
+                &dev,
+            ),
+            s2_32: Tensor::<4>::from_data(
+                TensorData::new(
+                    (0..(192 * 32 * 32))
+                        .map(|i| ((i as f32) * 0.013 + seed).cos() * 0.25)
+                        .collect::<Vec<_>>(),
+                    [1, 192, 32, 32],
+                ),
+                &dev,
+            ),
+            spatial_16: Tensor::<4>::from_data(
+                TensorData::new(
+                    (0..(320 * 16 * 16))
+                        .map(|i| ((i as f32) * 0.017 + seed).sin() * 0.3)
+                        .collect::<Vec<_>>(),
+                    [1, 320, 16, 16],
+                ),
+                &dev,
+            ),
+        };
+        let t0 = make_tap(0.3);
+        let t1 = make_tap(1.1);
+        let (st0, _, _, _) =
+            model.step_persistent_3d_batched(&t0, None, None, None, false, &grids);
+        let (d64_1, _, d16_1, _, _) =
+            model.depth_head.forward_with_grids(&t1, Some(&st0.depth_state), Some(&grids));
+        // Zero-initialized Pass-2 refine head must equal Pass-1 exactly at init.
+        let p1 = model
+            .pose_head
+            .forward_pyramid_with_grids(&t0, &t1, true, Some(&grids));
+        let p2 = model
+            .pose_head
+            .forward_pyramid_with_depth(&t0, &t1, &d16_1, Some(&d64_1), true, Some(&grids));
+        let p_diff: f32 = p1.sub(p2.clone()).abs().max().into_scalar();
+        assert!(p_diff <= 1e-6, "zero-init pass2 != pass1: {p_diff}");
+
+        let loss = d64_1.mean() + p2.mean();
+        let grads = loss.backward();
+        let refine_fc_grad = model
+            .pose_head
+            .refine
+            .as_ref()
+            .expect("refine head")
+            .fc_out
+            .weight
+            .grad(&grads)
+            .expect("refine fc_out grad");
+        let loop_dw_grad = model
+            .depth_head
+            .s3_loop_v2
+            .as_ref()
+            .expect("s3_loop_v2")
+            .dw_conv
+            .weight
+            .grad(&grads)
+            .expect("s3_loop_v2 dw_conv grad");
+        let r_g: f32 = refine_fc_grad.abs().sum().into_scalar();
+        let l_g: f32 = loop_dw_grad.abs().sum().into_scalar();
+        assert!(r_g > 0.0, "expected non-zero grad on pose refine head, got {r_g}");
+        assert!(l_g > 0.0, "expected non-zero grad on depth s3_loop_v2, got {l_g}");
+
+        let tmp = std::env::temp_dir().join("neuroaxis_m142_p3a_p3c2_roundtrip.bpk");
+        model.save_checkpoint(&tmp).expect("save p3a/p3c2");
+        let reloaded = Dorsal3dPhysicsWorldModel::new(&base_dev)
+            .load_checkpoint(&tmp)
+            .expect("reload from default new()");
+        assert_eq!(reloaded.arch_cfg, arch);
+        assert_eq!(reloaded.slot_encoder.bind_cfg, bind);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("meta.json"));
+    }
+
+    #[test]
+    fn m142_p3a_p3c2_batched_vs_single_exact_parity() {
+        let dev = Device::flex();
+        dev.seed(14_231);
+        let arch = Dorsal3dArchConfig {
+            depth_looped_v2_passes: 3,
+            pose_two_pass: true,
+        };
+        let mut model = Dorsal3dPhysicsWorldModel::new_with_config(arch, &dev);
+        // Perturb refine.fc_out so Pass-2 residual refinement is actively non-zero.
+        if let Some(ref mut ref_h) = model.pose_head.refine {
+            let pert = Tensor::<2>::from_data(
+                TensorData::new(
+                    (0..(192 * DORSAL_POSE_DIM))
+                        .map(|i| ((i as f32) * 0.071).sin() * 0.05)
+                        .collect::<Vec<_>>(),
+                    [192, DORSAL_POSE_DIM],
+                ),
+                &dev,
+            );
+            ref_h.fc_out.weight = Param::from_tensor(pert);
+        }
+        model.slot_encoder.bind_cfg = DorsalSlotBindConfig {
+            spatial_demean: false,
+            qk_norm_tau: Some(20.0),
+            null_sink_bias: Some(5.75),
+            d64_zbuf: true,
+            mass_gated_slots: true,
+            bidir_pres_drop: true,
+        };
+        let grids = PhysicsStaticGrids::new(&dev);
+        let nf = PHYSICS_WINDOW_FRAMES + 3;
+        let make_clip = |seed: f32| -> (Vec<DorsalPyramidTap>, Vec<Vec<f32>>) {
+            let mut taps = Vec::with_capacity(nf);
+            let mut flats = Vec::with_capacity(nf);
+            for t in 0..nf {
+                let tf = t as f32;
+                let s1_v: Vec<f32> = (0..(96 * 64 * 64))
+                    .map(|i| ((i as f32) * 0.0019 + tf * 0.21 + seed).sin() * 0.3)
+                    .collect();
+                let s2_v: Vec<f32> = (0..(192 * 32 * 32))
+                    .map(|i| ((i as f32) * 0.0029 - tf * 0.13 + seed * 1.1).cos() * 0.3)
+                    .collect();
+                let mut s3_chw = vec![0.0_f32; 320 * 16 * 16];
+                let mut flat_hwc = vec![0.0_f32; 16 * 16 * 320];
+                for ch in 0..320 {
+                    for r in 0..16 {
+                        for c in 0..16 {
+                            let val = ((r as f32) * 0.25 + (c as f32) * 0.19
+                                + (ch as f32) * 0.05 + tf * 0.29 + seed * 1.7)
+                                .sin()
+                                * 0.5;
+                            s3_chw[ch * 256 + r * 16 + c] = val;
+                            flat_hwc[(r * 16 + c) * 320 + ch] = val;
+                        }
+                    }
+                }
+                taps.push(DorsalPyramidTap {
+                    s1_64: Tensor::<4>::from_data(TensorData::new(s1_v, [1, 96, 64, 64]), &dev),
+                    s2_32: Tensor::<4>::from_data(TensorData::new(s2_v, [1, 192, 32, 32]), &dev),
+                    spatial_16: Tensor::<4>::from_data(
+                        TensorData::new(s3_chw, [1, 320, 16, 16]),
+                        &dev,
+                    ),
+                });
+                flats.push(flat_hwc);
+            }
+            (taps, flats)
+        };
+        let (taps0, flats0) = make_clip(0.5);
+        let (taps1, flats1) = make_clip(2.2);
+        let (ref0, fs0, fp0, bs0, bp0) = compute_video_voe_3d_with_states_and_poses_from_taps(
+            &model, &taps0, &flats0, true, &dev, &grids,
+        )
+        .expect("ref0");
+        let (ref1, fs1, fp1, bs1, bp1) = compute_video_voe_3d_with_states_and_poses_from_taps(
+            &model, &taps1, &flats1, true, &dev, &grids,
+        )
+        .expect("ref1");
+        let sc0_f = extract_video_scene_from_states_with_poses(0, &fs0, &fp0, median_focal_norm(&fp0)).expect("sc0f");
+        let sc0_b = extract_video_scene_from_states_with_poses(1, &bs0, &bp0, median_focal_norm(&bp0)).expect("sc0b");
+        let sc1_f = extract_video_scene_from_states_with_poses(2, &fs1, &fp1, median_focal_norm(&fp1)).expect("sc1f");
+        let sc1_b = extract_video_scene_from_states_with_poses(3, &bs1, &bp1, median_focal_norm(&bp1)).expect("sc1b");
+
+        let mut taps_by_t = Vec::with_capacity(nf);
+        for t in 0..nf {
+            let r = nf - 1 - t;
+            taps_by_t.push(DorsalPyramidTap {
+                s1_64: Tensor::cat(vec![taps0[t].s1_64.clone(), taps0[r].s1_64.clone(), taps1[t].s1_64.clone(), taps1[r].s1_64.clone()], 0),
+                s2_32: Tensor::cat(vec![taps0[t].s2_32.clone(), taps0[r].s2_32.clone(), taps1[t].s2_32.clone(), taps1[r].s2_32.clone()], 0),
+                spatial_16: Tensor::cat(vec![taps0[t].spatial_16.clone(), taps0[r].spatial_16.clone(), taps1[t].spatial_16.clone(), taps1[r].spatial_16.clone()], 0),
+            });
+        }
+        let batch = evaluate_batched_trajectories(&model, &taps_by_t, true, true, true, &grids)
+            .expect("batched eval");
+        assert!((0.5 * (batch.voe_dir[0] + batch.voe_dir[1]) - ref0.voe_3d_pred_err).abs() <= 1e-4);
+        assert!((0.5 * (batch.voe_dir[2] + batch.voe_dir[3]) - ref1.voe_3d_pred_err).abs() <= 1e-4);
+        for (i, ref_sc) in [sc0_f, sc0_b, sc1_f, sc1_b].iter().enumerate() {
+            let got = crate::video_concepts::evaluate_video_invariant_violation(&batch.scenes[i]);
+            let want = crate::video_concepts::evaluate_video_invariant_violation(ref_sc);
+            assert!((got - want).abs() <= 1e-4, "p3a/p3c2 td[{i}] batch={got} ref={want}");
+        }
+    }
+
+    #[test]
+    fn m142_p3a_p3c2_legacy_promoted_ckpt_load_compat() {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints")
+            .join(DORSAL_3D_CKPT_NAME);
+        if !p.is_file() {
+            return;
+        }
+        let dev = Device::flex();
+        let m = Dorsal3dPhysicsWorldModel::new(&dev)
+            .load_checkpoint(&p)
+            .expect("legacy promoted dorsal_3d_physics_512d.bpk must load cleanly");
+        assert_eq!(m.arch_cfg, Dorsal3dArchConfig::default());
+        assert_eq!(m.slot_encoder.bind_cfg.null_sink_bias, Some(5.75));
+        assert!(!m.slot_encoder.bind_cfg.d64_zbuf);
     }
 }

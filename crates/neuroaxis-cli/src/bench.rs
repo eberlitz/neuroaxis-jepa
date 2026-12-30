@@ -6116,8 +6116,8 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_grounding::BatchedHybridOptimizer;
     use neuroaxis_workspace::dorsal_3d::{
         DORSAL_3D_CKPT_NAME, DORSAL_3D_STAGING_DIR, DORSAL_DEPTH_HW, DORSAL_POSE_DIM,
-        Dorsal3dPhysicsWorldModel, monodepth2_scsfm_reproj_loss, rodrigues_so3_batched,
-        ssi_depth_and_grad_loss,
+        Dorsal3dArchConfig, Dorsal3dPhysicsWorldModel, DorsalSlotBindConfig,
+        monodepth2_scsfm_reproj_loss, rodrigues_so3_batched, ssi_depth_and_grad_loss,
     };
     use neuroaxis_workspace::m36d_io::{
         M36D_FLAG_HAS_DEPTH_GT, M36D_FLAG_HAS_POSE_GT, M36D_FLAG_SYNTH_DISTILLABLE_DEPTH,
@@ -6150,6 +6150,47 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
         .find(|w| w[0] == "--lr")
         .and_then(|w| w[1].parse::<f64>().ok())
         .unwrap_or(3e-4);
+
+    let export_template = parse_optional_path_flag(args, "--export-template")?;
+    let depth_looped_v2 = parse_usize_flag(args, "--depth-looped-v2", 0)?;
+    let pose_two_pass = args.iter().any(|a| a == "--pose-two-pass");
+    let d64_zbuf = args.iter().any(|a| a == "--d64-zbuf");
+    let mass_gated_slots = args.iter().any(|a| a == "--mass-gated-slots");
+    let bidir_pres_drop = args.iter().any(|a| a == "--bidir-pres-drop");
+    let spatial_demean = args.iter().any(|a| a == "--spatial-demean");
+    let qk_norm_tau = args
+        .windows(2)
+        .find(|w| w[0] == "--qk-norm-tau")
+        .and_then(|w| w[1].parse::<f32>().ok());
+    let null_sink_bias = args
+        .windows(2)
+        .find(|w| w[0] == "--null-sink-bias")
+        .and_then(|w| w[1].parse::<f32>().ok());
+    if let Some(ref tpl_path) = export_template {
+        let (base_dev, _desc) = init_gpu_device()?;
+        let arch = Dorsal3dArchConfig {
+            depth_looped_v2_passes: depth_looped_v2,
+            pose_two_pass,
+        };
+        let mut tpl = Dorsal3dPhysicsWorldModel::new_with_config(arch, &base_dev);
+        tpl.slot_encoder.bind_cfg = DorsalSlotBindConfig {
+            spatial_demean,
+            qk_norm_tau,
+            null_sink_bias,
+            d64_zbuf,
+            mass_gated_slots,
+            bidir_pres_drop,
+        };
+        tpl.save_checkpoint(tpl_path)
+            .map_err(|e| format!("export template '{}': {e}", tpl_path.display()))?;
+        println!(
+            "[dorsal-3d export-template] path={} params={} arch={arch:?} bind={:?}",
+            tpl_path.display(),
+            tpl.param_count(),
+            tpl.slot_encoder.bind_cfg
+        );
+        return Ok(());
+    }
 
     let mut files = list_m36d_files(&shards_dir);
     if photoreal_only {
@@ -6960,7 +7001,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
             p_flat.extend_from_slice(&pd.rot_axis_angle);
             p_flat.push(pd.focal_norm);
         }
-        let (ps8, px8, pp8, pm8, vm8) = model.predict_next_3d(
+        let (ps8, px8, pp8, pm8, vm8) = model.predict_next_3d_with_d64(
             Tensor::cat(s_frames, 1),
             Tensor::cat(x_frames, 1),
             Tensor::cat(v_frames, 1),
@@ -6969,6 +7010,8 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
             states[7].inv_depth_16.clone(),
             states[8].inv_depth_16.clone(),
             states[8].sigma_16.clone(),
+            Some(&states[7].inv_depth_64),
+            Some(&states[8].sigma_64),
             states[7].slot_app.clone(),
             taps[7].spatial_16.clone(),
             taps[6].spatial_16.clone(),
@@ -7066,6 +7109,12 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
         let mut rot_err_sum = 0.0f32;
         let mut trans_err_sum = 0.0f32;
         let mut p_cnt = 0usize;
+        let mut rot_err_dt2_sum = 0.0f32;
+        let mut trans_err_dt2_sum = 0.0f32;
+        let mut p_dt2_cnt = 0usize;
+        let mut rot_err_dt3_sum = 0.0f32;
+        let mut trans_err_dt3_sum = 0.0f32;
+        let mut p_dt3_cnt = 0usize;
         let mut revisit_ok = 0usize;
         let mut revisit_tot = 0usize;
         let mut occ_ok = 0usize;
@@ -7266,7 +7315,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                             }
                         }
 
-                        // 2: 6-DoF Pose for t=1..nf.min(6).
+                        // 2: 6-DoF Pose for t=1..nf.min(6) plus multi-stride (dt=2, dt=3) diagnostics.
                         if (item.clip.meta.flags & M36D_FLAG_HAS_POSE_GT) != 0 {
                             let fwd_poses = &eval.poses[idx_pf];
                             for t in 1..nf.min(6) {
@@ -7289,6 +7338,70 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                                     trans_err_sum +=
                                         (dx * dx + dy * dy + dz * dz).sqrt() / (gt_norm + 1.0);
                                     p_cnt += 1;
+                                }
+                            }
+                            for stride in [2usize, 3usize] {
+                                if nf > stride + 2 {
+                                    let pair_t0 = 2usize;
+                                    let pair_t1 = pair_t0 + stride;
+                                    if let (Some(p_prev), Some(p_cur)) = (
+                                        item.clip.frames[pair_t0].pose_gt.as_ref(),
+                                        item.clip.frames[pair_t1].pose_gt.as_ref(),
+                                    ) {
+                                        let fi0 = i * nf + pair_t0;
+                                        let fi1 = i * nf + pair_t1;
+                                        let tap0 = DorsalPyramidTap {
+                                            s1_64: all_pyr.s1_64.clone().slice([fi0..fi0 + 1, 0..96, 0..64, 0..64]),
+                                            s2_32: all_pyr.s2_32.clone().slice([fi0..fi0 + 1, 0..192, 0..32, 0..32]),
+                                            spatial_16: all_pyr.spatial_16.clone().slice([fi0..fi0 + 1, 0..320, 0..16, 0..16]),
+                                        };
+                                        let tap1 = DorsalPyramidTap {
+                                            s1_64: all_pyr.s1_64.clone().slice([fi1..fi1 + 1, 0..96, 0..64, 0..64]),
+                                            s2_32: all_pyr.s2_32.clone().slice([fi1..fi1 + 1, 0..192, 0..32, 0..32]),
+                                            spatial_16: all_pyr.spatial_16.clone().slice([fi1..fi1 + 1, 0..320, 0..16, 0..16]),
+                                        };
+                                        let (d64_p, _, d16_p, _, _) =
+                                            model.depth_head.forward_with_grids(&tap1, None, Some(&grids));
+                                        let pt_s = model.pose_head.forward_pyramid_with_depth(
+                                            &tap0,
+                                            &tap1,
+                                            &d16_p,
+                                            Some(&d64_p),
+                                            true,
+                                            Some(&grids),
+                                        );
+                                        if let Some(pv) = pt_s
+                                            .try_into_data()
+                                            .ok()
+                                            .and_then(|d| d.convert::<f32>().try_to_vec::<f32>().ok())
+                                        {
+                                            if pv.len() >= 6 {
+                                                let rel = relative_pose_t2s_from_c2w(p_prev, p_cur);
+                                                let re = rotation_vec_error_deg(
+                                                    [pv[3], pv[4], pv[5]],
+                                                    [rel[3], rel[4], rel[5]],
+                                                );
+                                                let dx = pv[0] - rel[0];
+                                                let dy = pv[1] - rel[1];
+                                                let dz = pv[2] - rel[2];
+                                                let gt_norm = (rel[0] * rel[0]
+                                                    + rel[1] * rel[1]
+                                                    + rel[2] * rel[2])
+                                                    .sqrt();
+                                                let te = (dx * dx + dy * dy + dz * dz).sqrt()
+                                                    / (gt_norm + 1.0);
+                                                if stride == 2 {
+                                                    rot_err_dt2_sum += re;
+                                                    trans_err_dt2_sum += te;
+                                                    p_dt2_cnt += 1;
+                                                } else {
+                                                    rot_err_dt3_sum += re;
+                                                    trans_err_dt3_sum += te;
+                                                    p_dt3_cnt += 1;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7455,6 +7568,15 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
             t_val.elapsed().as_secs_f32()
         );
         println!("cf_by_src={cf_by_src:?} revisit={revisit_ok}/{revisit_tot} roll={roll_ok}/{roll_tot}");
+        if p_dt2_cnt > 0 || p_dt3_cnt > 0 {
+            let r2 = if p_dt2_cnt > 0 { rot_err_dt2_sum / p_dt2_cnt as f32 } else { 0.0 };
+            let t2 = if p_dt2_cnt > 0 { trans_err_dt2_sum / p_dt2_cnt as f32 } else { 0.0 };
+            let r3 = if p_dt3_cnt > 0 { rot_err_dt3_sum / p_dt3_cnt as f32 } else { 0.0 };
+            let t3 = if p_dt3_cnt > 0 { trans_err_dt3_sum / p_dt3_cnt as f32 } else { 0.0 };
+            println!(
+                "pose_multistride: dt2={r2:.4}deg/{t2:.4} (n={p_dt2_cnt}) dt3={r3:.4}deg/{t3:.4} (n={p_dt3_cnt})"
+            );
+        }
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
         println!("all_gates_pass={}", report.all_gates_pass());
         if let Some(out_path) = json_out {

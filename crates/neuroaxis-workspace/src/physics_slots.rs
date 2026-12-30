@@ -112,6 +112,8 @@ pub struct PhysicsStaticGrids {
     pub up_32_64_w: [Tensor<3>; 4],
     pub dx_16: Tensor<4>,      // [1, 1, 16, 16]
     pub dy_16: Tensor<4>,      // [1, 1, 16, 16]
+    pub dx_32: Tensor<4>,      // [1, 1, 32, 32]
+    pub dy_32: Tensor<4>,      // [1, 1, 32, 32]
     pub dx_256: Tensor<3>,     // [1, 256, 1]
     pub dy_256: Tensor<3>,     // [1, 256, 1]
     pub pose_uv_16: Tensor<4>, // [1, 2, 16, 16]
@@ -219,6 +221,19 @@ impl PhysicsStaticGrids {
             TensorData::new(dy_flat, [1, PHYSICS_NUM_PATCHES, 1]),
             device,
         );
+        let cx32 = 15.5_f32;
+        let cy32 = 15.5_f32;
+        let mut dx32_flat = Vec::with_capacity(32 * 32);
+        let mut dy32_flat = Vec::with_capacity(32 * 32);
+        for r in 0..32usize {
+            let dy = r as f32 - cy32;
+            for col in 0..32usize {
+                dx32_flat.push(col as f32 - cx32);
+                dy32_flat.push(dy);
+            }
+        }
+        let dx_32 = Tensor::<4>::from_data(TensorData::new(dx32_flat, [1, 1, 32, 32]), device);
+        let dy_32 = Tensor::<4>::from_data(TensorData::new(dy32_flat, [1, 1, 32, 32]), device);
         let pose_uv_16 = Tensor::<4>::from_data(
             TensorData::new(pose_uv, [1, 2, PHYSICS_GRID_H, PHYSICS_GRID_W]),
             device,
@@ -261,6 +276,8 @@ impl PhysicsStaticGrids {
             up_32_64_w,
             dx_16,
             dy_16,
+            dx_32,
+            dy_32,
             dx_256,
             dy_256,
             pose_uv_16,
