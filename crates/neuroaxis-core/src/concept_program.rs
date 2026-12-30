@@ -12,8 +12,8 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::scientist::{
-    ProceduralSkill, RelationalAbstraction, RelationalMotif, SkillArg, SkillStep,
-    SkillUtilityStats,
+    CodeProceduralSkill, GroundedActionStep, ProceduralSkill, RelationalMotif, SkillArg,
+    SkillStep, SkillUtilityStats,
 };
 use crate::{ConceptId, SemanticRelationKind};
 
@@ -23,8 +23,8 @@ pub const MAX_PROGRAM_SAMPLES: usize = 16;
 pub const MAX_WAKE_PROGRAM_TRACES: usize = 512;
 /// Default upper bound on refuted abstraction structural signatures (LRU-style FIFO).
 pub const MAX_REFUTED_TOMBSTONES: usize = 512;
-/// Default upper bound on active/stored `ConceptProgram` entries in a library.
-pub const DEFAULT_MAX_CONCEPT_PROGRAMS: usize = 256;
+/// Default upper bound on active/stored `ConceptProgram` entries in a unified library (`M148-2`).
+pub const DEFAULT_MAX_CONCEPT_PROGRAMS: usize = 512;
 
 fn default_max_concept_programs() -> usize {
     DEFAULT_MAX_CONCEPT_PROGRAMS
@@ -998,6 +998,17 @@ pub trait ProgramHost {
     ) -> bool {
         false
     }
+
+    /// Optional counterfactual twin-episode admission gate (`M148-2`, `R-386`) invoked by `Stitch`
+    /// after Check 3 (zero-contradiction replay) and before Check 4 (minting).
+    fn passes_counterfactual_twin_gate(
+        &mut self,
+        _candidate: &ConceptProgram,
+        _library: &ConceptProgramLibrary,
+        _budget: EvalBudget,
+    ) -> bool {
+        true
+    }
 }
 
 /// Null host used for pure relational/structural evaluation and testing.
@@ -1461,6 +1472,12 @@ pub struct ConceptProgram {
     pub success_snapshots: Vec<ProgramExecutionSample>,
     #[serde(default)]
     pub counterexamples: Vec<ProgramExecutionSample>,
+    /// Optional folded STRIPS procedural option metadata (`M148-2` unified store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedural_skill: Option<ProceduralSkill>,
+    /// Optional folded relational motif metadata (`M148-2` unified store).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relational_motif: Option<RelationalMotif>,
 }
 
 fn default_any_type() -> ConceptType {
@@ -1591,6 +1608,8 @@ impl ConceptProgram {
             created_epoch: skill.created_epoch,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: Some(skill.clone()),
+            relational_motif: None,
         }
     }
 
@@ -1622,12 +1641,17 @@ impl ConceptProgram {
         Some(steps)
     }
 
-    /// Lossless adapter converting an `M125-6` `RelationalAbstraction` into an unbounded `ConceptProgram`.
-    pub fn from_relational_abstraction(
-        rel: &RelationalAbstraction,
+    /// Lossless constructor wrapping a [`RelationalMotif`] inside a unified `ConceptProgram` (`M148-2`).
+    pub fn from_relational_motif(
+        concept_id: ConceptId,
+        motif: RelationalMotif,
+        abstraction_level: u8,
+        support: usize,
+        mdl_gain: f32,
+        created_epoch: u64,
         rel_kind_to_concept: impl Fn(SemanticRelationKind) -> ConceptId,
     ) -> Self {
-        let (arity, body, name_hint) = match &rel.motif {
+        let (arity, body, name_hint) = match &motif {
             RelationalMotif::Chain2Hop { rel1, rel2 } => (
                 2u8,
                 ConceptExpr::And(vec![
@@ -1688,36 +1712,47 @@ impl ConceptProgram {
                 ),
                 "role_graph_schema".to_string(),
             ),
-            RelationalMotif::EpistemicMotif { kind } => (
-                1u8,
-                ConceptExpr::Const(ConceptValue::Bool(true)),
-                kind.label().to_string(),
-            ),
         };
         let dependencies = body.referenced_concepts();
         Self {
-            concept_id: rel.concept_id,
+            concept_id,
             name_hint,
             arity,
             param_types: vec![ConceptType::Concept; arity as usize],
             return_type: ConceptType::Bool,
             preconditions: Vec::new(),
             body,
-            abstraction_level: rel.abstraction_level.max(1),
+            abstraction_level: abstraction_level.max(1),
             status: AbstractionStatus::Verified,
-            mdl_gain: rel.mdl_gain,
-            support: rel.support,
+            mdl_gain,
+            support,
             stats: SkillUtilityStats::default(),
             effect_delta_vec: Vec::new(),
             dependencies,
-            created_epoch: rel.created_epoch,
+            created_epoch,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: Some(motif),
         }
     }
 }
 
-/// Persistent library of dual-faced `ConceptProgram`s, wake traces, and refuted tombstones.
+fn default_next_skill_id() -> u64 {
+    1
+}
+
+fn default_max_skills() -> usize {
+    64
+}
+
+fn default_deliberation_cost_eta() -> f32 {
+    0.45
+}
+
+/// Persistent unified library of dual-faced `ConceptProgram`s (procedural STRIPS skills,
+/// relational motifs, epistemic/social programs, visual/code transforms), wake traces,
+/// oracle-verified code skills, and refuted tombstones (`M128-1`, `M148-2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConceptProgramLibrary {
     #[serde(default)]
@@ -1728,6 +1763,20 @@ pub struct ConceptProgramLibrary {
     pub refuted_tombstones: VecDeque<String>,
     #[serde(default = "default_max_concept_programs")]
     pub max_programs: usize,
+    /// Oracle-verified alpha-normalized code skills (`M116`, `CODE-5`, folded in `M148-2`).
+    #[serde(default)]
+    pub code_skills: Vec<CodeProceduralSkill>,
+    #[serde(default = "default_next_skill_id")]
+    pub next_skill_id: u64,
+    #[serde(default = "default_max_skills")]
+    pub max_skills: usize,
+    /// Explicit deliberation cost `η > 0` per decision step (`Harb et al. 2018`, `R-131`).
+    #[serde(default = "default_deliberation_cost_eta")]
+    pub deliberation_cost_eta: f32,
+    /// Bounded buffer of real verified wake action traces awaiting sleep MDL compression (`M125-5`).
+    /// Never stores imagined traces (`is_imagination == true`, `M67`).
+    #[serde(default)]
+    pub wake_action_traces: VecDeque<Vec<GroundedActionStep>>,
 }
 
 impl Default for ConceptProgramLibrary {
@@ -1737,11 +1786,54 @@ impl Default for ConceptProgramLibrary {
             wake_traces: VecDeque::new(),
             refuted_tombstones: VecDeque::new(),
             max_programs: DEFAULT_MAX_CONCEPT_PROGRAMS,
+            code_skills: Vec::new(),
+            next_skill_id: default_next_skill_id(),
+            max_skills: default_max_skills(),
+            deliberation_cost_eta: default_deliberation_cost_eta(),
+            wake_action_traces: VecDeque::new(),
         }
     }
 }
 
 impl ConceptProgramLibrary {
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty()
+            && self.wake_traces.is_empty()
+            && self.refuted_tombstones.is_empty()
+            && self.code_skills.is_empty()
+            && self.wake_action_traces.is_empty()
+    }
+
+    pub fn relational_programs(&self) -> impl Iterator<Item = &ConceptProgram> {
+        self.programs
+            .iter()
+            .filter(|p| p.relational_motif.is_some() && p.status != AbstractionStatus::Retired)
+    }
+
+    pub fn relational_program_by_concept_id(&self, cid: ConceptId) -> Option<&ConceptProgram> {
+        self.programs.iter().find(|p| {
+            p.concept_id == cid
+                && p.relational_motif.is_some()
+                && p.status != AbstractionStatus::Retired
+        })
+    }
+
+    pub fn register_relational_program(&mut self, program: ConceptProgram) -> bool {
+        let Some(ref motif) = program.relational_motif else {
+            return false;
+        };
+        let dup = self.programs.iter().any(|existing| {
+            existing.status != AbstractionStatus::Retired
+                && (existing.concept_id == program.concept_id
+                    || existing.relational_motif.as_ref() == Some(motif))
+        });
+        if dup {
+            return false;
+        }
+        let cid = program.concept_id;
+        self.upsert(program);
+        self.get(cid).is_some()
+    }
     pub fn get(&self, concept_id: ConceptId) -> Option<&ConceptProgram> {
         self.programs.iter().find(|p| p.concept_id == concept_id)
     }
@@ -1829,6 +1921,11 @@ impl ConceptProgramLibrary {
                 out.remap_concept_id(from, to);
             }
         }
+        for trace in &mut self.wake_action_traces {
+            for step in trace {
+                step.remap_concept_id(from, to);
+            }
+        }
 
         let mut from_idx = None;
         let mut to_idx = None;
@@ -1842,6 +1939,32 @@ impl ConceptProgramLibrary {
                 pre.remap_concept_id(from, to);
             }
             prog.body.remap_concept_id(from, to);
+            if let Some(ref mut sk) = prog.procedural_skill {
+                if sk.concept_id == Some(from) {
+                    sk.concept_id = Some(to);
+                }
+                for pre in &mut sk.preconditions {
+                    if pre.predicate == from {
+                        pre.predicate = to;
+                    }
+                }
+                for add in &mut sk.add_effects {
+                    if add.predicate == from {
+                        add.predicate = to;
+                    }
+                }
+                for del in &mut sk.del_effects {
+                    if del.predicate == from {
+                        del.predicate = to;
+                    }
+                }
+                for step in &mut sk.steps {
+                    step.remap_concept_id(from, to);
+                }
+            }
+            if let Some(ref mut motif) = prog.relational_motif {
+                motif.remap_concept_id(from, to);
+            }
             let mut new_deps = Vec::with_capacity(prog.dependencies.len());
             for &dep in &prog.dependencies {
                 let mapped = if dep == from { to } else { dep };
@@ -2772,6 +2895,7 @@ pub struct StitchConsolidationReport {
     pub rejected_tombstone: usize,
     pub rejected_degenerate: usize,
     pub rejected_contradiction: usize,
+    pub rejected_counterfactual: usize,
     pub max_abstraction_level: u8,
     pub nodes_explored: usize,
     pub total_mdl_gain: f32,
@@ -4335,7 +4459,10 @@ pub fn stitch_compress_traces(
         rejected_sigs.insert(p.canonical_signature());
     }
 
-    for _ in 0..cfg.max_inventions_per_cycle {
+    let max_attempts = cfg.max_inventions_per_cycle.saturating_mul(8).max(32);
+    let mut attempts = 0usize;
+    while report.admitted_concepts.len() < cfg.max_inventions_per_cycle && attempts < max_attempts {
+        attempts += 1;
         let (cand_opt, expanded, tomb_hits) = find_best_stitch_candidate(
             traces,
             cfg,
@@ -4514,6 +4641,8 @@ pub fn stitch_compress_traces(
             created_epoch: epoch,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
 
         if let Some(h) = host.as_deref_mut() {
@@ -4551,6 +4680,12 @@ pub fn stitch_compress_traces(
             }
             if saw_rewritten_sample && contradiction {
                 report.rejected_contradiction += 1;
+                rejected_sigs.insert(sig);
+                continue;
+            }
+            // Check 3b: Counterfactual twin-episode admission gate (`M148-2`, `R-386`).
+            if !h.passes_counterfactual_twin_gate(&tentative_prog, &tmp_lib, cfg.eval_budget) {
+                report.rejected_counterfactual += 1;
                 rejected_sigs.insert(sig);
                 continue;
             }
@@ -4678,6 +4813,8 @@ mod tests {
             created_epoch: 0,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         });
         assert_eq!(
             evaluate_program(rec_cid, &[ConceptValue::Int(7)], &lib, &mut host, budget),
@@ -4778,20 +4915,21 @@ mod tests {
         assert_eq!(prog.abstraction_level, 2);
         assert_eq!(prog.to_procedural_skill_steps(), Some(skill.steps.clone()));
 
-        let rel = RelationalAbstraction {
-            concept_id: ConceptId(60),
-            motif: RelationalMotif::ComposedChain {
+        let rel_prog = ConceptProgram::from_relational_motif(
+            ConceptId(60),
+            RelationalMotif::ComposedChain {
                 first_predicate: REL_PARENT,
                 second_predicate: REL_SIBLING,
             },
-            abstraction_level: 3,
-            support: 5,
-            mdl_gain: 2.0,
-            created_epoch: 4,
-        };
-        let rel_prog = ConceptProgram::from_relational_abstraction(&rel, |_| ConceptId(100));
+            3,
+            5,
+            2.0,
+            4,
+            |_| ConceptId(100),
+        );
         assert_eq!(rel_prog.abstraction_level, 3);
         assert_eq!(rel_prog.return_type, ConceptType::Bool);
+        assert!(rel_prog.relational_motif.is_some());
         assert!(matches!(rel_prog.body, ConceptExpr::And(ref xs) if xs.len() == 2));
     }
 

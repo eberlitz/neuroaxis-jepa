@@ -4697,7 +4697,7 @@ mod wiring_tests {
             assert_eq!(rep.skills_rehearsed, 0, "empty memory must not fabricate dummy skills");
             assert_eq!(rep.memory_mutations, 0);
             let eng = runtime.shutdown().expect("shutdown empty runtime");
-            assert_eq!(eng.memory().procedural_skills().len(), 0);
+            assert_eq!(eng.memory().concept_programs().procedural_skill_count(), 0);
         }
 
         // 2. Seeded memory with real confirmed 2-hop causal chain + 2 baseline real skills.
@@ -4762,7 +4762,7 @@ mod wiring_tests {
             let x = ConceptId(81_000 + base * 3);
             let y = ConceptId(81_001 + base * 3);
             let z = ConceptId(81_002 + base * 3);
-            let compiled = mem.procedural_skills_mut().compile_trace_to_skill(
+            let compiled = mem.concept_programs_mut().compile_trace_to_skill(
                 format!("real_base_{base}"),
                 &[
                     GroundedActionStep {
@@ -4826,9 +4826,8 @@ mod wiring_tests {
         assert!(
             returned
                 .memory()
+                .concept_programs()
                 .procedural_skills()
-                .skills
-                .iter()
                 .any(|s| s.rehearsed && s.steps.len() >= 2),
             "expected rehearsed macro with >= 2 steps"
         );
@@ -4878,7 +4877,7 @@ mod wiring_tests {
             &init,
             &goal,
             &ops,
-            Some(returned.memory_mut().procedural_skills_mut()),
+            Some(returned.memory_mut().concept_programs_mut()),
             64,
             0.2,
             2,

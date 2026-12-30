@@ -8778,6 +8778,8 @@ mod tests {
                     created_epoch: 1,
                     success_snapshots: vec![],
                     counterexamples: vec![],
+                    procedural_skill: None,
+                    relational_motif: None,
                 });
             }
 
@@ -8809,6 +8811,8 @@ mod tests {
                 created_epoch: 1,
                 success_snapshots: vec![],
                 counterexamples: vec![],
+                procedural_skill: None,
+                relational_motif: None,
             });
             let _ = mid1;
             let q_root =

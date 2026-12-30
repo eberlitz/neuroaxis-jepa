@@ -10052,6 +10052,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         let l2_prog = ConceptProgram {
             concept_id: l2_cid,
@@ -10083,6 +10085,8 @@ mod tests {
             created_epoch: 2,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         let mut lib = ConceptProgramLibrary::default();
         lib.upsert(l1_prog.clone());
@@ -10225,6 +10229,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: vec![],
             counterexamples: vec![],
+            procedural_skill: None,
+            relational_motif: None,
         });
         let pred_arg = ConceptExpr::Lambda {
             params: 1,
@@ -10282,6 +10288,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: vec![],
             counterexamples: vec![],
+            procedural_skill: None,
+            relational_motif: None,
         };
         assert_eq!(
             infer_program_param_slots(&anc_prog, &reg, &lib),
@@ -10541,6 +10549,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         });
 
         // 1. Grid -> ObjList macro composes cleanly with Map/Recolor + RenderOnBg.
@@ -10786,6 +10796,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         mem.concept_programs_mut().upsert(prog);
         let p_ref = mem.concept_programs().get(cid).unwrap();
@@ -10851,6 +10863,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         });
 
         let dreams = crate::visual_micro_kernel::generate_helmholtz_skill_dreams(
@@ -11064,6 +11078,8 @@ mod tests {
                 created_epoch: 1,
                 success_snapshots: vec![],
                 counterexamples: vec![],
+                procedural_skill: None,
+                relational_motif: None,
             });
         let inp = grid_from_str(&["0 2", "2 0"]);
         let out = grid_from_str(&["0 5", "5 0"]);

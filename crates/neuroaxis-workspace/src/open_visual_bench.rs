@@ -570,6 +570,8 @@ fn eval_expr_thought_ir(
         created_epoch: 0,
         success_snapshots: Vec::new(),
         counterexamples: Vec::new(),
+        procedural_skill: None,
+        relational_motif: None,
     };
     unfold_concept_program_for_listener(&temp, lang, listener_cid, &resolver, 10).to_sexpr()
 }

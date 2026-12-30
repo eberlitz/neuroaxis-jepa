@@ -8,7 +8,7 @@
 //!   tokens, degeneracy, `distinct-2`, ToM prose compression ratio, and per-sentence / p50 / p95
 //!   latency over 40 deterministic held-out `ThoughtIR` cases strictly disjoint from
 //!   `dialogue_open_suite.json`.
-//! - **Isolation check:** verifies `0` mutations to `AssociativeMemory` or `ProceduralSkillLibrary`
+//! - **Isolation check:** verifies `0` mutations to `AssociativeMemory` or `ConceptProgramLibrary`
 //!   when invoked through [`ThoughtIrRoutedDecoder`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use neuroaxis_core::{
     AffectToneHint, CognitiveAction, ConceptId, DEFAULT_CONCEPT_DIM, DEFAULT_UNFOLD_MAX_DEPTH,
     DecoderChannelKind, EpochTelemetry, GroundedActionStep, GroundedAtom, LanguageTag,
-    PartOfSpeech, PolicyActionKind, ProceduralSkillLibrary, RelationalMotif, SemanticCategory,
+    PartOfSpeech, PolicyActionKind, RelationalMotif, SemanticCategory,
     SemanticRelationKind, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
     ThoughtState, deterministic_unit_vec, stable_hash, unfold_concept_for_listener,
 };
@@ -335,7 +335,7 @@ fn build_organic_l2_plan_cases(seed: u64) -> Vec<ThoughtRealizerCase> {
         },
     };
 
-    let eta = ProceduralSkillLibrary::default().deliberation_cost_eta;
+    let eta = neuroaxis_core::ConceptProgramLibrary::default().deliberation_cost_eta;
     // Wake 1: 3 tasks for motif A and 3 tasks for motif B -> Sleep 1 mints L1_A and L1_B.
     for i in 0..3u32 {
         let e = ConceptId(960_000 + i);
@@ -355,7 +355,7 @@ fn build_organic_l2_plan_cases(seed: u64) -> Vec<ThoughtRealizerCase> {
             1,
         );
         if out_a.solved {
-            let _ = mem.procedural_skills_mut().record_wake_trace(out_a.actions, false);
+            let _ = mem.concept_programs_mut().record_wake_action_trace(out_a.actions, false);
         }
         let ops_b = vec![
             mk_op(a_extract, P_STAGE_3, P_STAGE_4, e),
@@ -373,7 +373,7 @@ fn build_organic_l2_plan_cases(seed: u64) -> Vec<ThoughtRealizerCase> {
             1,
         );
         if out_b.solved {
-            let _ = mem.procedural_skills_mut().record_wake_trace(out_b.actions, false);
+            let _ = mem.concept_programs_mut().record_wake_action_trace(out_b.actions, false);
         }
     }
     let _ = mem.consolidate_procedural_skills_mdl(1);
@@ -394,21 +394,20 @@ fn build_organic_l2_plan_cases(seed: u64) -> Vec<ThoughtRealizerCase> {
             &init_ab,
             &[GroundedAtom { predicate: P_STAGE_6, args: vec![e] }],
             &ops,
-            Some(mem.procedural_skills_mut()),
+            Some(mem.concept_programs_mut()),
             128,
             eta,
             2,
         );
         if out.solved {
-            let _ = mem.procedural_skills_mut().record_wake_trace(out.actions, false);
+            let _ = mem.concept_programs_mut().record_wake_action_trace(out.actions, false);
         }
     }
     let _ = mem.consolidate_procedural_skills_mdl(2);
 
     let l2_cid = mem
+        .concept_programs()
         .procedural_skills()
-        .skills
-        .iter()
         .find(|s| s.abstraction_level >= 2 && s.concept_id.is_some())
         .and_then(|s| s.concept_id);
 
@@ -672,11 +671,11 @@ fn build_relational_derivation_cases(seed: u64) -> Vec<ThoughtRealizerCase> {
     let invented = AbstractReasoner::invent_relational_abstractions(&mut mem, 2);
     let l2_rel = invented
         .iter()
-        .find(|a| matches!(a.motif, RelationalMotif::ComposedChain { .. }))
+        .find(|a| matches!(a.relational_motif, Some(RelationalMotif::ComposedChain { .. })))
         .cloned();
     let bundle_rel = invented
         .iter()
-        .find(|a| matches!(a.motif, RelationalMotif::PropertyBundle { .. }))
+        .find(|a| matches!(a.relational_motif, Some(RelationalMotif::PropertyBundle { .. })))
         .cloned();
 
     let mut cases = Vec::new();
@@ -1334,7 +1333,7 @@ fn verify_zero_memory_writes_via_routed_decoder(
     let c0 = engine.memory().concept_count();
     let r0 = engine.memory().relations().len();
     let e0 = engine.memory().episodes().len();
-    let s0 = engine.memory().procedural_skills().len();
+    let s0 = engine.memory().concept_programs().procedural_skill_count();
 
     let latest = Arc::new(Mutex::new(None));
     let mut reg = DecoderRegistry::new(None);
@@ -1391,7 +1390,7 @@ fn verify_zero_memory_writes_via_routed_decoder(
     engine.memory().concept_count() == c0
         && engine.memory().relations().len() == r0
         && engine.memory().episodes().len() == e0
-        && engine.memory().procedural_skills().len() == s0
+        && engine.memory().concept_programs().procedural_skill_count() == s0
 }
 
 /// Runs the `M126` realizer benchmark over the deterministic 40-case held-out suite.

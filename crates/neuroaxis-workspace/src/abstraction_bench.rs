@@ -19,8 +19,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use neuroaxis_core::{
-    ConceptId, DEFAULT_UNFOLD_MAX_DEPTH, GroundedActionStep, GroundedAtom, LanguageTag,
-    PartOfSpeech, ProceduralSkillLibrary, SemanticCategory, SemanticRelationKind, ThoughtIR,
+    ConceptId, ConceptProgramLibrary, DEFAULT_UNFOLD_MAX_DEPTH, GroundedActionStep, GroundedAtom,
+    LanguageTag, PartOfSpeech, SemanticCategory, SemanticRelationKind, ThoughtIR,
     ThoughtNode, unfold_concept_for_listener,
 };
 use neuroaxis_memory::{AssociativeMemory, RelationSource};
@@ -779,7 +779,7 @@ fn build_tier3_task(base_id: u32, distractors: usize, acts: &PrimitiveActions) -
 fn eval_suite(
     tier: u8,
     tasks: &[TaskInstance],
-    mut skill_lib: Option<&mut ProceduralSkillLibrary>,
+    mut skill_lib: Option<&mut ConceptProgramLibrary>,
     max_nodes: usize,
     eta: f32,
     epoch: u64,
@@ -884,7 +884,7 @@ fn run_noise_probe(seed: u64) -> NoiseProbeReport {
         traces.push(tr);
     }
 
-    let mut lib = ProceduralSkillLibrary::default();
+    let mut lib = ConceptProgramLibrary::default();
     let junk_concepts_minted = lib.extract_common_subskills_in_sleep(&traces, 1);
     NoiseProbeReport {
         traces_tested,
@@ -1023,7 +1023,7 @@ fn run_cbor_probe(
     distractors_t12: usize,
     distractors_t3: usize,
 ) -> CborPersistenceProbeReport {
-    let skills_before = mem.procedural_skills().len();
+    let skills_before = mem.concept_programs().procedural_skill_count();
 
     let path = std::env::temp_dir().join(format!(
         "neuroaxis_m125_5_cbor_{}_{}.cbor",
@@ -1034,8 +1034,8 @@ fn run_cbor_probe(
         let loaded = AssociativeMemory::load_cbor(&path);
         let _ = std::fs::remove_file(&path);
         if let Ok(mut loaded_mem) = loaded {
-            let skills_after = loaded_mem.procedural_skills().len();
-            let eta = loaded_mem.procedural_skills().deliberation_cost_eta;
+            let skills_after = loaded_mem.concept_programs().procedural_skill_count();
+            let eta = loaded_mem.concept_programs().deliberation_cost_eta;
             let eval_t2: Vec<TaskInstance> = (0..tasks_per_tier)
                 .map(|i| {
                     let kind = if i % 2 == 0 {
@@ -1049,8 +1049,8 @@ fn run_cbor_probe(
             let eval_t3: Vec<TaskInstance> = (0..tasks_per_tier)
                 .map(|i| build_tier3_task(85_000 + (i as u32) * 32, distractors_t3, acts))
                 .collect();
-            let m2 = eval_suite(2, &eval_t2, Some(loaded_mem.procedural_skills_mut()), max_nodes, eta, 3);
-            let m3 = eval_suite(3, &eval_t3, Some(loaded_mem.procedural_skills_mut()), max_nodes, eta, 3);
+            let m2 = eval_suite(2, &eval_t2, Some(loaded_mem.concept_programs_mut()), max_nodes, eta, 3);
+            let m3 = eval_suite(3, &eval_t3, Some(loaded_mem.concept_programs_mut()), max_nodes, eta, 3);
             let ok = skills_before == skills_after && skills_after > 0;
             return CborPersistenceProbeReport {
                 skills_before,
@@ -1082,7 +1082,7 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
     let t0 = Instant::now();
     let distractors_t12 = 8usize;
     let distractors_t3 = 6usize;
-    let eta = ProceduralSkillLibrary::default().deliberation_cost_eta;
+    let eta = ConceptProgramLibrary::default().deliberation_cost_eta;
     let lang = LanguageTag::new("en");
 
     let mut ws_mem = AssociativeMemory::new(16);
@@ -1109,7 +1109,7 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
             let task = build_tier1_task(10_000 + train_idx * 32, motif, distractors_t12, &acts);
             let out = plan_symbolic_task(&task.init, &task.goal, &task.ops, None, cfg.max_nodes, eta, 1);
             if out.solved {
-                let _ = ws_mem.procedural_skills_mut().record_wake_trace(out.actions, false);
+                let _ = ws_mem.concept_programs_mut().record_wake_action_trace(out.actions, false);
             }
             train_idx += 1;
         }
@@ -1127,24 +1127,24 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
             &task.init,
             &task.goal,
             &task.ops,
-            Some(ws_mem.procedural_skills_mut()),
+            Some(ws_mem.concept_programs_mut()),
             cfg.max_nodes,
             eta,
             2,
         );
         if out.solved {
-            let _ = ws_mem.procedural_skills_mut().record_wake_trace(out.actions, false);
+            let _ = ws_mem.concept_programs_mut().record_wake_action_trace(out.actions, false);
         }
     }
     let _sleep2 = ws_mem.consolidate_procedural_skills_mdl(2);
 
-    let ws_max_level = ws_mem.procedural_skills().max_abstraction_level();
-    let ws_skills_count = ws_mem.procedural_skills().len();
+    let ws_max_level = ws_mem.concept_programs().max_procedural_abstraction_level();
+    let ws_skills_count = ws_mem.concept_programs().procedural_skill_count();
     let wake_sleep = ArmMetrics {
         name: "wake_sleep_mdl".to_string(),
-        tier1: eval_suite(1, &eval_t1, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
-        tier2: eval_suite(2, &eval_t2, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
-        tier3: eval_suite(3, &eval_t3, Some(ws_mem.procedural_skills_mut()), cfg.max_nodes, eta, 3),
+        tier1: eval_suite(1, &eval_t1, Some(ws_mem.concept_programs_mut()), cfg.max_nodes, eta, 3),
+        tier2: eval_suite(2, &eval_t2, Some(ws_mem.concept_programs_mut()), cfg.max_nodes, eta, 3),
+        tier3: eval_suite(3, &eval_t3, Some(ws_mem.concept_programs_mut()), cfg.max_nodes, eta, 3),
         skills_count: ws_skills_count,
         max_abstraction_level: ws_max_level,
     };
@@ -1161,9 +1161,8 @@ pub fn run_abstraction_bench(cfg: &AbstractionBenchConfig) -> AbstractionBenchRe
         distractors_t3,
     );
     let organic_l2_cid = ws_mem
+        .concept_programs()
         .procedural_skills()
-        .skills
-        .iter()
         .find(|s| s.abstraction_level >= 2 && s.concept_id.is_some())
         .and_then(|s| s.concept_id);
     let thought_ir_probe = run_thought_ir_probe_on_memory(&mut ws_mem, &lang, organic_l2_cid);
@@ -1214,7 +1213,7 @@ fn run_recognition_probe(
     use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ProceduralSkill, SkillArg, SkillStep, SymbolicAtom};
 
     let mut rec_mem = AssociativeMemory::new(DEFAULT_CONCEPT_DIM);
-    let mut lib = base_mem.procedural_skills().clone();
+    let mut lib = base_mem.concept_programs().clone();
     lib.max_skills = 128;
 
     // Add 50 distractor skills with distinct predicates so the library has >= 50 skills.
@@ -1222,7 +1221,7 @@ fn run_recognition_probe(
     for d in 0..50u32 {
         let dp_pre = ConceptId(500_000 + d * 2);
         let dp_add = ConceptId(500_001 + d * 2);
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: next_id_start + d as u64,
             name: format!("m125_6_distractor_{d}"),
             num_params: 1,
@@ -1256,17 +1255,16 @@ fn run_recognition_probe(
     // Every organic skill from Wake-Sleep MDL must already have a populated effect_delta_vec.
     debug_assert!(
         base_mem
+            .concept_programs()
             .procedural_skills()
-            .skills
-            .iter()
             .all(|sk| sk.effect_delta_vec.len() == base_mem.dim()),
         "organic MDL skills must already populate effect_delta_vec"
     );
-    *rec_mem.procedural_skills_mut() = lib;
+    rec_mem.set_concept_programs(lib);
     rec_mem.refresh_skill_effect_delta_vecs();
-    let lib = rec_mem.procedural_skills().clone();
+    let lib = rec_mem.concept_programs().clone();
 
-    let skills_count = lib.skills.len();
+    let skills_count = lib.procedural_skill_count();
     let top_k = 8usize;
     let total_tasks = eval_t2.len() + eval_t3.len();
 
@@ -1388,23 +1386,23 @@ fn run_predicate_invention_probe(seed: u64) -> PredicateInventionProbeReport {
     let invented = AbstractReasoner::invent_relational_abstractions(&mut mem, 2);
     let chain_2hop_invented = invented.iter().any(|a| {
         matches!(
-            a.motif,
-            RelationalMotif::Chain2Hop {
+            a.relational_motif,
+            Some(RelationalMotif::Chain2Hop {
                 rel1: SemanticRelationKind::LocatedIn,
                 rel2: SemanticRelationKind::PartOf
-            }
+            })
         )
     });
     let property_bundle_invented = invented
         .iter()
-        .any(|a| matches!(a.motif, RelationalMotif::PropertyBundle { .. }));
+        .any(|a| matches!(a.relational_motif, Some(RelationalMotif::PropertyBundle { .. })));
     let l2_abs = invented
         .iter()
-        .find(|a| matches!(a.motif, RelationalMotif::ComposedChain { .. }))
+        .find(|a| matches!(a.relational_motif, Some(RelationalMotif::ComposedChain { .. })))
         .cloned();
     let composed_l2_invented = l2_abs.as_ref().is_some_and(|a| a.abstraction_level >= 2);
 
-    // Test CBOR v4 persistence of relational abstractions before mutating names for ToM.
+    // Test CBOR v4 persistence of relational programs inside unified ConceptProgramLibrary before mutating names for ToM.
     let cbor_path = std::env::temp_dir().join(format!(
         "neuroaxis_m125_6_rel_cbor_{}_{}.cbor",
         std::process::id(),
@@ -1413,7 +1411,7 @@ fn run_predicate_invention_probe(seed: u64) -> PredicateInventionProbeReport {
     let cbor_roundtrip_ok = if mem.save_cbor(&cbor_path).is_ok() {
         let loaded = AssociativeMemory::load_cbor(&cbor_path);
         let _ = std::fs::remove_file(&cbor_path);
-        loaded.is_ok_and(|lm| lm.relational_abstractions().len() == mem.relational_abstractions().len())
+        loaded.is_ok_and(|lm| lm.relational_programs().len() == mem.relational_programs().len())
     } else {
         let _ = std::fs::remove_file(&cbor_path);
         false
@@ -1687,7 +1685,7 @@ mod tests {
     #[test]
     fn m125_3_oracle_l2_solves_tier3_within_budget() {
         let acts = PrimitiveActions::default();
-        let mut oracle_lib = ProceduralSkillLibrary::default();
+        let mut oracle_lib = ConceptProgramLibrary::default();
         let t2_ab = build_tier2_task(90_000, Tier2Kind::AB, 0, &acts);
         let t2_cd = build_tier2_task(91_000, Tier2Kind::CD, 0, &acts);
         let ab_steps: Vec<GroundedActionStep> = t2_ab.ops.iter().map(|o| o.step.clone()).collect();

@@ -10,7 +10,6 @@ use std::time::Instant;
 
 use neuroaxis_core::{
     ConceptId, ConceptNode, ConceptProgramLibrary, EmergentCategory, LanguageTag, ModalityId,
-    ProceduralSkillLibrary, RelationalAbstraction,
 };
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +70,6 @@ pub struct MemoryDeltaFrame {
     pub chapters_override: Option<Vec<EpisodicChapter>>,
     #[serde(default)]
     pub total_evicted_episodes: u64,
-    #[serde(default)]
-    pub procedural_skills_override: Option<ProceduralSkillLibrary>,
-    #[serde(default)]
-    pub relational_abstractions_override: Option<Vec<RelationalAbstraction>>,
     #[serde(default)]
     pub concept_programs_override: Option<ConceptProgramLibrary>,
     #[serde(default)]

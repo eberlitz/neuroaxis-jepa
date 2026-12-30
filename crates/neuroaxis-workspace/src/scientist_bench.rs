@@ -8,8 +8,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 use neuroaxis_core::{
-    CausalHypothesis, CausalPosterior, ConceptId, GroundedActionStep, GroundedAtom,
-    InterventionAction, PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, SelfModel,
+    CausalHypothesis, CausalPosterior, ConceptId, ConceptProgramLibrary, GroundedActionStep,
+    GroundedAtom, InterventionAction, PartOfSpeech, ProceduralSkill, SelfModel,
     SemanticCategory, SemanticRelationKind, SkillArg, SkillUtilityStats, SymbolicAtom,
     deterministic_unit_vec, stable_hash, update_causal_posterior,
 };
@@ -221,8 +221,8 @@ pub(crate) fn build_compositional_domain(
 }
 
 /// Compiles reusable 3-step skills from short 1-stage training episodes (strictly disjoint IDs).
-pub(crate) fn build_trained_skill_library() -> ProceduralSkillLibrary {
-    let mut lib = ProceduralSkillLibrary::default();
+pub(crate) fn build_trained_skill_library() -> ConceptProgramLibrary {
+    let mut lib = ConceptProgramLibrary::default();
     let (init1, _, ops1) = build_compositional_domain(1000, 1);
 
     // Train skill 1: 3-step unlock_and_inspect (pick -> unlock -> inspect)
@@ -524,7 +524,7 @@ pub fn run_scientist_bench(cfg: &ScientistBenchConfig) -> ScientistBenchReport {
     // Inject 50 junk / failing / never-matching skills to simulate Minton's Utility Problem!
     let n_junk = 50usize;
     for j in 0..n_junk {
-        bloated_lib.skills.push(ProceduralSkill {
+        bloated_lib.push_procedural_skill(ProceduralSkill {
             id: 5000 + j as u64,
             name: format!("junk_skill_{j}"),
             num_params: 2,

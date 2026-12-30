@@ -103,6 +103,9 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
 
     fn clean_surface_for(&self, cid: ConceptId, lang: &LanguageTag) -> Option<String> {
         let canon = self.memory.canonical_id(cid);
+        if let Some(prim) = neuroaxis_core::EpistemicPrimitive::from_concept_id(canon) {
+            return Some(prim.structural_description().to_string());
+        }
         if self.memory.is_nameless(canon) {
             return None;
         }
@@ -116,9 +119,12 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
 
     fn has_compositional_definition(&self, cid: ConceptId, lang: &LanguageTag) -> bool {
         let canon = self.memory.canonical_id(cid);
+        if self.memory.concept_program_by_concept_id(canon).is_some() {
+            return true;
+        }
         if self
             .memory
-            .procedural_skills()
+            .concept_programs()
             .skill_by_concept_id(canon)
             .is_some()
         {
@@ -128,9 +134,8 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
             let norm = surface.to_ascii_lowercase();
             if self
                 .memory
+                .concept_programs()
                 .procedural_skills()
-                .skills
-                .iter()
                 .any(|s| s.name.eq_ignore_ascii_case(&norm))
             {
                 return true;
@@ -138,7 +143,7 @@ impl<'a> MemoryTomUnfoldResolver<'a> {
         }
         if self
             .memory
-            .relational_abstraction_by_concept_id(canon)
+            .relational_program_by_concept_id(canon)
             .is_some()
         {
             return true;
@@ -197,14 +202,13 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
         // 1. Check procedural skills by direct concept_id first (M125-4), then label fallback.
         let matched_skill = self
             .memory
-            .procedural_skills()
+            .concept_programs()
             .skill_by_concept_id(canon)
             .or_else(|| {
                 let surface = self.clean_surface_for(canon, lang)?;
                 self.memory
+                    .concept_programs()
                     .procedural_skills()
-                    .skills
-                    .iter()
                     .find(|s| s.name.eq_ignore_ascii_case(&surface))
             });
         if let Some(skill) = matched_skill {
@@ -217,91 +221,84 @@ impl ConceptUnfoldResolver for MemoryTomUnfoldResolver<'_> {
             }
         }
 
-        // 1b. Check invented relational abstractions (M125-6).
-        if let Some(rel_abs) = self.memory.relational_abstraction_by_concept_id(canon) {
+        // 1b. Check invented relational motifs inside the unified library (M125-6, M148-2).
+        if let Some(rel_abs) = self.memory.relational_program_by_concept_id(canon) {
             abstraction_level = abstraction_level.max(rel_abs.abstraction_level.max(1));
-            match &rel_abs.motif {
-                RelationalMotif::PropertyBundle { properties } => {
-                    for &(rel, target) in properties {
-                        let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
-                            rel.label_pt()
-                        } else {
-                            rel.label_en()
-                        };
-                        definitional_relations.push((
-                            synthetic_relation_concept_id(rel),
-                            pred_lbl.to_string(),
-                            self.memory.canonical_id(target),
-                        ));
-                    }
-                    return Some(ConceptUnfoldDefinition {
-                        abstraction_level,
-                        args: Vec::new(),
-                        component_steps,
-                        definitional_relations,
-                        fallback_descriptor: Some("shared property concept".to_string()),
-                    });
-                }
-                RelationalMotif::Chain2Hop { rel1, rel2 } => {
-                    let l1 = if lang.as_str().eq_ignore_ascii_case("pt") {
-                        rel1.label_pt()
-                    } else {
-                        rel1.label_en()
-                    };
-                    let l2 = if lang.as_str().eq_ignore_ascii_case("pt") {
-                        rel2.label_pt()
-                    } else {
-                        rel2.label_en()
-                    };
-                    return Some(ConceptUnfoldDefinition {
-                        abstraction_level,
-                        args: Vec::new(),
-                        component_steps,
-                        definitional_relations,
-                        fallback_descriptor: Some(format!("{l1} then {l2}")),
-                    });
-                }
-                RelationalMotif::ComposedChain {
-                    first_predicate,
-                    second_predicate,
-                } => {
-                    component_steps.push(self.memory.canonical_id(*first_predicate));
-                    component_steps.push(self.memory.canonical_id(*second_predicate));
-                    return Some(ConceptUnfoldDefinition {
-                        abstraction_level,
-                        args: Vec::new(),
-                        component_steps,
-                        definitional_relations,
-                        fallback_descriptor: Some("composed relational concept".to_string()),
-                    });
-                }
-                RelationalMotif::RoleGraphSchema { relations } => {
-                    let labels: Vec<&str> = relations
-                        .iter()
-                        .map(|r| {
-                            if lang.as_str().eq_ignore_ascii_case("pt") {
-                                r.label_pt()
+            if let Some(ref motif) = rel_abs.relational_motif {
+                match motif {
+                    RelationalMotif::PropertyBundle { properties } => {
+                        for &(rel, target) in properties {
+                            let pred_lbl = if lang.as_str().eq_ignore_ascii_case("pt") {
+                                rel.label_pt()
                             } else {
-                                r.label_en()
-                            }
-                        })
-                        .collect();
-                    return Some(ConceptUnfoldDefinition {
-                        abstraction_level,
-                        args: Vec::new(),
-                        component_steps,
-                        definitional_relations,
-                        fallback_descriptor: Some(format!("role schema ({})", labels.join(", "))),
-                    });
-                }
-                RelationalMotif::EpistemicMotif { kind } => {
-                    return Some(ConceptUnfoldDefinition {
-                        abstraction_level,
-                        args: Vec::new(),
-                        component_steps,
-                        definitional_relations,
-                        fallback_descriptor: Some(kind.label().replace('_', " ")),
-                    });
+                                rel.label_en()
+                            };
+                            definitional_relations.push((
+                                synthetic_relation_concept_id(rel),
+                                pred_lbl.to_string(),
+                                self.memory.canonical_id(target),
+                            ));
+                        }
+                        return Some(ConceptUnfoldDefinition {
+                            abstraction_level,
+                            args: Vec::new(),
+                            component_steps,
+                            definitional_relations,
+                            fallback_descriptor: Some("shared property concept".to_string()),
+                        });
+                    }
+                    RelationalMotif::Chain2Hop { rel1, rel2 } => {
+                        let l1 = if lang.as_str().eq_ignore_ascii_case("pt") {
+                            rel1.label_pt()
+                        } else {
+                            rel1.label_en()
+                        };
+                        let l2 = if lang.as_str().eq_ignore_ascii_case("pt") {
+                            rel2.label_pt()
+                        } else {
+                            rel2.label_en()
+                        };
+                        return Some(ConceptUnfoldDefinition {
+                            abstraction_level,
+                            args: Vec::new(),
+                            component_steps,
+                            definitional_relations,
+                            fallback_descriptor: Some(format!("{l1} then {l2}")),
+                        });
+                    }
+                    RelationalMotif::ComposedChain {
+                        first_predicate,
+                        second_predicate,
+                    } => {
+                        component_steps.push(self.memory.canonical_id(*first_predicate));
+                        component_steps.push(self.memory.canonical_id(*second_predicate));
+                        return Some(ConceptUnfoldDefinition {
+                            abstraction_level,
+                            args: Vec::new(),
+                            component_steps,
+                            definitional_relations,
+                            fallback_descriptor: Some("composed relational concept".to_string()),
+                        });
+                    }
+                    RelationalMotif::RoleGraphSchema { relations } => {
+                        let labels: Vec<&str> = relations
+                            .iter()
+                            .map(|r| {
+                                if lang.as_str().eq_ignore_ascii_case("pt") {
+                                    r.label_pt()
+                                } else {
+                                    r.label_en()
+                                }
+                            })
+                            .collect();
+                        return Some(ConceptUnfoldDefinition {
+                            abstraction_level,
+                            args: Vec::new(),
+                            component_steps,
+                            definitional_relations,
+                            fallback_descriptor: Some(format!("role schema ({})", labels.join(", "))),
+                        });
+                    }
                 }
             }
         }
@@ -400,11 +397,13 @@ fn expected_relational_via_len(
     if depth >= max_depth || !visiting.insert(pred_id) {
         return None;
     }
-    let res = match memory.relational_abstraction_by_concept_id(pred_id).map(|a| &a.motif) {
+    let res = match memory
+        .relational_program_by_concept_id(pred_id)
+        .and_then(|a| a.relational_motif.as_ref())
+    {
         Some(RelationalMotif::Chain2Hop { .. }) => Some(1),
         Some(RelationalMotif::PropertyBundle { .. })
-        | Some(RelationalMotif::RoleGraphSchema { .. })
-        | Some(RelationalMotif::EpistemicMotif { .. }) => Some(0),
+        | Some(RelationalMotif::RoleGraphSchema { .. }) => Some(0),
         Some(RelationalMotif::ComposedChain {
             first_predicate,
             second_predicate,
@@ -456,7 +455,7 @@ fn expand_relational_derivation_node(
         };
     }
 
-    let Some(abs) = memory.relational_abstraction_by_concept_id(pred_id) else {
+    let Some(abs) = memory.relational_program_by_concept_id(pred_id) else {
         return neuroaxis_core::unfold_concept_for_listener(
             pred_id,
             lang,
@@ -477,7 +476,15 @@ fn expand_relational_derivation_node(
     let subj_node =
         neuroaxis_core::unfold_concept_for_listener(subject, lang, listener_id, resolver, 2);
     let mut children = Vec::new();
-    match &abs.motif {
+    let Some(ref motif) = abs.relational_motif else {
+        return ThoughtNode::Unfold {
+            id: pred_id,
+            level: abs.abstraction_level.max(1),
+            args: vec![subj_node],
+            children,
+        };
+    };
+    match motif {
         RelationalMotif::Chain2Hop { rel1, rel2 } => {
             if let (Some(&mid), Some(obj)) = (via.first(), object) {
                 let mid_node = neuroaxis_core::unfold_concept_for_listener(
@@ -608,13 +615,6 @@ fn expand_relational_derivation_node(
                 known: true,
                 uncertainty: 0.2,
                 gap: Some(joined),
-            });
-        }
-        RelationalMotif::EpistemicMotif { kind, .. } => {
-            children.push(ThoughtNode::EpistemicState {
-                known: true,
-                uncertainty: 0.25,
-                gap: Some(kind.label().to_string()),
             });
         }
     }

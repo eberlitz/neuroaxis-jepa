@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use neuroaxis_core::{
-    AffectToneHint, ConceptId, ConceptValue, DEFAULT_CONCEPT_DIM, DEFAULT_UNFOLD_MAX_DEPTH,
-    EvalFailure, GroundedActionStep, GroundedAtom, LanguageTag, PartOfSpeech,
-    ProceduralSkillLibrary, ProgramHost, SemanticCategory, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR,
+    AffectToneHint, ConceptId, ConceptProgramLibrary, ConceptValue, DEFAULT_CONCEPT_DIM,
+    DEFAULT_UNFOLD_MAX_DEPTH, EvalFailure, GroundedActionStep, GroundedAtom, LanguageTag,
+    PartOfSpeech, ProgramHost, SemanticCategory, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR,
     ThoughtNode, ThoughtSpeechAct, cosine_similarity, l2_normalize, unfold_concept_for_listener,
     unfold_for_listener,
 };
@@ -2166,7 +2166,7 @@ pub struct MacroAction {
 fn resolve_concept_to_ops_inner(
     cid: ConceptId,
     reg: &GridPrimitiveRegistry,
-    lib: &ProceduralSkillLibrary,
+    lib: &ConceptProgramLibrary,
     active: &mut HashSet<ConceptId>,
     depth: usize,
     max_depth: usize,
@@ -2204,7 +2204,7 @@ fn resolve_concept_to_ops_inner(
 pub fn resolve_concept_to_ops(
     cid: ConceptId,
     reg: &GridPrimitiveRegistry,
-    lib: &ProceduralSkillLibrary,
+    lib: &ConceptProgramLibrary,
     max_depth: usize,
 ) -> Option<Vec<GridOp>> {
     let mut active = HashSet::new();
@@ -2218,10 +2218,10 @@ pub fn resolve_concept_to_ops(
 
 pub fn compile_macro_actions(
     reg: &GridPrimitiveRegistry,
-    lib: &ProceduralSkillLibrary,
+    lib: &ConceptProgramLibrary,
 ) -> Vec<MacroAction> {
     let mut macros = Vec::new();
-    for sk in &lib.skills {
+    for sk in lib.procedural_skills() {
         let Some(cid) = sk.concept_id else {
             continue;
         };
@@ -3092,7 +3092,7 @@ pub fn run_concept_arc_noise_probe(seed: u64) -> ConceptArcNoiseProbe {
         }
         let cids: Vec<ConceptId> = chosen.into_iter().map(|i| reg.op_to_cid[i]).collect();
         let tr = encode_dataflow_trace(reg.p_grid, NOISE_REGISTER_BASE_ID, ti, &cids);
-        let _ = mem.procedural_skills_mut().record_wake_trace(tr, false);
+        let _ = mem.concept_programs_mut().record_wake_action_trace(tr, false);
     }
     let (admitted, _) = mem.consolidate_procedural_skills_mdl(1);
     let junk = admitted.len();
@@ -3112,8 +3112,8 @@ fn run_concept_arc_cbor_probe(
     seed: u64,
     original_s1_rate: f32,
 ) -> ConceptArcCborProbe {
-    let skills_before = mem.procedural_skills().len();
-    let max_level_before = mem.procedural_skills().max_abstraction_level();
+    let skills_before = mem.concept_programs().procedural_skill_count();
+    let max_level_before = mem.concept_programs().max_procedural_abstraction_level();
     let tmp_path = std::env::temp_dir().join(format!(
         "neuroaxis_m127_concept_arc_cbor_{}_{}.cbor",
         std::process::id(),
@@ -3128,11 +3128,11 @@ fn run_concept_arc_cbor_probe(
     let _ = fs::remove_file(&tmp_path);
 
     if let Some(loaded_mem) = loaded {
-        let skills_after = loaded_mem.procedural_skills().len();
-        let max_level_after = loaded_mem.procedural_skills().max_abstraction_level();
+        let skills_after = loaded_mem.concept_programs().procedural_skill_count();
+        let max_level_after = loaded_mem.concept_programs().max_procedural_abstraction_level();
         if let Some(reloaded_reg) = GridPrimitiveRegistry::from_existing(&loaded_mem, lang) {
             let reloaded_macros =
-                compile_macro_actions(&reloaded_reg, loaded_mem.procedural_skills());
+                compile_macro_actions(&reloaded_reg, loaded_mem.concept_programs());
             let (re_metrics, _) = evaluate_arm(
                 "reloaded",
                 eval_tasks,
@@ -3360,7 +3360,7 @@ pub fn run_concept_arc_bench_on_tasks(
                         ti,
                         &top1.concept_steps,
                     );
-                    let _ = ws_mem.procedural_skills_mut().record_wake_trace(tr, false);
+                    let _ = ws_mem.concept_programs_mut().record_wake_action_trace(tr, false);
                     // Also record as a nested unary ConceptExpr for unified M128-2 Stitch compression.
                     let mut expr = neuroaxis_core::ConceptExpr::Var(0);
                     for &cid in &top1.concept_steps {
@@ -3414,7 +3414,7 @@ pub fn run_concept_arc_bench_on_tasks(
         .collect();
 
     // Wake 2 (with Sleep-1 macros active; skip exact duplicates from Wake 1 to prevent fake support)
-    let sleep1_macros = compile_macro_actions(&ws_reg, ws_mem.procedural_skills());
+    let sleep1_macros = compile_macro_actions(&ws_reg, ws_mem.concept_programs());
     let mut wake2_solved_exact = 0usize;
     for (ti, task) in wake_tasks.iter().enumerate() {
         let syn = synthesize_grid_program(
@@ -3437,7 +3437,7 @@ pub fn run_concept_arc_bench_on_tasks(
                         ti,
                         &top1.concept_steps,
                     );
-                    let _ = ws_mem.procedural_skills_mut().record_wake_trace(tr, false);
+                    let _ = ws_mem.concept_programs_mut().record_wake_action_trace(tr, false);
                 }
             }
         }
@@ -3445,7 +3445,7 @@ pub fn run_concept_arc_bench_on_tasks(
     let (sleep2_ids, _) = ws_mem.consolidate_procedural_skills_mdl(2);
     let sleep2_admitted = sleep2_ids.len();
 
-    let mut ws_macros = compile_macro_actions(&ws_reg, ws_mem.procedural_skills());
+    let mut ws_macros = compile_macro_actions(&ws_reg, ws_mem.concept_programs());
     let mut degenerate_macros_rejected = 0usize;
     let mut rejected_skill_ids: HashSet<u64> = HashSet::new();
     let mut filtered_macros = Vec::with_capacity(ws_macros.len());
@@ -3488,22 +3488,26 @@ pub fn run_concept_arc_bench_on_tasks(
         if eff.iter().any(|&v| v.abs() > 1e-6) {
             m.effect_delta_vec = eff.clone();
             // Persist empirical 512d effect_delta_vec directly onto the CBOR-saved skill!
-            if let Some(sk) = ws_mem
-                .procedural_skills_mut()
-                .skills
+            if let Some(prog) = ws_mem
+                .concept_programs_mut()
+                .programs
                 .iter_mut()
-                .find(|s| s.id == m.skill_id)
+                .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == m.skill_id))
             {
-                sk.effect_delta_vec = eff;
+                prog.effect_delta_vec = eff.clone();
+                if let Some(ref mut sk) = prog.procedural_skill {
+                    sk.effect_delta_vec = eff;
+                }
             }
         }
         filtered_macros.push(m);
     }
     if !rejected_skill_ids.is_empty() {
-        ws_mem
-            .procedural_skills_mut()
-            .skills
-            .retain(|s| !rejected_skill_ids.contains(&s.id));
+        ws_mem.concept_programs_mut().programs.retain(|p| {
+            p.procedural_skill
+                .as_ref()
+                .is_none_or(|s| !rejected_skill_ids.contains(&s.id))
+        });
     }
     let ws_macros = filtered_macros;
     let ws_skills_count = ws_macros.len();
@@ -3526,10 +3530,10 @@ pub fn run_concept_arc_bench_on_tasks(
     let mut best_tom_cid: Option<(u8, f32, ConceptId)> = None;
     {
         let resolver = MemoryTomUnfoldResolver::new(&ws_mem);
-        for sk in &ws_mem.procedural_skills().skills {
+        for sk in ws_mem.concept_programs().procedural_skills() {
             let unfolded_ops = sk
                 .concept_id
-                .and_then(|cid| resolve_concept_to_ops(cid, &ws_reg, ws_mem.procedural_skills(), 8))
+                .and_then(|cid| resolve_concept_to_ops(cid, &ws_reg, ws_mem.concept_programs(), 8))
                 .map(|ops| ops.into_iter().map(|o| o.label().to_string()).collect())
                 .unwrap_or_default();
             let sexpr = sk
@@ -4074,28 +4078,32 @@ mod tests {
         ];
         for i in 0..4usize {
             let tr = encode_dataflow_trace(reg.p_grid, REGISTER_BASE_ID, i, &l1_a);
-            assert!(mem.procedural_skills_mut().record_wake_trace(tr, false));
+            assert!(mem.concept_programs_mut().record_wake_action_trace(tr, false));
             let tr2 = encode_dataflow_trace(reg.p_grid, REGISTER_BASE_ID + 2000, i, &l1_b);
-            assert!(mem.procedural_skills_mut().record_wake_trace(tr2, false));
+            assert!(mem.concept_programs_mut().record_wake_action_trace(tr2, false));
         }
         let (s1, _) = mem.consolidate_procedural_skills_mdl(1);
         assert!(s1.len() >= 2, "expected >=2 L1 skills, got {}", s1.len());
 
-        let c_a = mem.procedural_skills().skills[0].concept_id.expect("cid a");
-        let c_b = mem.procedural_skills().skills[1].concept_id.expect("cid b");
+        let skill_cids: Vec<ConceptId> = mem
+            .concept_programs()
+            .procedural_skills()
+            .filter_map(|s| s.concept_id)
+            .collect();
+        let c_a = skill_cids[0];
+        let c_b = skill_cids[1];
         // Sleep 2: 4 traces composing L1_a -> L1_b -> mints L2
         for i in 0..4usize {
             let tr = encode_dataflow_trace(reg.p_grid, REGISTER_BASE_ID + 5000, i, &[c_a, c_b]);
-            assert!(mem.procedural_skills_mut().record_wake_trace(tr, false));
+            assert!(mem.concept_programs_mut().record_wake_action_trace(tr, false));
         }
         let (s2, _) = mem.consolidate_procedural_skills_mdl(2);
         assert!(!s2.is_empty(), "expected L2 skill minted");
-        assert!(mem.procedural_skills().max_abstraction_level() >= 2);
+        assert!(mem.concept_programs().max_procedural_abstraction_level() >= 2);
 
         let l2_cid = mem
+            .concept_programs()
             .procedural_skills()
-            .skills
-            .iter()
             .find(|s| s.abstraction_level >= 2)
             .and_then(|s| s.concept_id)
             .expect("organic L2 cid");

@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ConceptId, SelfModel, SemanticRelationKind, stable_hash};
+use crate::{
+    ConceptId, ConceptProgram, ConceptProgramLibrary, SelfModel, SemanticRelationKind, stable_hash,
+};
 
 // =============================================================================
 // Part 1: Active Bayesian Causal Experimental Design (R-123..R-127)
@@ -535,54 +537,15 @@ pub struct CodeProceduralSkill {
 /// Maximum number of real verified wake traces kept for sleep MDL compression (`M125-5`).
 pub const MAX_WAKE_TRACE_BUFFER: usize = 256;
 
-/// Bounded, utility-pruned procedural skill library (`R-046`, `R-098`, `R-128`–`R-131`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProceduralSkillLibrary {
-    #[serde(default)]
-    pub skills: Vec<ProceduralSkill>,
-    /// Oracle-verified alpha-normalized code skills (`M116`, `CODE-5`).
-    #[serde(default)]
-    pub code_skills: Vec<CodeProceduralSkill>,
-    #[serde(default = "default_next_skill_id")]
-    pub next_skill_id: u64,
-    #[serde(default = "default_max_skills")]
-    pub max_skills: usize,
-    /// Explicit deliberation cost `η > 0` per decision step (`Harb et al. 2018`, `R-131`).
-    #[serde(default = "default_deliberation_cost_eta")]
-    pub deliberation_cost_eta: f32,
-    /// Bounded buffer of real verified wake traces awaiting sleep MDL compression (`M125-5`).
-    /// Never stores imagined traces (`is_imagination == true`, `M67`).
-    #[serde(default)]
-    pub wake_trace_buffer: VecDeque<Vec<GroundedActionStep>>,
-}
+/// Provisional `ConceptId` base for STRIPS skills before memory reification (`M148-2`).
+pub const PROVISIONAL_SKILL_CONCEPT_BASE: u32 = 0xE000_0000;
 
-fn default_next_skill_id() -> u64 {
-    1
-}
-
-fn default_max_skills() -> usize {
-    64
-}
-
-fn default_deliberation_cost_eta() -> f32 {
-    0.45
-}
-
-impl Default for ProceduralSkillLibrary {
-    fn default() -> Self {
-        Self {
-            skills: Vec::new(),
-            code_skills: Vec::new(),
-            next_skill_id: default_next_skill_id(),
-            max_skills: default_max_skills(),
-            deliberation_cost_eta: default_deliberation_cost_eta(),
-            wake_trace_buffer: VecDeque::new(),
-        }
-    }
+fn provisional_skill_cid(skill_id: u64) -> ConceptId {
+    ConceptId(PROVISIONAL_SKILL_CONCEPT_BASE.wrapping_add(skill_id as u32))
 }
 
 /// Returns the set of skill IDs referenced by any OTHER skill's `steps`.
-fn depended_on_ids(skills: &[ProceduralSkill]) -> HashSet<u64> {
+fn depended_on_ids(skills: &[&ProceduralSkill]) -> HashSet<u64> {
     let concept_to_id: HashMap<ConceptId, u64> = skills
         .iter()
         .filter_map(|sk| sk.concept_id.map(|cid| (cid, sk.id)))
@@ -602,7 +565,7 @@ fn depended_on_ids(skills: &[ProceduralSkill]) -> HashSet<u64> {
 
 /// Computes the transitive closure of skill IDs reachable from `root_ids` via `steps`.
 fn referenced_skill_ids_transitive(
-    skills: &[ProceduralSkill],
+    skills: &[&ProceduralSkill],
     root_ids: &HashSet<u64>,
 ) -> HashSet<u64> {
     let concept_to_id: HashMap<ConceptId, u64> = skills
@@ -631,82 +594,85 @@ fn referenced_skill_ids_transitive(
     keep
 }
 
-impl ProceduralSkillLibrary {
-    pub fn is_empty(&self) -> bool {
-        self.skills.is_empty()
+impl ConceptProgramLibrary {
+    pub fn has_procedural_skills(&self) -> bool {
+        self.programs.iter().any(|p| p.procedural_skill.is_some())
     }
 
-    pub fn len(&self) -> usize {
-        self.skills.len()
+    pub fn procedural_skill_count(&self) -> usize {
+        self.programs
+            .iter()
+            .filter(|p| p.procedural_skill.is_some())
+            .count()
+    }
+
+    pub fn procedural_skills(&self) -> impl Iterator<Item = &ProceduralSkill> {
+        self.programs
+            .iter()
+            .filter_map(|p| p.procedural_skill.as_ref())
+    }
+
+    pub fn procedural_skills_mut(&mut self) -> impl Iterator<Item = &mut ProceduralSkill> {
+        self.programs
+            .iter_mut()
+            .filter_map(|p| p.procedural_skill.as_mut())
     }
 
     pub fn skill_by_id(&self, id: u64) -> Option<&ProceduralSkill> {
-        self.skills.iter().find(|s| s.id == id)
+        self.programs
+            .iter()
+            .filter_map(|p| p.procedural_skill.as_ref())
+            .find(|s| s.id == id)
     }
 
     pub fn skill_by_id_mut(&mut self, id: u64) -> Option<&mut ProceduralSkill> {
-        self.skills.iter_mut().find(|s| s.id == id)
+        self.programs
+            .iter_mut()
+            .filter_map(|p| p.procedural_skill.as_mut())
+            .find(|s| s.id == id)
     }
 
     pub fn skill_by_concept_id(&self, cid: ConceptId) -> Option<&ProceduralSkill> {
-        self.skills.iter().find(|s| s.concept_id == Some(cid))
+        self.programs
+            .iter()
+            .filter_map(|p| p.procedural_skill.as_ref())
+            .find(|s| s.concept_id == Some(cid))
     }
 
     pub fn bind_skill_concept(&mut self, skill_id: u64, concept_id: ConceptId) -> bool {
-        if let Some(sk) = self.skills.iter_mut().find(|s| s.id == skill_id) {
-            sk.concept_id = Some(concept_id);
+        if let Some(prog) = self
+            .programs
+            .iter_mut()
+            .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == skill_id))
+        {
+            prog.concept_id = concept_id;
+            if let Some(ref mut sk) = prog.procedural_skill {
+                sk.concept_id = Some(concept_id);
+            }
             true
         } else {
             false
         }
     }
 
-    /// Remaps every occurrence of `from` to `to` across compiled skills and buffered wake traces.
-    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
-        if from == to {
-            return;
-        }
-        for sk in &mut self.skills {
-            if sk.concept_id == Some(from) {
-                sk.concept_id = Some(to);
-            }
-            for pre in &mut sk.preconditions {
-                if pre.predicate == from {
-                    pre.predicate = to;
-                }
-            }
-            for add in &mut sk.add_effects {
-                if add.predicate == from {
-                    add.predicate = to;
-                }
-            }
-            for del in &mut sk.del_effects {
-                if del.predicate == from {
-                    del.predicate = to;
-                }
-            }
-            for step in &mut sk.steps {
-                step.remap_concept_id(from, to);
-            }
-        }
-        for trace in &mut self.wake_trace_buffer {
-            for step in trace {
-                step.remap_concept_id(from, to);
-            }
-        }
+    pub fn push_procedural_skill(&mut self, skill: ProceduralSkill) {
+        let fallback_cid = skill
+            .concept_id
+            .unwrap_or_else(|| provisional_skill_cid(skill.id));
+        let prog = ConceptProgram::from_procedural_skill(&skill, fallback_cid);
+        self.upsert(prog);
     }
 
-    pub fn max_abstraction_level(&self) -> u8 {
-        self.skills
-            .iter()
+    pub fn max_procedural_abstraction_level(&self) -> u8 {
+        self.procedural_skills()
             .map(|s| s.abstraction_level)
             .max()
             .unwrap_or(0)
     }
 
-    /// Records a real verified wake planning trace into the bounded `wake_trace_buffer` (`M125-5`).
-    /// Rejects imagined traces (`M67` quarantine) and traces shorter than 2 steps.
-    pub fn record_wake_trace(
+    /// Records a real verified wake planning trace into the bounded `wake_action_traces` buffer
+    /// (`M125-5`). Rejects imagined traces (`M67` quarantine) and traces shorter than 2 steps.
+    pub fn record_wake_action_trace(
         &mut self,
         trace: Vec<GroundedActionStep>,
         is_imagination: bool,
@@ -714,10 +680,10 @@ impl ProceduralSkillLibrary {
         if is_imagination || trace.len() < 2 {
             return false;
         }
-        while self.wake_trace_buffer.len() >= MAX_WAKE_TRACE_BUFFER {
-            self.wake_trace_buffer.pop_front();
+        while self.wake_action_traces.len() >= MAX_WAKE_TRACE_BUFFER {
+            self.wake_action_traces.pop_front();
         }
-        self.wake_trace_buffer.push_back(trace);
+        self.wake_action_traces.push_back(trace);
         true
     }
 
@@ -841,17 +807,25 @@ impl ProceduralSkillLibrary {
             effect_delta_vec: Vec::new(),
         };
         let sig = candidate.structural_signature();
-        if let Some(existing) = self.skills.iter_mut().find(|s| s.structural_signature() == sig) {
-            existing.stats.uses = existing.stats.uses.saturating_add(1);
-            existing.stats.successes = existing.stats.successes.saturating_add(1);
-            existing.stats.last_used_epoch = existing.stats.last_used_epoch.max(epoch);
-            existing.rehearsed = false;
-            return Some(existing.id);
+        if let Some(existing_prog) = self.programs.iter_mut().find(|p| {
+            p.procedural_skill
+                .as_ref()
+                .is_some_and(|s| s.structural_signature() == sig)
+        }) {
+            if let Some(ref mut existing) = existing_prog.procedural_skill {
+                existing.stats.uses = existing.stats.uses.saturating_add(1);
+                existing.stats.successes = existing.stats.successes.saturating_add(1);
+                existing.stats.last_used_epoch = existing.stats.last_used_epoch.max(epoch);
+                existing.rehearsed = false;
+                existing_prog.stats = existing.stats.clone();
+                existing_prog.status = crate::AbstractionStatus::Verified;
+                return Some(existing.id);
+            }
         }
 
         let id = candidate.id;
         self.next_skill_id = self.next_skill_id.saturating_add(1);
-        self.skills.push(candidate);
+        self.push_procedural_skill(candidate);
         Some(id)
     }
 
@@ -863,24 +837,32 @@ impl ProceduralSkillLibrary {
         trace: &[GroundedActionStep],
         epoch: u64,
     ) -> Option<u64> {
-        let rehearsed = self.skills.iter().filter(|s| s.rehearsed).count();
-        if 2 * (rehearsed + 1) > self.skills.len() + 1 {
+        let total = self.procedural_skill_count();
+        let rehearsed = self
+            .procedural_skills()
+            .filter(|s| s.rehearsed)
+            .count();
+        if 2 * (rehearsed + 1) > total + 1 {
             return None;
         }
         // Compile apart from `self`, so imagination never adds successes to a known skill.
         let mut scratch = Self::default();
         scratch.compile_trace_to_skill(name, trace, epoch)?;
-        let mut skill = scratch.skills.pop()?;
+        let mut skill = scratch.programs.pop()?.procedural_skill?;
         let sig = skill.structural_signature();
-        if self.skills.iter().any(|s| s.structural_signature() == sig) {
+        if self
+            .procedural_skills()
+            .any(|s| s.structural_signature() == sig)
+        {
             return None;
         }
         skill.id = self.next_skill_id;
         skill.stats = SkillUtilityStats::default();
         skill.rehearsed = true;
+        skill.concept_id = None;
         self.next_skill_id = self.next_skill_id.saturating_add(1);
         let id = skill.id;
-        self.skills.push(skill);
+        self.push_procedural_skill(skill);
         Some(id)
     }
 
@@ -906,8 +888,7 @@ impl ProceduralSkillLibrary {
         const MAX_ITERS: usize = 32;
         let mut admitted = Vec::new();
         let mut existing_sigs: HashSet<u64> = self
-            .skills
-            .iter()
+            .procedural_skills()
             .map(|s| s.structural_signature())
             .collect();
 
@@ -989,17 +970,24 @@ impl ProceduralSkillLibrary {
             };
 
             let name = format!("sleep_macro_{:04x}", best_sig & 0xFFFF);
-            let prev_len = self.skills.len();
+            let prev_len = self.procedural_skill_count();
             let Some(skill_id) = self.compile_trace_to_skill(name, &best_sub, epoch) else {
                 existing_sigs.insert(best_sig);
                 continue;
             };
             existing_sigs.insert(best_sig);
-            if self.skills.len() <= prev_len {
+            if self.procedural_skill_count() <= prev_len {
                 continue;
             }
-            if let Some(sk) = self.skill_by_id_mut(skill_id) {
-                sk.mdl_gain = best_mdl;
+            if let Some(prog) = self
+                .programs
+                .iter_mut()
+                .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == skill_id))
+            {
+                prog.mdl_gain = best_mdl;
+                if let Some(ref mut sk) = prog.procedural_skill {
+                    sk.mdl_gain = best_mdl;
+                }
             }
             let child_kinds: Vec<ConceptId> = best_sub.iter().map(|s| s.action_kind).collect();
             if let Some(cid) = mint_concept(&child_kinds) {
@@ -1050,18 +1038,30 @@ impl ProceduralSkillLibrary {
             .len()
     }
 
-    /// Sleep-time `Minton (1990)` (`R-130`) Utility-Problem pruning:
-    /// evicts failing skills (`uses >= 2 && success_rate < 0.50`), high-overhead zero-use junk
-    /// skills (`match_attempts >= 6 && uses == 0`), stale unused skills, duplicate signatures,
-    /// and trims beyond `max_skills` by lowest `net_utility_score()`.
+    /// Sleep-time `Minton (1990)` (`R-130`) Utility-Problem pruning over procedural skill entries
+    /// only (never evicting relational, visual, or epistemic `ConceptProgram`s, `M148-2`).
     pub fn prune_low_utility_in_sleep(&mut self, now_epoch: u64, stale_window_epochs: u64) -> usize {
-        let before = self.skills.len();
+        let mut non_skills: Vec<ConceptProgram> = Vec::new();
+        let mut skill_progs: Vec<ConceptProgram> = Vec::new();
+        for p in self.programs.drain(..) {
+            if p.procedural_skill.is_some() {
+                skill_progs.push(p);
+            } else {
+                non_skills.push(p);
+            }
+        }
+        let before = skill_progs.len();
+
         // Pass 1: dedup (preferring depended-on, reified, higher-use skills) + utility/staleness.
-        let all_depended = depended_on_ids(&self.skills);
-        let mut dedup_order: Vec<usize> = (0..self.skills.len()).collect();
+        let skill_refs: Vec<&ProceduralSkill> = skill_progs
+            .iter()
+            .filter_map(|p| p.procedural_skill.as_ref())
+            .collect();
+        let all_depended = depended_on_ids(&skill_refs);
+        let mut dedup_order: Vec<usize> = (0..skill_refs.len()).collect();
         dedup_order.sort_by(|&a, &b| {
-            let sa = &self.skills[a];
-            let sb = &self.skills[b];
+            let sa = skill_refs[a];
+            let sb = skill_refs[b];
             all_depended
                 .contains(&sb.id)
                 .cmp(&all_depended.contains(&sa.id))
@@ -1072,7 +1072,7 @@ impl ProceduralSkillLibrary {
         let mut seen_sigs: HashSet<u64> = HashSet::new();
         let mut base_keep: HashSet<u64> = HashSet::new();
         for idx in dedup_order {
-            let sk = &self.skills[idx];
+            let sk = skill_refs[idx];
             let sig = sk.structural_signature();
             if !seen_sigs.insert(sig) {
                 continue;
@@ -1094,13 +1094,21 @@ impl ProceduralSkillLibrary {
             base_keep.insert(sk.id);
         }
         // Shield transitive L1+ dependencies of any skill retained in Pass 1.
-        let protected = referenced_skill_ids_transitive(&self.skills, &base_keep);
-        self.skills.retain(|sk| protected.contains(&sk.id));
+        let protected = referenced_skill_ids_transitive(&skill_refs, &base_keep);
+        skill_progs.retain(|p| {
+            p.procedural_skill
+                .as_ref()
+                .is_some_and(|sk| protected.contains(&sk.id))
+        });
 
         // Pass 2: cap eviction avoiding skills still depended on by higher-level skills.
         let cap = self.max_skills.max(4);
-        while self.skills.len() > cap {
-            let depended = depended_on_ids(&self.skills);
+        while skill_progs.len() > cap {
+            let refs: Vec<&ProceduralSkill> = skill_progs
+                .iter()
+                .filter_map(|p| p.procedural_skill.as_ref())
+                .collect();
+            let depended = depended_on_ids(&refs);
             let lowest_cmp = |a: &ProceduralSkill, b: &ProceduralSkill| {
                 a.stats
                     .net_utility_score()
@@ -1109,26 +1117,24 @@ impl ProceduralSkillLibrary {
                     .then_with(|| a.created_epoch.cmp(&b.created_epoch))
                     .then_with(|| b.id.cmp(&a.id))
             };
-            let drop_pos = self
-                .skills
+            let drop_pos = refs
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| !depended.contains(&s.id))
                 .min_by(|(_, a), (_, b)| lowest_cmp(a, b))
-                .or_else(|| {
-                    self.skills
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| lowest_cmp(a, b))
-                })
+                .or_else(|| refs.iter().enumerate().min_by(|(_, a), (_, b)| lowest_cmp(a, b)))
                 .map(|(idx, _)| idx);
             if let Some(idx) = drop_pos {
-                self.skills.remove(idx);
+                skill_progs.remove(idx);
             } else {
                 break;
             }
         }
-        self.skills.sort_by(|a, b| {
+        skill_progs.sort_by(|pa, pb| {
+            let (Some(a), Some(b)) = (pa.procedural_skill.as_ref(), pb.procedural_skill.as_ref())
+            else {
+                return std::cmp::Ordering::Equal;
+            };
             b.stats
                 .net_utility_score()
                 .total_cmp(&a.stats.net_utility_score())
@@ -1136,13 +1142,21 @@ impl ProceduralSkillLibrary {
         });
 
         // Pass 3: Preserve the R-075 real-data floor, preferring non-depended rehearsed skills.
-        let real_count = self.skills.iter().filter(|s| !s.rehearsed).count();
+        let real_count = skill_progs
+            .iter()
+            .filter_map(|p| p.procedural_skill.as_ref())
+            .filter(|s| !s.rehearsed)
+            .count();
         loop {
-            let rehearsed_count = self.skills.iter().filter(|s| s.rehearsed).count();
+            let refs: Vec<&ProceduralSkill> = skill_progs
+                .iter()
+                .filter_map(|p| p.procedural_skill.as_ref())
+                .collect();
+            let rehearsed_count = refs.iter().filter(|s| s.rehearsed).count();
             if rehearsed_count <= real_count {
                 break;
             }
-            let depended = depended_on_ids(&self.skills);
+            let depended = depended_on_ids(&refs);
             let rehearsed_cmp = |a: &ProceduralSkill, b: &ProceduralSkill| {
                 a.stats
                     .net_utility_score()
@@ -1150,27 +1164,28 @@ impl ProceduralSkillLibrary {
                     .then_with(|| a.created_epoch.cmp(&b.created_epoch))
                     .then_with(|| b.id.cmp(&a.id))
             };
-            let drop_pos = self
-                .skills
+            let drop_pos = refs
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.rehearsed && !depended.contains(&s.id))
                 .min_by(|(_, a), (_, b)| rehearsed_cmp(a, b))
                 .or_else(|| {
-                    self.skills
-                        .iter()
+                    refs.iter()
                         .enumerate()
                         .filter(|(_, s)| s.rehearsed)
                         .min_by(|(_, a), (_, b)| rehearsed_cmp(a, b))
                 })
                 .map(|(idx, _)| idx);
             if let Some(idx) = drop_pos {
-                self.skills.remove(idx);
+                skill_progs.remove(idx);
             } else {
                 break;
             }
         }
-        before.saturating_sub(self.skills.len())
+        let pruned = before.saturating_sub(skill_progs.len());
+        self.programs = non_skills;
+        self.programs.extend(skill_progs);
+        pruned
     }
 
     /// Records a runtime outcome for `skill_id` to keep Minton utility statistics accurate.
@@ -1181,14 +1196,21 @@ impl ProceduralSkillLibrary {
         steps_saved: usize,
         epoch: u64,
     ) {
-        if let Some(sk) = self.skills.iter_mut().find(|s| s.id == skill_id) {
-            sk.stats.uses = sk.stats.uses.saturating_add(1);
-            if succeeded {
-                sk.stats.successes = sk.stats.successes.saturating_add(1);
-                sk.stats.total_steps_saved =
-                    sk.stats.total_steps_saved.saturating_add(steps_saved as u64);
+        if let Some(prog) = self
+            .programs
+            .iter_mut()
+            .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == skill_id))
+        {
+            if let Some(ref mut sk) = prog.procedural_skill {
+                sk.stats.uses = sk.stats.uses.saturating_add(1);
+                if succeeded {
+                    sk.stats.successes = sk.stats.successes.saturating_add(1);
+                    sk.stats.total_steps_saved =
+                        sk.stats.total_steps_saved.saturating_add(steps_saved as u64);
+                }
+                sk.stats.last_used_epoch = sk.stats.last_used_epoch.max(epoch);
+                prog.stats = sk.stats.clone();
             }
-            sk.stats.last_used_epoch = sk.stats.last_used_epoch.max(epoch);
         }
     }
 
@@ -1212,7 +1234,7 @@ impl ProceduralSkillLibrary {
         }
     }
 
-    /// Graduates an oracle-verified code solution into [`ProceduralSkillLibrary::code_skills`] (`M116`).
+    /// Graduates an oracle-verified code solution into [`ConceptProgramLibrary::code_skills`] (`M116`).
     ///
     /// Requires a [`VerifiedCodeWitness`] that can only be minted when a real toolchain compiled
     /// the code and all unit tests passed. Deduplicates by `(lang_id, family_signature)` and
@@ -1360,33 +1382,8 @@ impl ProceduralSkillLibrary {
         let mut total_checks = 0usize;
         let state_vec: Vec<&GroundedAtom> = state.iter().collect();
 
-        for idx in 0..self.skills.len() {
-            Self::instantiate_skill_at(
-                &mut self.skills[idx],
-                state,
-                &state_vec,
-                max_bindings_per_skill,
-                &mut out,
-                &mut total_checks,
-            );
-        }
-        (out, total_checks)
-    }
-
-    /// Instantiates only the specified ranked subset of skill indices (`M125-6` neural recognition
-    /// guidance), returning `(instantiations, total_match_checks)` with exact accounting.
-    pub fn instantiate_ranked_skills(
-        &mut self,
-        state: &BTreeSet<GroundedAtom>,
-        skill_indices: &[usize],
-        max_bindings_per_skill: usize,
-    ) -> (Vec<SkillInstantiation>, usize) {
-        let mut out = Vec::new();
-        let mut total_checks = 0usize;
-        let state_vec: Vec<&GroundedAtom> = state.iter().collect();
-
-        for &idx in skill_indices {
-            if let Some(sk) = self.skills.get_mut(idx) {
+        for prog in &mut self.programs {
+            if let Some(ref mut sk) = prog.procedural_skill {
                 Self::instantiate_skill_at(
                     sk,
                     state,
@@ -1395,6 +1392,37 @@ impl ProceduralSkillLibrary {
                     &mut out,
                     &mut total_checks,
                 );
+                prog.stats.match_attempts = sk.stats.match_attempts;
+            }
+        }
+        (out, total_checks)
+    }
+
+    /// Instantiates only the specified ranked subset of skill indices (into `self.programs`,
+    /// `M125-6` neural recognition guidance), returning `(instantiations, total_match_checks)`.
+    pub fn instantiate_ranked_skills(
+        &mut self,
+        state: &BTreeSet<GroundedAtom>,
+        program_indices: &[usize],
+        max_bindings_per_skill: usize,
+    ) -> (Vec<SkillInstantiation>, usize) {
+        let mut out = Vec::new();
+        let mut total_checks = 0usize;
+        let state_vec: Vec<&GroundedAtom> = state.iter().collect();
+
+        for &idx in program_indices {
+            if let Some(prog) = self.programs.get_mut(idx) {
+                if let Some(ref mut sk) = prog.procedural_skill {
+                    Self::instantiate_skill_at(
+                        sk,
+                        state,
+                        &state_vec,
+                        max_bindings_per_skill,
+                        &mut out,
+                        &mut total_checks,
+                    );
+                    prog.stats.match_attempts = sk.stats.match_attempts;
+                }
             }
         }
         (out, total_checks)
@@ -1694,7 +1722,7 @@ fn unify_preconditions(
 /// same sub-skill multiple times with different arguments unfold every occurrence while cycles
 /// (`A -> A`, `A -> B -> A`) terminate safely.
 pub fn unfold_grounded_step(
-    library: &ProceduralSkillLibrary,
+    library: &ConceptProgramLibrary,
     step: &GroundedActionStep,
     max_depth: usize,
 ) -> Vec<(ConceptId, Vec<ConceptId>)> {
@@ -1713,7 +1741,7 @@ pub fn unfold_grounded_step(
 }
 
 fn unfold_grounded_step_inner(
-    library: &ProceduralSkillLibrary,
+    library: &ConceptProgramLibrary,
     action_kind: ConceptId,
     args: &[ConceptId],
     depth: usize,
@@ -1758,33 +1786,8 @@ fn unfold_grounded_step_inner(
 }
 
 // =============================================================================
-// Part 3: MDL-Gated Relational Predicate Invention (`M125-6`)
+// Part 3: MDL-Gated Relational Predicate Invention (`M125-6`, unified in `M148-2`)
 // =============================================================================
-
-fn default_rel_abstraction_level() -> u8 {
-    1
-}
-
-/// Non-affective structural epistemic / Theory-of-Mind motif kind (`M140-4`, Invariant 4 safe:
-/// zero `AffectModule` reads).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum EpistemicMotifKind {
-    FalseBeliefDivergence,
-    MultiAgentConsensus,
-    TestimonyConflict,
-    SelfModelAbstentionGap,
-}
-
-impl EpistemicMotifKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::FalseBeliefDivergence => "false_belief_divergence",
-            Self::MultiAgentConsensus => "multi_agent_consensus",
-            Self::TestimonyConflict => "testimony_conflict",
-            Self::SelfModelAbstentionGap => "self_model_abstention_gap",
-        }
-    }
-}
 
 /// Compositional relational motif compressed into a newly invented `ConceptId` (`M125-6`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1808,10 +1811,6 @@ pub enum RelationalMotif {
     RoleGraphSchema {
         relations: Vec<SemanticRelationKind>,
     },
-    /// Recurring non-affective `M62` epistemic / ToM / `SelfModel` structural motif (`M140-4`).
-    EpistemicMotif {
-        kind: EpistemicMotifKind,
-    },
 }
 
 impl RelationalMotif {
@@ -1820,7 +1819,7 @@ impl RelationalMotif {
             return;
         }
         match self {
-            Self::Chain2Hop { .. } | Self::RoleGraphSchema { .. } | Self::EpistemicMotif { .. } => {}
+            Self::Chain2Hop { .. } | Self::RoleGraphSchema { .. } => {}
             Self::PropertyBundle { properties } => {
                 for (_, cid) in properties.iter_mut() {
                     if *cid == from {
@@ -1845,31 +1844,7 @@ impl RelationalMotif {
     }
 }
 
-/// Newly minted relational predicate / property-bundle abstraction (`M125-6`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RelationalAbstraction {
-    pub concept_id: ConceptId,
-    pub motif: RelationalMotif,
-    #[serde(default = "default_rel_abstraction_level")]
-    pub abstraction_level: u8,
-    #[serde(default)]
-    pub support: usize,
-    #[serde(default)]
-    pub mdl_gain: f32,
-    #[serde(default)]
-    pub created_epoch: u64,
-}
-
-impl RelationalAbstraction {
-    pub fn remap_concept_id(&mut self, from: ConceptId, to: ConceptId) {
-        if self.concept_id == from {
-            self.concept_id = to;
-        }
-        self.motif.remap_concept_id(from, to);
-    }
-}
-
-/// Concrete inference emitted by applying an invented [`RelationalAbstraction`] to an entity (`M125-6`).
+/// Concrete inference emitted by applying an invented relational `ConceptProgram` to an entity (`M125-6`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelationalDerivation {
     pub predicate_concept: ConceptId,
@@ -1920,7 +1895,7 @@ mod tests {
 
     #[test]
     fn procedural_skill_compiles_instantiates_unseen_entities_and_prunes_junk() {
-        let mut lib = ProceduralSkillLibrary::default();
+        let mut lib = ConceptProgramLibrary::default();
         let p_at = ConceptId(1);
         let p_hold = ConceptId(2);
         let p_unlocked = ConceptId(3);
@@ -1963,7 +1938,7 @@ mod tests {
         ];
 
         let sid = lib.compile_trace_to_skill("pick_and_unlock", &trace, 1).expect("compile");
-        assert_eq!(lib.len(), 1);
+        assert_eq!(lib.procedural_skill_count(), 1);
 
         // Instantiate on completely UNSEEN concepts (room2, key2, door2)!
         let room2 = ConceptId(200);
@@ -1981,7 +1956,7 @@ mod tests {
         }));
 
         // Inject a failing junk skill and verify Minton sleep pruning removes only the junk skill!
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 999,
             name: "junk_fail".to_string(),
             num_params: 1,
@@ -2005,8 +1980,8 @@ mod tests {
         });
         let pruned = lib.prune_low_utility_in_sleep(5, 100);
         assert_eq!(pruned, 1);
-        assert_eq!(lib.len(), 1);
-        assert_eq!(lib.skills[0].id, sid);
+        assert_eq!(lib.procedural_skill_count(), 1);
+        assert!(lib.skill_by_id(sid).is_some());
     }
 
     #[test]
@@ -2023,21 +1998,21 @@ mod tests {
                 })
                 .collect()
         };
-        let mut lib = ProceduralSkillLibrary::default();
+        let mut lib = ConceptProgramLibrary::default();
         assert_eq!(lib.compile_rehearsed_skill("dream", &trace(1), 1), None, "no real skill yet");
 
         let real = lib.compile_trace_to_skill("real", &trace(1), 1).expect("real");
-        let before = lib.skills[0].stats.clone();
+        let before = lib.skill_by_id(real).expect("real").stats.clone();
         assert_eq!(lib.compile_rehearsed_skill("same", &trace(1), 2), None);
-        assert_eq!(lib.skills[0].stats, before, "imagining a known skill is not a success");
+        assert_eq!(lib.skill_by_id(real).expect("real").stats, before, "imagining a known skill is not a success");
 
         let dream = lib.compile_rehearsed_skill("dream", &trace(11), 3).expect("rehearsed");
         assert_ne!(dream, real);
-        assert_eq!(lib.skills[1].stats, SkillUtilityStats::default());
+        assert_eq!(lib.skill_by_id(dream).expect("dream").stats, SkillUtilityStats::default());
         assert_eq!(lib.compile_rehearsed_skill("more", &trace(21), 4), None, "half is the cap");
 
         lib.compile_trace_to_skill("done for real", &trace(11), 5);
-        assert!(!lib.skills[1].rehearsed);
+        assert!(!lib.skill_by_id(dream).expect("dream").rehearsed);
     }
 
     #[test]
@@ -2054,7 +2029,7 @@ mod tests {
                 })
                 .collect()
         };
-        let mut lib = ProceduralSkillLibrary::default();
+        let mut lib = ConceptProgramLibrary::default();
         let r1 = lib.compile_trace_to_skill("real_bad", &trace(1), 1).expect("r1");
         let _r2 = lib.compile_trace_to_skill("real_good", &trace(10), 1).expect("r2");
         let _d1 = lib.compile_rehearsed_skill("dream_1", &trace(20), 2).expect("d1");
@@ -2064,8 +2039,8 @@ mod tests {
         lib.record_skill_outcome(r1, false, 0, 5);
         let pruned = lib.prune_low_utility_in_sleep(6, 100);
         assert_eq!(pruned, 2);
-        let real = lib.skills.iter().filter(|s| !s.rehearsed).count();
-        let rehearsed = lib.skills.iter().filter(|s| s.rehearsed).count();
+        let real = lib.procedural_skills().filter(|s| !s.rehearsed).count();
+        let rehearsed = lib.procedural_skills().filter(|s| s.rehearsed).count();
         assert_eq!((real, rehearsed), (1, 1));
     }
 
@@ -2080,9 +2055,9 @@ mod tests {
 
     #[test]
     fn m116_code_skill_graduates_retrieves_for_unseen_family_and_serde_defaults() {
-        // Legacy serialized ProceduralSkillLibrary without `code_skills` deserializes cleanly.
-        let legacy_json = r#"{"skills":[],"next_skill_id":1,"max_skills":64,"deliberation_cost_eta":0.45}"#;
-        let mut lib: ProceduralSkillLibrary =
+        // Legacy serialized ConceptProgramLibrary without `code_skills` deserializes cleanly.
+        let legacy_json = r#"{"programs":[],"wake_traces":[],"refuted_tombstones":[],"max_programs":512}"#;
+        let mut lib: ConceptProgramLibrary =
             serde_json::from_str(legacy_json).expect("legacy serde default");
         assert_eq!(lib.verified_code_skill_count(), 0);
         assert_eq!(lib.unverified_code_skill_count(), 0);
@@ -2162,7 +2137,7 @@ mod tests {
         let p_in = ConceptId(50);
         let p_out = ConceptId(51);
 
-        let mut lib = ProceduralSkillLibrary::default();
+        let mut lib = ConceptProgramLibrary::default();
         let l1_trace = vec![
             GroundedActionStep {
                 action_kind: prim_a,
@@ -2202,7 +2177,7 @@ mod tests {
         let l2_id = lib.compile_trace_to_skill("l2", &l2_trace, 2).expect("l2");
         assert_eq!(lib.skill_by_id(l2_id).unwrap().abstraction_level, 2);
         assert!(lib.bind_skill_concept(l2_id, l2_cid));
-        assert_eq!(lib.max_abstraction_level(), 2);
+        assert_eq!(lib.max_procedural_abstraction_level(), 2);
 
         let l2_step = GroundedActionStep {
             action_kind: l2_cid,
@@ -2235,7 +2210,7 @@ mod tests {
         // 4. Self-cycle and mutual cycle terminate cleanly without stack overflow.
         let cyc_a = ConceptId(300);
         let cyc_b = ConceptId(301);
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 300,
             name: "cyc_self".to_string(),
             num_params: 1,
@@ -2261,7 +2236,7 @@ mod tests {
         assert_eq!(unfold_grounded_step(&lib, &self_step, 8), vec![(cyc_a, vec![ConceptId(1)])]);
 
         let cyc_m1 = ConceptId(302);
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 301,
             name: "cyc_m1".to_string(),
             num_params: 1,
@@ -2277,7 +2252,7 @@ mod tests {
             mdl_gain: 0.0,
             effect_delta_vec: Vec::new(),
         });
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 302,
             name: "cyc_m2".to_string(),
             num_params: 1,
@@ -2317,26 +2292,26 @@ mod tests {
             del: vec![],
         };
 
-        let mut lib = ProceduralSkillLibrary::default();
-        // M67: imagined traces must be rejected from wake_trace_buffer.
-        assert!(!lib.record_wake_trace(
+        let mut lib = ConceptProgramLibrary::default();
+        // M67: imagined traces must be rejected from wake_action_traces.
+        assert!(!lib.record_wake_action_trace(
             vec![step(1, ConceptId(10), 10, 11), step(2, ConceptId(10), 11, 12)],
             true,
         ));
-        assert!(lib.wake_trace_buffer.is_empty());
+        assert!(lib.wake_action_traces.is_empty());
         // Bounded cap check.
         for i in 0..(MAX_WAKE_TRACE_BUFFER + 10) {
             let x = ConceptId(1000 + i as u32);
-            assert!(lib.record_wake_trace(
+            assert!(lib.record_wake_action_trace(
                 vec![step(1, x, 10, 11), step(2, x, 11, 12)],
                 false,
             ));
         }
-        assert_eq!(lib.wake_trace_buffer.len(), MAX_WAKE_TRACE_BUFFER);
+        assert_eq!(lib.wake_action_traces.len(), MAX_WAKE_TRACE_BUFFER);
 
         // Greedy MDL picks L=3 (ΔMDL = 3*2 - 3 = 3) over L=2 sub-windows (ΔMDL = 3*1 - 2 = 1)
         // and rewrites each length-3 trace to a single abstract step.
-        let mut lib2 = ProceduralSkillLibrary::default();
+        let mut lib2 = ConceptProgramLibrary::default();
         let mut next_cid = 50_000u32;
         let mut traces_a: Vec<Vec<GroundedActionStep>> = (0..3u32)
             .map(|i| {
@@ -2410,13 +2385,13 @@ mod tests {
                 ]
             })
             .collect();
-        let mut noise_lib = ProceduralSkillLibrary::default();
+        let mut noise_lib = ConceptProgramLibrary::default();
         assert_eq!(noise_lib.extract_common_subskills_in_sleep(&noise, 1), 0);
     }
 
     #[test]
     fn m125_prune_protects_l1_dependencies_of_retained_l2_and_retires_orphaned_l1() {
-        let mut lib = ProceduralSkillLibrary {
+        let mut lib = ConceptProgramLibrary {
             max_skills: 5,
             ..Default::default()
         };
@@ -2480,18 +2455,18 @@ mod tests {
                 args: vec![SkillArg::Var(0)],
             },
         ];
-        lib.skills.push(l1_a);
-        lib.skills.push(l1_b);
-        lib.skills.push(l2);
+        lib.push_procedural_skill(l1_a);
+        lib.push_procedural_skill(l1_b);
+        lib.push_procedural_skill(l2);
         // Add 6 distractors pushing total to 9 > max_skills (5).
         for d in 0..6u64 {
             let mut sk = make_skill(10 + d, 300 + d as u32, 50 + d as u32, 2000 + d as u32 * 4, 2, 2, 2, 50, 1);
             sk.stats.total_steps_saved = d;
-            lib.skills.push(sk);
+            lib.push_procedural_skill(sk);
         }
 
         let _ = lib.prune_low_utility_in_sleep(1000, 200);
-        assert!(lib.skills.len() <= 5, "cap violated: {}", lib.skills.len());
+        assert!(lib.procedural_skill_count() <= 5, "cap violated: {}", lib.procedural_skill_count());
         assert!(lib.skill_by_id(3).is_some(), "L2 must survive");
         assert!(lib.skill_by_id(1).is_some(), "L1_a dependency must survive");
         assert!(lib.skill_by_id(2).is_some(), "L1_b dependency must survive");

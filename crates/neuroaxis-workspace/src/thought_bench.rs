@@ -298,8 +298,8 @@ fn probe_rehearsal(r: &mut ThoughtBenchReport) {
     let (state, goals, ops) = build_compositional_domain(5_000, 2);
     // Imagine finishing one whole stage (the first two goal atoms) from known primitives.
     rehearse_skill_in_imagination(&mut lib, &state, &goals[..2], &ops, 20_000, 9);
-    let rehearsed = lib.skills.iter().filter(|s| s.rehearsed).count();
-    r.rehearsed_skill_ratio = rehearsed as f32 / lib.len().max(1) as f32;
+    let rehearsed = lib.procedural_skills().filter(|s| s.rehearsed).count();
+    r.rehearsed_skill_ratio = rehearsed as f32 / lib.procedural_skill_count().max(1) as f32;
     let (mut solved, mut nodes) = (0usize, 0usize);
     for i in 0..REHEARSAL_TASKS {
         let (init, goal, ops) = build_compositional_domain(200_000 + (i as u32) * 40, 3);
@@ -375,11 +375,11 @@ fn probe_false_memory(r: &mut ThoughtBenchReport) -> Result<(), WorkspaceError> 
     let mut eng = engine(mem, WorkspaceConfig::compact(DIM), 114);
     let counts = |e: &CognitiveEngine| {
         let m = e.memory();
-        // Exclude sleep-invented RelationalAbstractions minted strictly from real confirmed chains
-        // (`M125-6`) so this probe specifically detects imagination/thought concept leaks.
+        // Exclude sleep-invented relational ConceptPrograms minted strictly from real confirmed
+        // chains (`M125-6`, `M148-2`) so this probe specifically detects imagination/thought leaks.
         let non_abs_concepts = m
             .concept_count()
-            .saturating_sub(m.relational_abstractions().len());
+            .saturating_sub(m.relational_programs().len());
         (m.episode_count(), non_abs_concepts, m.total_synapse_count())
     };
     let before = counts(&eng);

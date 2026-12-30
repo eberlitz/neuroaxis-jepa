@@ -2230,6 +2230,8 @@ fn run_neuroaxis_arm(
                                 created_epoch: 2,
                                 success_snapshots: Vec::new(),
                                 counterexamples: Vec::new(),
+                                procedural_skill: None,
+                                relational_motif: None,
                             };
                             host.mem.register_concept_program(prog);
                             let _ = cid;

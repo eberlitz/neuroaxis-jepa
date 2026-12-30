@@ -156,6 +156,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
         "prosody" => bench::run_prosody_bench_cli(rest),
         "voice-expressive" => bench::run_voice_expressive_bench_cli(rest),
         "abstraction" => bench::run_abstraction_bench_cli(rest),
+        "social-abstract" => bench::run_social_abstract_bench_cli(rest),
         "concept-arc" => bench::run_concept_arc_bench_cli(rest),
         "open-visual" => bench::run_open_visual_bench_cli(rest),
         "list-string" => bench::run_list_string_bench_cli(rest),
@@ -319,6 +320,7 @@ fn print_bench_usage() {
     println!("  prosody       M80 pure-DSP YIN/GeMAPS prosody tap, arousal ordering & affect isolation");
     println!("  voice-expressive M87 NeuralVoice affect controllability, MCD, CER & speaker-disjoint bench [--baseline|--expressive] [--ckpt-dir PATH] [--json PATH]");
     println!("  abstraction   M125 3-tier compositional abstraction & ThoughtIR unfolding bench [--show-thought-ir] [--max-nodes N] [--seed N] [--compare PATH] [--json PATH]");
+    println!("  social-abstract M148-3 zero-clue abstract induction & counterfactual social ConceptPrograms [--seed N] [--json PATH] [--strict-gates]");
     println!("  concept-arc   M127 ConceptARC external sleep-transfer bench [--corpus-dir PATH] [--split stratified|cross-group] [--wake-max-nodes N] [--eval-max-nodes N] [--max-depth N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");
     println!("  open-visual   M129h 24-task open-ended visual micro-kernel + Helmholtz Dream/Play 4-arm ablation [--eval-max-nodes N] [--seed N] [--show-samples] [--json PATH]");
     println!("  list-string   M128 DreamCoder-style List/String ConceptExpr bench [--step0-only] [--max-nodes N] [--seed N] [--show-samples] [--compare PATH] [--json PATH]");

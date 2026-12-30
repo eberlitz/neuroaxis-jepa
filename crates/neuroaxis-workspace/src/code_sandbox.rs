@@ -998,10 +998,11 @@ impl CodeRealizerPipeline {
             };
         let family_sig = normalize_code_family_signature(goal);
 
-        // 1. Check oracle-verified ProceduralSkillLibrary transfer (`M116` / `M63`) on synthesis.
+        // 1. Check oracle-verified ConceptProgramLibrary code_skills transfer (`M116`, `M148-2`).
         if initial_diag.is_none() && !family_sig.is_empty() {
             let matched_skill = engine.as_deref().and_then(|eng| {
-                eng.procedural_skills()
+                eng.memory()
+                    .concept_programs()
                     .retrieve_matching_code_skill(&lang_id, &family_sig, init_params.len())
                     .map(|sk| (sk.id, sk.alpha_template.clone()))
             });
@@ -1012,7 +1013,8 @@ impl CodeRealizerPipeline {
                 let epoch = engine.as_deref().map_or(0, CognitiveEngine::epoch);
                 if check.compiled && check.tests_passed && !check.toolchain_unavailable {
                     if let Some(eng) = engine.as_deref_mut() {
-                        eng.procedural_skills_mut()
+                        eng.memory_mut()
+                            .concept_programs_mut()
                             .record_code_skill_outcome(skill_id, true, 1, epoch);
                     }
                     self.stats.skills_reused = self.stats.skills_reused.saturating_add(1);
@@ -1050,7 +1052,8 @@ impl CodeRealizerPipeline {
                         proposal_valid: true,
                     });
                 } else if let Some(eng) = engine.as_deref_mut() {
-                    eng.procedural_skills_mut()
+                    eng.memory_mut()
+                        .concept_programs_mut()
                         .record_code_skill_outcome(skill_id, false, 0, epoch);
                 }
             }
@@ -1234,7 +1237,7 @@ impl CodeRealizerPipeline {
             }
         }
 
-        // 3. Objective Oracle Graduation (`VerifiedCodeWitness::from_oracle` -> `ProceduralSkillLibrary`).
+        // 3. Objective Oracle Graduation (`VerifiedCodeWitness::from_oracle` -> `ConceptProgramLibrary`).
         // Unverified or failing candidates NEVER graduate (`unverified_code_skill_count == 0`).
         let jepa_delta = engine
             .as_deref()
@@ -1269,7 +1272,8 @@ impl CodeRealizerPipeline {
                     }
                     let epoch = eng.epoch();
                     if eng
-                        .procedural_skills_mut()
+                        .memory_mut()
+                        .concept_programs_mut()
                         .graduate_verified_code_skill(
                             witness,
                             &lang_id,
@@ -1440,7 +1444,7 @@ mod tests {
         assert!(fail_out.localized_line.is_some());
         assert!(pipe.stats().brain_plans_run >= 1);
         assert_eq!(pipe.stats().skills_graduated, 0);
-        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
+        assert_eq!(engine.memory().concept_programs().unverified_code_skill_count(), 0);
 
         // 2. Graduate a verified witness into `engine.procedural_skills_mut()` and confirm
         // Round-0 alpha-renamed transfer on unseen identifiers without calling the realizer.
@@ -1461,7 +1465,8 @@ mod tests {
             &["left".to_string(), "right".to_string()],
         );
         assert!(engine
-            .procedural_skills_mut()
+            .memory_mut()
+            .concept_programs_mut()
             .graduate_verified_code_skill(witness, "python", &fam, &alpha, 2, Vec::new(), 1)
             .is_some());
 
@@ -1484,7 +1489,7 @@ mod tests {
         assert_eq!(transferred.repair_rounds, 0);
         assert!(transferred.final_code.contains("def sum_values(first, second):"));
         assert_eq!(pipe.stats().skills_reused, 1);
-        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
+        assert_eq!(engine.memory().concept_programs().unverified_code_skill_count(), 0);
         let _ = pipe.consolidate_sleep_schemas();
     }
 
@@ -1610,7 +1615,7 @@ mod tests {
                 .has_lora("zig"),
             "expected realizer_lora_zig.bpk auto-attached"
         );
-        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
+        assert_eq!(engine.memory().concept_programs().unverified_code_skill_count(), 0);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1720,6 +1725,6 @@ mod tests {
         assert_eq!(bad_verdict, Some(false));
 
         let engine = rt.shutdown().expect("engine returned on shutdown");
-        assert_eq!(engine.procedural_skills().unverified_code_skill_count(), 0);
+        assert_eq!(engine.memory().concept_programs().unverified_code_skill_count(), 0);
     }
 }

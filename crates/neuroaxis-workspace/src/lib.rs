@@ -90,6 +90,7 @@ pub mod scientist_bench;
 pub mod sense_head_train;
 pub mod session;
 pub mod soak;
+pub mod social_abstract_bench;
 pub mod sound_imagination;
 pub mod speak_planner;
 pub mod specialists;
@@ -117,6 +118,10 @@ pub mod world_model;
 
 pub use style_consolidation::{
     FtpoTrainConfig, FtpoTrainReport, ches_token_cosine, train_ftpo_guardrail_lora,
+};
+pub use social_abstract_bench::{
+    SocialAbstractBenchConfig, SocialAbstractBenchReport, print_social_abstract_bench_report,
+    run_social_abstract_bench,
 };
 pub use thought_realizer::{
     FaithfulnessReport, LocalBrocaConfig, LocalBrocaEndpoint, LocalBrocaRealizer,

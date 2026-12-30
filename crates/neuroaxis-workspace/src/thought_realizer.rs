@@ -4,7 +4,7 @@
 //! Architectural guardrails:
 //! - **Invariant 2 (Strict Decoupling):** `ThoughtIrRealizer::realize(&self, ir: &ThoughtIR)`
 //!   receives only an immutable `&ThoughtIR` — zero access to `AssociativeMemory`, `JEPA-2`,
-//!   or `ProceduralSkillLibrary`, and zero memory writes from realized text.
+//!   or `ConceptProgramLibrary`, and zero memory writes from realized text.
 //! - **Option 3 Rejected:** `ThoughtIrDebugRealizer` emits the compact S-expression directly
 //!   with zero symbolic prose template bloat.
 //! - **Loopback-Only Safety:** `LocalBrocaEndpoint::parse_local_spec` accepts only local
@@ -2419,7 +2419,7 @@ mod tests {
         let concept_before = engine.memory().concept_count();
         let rel_before = engine.memory().relations().len();
         let ep_before = engine.memory().episodes().len();
-        let skills_before = engine.memory().procedural_skills().len();
+        let skills_before = engine.memory().concept_programs().procedural_skill_count();
 
         let ir = ThoughtIR {
             speech_act: ThoughtSpeechAct::ExplainCause,
@@ -2517,7 +2517,7 @@ mod tests {
         assert_eq!(engine.memory().concept_count(), concept_before);
         assert_eq!(engine.memory().relations().len(), rel_before);
         assert_eq!(engine.memory().episodes().len(), ep_before);
-        assert_eq!(engine.memory().procedural_skills().len(), skills_before);
+        assert_eq!(engine.memory().concept_programs().procedural_skill_count(), skills_before);
 
         server.join().unwrap();
 
@@ -3353,7 +3353,7 @@ mod tests {
         let concepts_before = engine.memory().concept_count();
         let rels_before = engine.memory().relations().len();
         let eps_before = engine.memory().episodes().len();
-        let skills_before = engine.memory().procedural_skills().len();
+        let skills_before = engine.memory().concept_programs().procedural_skill_count();
 
         let mk_prop = |link: DiscourseLink| SpeakIntent {
             act: SpeakAct::Answer,
@@ -3444,7 +3444,7 @@ mod tests {
         assert_eq!(engine.memory().concept_count(), concepts_before);
         assert_eq!(engine.memory().relations().len(), rels_before);
         assert_eq!(engine.memory().episodes().len(), eps_before);
-        assert_eq!(engine.memory().procedural_skills().len(), skills_before);
+        assert_eq!(engine.memory().concept_programs().procedural_skill_count(), skills_before);
     }
 
     #[test]

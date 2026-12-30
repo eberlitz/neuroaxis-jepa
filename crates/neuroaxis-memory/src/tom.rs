@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::speaker::ProsodyObservation;
 use neuroaxis_core::{
-    AgentTrustProfile, BeliefScope, ConceptId, SemanticRelationKind, SubjectiveOpinion,
+    AgentTrustProfile, BeliefScope, ConceptId, EpistemicBeliefRecord, EpistemicClaimRecord,
+    EpistemicEpisode, EpistemicWorldFact, SelfModel, SemanticRelationKind, SubjectiveOpinion,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,35 +89,23 @@ pub struct EpistemicWorldSnapshot {
     pub agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
 }
 
-/// Multi-agent observability & belief-state tracker (`R-114` SymbolicToM + `R-118` DEL + `R-119`
-/// Subjective Logic Epistemic Vigilance).
-#[derive(Debug, Clone, Default)]
-pub struct EpistemicWorldState {
-    agent_locations: HashMap<ConceptId, ConceptId>,
-    container_rooms: HashMap<ConceptId, ConceptId>,
-    transparent_containers: HashSet<ConceptId>,
-    known_agents: HashSet<ConceptId>,
-    scoped_beliefs: HashMap<(BeliefScope, ConceptId, SemanticRelationKind), AgentBeliefEntry>,
-    world_truth: HashMap<(ConceptId, SemanticRelationKind), WorldTruthEntry>,
-    trust_profiles: HashMap<ConceptId, AgentTrustProfile>,
-    speaker_claims: HashMap<(ConceptId, SemanticRelationKind), Vec<SpeakerClaim>>,
-    speaker_prosody: HashMap<ConceptId, Vec<(u64, ProsodyObservation)>>,
-    voice_imitation_consents: HashMap<ConceptId, VoiceImitationConsent>,
-    agent_known_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
-    agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
-}
-
-/// Read-only structural evidence bundle `(false_belief, consensus, conflict, unknown)` for `M140-4`.
-pub type EpistemicMotifEvidence = (
-    Vec<ConceptId>,
-    usize,
-    Vec<ConceptId>,
-    usize,
-    Vec<ConceptId>,
-    usize,
-    Vec<ConceptId>,
-    usize,
-);
+    /// Multi-agent observability & belief-state tracker (`R-114` SymbolicToM + `R-118` DEL + `R-119`
+    /// Subjective Logic Epistemic Vigilance).
+    #[derive(Debug, Clone, Default)]
+    pub struct EpistemicWorldState {
+        agent_locations: HashMap<ConceptId, ConceptId>,
+        container_rooms: HashMap<ConceptId, ConceptId>,
+        transparent_containers: HashSet<ConceptId>,
+        known_agents: HashSet<ConceptId>,
+        scoped_beliefs: HashMap<(BeliefScope, ConceptId, SemanticRelationKind), AgentBeliefEntry>,
+        world_truth: HashMap<(ConceptId, SemanticRelationKind), WorldTruthEntry>,
+        trust_profiles: HashMap<ConceptId, AgentTrustProfile>,
+        speaker_claims: HashMap<(ConceptId, SemanticRelationKind), Vec<SpeakerClaim>>,
+        speaker_prosody: HashMap<ConceptId, Vec<(u64, ProsodyObservation)>>,
+        voice_imitation_consents: HashMap<ConceptId, VoiceImitationConsent>,
+        agent_known_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
+        agent_unknown_concepts: BTreeMap<ConceptId, BTreeSet<ConceptId>>,
+    }
 
 impl EpistemicWorldState {
     /// Returns `true` when no epistemic beliefs, agents, or trust profiles have been recorded.
@@ -1030,97 +1019,173 @@ impl EpistemicWorldState {
         None
     }
 
-    /// Read-only structural evidence counts and anchor `ConceptId`s for `M140-4` Invariant-4-safe
-    /// epistemic / ToM abstract concept induction (zero `AffectModule` reads).
-    pub fn epistemic_motif_evidence(&self) -> EpistemicMotifEvidence {
-        let mut false_belief_anchors: BTreeSet<ConceptId> = BTreeSet::new();
-        let mut false_belief_support = 0usize;
-        let mut by_fact_targets: HashMap<(ConceptId, SemanticRelationKind), BTreeMap<ConceptId, BTreeSet<ConceptId>>> =
-            HashMap::new();
-        let mut conflict_anchors: BTreeSet<ConceptId> = BTreeSet::new();
-        let mut conflict_support = 0usize;
+    /// Projects live DEL / Subjective Logic / `M80` prosody / `SelfModel` state for
+    /// `(speaker, subject, relation)` into a pure-domain [`EpistemicEpisode`] (`M148-2`,
+    /// **zero `AffectModule` reads**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_epistemic_episode(
+        &self,
+        episode_id: u64,
+        speaker: ConceptId,
+        listener: Option<ConceptId>,
+        subject: ConceptId,
+        relation: SemanticRelationKind,
+        self_model: Option<&SelfModel>,
+        causal_intent_edges: Vec<(ConceptId, SemanticRelationKind, ConceptId)>,
+    ) -> EpistemicEpisode {
+        let mut world_facts = Vec::new();
+        let mut container_transparent = false;
+        let mut speaker_room = self.agent_locations.get(&speaker).copied();
+        if let Some(wt) = self.world_truth.get(&(subject, relation)) {
+            world_facts.push(EpistemicWorldFact {
+                subject,
+                relation,
+                target: wt.target,
+                opinion: wt.opinion,
+                conflict_detected: wt.conflict_detected,
+            });
+            if self.transparent_containers.contains(&wt.target)
+                || self.transparent_containers.contains(&wt.initial_target)
+            {
+                container_transparent = true;
+            }
+            if let Some(c_room) = self.container_rooms.get(&wt.target) {
+                if speaker_room.is_none() {
+                    speaker_room = None;
+                } else if speaker_room != Some(*c_room) {
+                    // Speaker is outside the room containing the target container.
+                }
+            }
+        }
+        let agent_exited_room = self
+            .world_truth
+            .get(&(subject, relation))
+            .and_then(|wt| self.container_rooms.get(&wt.target))
+            .is_some_and(|c_room| speaker_room != Some(*c_room));
 
+        let mut scoped_beliefs = Vec::new();
+        let mut by_target_agents: HashMap<ConceptId, BTreeSet<ConceptId>> = HashMap::new();
+        let mut echo_propagation = false;
         for entry in self.scoped_beliefs.values() {
-            if let BeliefScope::Agent(agent) = entry.scope {
-                if let Some(wt) = self.world_truth.get(&(entry.subject, entry.relation)) {
-                    if wt.target != entry.target {
-                        false_belief_support += 1;
-                        false_belief_anchors.insert(agent);
-                        false_belief_anchors.insert(entry.subject);
-                        false_belief_anchors.insert(entry.target);
-                        false_belief_anchors.insert(wt.target);
-                    }
+            if entry.subject == subject && entry.relation == relation {
+                if entry.source_agent.is_some() && entry.source_agent != Some(speaker) {
+                    echo_propagation = true;
                 }
-                by_fact_targets
-                    .entry((entry.subject, entry.relation))
-                    .or_default()
-                    .entry(entry.target)
-                    .or_default()
-                    .insert(agent);
+                if let BeliefScope::Agent(ag) = entry.scope {
+                    by_target_agents.entry(entry.target).or_default().insert(ag);
+                }
+                scoped_beliefs.push(EpistemicBeliefRecord {
+                    scope: entry.scope,
+                    subject: entry.subject,
+                    relation: entry.relation,
+                    target: entry.target,
+                    opinion: entry.opinion,
+                    source_agent: entry.source_agent,
+                });
+            }
+        }
+        let multi_agent_consensus = by_target_agents.values().any(|s| s.len() >= 2);
+
+        let mut claims = Vec::new();
+        if let Some(list) = self.speaker_claims.get(&(subject, relation)) {
+            for &(sp, tgt, ep) in list {
+                claims.push(EpistemicClaimRecord {
+                    speaker: sp,
+                    listener: if sp == speaker { listener } else { Some(speaker) },
+                    subject,
+                    relation,
+                    claimed_target: tgt,
+                    observed_epoch: ep,
+                });
             }
         }
 
-        let mut consensus_anchors: BTreeSet<ConceptId> = BTreeSet::new();
-        let mut consensus_support = 0usize;
-        for ((subj, _rel), tgt_map) in &by_fact_targets {
-            for (tgt, agents) in tgt_map {
-                if agents.len() >= 2 {
-                    consensus_support += 1;
-                    consensus_anchors.insert(*subj);
-                    consensus_anchors.insert(*tgt);
-                    for &ag in agents {
-                        consensus_anchors.insert(ag);
-                    }
-                }
-            }
-        }
+        let trust_profiles: Vec<AgentTrustProfile> = self.trust_profiles.values().cloned().collect();
+        let prosody_arousal_delta = self
+            .speaker_prosody
+            .get(&speaker)
+            .and_then(|list| list.last())
+            .map(|(_, obs)| obs.arousal.abs())
+            .unwrap_or(0.0);
+        let (failed_cal, _inactive_caps) = self_model
+            .map(SelfModel::abstention_gap_summary)
+            .unwrap_or((0, 0));
+        let unk_count = self
+            .agent_unknown_concepts
+            .values()
+            .map(BTreeSet::len)
+            .sum::<usize>();
+        let self_model_gap_count = failed_cal.saturating_add(unk_count);
+        let self_model_uncertainty = self
+            .world_truth
+            .get(&(subject, relation))
+            .map(|wt| wt.opinion.uncertainty)
+            .unwrap_or(if self_model_gap_count > 0 { 0.65 } else { 0.15 });
+        let agent_observed_truth = match (
+            self.scoped_beliefs
+                .get(&(BeliefScope::Agent(speaker), subject, relation)),
+            self.world_truth.get(&(subject, relation)),
+        ) {
+            (Some(b), Some(wt)) => b.target == wt.target && b.source_agent.is_none(),
+            _ => container_transparent || !agent_exited_room,
+        };
 
-        for (&(subj, _rel), wt) in &self.world_truth {
-            if wt.conflict_detected {
-                conflict_support += 1;
-                conflict_anchors.insert(subj);
-                conflict_anchors.insert(wt.target);
-            }
+        EpistemicEpisode {
+            id: episode_id,
+            speaker,
+            listener,
+            subject,
+            relation,
+            world_facts,
+            scoped_beliefs,
+            claims,
+            trust_profiles,
+            causal_intent_edges,
+            prosody_arousal_delta,
+            self_model_gap_count,
+            self_model_uncertainty,
+            agent_exited_room,
+            container_transparent,
+            agent_observed_truth,
+            multi_agent_consensus,
+            echo_propagation,
         }
-        for (&(subj, _rel), claims) in &self.speaker_claims {
-            let distinct_targets: BTreeSet<ConceptId> =
-                claims.iter().map(|c| c.1).collect();
-            let distinct_speakers: BTreeSet<ConceptId> =
-                claims.iter().map(|c| c.0).collect();
-            if distinct_targets.len() >= 2 && distinct_speakers.len() >= 2 {
-                conflict_support += 1;
-                conflict_anchors.insert(subj);
-                for t in distinct_targets {
-                    conflict_anchors.insert(t);
-                }
-                for s in distinct_speakers {
-                    conflict_anchors.insert(s);
-                }
-            }
-        }
+    }
 
-        let mut unknown_anchors: BTreeSet<ConceptId> = BTreeSet::new();
-        let mut unknown_support = 0usize;
-        for (&agent, cids) in &self.agent_unknown_concepts {
-            if !cids.is_empty() {
-                unknown_anchors.insert(agent);
-                for &cid in cids {
-                    unknown_anchors.insert(cid);
-                    unknown_support += 1;
-                }
+    /// Deterministically enumerates all active `(speaker, subject, relation)` scenarios in
+    /// [`EpistemicWorldState`] as [`EpistemicEpisode`]s (`M148-2`, zero `AffectModule` reads).
+    pub fn extract_epistemic_episodes(
+        &self,
+        self_model: Option<&SelfModel>,
+        causal_intent_edges: &[(ConceptId, SemanticRelationKind, ConceptId)],
+    ) -> Vec<EpistemicEpisode> {
+        let mut keys: BTreeMap<(ConceptId, ConceptId, u8), SemanticRelationKind> = BTreeMap::new();
+        for entry in self.scoped_beliefs.values() {
+            if let BeliefScope::Agent(ag) = entry.scope {
+                keys.insert((ag, entry.subject, entry.relation as u8), entry.relation);
             }
         }
-
-        (
-            false_belief_anchors.into_iter().take(16).collect(),
-            false_belief_support,
-            consensus_anchors.into_iter().take(16).collect(),
-            consensus_support,
-            conflict_anchors.into_iter().take(16).collect(),
-            conflict_support,
-            unknown_anchors.into_iter().take(16).collect(),
-            unknown_support,
-        )
+        for (&(subj, rel), claims) in &self.speaker_claims {
+            for &(sp, _, _) in claims {
+                keys.insert((sp, subj, rel as u8), rel);
+            }
+        }
+        let mut agents: Vec<ConceptId> = self.known_agents.iter().copied().collect();
+        agents.sort_by_key(|c| c.0);
+        let mut out = Vec::with_capacity(keys.len());
+        for (idx, ((sp, subj, _), rel)) in keys.into_iter().enumerate() {
+            let listener = agents.iter().copied().find(|&a| a != sp);
+            out.push(self.to_epistemic_episode(
+                (idx as u64) + 1,
+                sp,
+                listener,
+                subj,
+                rel,
+                self_model,
+                causal_intent_edges.to_vec(),
+            ));
+        }
+        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1352,14 +1417,14 @@ mod tests {
             },
         ];
         let sid = mem
-            .procedural_skills_mut()
+            .concept_programs_mut()
             .compile_trace_to_skill("cbor_test_skill", &trace, 1)
             .expect("compile");
         let path = std::env::temp_dir().join("neuroaxis_test_m63_skills_cbor.cbor");
         mem.save_cbor(&path).expect("save cbor");
         let loaded = crate::AssociativeMemory::load_cbor(&path).expect("load cbor");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.procedural_skills().len(), 1);
-        assert_eq!(loaded.procedural_skills().skills[0].id, sid);
+        assert_eq!(loaded.concept_programs().procedural_skill_count(), 1);
+        assert!(loaded.concept_programs().skill_by_id(sid).is_some());
     }
 }

@@ -2782,6 +2782,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         }
     }
 

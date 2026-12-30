@@ -138,6 +138,8 @@ fn mk_prog(
         created_epoch: 1,
         success_snapshots: successes,
         counterexamples,
+        procedural_skill: None,
+        relational_motif: None,
     }
 }
 

@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashSet};
 
 use neuroaxis_core::{
-    CausalHypothesis, CausalPosterior, ConceptId, GroundedActionStep, GroundedAtom,
-    InterventionAction, ProceduralSkillLibrary, SelfModel, SemanticRelationKind,
+    CausalHypothesis, CausalPosterior, ConceptId, ConceptProgramLibrary, GroundedActionStep,
+    GroundedAtom, InterventionAction, SelfModel, SemanticRelationKind,
     cosine_similarity, deterministic_unit_vec, l2_normalize, select_best_intervention,
     update_causal_posterior,
 };
@@ -337,7 +337,7 @@ pub fn compute_goal_delta_512d(
 }
 
 /// Best-first hierarchical planner combining primitive operators with compiled reusable skills
-/// from [`ProceduralSkillLibrary`] under explicit deliberation cost `η > 0` (`Harb 2018`, `R-131`).
+/// from [`ConceptProgramLibrary`] under explicit deliberation cost `η > 0` (`Harb 2018`, `R-131`).
 ///
 /// Each primitive step costs `1.0 + η`; each compiled `k`-step skill costs `k + η` in a SINGLE
 /// decision/node expansion, cutting search depth and deliberation overhead on compositional goals.
@@ -345,7 +345,7 @@ pub fn plan_symbolic_task(
     initial_state: &BTreeSet<GroundedAtom>,
     goal_atoms: &[GroundedAtom],
     primitive_ops: &[PrimitiveOp],
-    skill_lib: Option<&mut ProceduralSkillLibrary>,
+    skill_lib: Option<&mut ConceptProgramLibrary>,
     max_nodes: usize,
     deliberation_cost_eta: f32,
     epoch: u64,
@@ -374,7 +374,7 @@ pub fn plan_symbolic_task_guided(
     initial_state: &BTreeSet<GroundedAtom>,
     goal_atoms: &[GroundedAtom],
     primitive_ops: &[PrimitiveOp],
-    mut skill_lib: Option<&mut ProceduralSkillLibrary>,
+    mut skill_lib: Option<&mut ConceptProgramLibrary>,
     memory: &AssociativeMemory,
     max_nodes: usize,
     deliberation_cost_eta: f32,
@@ -382,7 +382,10 @@ pub fn plan_symbolic_task_guided(
     epoch: u64,
 ) -> SymbolicPlanOutcome {
     let k = top_k_skills.max(1);
-    let lib_len = skill_lib.as_deref().map(|l| l.skills.len()).unwrap_or(0);
+    let lib_len = skill_lib
+        .as_deref()
+        .map(ConceptProgramLibrary::procedural_skill_count)
+        .unwrap_or(0);
     if lib_len <= k {
         return plan_symbolic_task(
             initial_state,
@@ -399,13 +402,17 @@ pub fn plan_symbolic_task_guided(
     let skill_vecs: Vec<Vec<f32>> = skill_lib
         .as_deref()
         .map(|lib| {
-            lib.skills
+            lib.programs
                 .iter()
-                .map(|sk| {
-                    if sk.effect_delta_vec.len() == dim {
-                        sk.effect_delta_vec.clone()
+                .map(|prog| {
+                    if let Some(ref sk) = prog.procedural_skill {
+                        if sk.effect_delta_vec.len() == dim {
+                            sk.effect_delta_vec.clone()
+                        } else {
+                            memory.compute_skill_effect_delta_vec(sk)
+                        }
                     } else {
-                        memory.compute_skill_effect_delta_vec(sk)
+                        Vec::new()
                     }
                 })
                 .collect()
@@ -447,7 +454,7 @@ fn plan_symbolic_task_inner(
     initial_state: &BTreeSet<GroundedAtom>,
     goal_atoms: &[GroundedAtom],
     primitive_ops: &[PrimitiveOp],
-    mut skill_lib: Option<&mut ProceduralSkillLibrary>,
+    mut skill_lib: Option<&mut ConceptProgramLibrary>,
     guidance_mem: Option<&AssociativeMemory>,
     guidance_vecs: Option<(&[Vec<f32>], usize)>,
     max_nodes: usize,
@@ -503,15 +510,17 @@ fn plan_symbolic_task_inner(
             {
                 let delta_z = compute_goal_delta_512d(&cur.state, goal_atoms, mem);
                 let mut scored: Vec<(usize, f32, u8, u64)> = lib
-                    .skills
+                    .programs
                     .iter()
                     .enumerate()
-                    .map(|(i, sk)| {
+                    .filter_map(|(i, prog)| {
+                        let sk = prog.procedural_skill.as_ref()?;
                         let sim = vecs
                             .get(i)
+                            .filter(|v| !v.is_empty())
                             .map(|v| cosine_similarity(&delta_z, v))
                             .unwrap_or(0.0);
-                        (i, sim, sk.abstraction_level, sk.id)
+                        Some((i, sim, sk.abstraction_level, sk.id))
                     })
                     .collect();
                 scored.sort_by(|a, b| {
@@ -618,7 +627,7 @@ fn plan_symbolic_task_inner(
 /// Solves an imagined goal offline from known primitives and keeps the plan as a rehearsed skill
 /// (`M114`). Thinking can afford a far larger `max_nodes` than acting.
 pub fn rehearse_skill_in_imagination(
-    library: &mut ProceduralSkillLibrary,
+    library: &mut ConceptProgramLibrary,
     imagined_state: &BTreeSet<GroundedAtom>,
     goal_atoms: &[GroundedAtom],
     primitive_ops: &[PrimitiveOp],
@@ -736,7 +745,7 @@ mod tests {
             },
         ];
         let sid = mem
-            .procedural_skills_mut()
+            .concept_programs_mut()
             .compile_trace_to_skill("open_door", &train_trace, 1)
             .expect("skill");
         let skill_cid = mem
@@ -772,7 +781,7 @@ mod tests {
             &init,
             &goal,
             &ops,
-            Some(mem.procedural_skills_mut()),
+            Some(mem.concept_programs_mut()),
             50,
             0.45,
             2,
@@ -784,7 +793,7 @@ mod tests {
         assert!(!outcome.actions[0].add.is_empty());
 
         // Unfold abstract step into primitive sequence and execute it to reach the goal.
-        let unfolded = unfold_grounded_step(mem.procedural_skills(), &outcome.actions[0], 8);
+        let unfolded = unfold_grounded_step(mem.concept_programs(), &outcome.actions[0], 8);
         assert_eq!(unfolded, vec![(fetch, vec![door2]), (unlock, vec![door2])]);
         let mut state = init.clone();
         for (act_k, act_args) in unfolded {
@@ -824,9 +833,9 @@ mod tests {
 
         let dim = DEFAULT_CONCEPT_DIM;
         let mem = AssociativeMemory::new(dim);
-        let mut lib = ProceduralSkillLibrary {
+        let mut lib = ConceptProgramLibrary {
             max_skills: 128,
-            ..ProceduralSkillLibrary::default()
+            ..ConceptProgramLibrary::default()
         };
 
         let p_start = ConceptId(20_000);
@@ -837,7 +846,7 @@ mod tests {
         let a_step2 = ConceptId(20_201);
 
         // Two relevant skills forming a 2-step skill chain p_start -> p_mid -> p_goal.
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 1,
             name: "s_rel_1".into(),
             num_params: 1,
@@ -853,7 +862,7 @@ mod tests {
             mdl_gain: 1.0,
             effect_delta_vec: Vec::new(),
         });
-        lib.skills.push(ProceduralSkill {
+        lib.push_procedural_skill(ProceduralSkill {
             id: 2,
             name: "s_rel_2".into(),
             num_params: 1,
@@ -874,7 +883,7 @@ mod tests {
         for d in 0..50u32 {
             let dp_pre = ConceptId(21_000 + d * 2);
             let dp_add = ConceptId(21_001 + d * 2);
-            lib.skills.push(ProceduralSkill {
+            lib.push_procedural_skill(ProceduralSkill {
                 id: 10 + d as u64,
                 name: format!("distractor_{d}"),
                 num_params: 1,
@@ -893,8 +902,12 @@ mod tests {
         }
 
         // Pre-populate effect_delta_vec via AssociativeMemory.
-        for sk in &mut lib.skills {
-            sk.effect_delta_vec = mem.compute_skill_effect_delta_vec(sk);
+        for prog in &mut lib.programs {
+            if let Some(ref mut sk) = prog.procedural_skill {
+                let v = mem.compute_skill_effect_delta_vec(sk);
+                sk.effect_delta_vec = v.clone();
+                prog.effect_delta_vec = v;
+            }
         }
         let mut init = BTreeSet::new();
         init.insert(GroundedAtom { predicate: p_start, args: vec![ent] });

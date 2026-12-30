@@ -34,8 +34,8 @@ use neuroaxis_core::{
     CategoryId, ConceptExpr, ConceptId, ConceptNode, ConceptProgram, ConceptProgramLibrary,
     EmergentCategory,
     EpisodeRoles, EvalBudget, HumanCorrectionReport, HumanProgramCorrection, LanguageTag,
-    ModalityId, PartOfSpeech, ProceduralSkill, ProceduralSkillLibrary, ProgramHost, ProgramTrace,
-    RelationalAbstraction, RepairConfig, RepairReport, SemanticCategory, SemanticRelationKind,
+    ModalityId, PartOfSpeech, ProceduralSkill, ProgramHost, ProgramTrace,
+    RepairConfig, RepairReport, SemanticCategory, SemanticRelationKind,
     StitchConfig, StitchConsolidationReport, blend_unit_vecs, cosine_similarity,
     deterministic_unit_vec, english_lemma_candidates_with_pos, l2_norm, l2_normalize,
     normalize_token, portuguese_lemma_candidates_with_pos, repair_concept_programs_in_sleep,
@@ -979,13 +979,9 @@ struct AssociativeMemorySnapshot {
     #[serde(default)]
     epistemic_snapshot: Option<EpistemicWorldSnapshot>,
     #[serde(default)]
-    procedural_skills: Option<ProceduralSkillLibrary>,
-    #[serde(default)]
     learned_morphology_suffixes: Option<HashMap<LanguageTag, Vec<String>>>,
     #[serde(default)]
     speaker_memory: Option<SpeakerMemory>,
-    #[serde(default)]
-    relational_abstractions: Vec<RelationalAbstraction>,
     #[serde(default)]
     concept_programs: Option<ConceptProgramLibrary>,
     #[serde(default)]
@@ -1015,8 +1011,6 @@ struct MemoryChangeTracker {
     dirty_quarantine: HashSet<ConceptId>,
     chapters_cursor: usize,
     chapters_override_needed: bool,
-    procedural_skills_dirty: bool,
-    relational_abstractions_dirty: bool,
     concept_programs_dirty: bool,
     epistemic_dirty: bool,
     needs_compaction: bool,
@@ -1044,8 +1038,6 @@ impl Default for MemoryChangeTracker {
             dirty_quarantine: HashSet::new(),
             chapters_cursor: 0,
             chapters_override_needed: false,
-            procedural_skills_dirty: false,
-            relational_abstractions_dirty: false,
             concept_programs_dirty: false,
             epistemic_dirty: false,
             needs_compaction: false,
@@ -1321,15 +1313,11 @@ pub struct AssociativeMemory {
     cold_archive_path: Option<PathBuf>,
     /// Multi-agent epistemic belief state & speaker trust vigilance (`M62`, CBOR/WAL backwards-compatible).
     epistemic_state: EpistemicWorldState,
-    /// Utility-pruned reusable procedural skill library (`M63`, CBOR/WAL backwards-compatible).
-    procedural_skills: ProceduralSkillLibrary,
     /// Data-driven per-language morphology suffixes registered by unsupervised immersion (`M65b`).
     learned_morphology_suffixes: HashMap<LanguageTag, Vec<String>>,
     /// Detached Plane-3 speaker identity memory (`M79`, `AUDIO-1`).
     speaker_memory: SpeakerMemory,
-    /// MDL-gated invented relational predicates and property bundles (`M125-6`).
-    relational_abstractions: Vec<RelationalAbstraction>,
-    /// Unified dual-faced `ConceptProgram` AST library (`M128-1`, CBOR/WAL backwards-compatible).
+    /// Unified dual-faced `ConceptProgram` AST library (`M128-1`, `M148-2` single canonical store).
     concept_programs: ConceptProgramLibrary,
     /// Declarative & sleep-induced cross-lingual derivational suffix bridges (`M137`).
     cross_lingual_suffix_bridges: Vec<CrossLingualSuffixBridge>,
@@ -1387,10 +1375,8 @@ impl AssociativeMemory {
             episodic_compression_cfg: EpisodicCompressionConfig::default(),
             cold_archive_path: None,
             epistemic_state: EpistemicWorldState::default(),
-            procedural_skills: ProceduralSkillLibrary::default(),
             learned_morphology_suffixes: HashMap::new(),
             speaker_memory: SpeakerMemory::default(),
-            relational_abstractions: Vec::new(),
             concept_programs: ConceptProgramLibrary::default(),
             cross_lingual_suffix_bridges: Vec::new(),
             hopfield_step_bank: HopfieldStepBank {
@@ -1492,39 +1478,28 @@ impl AssociativeMemory {
         candidates
     }
 
-    /// Returns a read-only reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
-    pub fn procedural_skills(&self) -> &ProceduralSkillLibrary {
-        &self.procedural_skills
-    }
-
-    /// Returns a mutable reference to the reusable [`ProceduralSkillLibrary`] (`M63`).
-    pub fn procedural_skills_mut(&mut self) -> &mut ProceduralSkillLibrary {
-        self.change_tracker.procedural_skills_dirty = true;
-        &mut self.procedural_skills
-    }
-
     /// Runs Sleep-time Wake-Sleep MDL compression with trace rewriting and `ConceptId`
-    /// reification, followed by `Minton (1990)` low-utility pruning (`M125-5`).
+    /// reification, followed by `Minton (1990)` low-utility pruning (`M125-5`, unified in `M148-2`).
     ///
-    /// Drains `wake_trace_buffer`, mints nameless abstraction `ConceptId`s for accepted skills,
-    /// retains partially-compressed traces (`len >= 2`) for higher-order compression on later
-    /// sleeps, and returns `(admitted_skill_ids, pruned_count)`.
+    /// Drains `concept_programs.wake_action_traces`, mints nameless abstraction `ConceptId`s for
+    /// accepted skills, retains partially-compressed traces (`len >= 2`) for higher-order
+    /// compression on later sleeps, and returns `(admitted_skill_ids, pruned_count)`.
     pub fn consolidate_procedural_skills_mdl(&mut self, epoch: u64) -> (Vec<u64>, usize) {
-        let mut lib = std::mem::take(&mut self.procedural_skills);
+        let mut lib = std::mem::take(&mut self.concept_programs);
         let mut traces: Vec<Vec<neuroaxis_core::GroundedActionStep>> =
-            lib.wake_trace_buffer.drain(..).collect();
+            lib.wake_action_traces.drain(..).collect();
         let admitted = lib.extract_common_subskills_mdl(&mut traces, epoch, |children| {
             self.mint_abstraction_concept(children, None, epoch).ok()
         });
         for tr in traces {
             if tr.len() >= 2 {
-                let _ = lib.record_wake_trace(tr, false);
+                let _ = lib.record_wake_action_trace(tr, false);
             }
         }
         let pruned = lib.prune_low_utility_in_sleep(epoch, 200);
-        self.procedural_skills = lib;
+        self.concept_programs = lib;
         self.refresh_skill_effect_delta_vecs();
-        self.change_tracker.procedural_skills_dirty = true;
+        self.change_tracker.concept_programs_dirty = true;
         (admitted, pruned)
     }
 
@@ -1626,7 +1601,7 @@ impl AssociativeMemory {
     }
 
     /// Reifies a [`ProceduralSkill`] into a first-class nameless `ConceptId` in this memory
-    /// (`M125-4`), returning the existing `concept_id` if already bound.
+    /// (`M125-4`, unified in `M148-2`), returning the existing `concept_id` if already bound.
     /// Also computes and stores the skill's `512d` effect-delta recognition vector (`M125-6`).
     pub fn reify_procedural_skill(
         &mut self,
@@ -1634,35 +1609,43 @@ impl AssociativeMemory {
         compositional_vec: Option<&[f32]>,
         epoch: u64,
     ) -> Result<Option<ConceptId>, MemoryError> {
-        let Some(skill) = self.procedural_skills.skill_by_id(skill_id).cloned() else {
+        let Some(skill) = self.concept_programs.skill_by_id(skill_id).cloned() else {
             return Ok(None);
         };
         let effect_delta = self.compute_skill_effect_delta_vec(&skill);
         if let Some(existing) = skill.concept_id {
-            if let Some(sk_mut) = self
-                .procedural_skills
-                .skills
+            if let Some(prog) = self
+                .concept_programs
+                .programs
                 .iter_mut()
-                .find(|s| s.id == skill_id)
+                .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == skill_id))
             {
-                if sk_mut.effect_delta_vec.len() != self.dim {
-                    sk_mut.effect_delta_vec = effect_delta;
+                if prog.effect_delta_vec.len() != self.dim {
+                    prog.effect_delta_vec = effect_delta.clone();
+                }
+                if let Some(ref mut sk_mut) = prog.procedural_skill {
+                    if sk_mut.effect_delta_vec.len() != self.dim {
+                        sk_mut.effect_delta_vec = effect_delta;
+                    }
                 }
             }
             return Ok(Some(existing));
         }
         let children: Vec<ConceptId> = skill.steps.iter().map(|s| s.action_kind).collect();
         let cid = self.mint_abstraction_concept(&children, compositional_vec, epoch)?;
-        let _ = self.procedural_skills.bind_skill_concept(skill_id, cid);
-        if let Some(sk_mut) = self
-            .procedural_skills
-            .skills
+        let _ = self.concept_programs.bind_skill_concept(skill_id, cid);
+        if let Some(prog) = self
+            .concept_programs
+            .programs
             .iter_mut()
-            .find(|s| s.id == skill_id)
+            .find(|p| p.procedural_skill.as_ref().is_some_and(|s| s.id == skill_id))
         {
-            sk_mut.effect_delta_vec = effect_delta;
+            prog.effect_delta_vec = effect_delta.clone();
+            if let Some(ref mut sk_mut) = prog.procedural_skill {
+                sk_mut.effect_delta_vec = effect_delta;
+            }
         }
-        self.change_tracker.procedural_skills_dirty = true;
+        self.change_tracker.concept_programs_dirty = true;
         Ok(Some(cid))
     }
 
@@ -1714,59 +1697,61 @@ impl AssociativeMemory {
     /// Refreshes `effect_delta_vec` for every skill whose vector is missing or wrong dimension (`M125-6`).
     pub fn refresh_skill_effect_delta_vecs(&mut self) {
         let updates: Vec<(usize, Vec<f32>)> = self
-            .procedural_skills
-            .skills
+            .concept_programs
+            .programs
             .iter()
             .enumerate()
-            .filter(|(_, sk)| sk.effect_delta_vec.len() != self.dim)
-            .map(|(i, sk)| (i, self.compute_skill_effect_delta_vec(sk)))
+            .filter_map(|(i, p)| {
+                let sk = p.procedural_skill.as_ref()?;
+                (sk.effect_delta_vec.len() != self.dim || p.effect_delta_vec.len() != self.dim)
+                    .then(|| (i, self.compute_skill_effect_delta_vec(sk)))
+            })
             .collect();
         let had_updates = !updates.is_empty();
         for (i, vec) in updates {
-            if let Some(sk) = self.procedural_skills.skills.get_mut(i) {
-                sk.effect_delta_vec = vec;
+            if let Some(prog) = self.concept_programs.programs.get_mut(i) {
+                prog.effect_delta_vec = vec.clone();
+                if let Some(ref mut sk) = prog.procedural_skill {
+                    sk.effect_delta_vec = vec;
+                }
             }
         }
         if had_updates {
-            self.change_tracker.procedural_skills_dirty = true;
+            self.change_tracker.concept_programs_dirty = true;
         }
     }
 
-    /// Returns all invented [`RelationalAbstraction`]s (`M125-6`).
-    pub fn relational_abstractions(&self) -> &[RelationalAbstraction] {
-        &self.relational_abstractions
+    /// Returns all invented relational [`ConceptProgram`]s inside the unified library (`M148-2`).
+    pub fn relational_programs(&self) -> Vec<&ConceptProgram> {
+        self.concept_programs.relational_programs().collect()
     }
 
-    /// Finds an invented [`RelationalAbstraction`] by its minted `ConceptId` (`M125-6`).
-    pub fn relational_abstraction_by_concept_id(
-        &self,
-        cid: ConceptId,
-    ) -> Option<&RelationalAbstraction> {
+    /// Finds an invented relational [`ConceptProgram`] by canonical `ConceptId` (`M148-2`).
+    pub fn relational_program_by_concept_id(&self, cid: ConceptId) -> Option<&ConceptProgram> {
         let canon = self.canonical_id(cid);
-        self.relational_abstractions
-            .iter()
-            .find(|a| self.canonical_id(a.concept_id) == canon)
+        self.concept_programs
+            .relational_programs()
+            .find(|p| self.canonical_id(p.concept_id) == canon)
     }
 
-    /// Registers a newly invented [`RelationalAbstraction`], deduplicating by `motif` and `concept_id` (`M125-6`).
-    pub fn register_relational_abstraction(&mut self, abs: RelationalAbstraction) -> bool {
-        let canon = self.canonical_id(abs.concept_id);
-        let duplicate = self
-            .relational_abstractions
-            .iter()
-            .any(|existing| existing.motif == abs.motif || self.canonical_id(existing.concept_id) == canon);
-        if duplicate {
+    /// Registers a newly invented relational [`ConceptProgram`], deduplicating by motif and `concept_id`.
+    pub fn register_relational_program(&mut self, program: ConceptProgram) -> bool {
+        let canon = self.canonical_id(program.concept_id);
+        let Some(ref motif) = program.relational_motif else {
+            return false;
+        };
+        let dup = self.concept_programs.relational_programs().any(|existing| {
+            existing.relational_motif.as_ref() == Some(motif)
+                || self.canonical_id(existing.concept_id) == canon
+        });
+        if dup {
             return false;
         }
-        self.relational_abstractions.push(abs);
-        self.change_tracker.relational_abstractions_dirty = true;
-        true
-    }
-
-    /// Replaces the full list of invented [`RelationalAbstraction`]s (used for atomic sleep rollback).
-    pub fn set_relational_abstractions(&mut self, abs: Vec<RelationalAbstraction>) {
-        self.relational_abstractions = abs;
-        self.change_tracker.relational_abstractions_dirty = true;
+        let ok = self.concept_programs.register_relational_program(program);
+        if ok {
+            self.change_tracker.concept_programs_dirty = true;
+        }
+        ok
     }
 
     /// Read-only view of the `M129k-2` Modern Hopfield step bank & Hebbian operator graph.
@@ -6871,20 +6856,12 @@ impl AssociativeMemory {
         }
     }
 
-    /// Returns `true` when `cid` is an invented abstraction (program, procedural skill, or
-    /// relational abstraction) reified inside `AssociativeMemory` (`M137`).
+    /// Returns `true` when `cid` is an invented abstraction inside the unified
+    /// `ConceptProgramLibrary` (`M137`, `M148-2`).
     pub fn is_invented_abstraction(&self, cid: ConceptId) -> bool {
         let c = self.canonical_id(cid);
         self.concept_programs.get(c).is_some()
-            || self
-                .procedural_skills
-                .skills
-                .iter()
-                .any(|s| s.concept_id == Some(c))
-            || self
-                .relational_abstractions
-                .iter()
-                .any(|ra| ra.concept_id == c)
+            || self.concept_programs.skill_by_concept_id(c).is_some()
     }
 
     /// Returns `true` for generic meta-ontology root nouns excluded from emergent categories (`M137`).
@@ -7673,12 +7650,8 @@ impl AssociativeMemory {
             }
 
             // 7. Record canonical merge alias, graduate from quarantine & remap identity_evidence
-            //    plus ConceptProgram, ProceduralSkill, and RelationalAbstraction references (`M137`).
+            //    plus unified ConceptProgramLibrary references (`M137`, `M148-2`).
             self.concept_programs.remap_concept_id(absorbed, keep);
-            self.procedural_skills.remap_concept_id(absorbed, keep);
-            for ra in &mut self.relational_abstractions {
-                ra.remap_concept_id(absorbed, keep);
-            }
             self.speaker_memory.remap_concept_id(absorbed, keep);
             self.epistemic_state.remap_agent_id(absorbed, keep);
             self.change_tracker.epistemic_dirty = true;
@@ -10210,11 +10183,6 @@ impl AssociativeMemory {
             } else {
                 Some(self.epistemic_state.to_snapshot())
             },
-            procedural_skills: if self.procedural_skills.is_empty() {
-                None
-            } else {
-                Some(self.procedural_skills.clone())
-            },
             learned_morphology_suffixes: if self.learned_morphology_suffixes.is_empty() {
                 None
             } else {
@@ -10225,11 +10193,7 @@ impl AssociativeMemory {
             } else {
                 Some(self.speaker_memory.clone())
             },
-            relational_abstractions: self.relational_abstractions.clone(),
-            concept_programs: if self.concept_programs.programs.is_empty()
-                && self.concept_programs.wake_traces.is_empty()
-                && self.concept_programs.refuted_tombstones.is_empty()
-            {
+            concept_programs: if self.concept_programs.is_empty() {
                 None
             } else {
                 Some(self.concept_programs.clone())
@@ -10463,10 +10427,8 @@ impl AssociativeMemory {
                 .epistemic_snapshot
                 .map(EpistemicWorldState::from_snapshot)
                 .unwrap_or_default(),
-            procedural_skills: snap.procedural_skills.unwrap_or_default(),
             learned_morphology_suffixes: snap.learned_morphology_suffixes.unwrap_or_default(),
             speaker_memory: snap.speaker_memory.unwrap_or_default(),
-            relational_abstractions: snap.relational_abstractions,
             concept_programs: snap.concept_programs.unwrap_or_default(),
             cross_lingual_suffix_bridges: snap.cross_lingual_suffix_bridges,
             hopfield_step_bank: snap.hopfield_step_bank.unwrap_or(HopfieldStepBank {
@@ -10956,14 +10918,6 @@ impl AssociativeMemory {
             (None, self.episodic_chapters[start..].to_vec())
         };
 
-        let procedural_skills_override = self
-            .change_tracker
-            .procedural_skills_dirty
-            .then(|| self.procedural_skills.clone());
-        let relational_abstractions_override = self
-            .change_tracker
-            .relational_abstractions_dirty
-            .then(|| self.relational_abstractions.clone());
         let concept_programs_override = self
             .change_tracker
             .concept_programs_dirty
@@ -10999,8 +10953,6 @@ impl AssociativeMemory {
             appended_chapters,
             chapters_override,
             total_evicted_episodes: self.total_evicted_episodes,
-            procedural_skills_override,
-            relational_abstractions_override,
             concept_programs_override,
             epistemic_snapshot_override,
         }
@@ -11207,12 +11159,6 @@ impl AssociativeMemory {
             .total_evicted_episodes
             .max(frame.total_evicted_episodes);
 
-        if let Some(ref skills) = frame.procedural_skills_override {
-            self.procedural_skills = skills.clone();
-        }
-        if let Some(ref rel_abs) = frame.relational_abstractions_override {
-            self.relational_abstractions = rel_abs.clone();
-        }
         if let Some(ref progs) = frame.concept_programs_override {
             self.concept_programs = progs.clone();
         }
@@ -17016,7 +16962,7 @@ mod m97_priming_tests {
         let p_out = ConceptId(502);
         let x = ConceptId(600);
         let sid = mem
-            .procedural_skills_mut()
+            .concept_programs_mut()
             .compile_trace_to_skill(
                 "abs_fetch_unlock",
                 &[
@@ -17043,7 +16989,7 @@ mod m97_priming_tests {
             .expect("reify")
             .expect("some cid");
         assert!(mem.is_nameless(skill_cid));
-        if let Some(sk) = mem.procedural_skills_mut().skill_by_id_mut(sid) {
+        if let Some(sk) = mem.concept_programs_mut().skill_by_id_mut(sid) {
             sk.mdl_gain = 4.25;
         }
         // Later naming clears nameless flag.
@@ -17059,7 +17005,7 @@ mod m97_priming_tests {
         let restored = AssociativeMemory::load_cbor(&path).expect("load_cbor");
         let _ = std::fs::remove_file(&path);
         let r_sk = restored
-            .procedural_skills()
+            .concept_programs()
             .skill_by_id(sid)
             .expect("restored skill");
         assert_eq!(r_sk.concept_id, Some(skill_cid));
@@ -17106,11 +17052,11 @@ mod m97_priming_tests {
         // Wake 1: 3 distinct-entity instances of motif A (3 steps) and motif B (3 steps).
         for e in 0..3u32 {
             let x = ConceptId(800 + e);
-            assert!(mem.procedural_skills_mut().record_wake_trace(
+            assert!(mem.concept_programs_mut().record_wake_action_trace(
                 vec![step(a1, x, 10, 11), step(a2, x, 11, 12), step(a3, x, 12, 13)],
                 false,
             ));
-            assert!(mem.procedural_skills_mut().record_wake_trace(
+            assert!(mem.concept_programs_mut().record_wake_action_trace(
                 vec![step(b1, x, 13, 14), step(b2, x, 14, 15), step(b3, x, 15, 16)],
                 false,
             ));
@@ -17119,16 +17065,14 @@ mod m97_priming_tests {
         let (admitted_l1, _pruned1) = mem.consolidate_procedural_skills_mdl(1);
         assert_eq!(admitted_l1.len(), 2, "expected 2 L1 skills");
         let l1_a = mem
+            .concept_programs()
             .procedural_skills()
-            .skills
-            .iter()
             .find(|s| s.steps.first().map(|st| st.action_kind) == Some(a1))
             .and_then(|s| s.concept_id)
             .expect("L1_A cid");
         let l1_b = mem
+            .concept_programs()
             .procedural_skills()
-            .skills
-            .iter()
             .find(|s| s.steps.first().map(|st| st.action_kind) == Some(b1))
             .and_then(|s| s.concept_id)
             .expect("L1_B cid");
@@ -17137,7 +17081,7 @@ mod m97_priming_tests {
         // Wake 2: 3 distinct-entity non-flattened [L1_A, L1_B] traces.
         for e in 0..3u32 {
             let x = ConceptId(900 + e);
-            assert!(mem.procedural_skills_mut().record_wake_trace(
+            assert!(mem.concept_programs_mut().record_wake_action_trace(
                 vec![step(l1_a, x, 10, 13), step(l1_b, x, 13, 16)],
                 false,
             ));
@@ -17146,7 +17090,7 @@ mod m97_priming_tests {
         let (admitted_l2, _pruned2) = mem.consolidate_procedural_skills_mdl(2);
         assert_eq!(admitted_l2.len(), 1, "expected 1 L2 skill");
         let l2_sk = mem
-            .procedural_skills()
+            .concept_programs()
             .skill_by_id(admitted_l2[0])
             .expect("L2 skill");
         assert_eq!(l2_sk.abstraction_level, 2);
@@ -17157,8 +17101,8 @@ mod m97_priming_tests {
         assert!(rels.iter().any(|r| r.relation == SemanticRelationKind::DependsOn && r.target == l1_a));
         assert!(rels.iter().any(|r| r.relation == SemanticRelationKind::Holonym && r.target == l1_b));
 
-        // Keep one pending trace to verify wake_trace_buffer CBOR v4 round-trip.
-        assert!(mem.procedural_skills_mut().record_wake_trace(
+        // Keep one pending trace to verify wake_action_traces CBOR v4 round-trip.
+        assert!(mem.concept_programs_mut().record_wake_action_trace(
             vec![step(a1, ConceptId(999), 10, 11), step(a2, ConceptId(999), 11, 12)],
             false,
         ));
@@ -17169,13 +17113,12 @@ mod m97_priming_tests {
         mem.save_cbor(&path).expect("save");
         let loaded = AssociativeMemory::load_cbor(&path).expect("load");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(loaded.procedural_skills().max_abstraction_level(), 2);
-        assert_eq!(loaded.procedural_skills().wake_trace_buffer.len(), 1);
+        assert_eq!(loaded.concept_programs().max_procedural_abstraction_level(), 2);
+        assert_eq!(loaded.concept_programs().wake_action_traces.len(), 1);
         assert!(
             loaded
+                .concept_programs()
                 .procedural_skills()
-                .skills
-                .iter()
                 .all(|s| s.effect_delta_vec.len() == loaded.dim()),
             "MDL-invented skills must carry populated effect_delta_vec"
         );
@@ -17212,7 +17155,7 @@ mod m97_priming_tests {
             .unwrap();
         IncrementalMemoryStore::save_base(&dir, &mut mem).expect("save base");
 
-        // Mutate procedural_skills (with wake trace), relational_abstractions, and agent_known_concepts.
+        // Mutate unified concept_programs (wake action trace + relational motif) and agent_known_concepts.
         let step = |k: u32| neuroaxis_core::GroundedActionStep {
             action_kind: ConceptId(k),
             args: vec![ConceptId(1)],
@@ -17227,20 +17170,22 @@ mod m97_priming_tests {
             del: Vec::new(),
         };
         assert!(mem
-            .procedural_skills_mut()
-            .record_wake_trace(vec![step(10), step(11)], false));
+            .concept_programs_mut()
+            .record_wake_action_trace(vec![step(10), step(11)], false));
         let abs_cid = mem.mint_abstraction_concept(&[], None, 3).unwrap();
-        assert!(mem.register_relational_abstraction(RelationalAbstraction {
-            concept_id: abs_cid,
-            motif: neuroaxis_core::RelationalMotif::Chain2Hop {
+        let rel_prog = ConceptProgram::from_relational_motif(
+            abs_cid,
+            neuroaxis_core::RelationalMotif::Chain2Hop {
                 rel1: SemanticRelationKind::LocatedIn,
                 rel2: SemanticRelationKind::PartOf,
             },
-            abstraction_level: 1,
-            support: 4,
-            mdl_gain: 2.0,
-            created_epoch: 3,
-        }));
+            1,
+            4,
+            2.0,
+            3,
+            |rk| ConceptId(0xEE00_0000 + rk as u32),
+        );
+        assert!(mem.register_relational_program(rel_prog));
         mem.epistemic_state_mut()
             .record_agent_knows_concept(agent, target);
 
@@ -17256,9 +17201,9 @@ mod m97_priming_tests {
         let (reloaded, report) = IncrementalMemoryStore::load_with_wal(&dir).expect("load wal");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(report.replayed_frames, 1);
-        assert_eq!(reloaded.procedural_skills().wake_trace_buffer.len(), 1);
-        assert_eq!(reloaded.relational_abstractions().len(), 1);
-        assert_eq!(reloaded.relational_abstractions()[0].concept_id, abs_cid);
+        assert_eq!(reloaded.concept_programs().wake_action_traces.len(), 1);
+        assert_eq!(reloaded.relational_programs().len(), 1);
+        assert_eq!(reloaded.relational_programs()[0].concept_id, abs_cid);
         assert_eq!(
             reloaded
                 .epistemic_state()
@@ -17696,6 +17641,8 @@ mod m97_priming_tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         let l2_prog = neuroaxis_core::ConceptProgram {
             concept_id: l2_cid,
@@ -17718,6 +17665,8 @@ mod m97_priming_tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         mem.register_concept_program(l1_prog);
         mem.register_concept_program(l2_prog);

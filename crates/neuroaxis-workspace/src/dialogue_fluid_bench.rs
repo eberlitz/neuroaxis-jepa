@@ -697,7 +697,7 @@ pub fn run_dialogue_fluid_bench(
         engine.memory().concept_count(),
         engine.memory().relations().len(),
         engine.memory().episodes().len(),
-        engine.memory().procedural_skills().len(),
+        engine.memory().concept_programs().procedural_skill_count(),
     );
     let brain_only = realizer.is_none();
     let scenarios = build_m138_dialogue_fluid_suite();
@@ -1099,7 +1099,7 @@ pub fn run_dialogue_fluid_bench(
         engine.memory().concept_count(),
         engine.memory().relations().len(),
         engine.memory().episodes().len(),
-        engine.memory().procedural_skills().len(),
+        engine.memory().concept_programs().procedural_skill_count(),
     );
     let zero_mem_writes = mem_counts_before == mem_counts_after;
 

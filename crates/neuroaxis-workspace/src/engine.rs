@@ -1906,19 +1906,10 @@ impl CognitiveEngine {
         )
     }
 
-    /// Returns a read-only reference to the reusable [`neuroaxis_core::ProceduralSkillLibrary`] (`M63`).
-    pub fn procedural_skills(&self) -> &neuroaxis_core::ProceduralSkillLibrary {
-        self.memory.procedural_skills()
-    }
-
-    /// Returns a mutable reference to the reusable [`neuroaxis_core::ProceduralSkillLibrary`] (`M63`).
-    pub fn procedural_skills_mut(&mut self) -> &mut neuroaxis_core::ProceduralSkillLibrary {
-        self.memory.procedural_skills_mut()
-    }
-
     /// Solves a symbolic planning task using `512d` goal-delta neural recognition guidance
     /// (`M125-6`), automatically recording real verified multi-step traces (`len >= 2`) into the
-    /// wake trace buffer for Sleep-time MDL abstraction invention (`M125-5`).
+    /// unified `ConceptProgramLibrary` wake action trace buffer for Sleep-time MDL abstraction
+    /// invention (`M125-5`, `M148-2`).
     pub fn solve_symbolic_task_guided(
         &mut self,
         initial_state: &std::collections::BTreeSet<neuroaxis_core::GroundedAtom>,
@@ -1927,7 +1918,7 @@ impl CognitiveEngine {
         max_nodes: usize,
         top_k_skills: usize,
     ) -> crate::scientist::SymbolicPlanOutcome {
-        let mut lib = std::mem::take(self.memory.procedural_skills_mut());
+        let mut lib = std::mem::take(self.memory.concept_programs_mut());
         let eta = lib.deliberation_cost_eta;
         let outcome = crate::scientist::plan_symbolic_task_guided(
             initial_state,
@@ -1940,7 +1931,7 @@ impl CognitiveEngine {
             top_k_skills,
             self.epoch,
         );
-        *self.memory.procedural_skills_mut() = lib;
+        self.memory.set_concept_programs(lib);
         if outcome.solved && outcome.actions.len() >= 2 {
             let _ = self.record_wake_plan_trace(outcome.actions.clone(), false);
         }
@@ -1986,16 +1977,16 @@ impl CognitiveEngine {
         (pred.calibrated_confidence >= floor && pred.act != DialogueAct::Unknown).then_some(pred.act)
     }
 
-    /// Records a real verified wake planning trace into the skill library's bounded buffer
-    /// (`M125-5`). Rejects imagined traces (`M67` quarantine).
+    /// Records a real verified wake planning trace into the unified `ConceptProgramLibrary`
+    /// (`M125-5`, `M148-2`). Rejects imagined traces (`M67` quarantine).
     pub fn record_wake_plan_trace(
         &mut self,
         trace: Vec<neuroaxis_core::GroundedActionStep>,
         is_imagination: bool,
     ) -> bool {
         self.memory
-            .procedural_skills_mut()
-            .record_wake_trace(trace, is_imagination)
+            .concept_programs_mut()
+            .record_wake_action_trace(trace, is_imagination)
     }
 
     /// Runs sleep-time MDL compression + `ConceptId` reification + trace rewriting, followed by
@@ -2007,15 +1998,15 @@ impl CognitiveEngine {
     }
 
     /// Runs sleep-time MDL compression + `Minton (1990)` (`R-130`) low-utility pruning over the
-    /// procedural skill library, returning the number of pruned skills.
+    /// procedural skills in `ConceptProgramLibrary`, returning the number of pruned skills.
     pub fn consolidate_procedural_skills_in_sleep(&mut self) -> usize {
         self.consolidate_procedural_skills_in_sleep_report().1
     }
 
-    /// Runs sleep-time MDL-gated relational predicate invention (`M125-6`).
+    /// Runs sleep-time MDL-gated relational & epistemic `ConceptProgram` invention (`M125-6`, `M148-2`).
     pub fn invent_relational_abstractions_in_sleep(
         &mut self,
-    ) -> Vec<neuroaxis_core::RelationalAbstraction> {
+    ) -> Vec<neuroaxis_core::ConceptProgram> {
         let mut out = crate::reasoning::AbstractReasoner::invent_relational_abstractions(
             &mut self.memory,
             self.epoch,
@@ -2588,16 +2579,16 @@ impl CognitiveEngine {
             imagined_state.insert(init_atom);
             imagined_state.insert(e1);
             imagined_state.insert(e2);
-            let before_skills = self.memory.procedural_skills().len();
+            let before_skills = self.memory.concept_programs().procedural_skill_count();
             let _ = crate::scientist::rehearse_skill_in_imagination(
-                self.memory.procedural_skills_mut(),
+                self.memory.concept_programs_mut(),
                 &imagined_state,
                 &[goal_atom],
                 &ops,
                 256,
                 epoch.saturating_add(i as u64),
             );
-            let after_skills = self.memory.procedural_skills().len();
+            let after_skills = self.memory.concept_programs().procedural_skill_count();
             if after_skills > before_skills {
                 skills_rehearsed = skills_rehearsed.saturating_add(after_skills - before_skills);
             }
@@ -2610,9 +2601,8 @@ impl CognitiveEngine {
             let remaining = budget - rollouts_run;
             let real_skills: Vec<neuroaxis_core::ProceduralSkill> = self
                 .memory
+                .concept_programs()
                 .procedural_skills()
-                .skills
-                .iter()
                 .filter(|s| !s.rehearsed && !s.steps.is_empty())
                 .cloned()
                 .collect();
@@ -2750,16 +2740,16 @@ impl CognitiveEngine {
                 }
             }
             for (k, (imagined_state, goals, ops)) in composed_candidates.into_iter().enumerate() {
-                let before_skills = self.memory.procedural_skills().len();
+                let before_skills = self.memory.concept_programs().procedural_skill_count();
                 let _ = crate::scientist::rehearse_skill_in_imagination(
-                    self.memory.procedural_skills_mut(),
+                    self.memory.concept_programs_mut(),
                     &imagined_state,
                     &goals,
                     &ops,
                     256,
                     epoch.saturating_add(rollouts_run as u64 + k as u64),
                 );
-                let after_skills = self.memory.procedural_skills().len();
+                let after_skills = self.memory.concept_programs().procedural_skill_count();
                 if after_skills > before_skills {
                     skills_rehearsed =
                         skills_rehearsed.saturating_add(after_skills - before_skills);
@@ -5858,8 +5848,6 @@ impl CognitiveEngine {
                 let prev_rim_states = self.rim_states.clone();
                 let prev_construction_bank = self.construction_bank.clone();
                 let prev_style_recast_state = self.style_recast_state.clone();
-                let prev_procedural_skills = self.memory.procedural_skills().clone();
-                let prev_relational_abstractions = self.memory.relational_abstractions().to_vec();
                 let prev_concept_programs = self.memory.concept_programs().clone();
                 let prev_concept_runtime = self.concept_runtime.clone();
                 let mut tracked_modalities = vec![
@@ -6002,9 +5990,6 @@ impl CognitiveEngine {
                     self.style_recast_state = prev_style_recast_state;
                     self.style_recast_state.rollback_count =
                         self.style_recast_state.rollback_count.saturating_add(1);
-                    *self.memory.procedural_skills_mut() = prev_procedural_skills;
-                    self.memory
-                        .set_relational_abstractions(prev_relational_abstractions);
                     self.memory.set_concept_programs(prev_concept_programs);
                     self.concept_runtime = prev_concept_runtime;
                     for (mod_id, protos) in prev_modality_protos {
@@ -7131,7 +7116,7 @@ impl CognitiveEngine {
             self.record_s2_demonstration(obs, best_pol_idx, [0.0, 0.0, 0.0]);
         }
 
-        if !self.memory.relational_abstractions().is_empty() {
+        if !self.memory.relational_programs().is_empty() {
             if let Some(ref qa) = qa_answer {
                 let subj_opt = qa
                     .target_concept
@@ -7926,12 +7911,12 @@ impl CognitiveEngine {
                 seeds.push(cid);
             }
         }
-        // Mark any RelationalAbstraction or ProceduralSkill fired during silent thinking so
-        // Wake->Sleep coactivation names it organically (`M140-4`).
+        // Mark any relational or procedural ConceptProgram fired during silent thinking so
+        // Wake->Sleep coactivation names it organically (`M140-4`, `M148-2`).
         let mut active_abs: Vec<ConceptId> = Vec::new();
         for &seed in &seeds {
-            if self.memory.relational_abstraction_by_concept_id(seed).is_some()
-                || self.memory.procedural_skills().skill_by_concept_id(seed).is_some()
+            if self.memory.relational_program_by_concept_id(seed).is_some()
+                || self.memory.concept_programs().skill_by_concept_id(seed).is_some()
             {
                 active_abs.push(seed);
             }
@@ -12650,31 +12635,30 @@ mod tests {
             let out = engine.solve_symbolic_task_guided(&init, &[s2], &ops, 64, 4);
             assert!(out.solved);
         }
-        assert_eq!(engine.memory().procedural_skills().wake_trace_buffer.len(), 3);
+        assert_eq!(engine.memory().concept_programs().wake_action_traces.len(), 3);
 
-        // Drift rollback must revert both procedural_skills and relational_abstractions.
+        // Drift rollback must revert unified concept_programs (skills + relational).
         engine.inject_synthetic_sleep_drift_once();
         let sleep_after = engine.sleep_config().idle_trigger_streak;
         for _ in 0..sleep_after {
             let _ = engine.step(SensoryInput::Idle).expect("drift sleep step");
         }
         assert!(engine.last_retention_report().is_some_and(|r| r.rolled_back));
-        assert!(engine.memory().procedural_skills().skills.is_empty());
-        assert!(engine.memory().relational_abstractions().is_empty());
+        assert_eq!(engine.memory().concept_programs().procedural_skill_count(), 0);
+        assert!(engine.memory().relational_programs().is_empty());
 
-        // Clean sleep admits MDL skill (with populated effect_delta_vec) and relational abstraction.
+        // Clean sleep admits MDL skill (with populated effect_delta_vec) and relational program.
         let interval = engine.sleep_config().sleep_interval_ticks.max(1);
         for _ in 0..interval {
             let _ = engine.step(SensoryInput::Idle).expect("clean sleep step");
         }
-        assert!(!engine.memory().procedural_skills().skills.is_empty());
+        assert!(engine.memory().concept_programs().has_procedural_skills());
         assert!(engine
             .memory()
+            .concept_programs()
             .procedural_skills()
-            .skills
-            .iter()
             .all(|s| s.effect_delta_vec.len() == 32));
-        assert!(!engine.memory().relational_abstractions().is_empty());
+        assert!(!engine.memory().relational_programs().is_empty());
 
         // Query unseen entity -> live step_internal runs infer_relational_abstractions and emits ThoughtIR.
         let tel = engine
@@ -12780,6 +12764,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         engine.memory_mut().register_concept_program(prog);
 
@@ -12943,22 +12929,23 @@ mod tests {
             .memory_mut()
             .mint_abstraction_concept(&[b, e], None, 1)
             .expect("abs");
-        assert!(engine.memory_mut().register_relational_abstraction(
-            neuroaxis_core::RelationalAbstraction {
-                concept_id: abs_cid,
-                motif: neuroaxis_core::RelationalMotif::Chain2Hop {
+        assert!(engine.memory_mut().register_relational_program(
+            neuroaxis_core::ConceptProgram::from_relational_motif(
+                abs_cid,
+                neuroaxis_core::RelationalMotif::Chain2Hop {
                     rel1: SemanticRelationKind::Causes,
                     rel2: SemanticRelationKind::Causes,
                 },
-                abstraction_level: 1,
-                support: 2,
-                mdl_gain: 2.0,
-                created_epoch: 1,
-            }
+                1,
+                2,
+                2.0,
+                1,
+                |rk| ConceptId(0xEE00_0000 + rk as u32),
+            )
         ));
         assert!(engine.memory().is_nameless(abs_cid));
 
-        // Firing the RelationalAbstraction inside Q&A marks it active for Wake->Sleep naming.
+        // Firing the relational ConceptProgram inside Q&A marks it active for Wake->Sleep naming.
         let _ = engine
             .step(SensoryInput::Utterance {
                 lang: en.clone(),
@@ -12970,7 +12957,7 @@ mod tests {
                 .recent_active_abstractions
                 .iter()
                 .any(|(cid, _)| engine.memory().canonical_id(*cid) == engine.memory().canonical_id(abs_cid)),
-            "expected Q&A firing RelationalAbstraction to call mark_abstraction_active"
+            "expected Q&A firing relational ConceptProgram to call mark_abstraction_active"
         );
 
         // Also test planner ProceduralSkill marking inside solve_symbolic_task_guided.
@@ -13006,12 +12993,10 @@ mod tests {
             .expect("skill cid");
         let sk_id = engine
             .memory_mut()
-            .procedural_skills_mut()
+            .concept_programs_mut()
             .compile_trace_to_skill("m140_4_skill", &trace, 2)
             .expect("compile skill");
-        if let Some(sk) = engine.memory_mut().procedural_skills_mut().skill_by_id_mut(sk_id) {
-            sk.concept_id = Some(skill_cid);
-        }
+        assert!(engine.memory_mut().concept_programs_mut().bind_skill_concept(sk_id, skill_cid));
         let mut init = std::collections::BTreeSet::new();
         init.insert(atom(p_ready));
         let ops = vec![
@@ -13070,6 +13055,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         engine.memory_mut().register_concept_program(prog);
 
@@ -13258,6 +13245,8 @@ mod tests {
             created_epoch: 1,
             success_snapshots: Vec::new(),
             counterexamples: Vec::new(),
+            procedural_skill: None,
+            relational_motif: None,
         };
         engine.memory_mut().register_concept_program(prog);
 

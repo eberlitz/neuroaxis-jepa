@@ -45,16 +45,17 @@ pub use affect::{
     compute_resource_pressure,
 };
 pub use epistemic::{
-    AgentTrustProfile, BeliefScope, CalibrationMetrics, CapabilityEntry, KnowDoAbstain,
+    AgentTrustProfile, BeliefScope, CalibrationMetrics, CapabilityEntry, CounterfactualTwinPair,
+    EpistemicBeliefRecord, EpistemicClaimRecord, EpistemicEpisode, EpistemicPerturbation,
+    EpistemicPrimitive, EpistemicProgramHost, EpistemicWorldFact, KnowDoAbstain,
     MetacognitiveDecision, SelfModel, SubjectiveOpinion,
 };
 pub use scientist::{
-    CausalHypothesis, CausalPosterior, EpistemicMotifKind, GroundedActionStep, GroundedAtom,
-    InterventionAction,
-    MAX_WAKE_TRACE_BUFFER, ProceduralSkill, ProceduralSkillLibrary, RelationalAbstraction,
-    RelationalDerivation, RelationalMotif, SkillArg, SkillInstantiation, SkillStep,
-    SkillUtilityStats, SymbolicAtom, expected_information_gain, interventional_outcome_prob,
-    select_best_intervention, unfold_grounded_step, update_causal_posterior,
+    CausalHypothesis, CausalPosterior, GroundedActionStep, GroundedAtom, InterventionAction,
+    MAX_WAKE_TRACE_BUFFER, PROVISIONAL_SKILL_CONCEPT_BASE, ProceduralSkill, RelationalDerivation,
+    RelationalMotif, SkillArg, SkillInstantiation, SkillStep, SkillUtilityStats, SymbolicAtom,
+    expected_information_gain, interventional_outcome_prob, select_best_intervention,
+    unfold_grounded_step, update_causal_posterior,
 };
 pub use jepa1::{
     GroundedGoalCodebook, GroundedGoalEntry, JEPA1_CHUNK_LEN, JEPA1_LATENT_DIM,

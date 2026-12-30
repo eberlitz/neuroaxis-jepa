@@ -17,10 +17,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Command;
 
 use neuroaxis_core::{
-    CognitiveAction, ConceptId, EpisodeActionRole, EpistemicMotifKind, LanguageTag, PartOfSpeech,
-    RelationalAbstraction, RelationalDerivation, RelationalMotif, SelfModel, SemanticCategory,
-    SemanticRelationKind, SpatialRelationCue, cosine_similarity, l2_norm, l2_normalize,
-    tokenize_words,
+    CognitiveAction, ConceptExpr, ConceptId, ConceptProgram, ConceptValue, CounterfactualTwinPair,
+    EpisodeActionRole, EpistemicPerturbation, EpistemicPrimitive, EpistemicProgramHost,
+    LanguageTag, PartOfSpeech, ProgramTrace, RelationalDerivation, RelationalMotif, SelfModel,
+    SemanticCategory, SemanticRelationKind, SpatialRelationCue, StitchConfig, cosine_similarity,
+    l2_norm, l2_normalize, tokenize_words,
 };
 use neuroaxis_memory::{AssociativeMemory, EpisodicTrace, RelationSource, RelationTriple};
 use serde::{Deserialize, Serialize};
@@ -1937,7 +1938,7 @@ impl AbstractReasoner {
     pub fn invent_relational_abstractions(
         memory: &mut AssociativeMemory,
         epoch: u64,
-    ) -> Vec<RelationalAbstraction> {
+    ) -> Vec<ConceptProgram> {
         const MAX_RELATIONAL_ABSTRACTIONS: usize = 64;
         const MAX_RELATIONAL_ABSTRACTION_LEVEL: u8 = 4;
         const MAX_OUT_PER_NODE: usize = 64;
@@ -1945,13 +1946,13 @@ impl AbstractReasoner {
         const MAX_NEW_PER_PASS: usize = 8;
         const MAX_PASS3_ROUNDS: usize = 3;
 
-        if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+        if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
             return Vec::new();
         }
 
         let nameless_abs_ids: HashSet<ConceptId> = memory
-            .relational_abstractions()
-            .iter()
+            .relational_programs()
+            .into_iter()
             .map(|a| memory.canonical_id(a.concept_id))
             .collect();
 
@@ -1982,7 +1983,7 @@ impl AbstractReasoner {
                 SemanticRelationKind::DependsOn | SemanticRelationKind::Holonym
             ) && (memory.is_nameless(s)
                 || memory
-                    .procedural_skills()
+                    .concept_programs()
                     .skill_by_concept_id(s)
                     .is_some()
                 || nameless_abs_ids.contains(&s))
@@ -2066,28 +2067,29 @@ impl AbstractReasoner {
         });
 
         for ((rel1, rel2), support, mdl_gain) in chain_candidates.into_iter().take(MAX_NEW_PER_PASS) {
-            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+            if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                 break;
             }
             let motif = RelationalMotif::Chain2Hop { rel1, rel2 };
             if memory
-                .relational_abstractions()
+                .relational_programs()
                 .iter()
-                .any(|a| a.motif == motif)
+                .any(|a| a.relational_motif.as_ref() == Some(&motif))
             {
                 continue;
             }
             if let Ok(cid) = memory.mint_abstraction_concept(&[], None, epoch) {
-                let abs = RelationalAbstraction {
-                    concept_id: cid,
+                let prog = ConceptProgram::from_relational_motif(
+                    cid,
                     motif,
-                    abstraction_level: 1,
+                    1,
                     support,
                     mdl_gain,
-                    created_epoch: epoch,
-                };
-                if memory.register_relational_abstraction(abs.clone()) {
-                    newly_minted.push(abs);
+                    epoch,
+                    |rk| ConceptId(0xEE00_0000 + rk as u32),
+                );
+                if memory.register_relational_program(prog.clone()) {
+                    newly_minted.push(prog);
                 }
             }
         }
@@ -2165,52 +2167,55 @@ impl AbstractReasoner {
         }
 
         for (properties, subjs, mdl_gain) in maximal_bundles.into_iter().take(MAX_NEW_PER_PASS) {
-            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+            if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                 break;
             }
             let motif = RelationalMotif::PropertyBundle {
                 properties: properties.clone(),
             };
             if memory
-                .relational_abstractions()
+                .relational_programs()
                 .iter()
-                .any(|a| a.motif == motif)
+                .any(|a| a.relational_motif.as_ref() == Some(&motif))
             {
                 continue;
             }
             let child_concepts: Vec<ConceptId> = properties.iter().map(|&(_, t)| t).collect();
             if let Ok(cid) = memory.mint_abstraction_concept(&child_concepts, None, epoch) {
-                let abs = RelationalAbstraction {
-                    concept_id: cid,
+                let prog = ConceptProgram::from_relational_motif(
+                    cid,
                     motif,
-                    abstraction_level: 1,
-                    support: subjs.len(),
+                    1,
+                    subjs.len(),
                     mdl_gain,
-                    created_epoch: epoch,
-                };
-                if memory.register_relational_abstraction(abs.clone()) {
-                    newly_minted.push(abs);
+                    epoch,
+                    |rk| ConceptId(0xEE00_0000 + rk as u32),
+                );
+                if memory.register_relational_program(prog.clone()) {
+                    newly_minted.push(prog);
                 }
             }
         }
 
         // Pass 3: Recursive Level-2+ composition over both Chain2Hop and ComposedChain abstractions.
         let mut binary_abs: Vec<(ConceptId, u8, RelationalMotif)> = memory
-            .relational_abstractions()
-            .iter()
-            .filter_map(|a| match &a.motif {
-                RelationalMotif::Chain2Hop { .. } | RelationalMotif::ComposedChain { .. } => {
-                    Some((a.concept_id, a.abstraction_level, a.motif.clone()))
+            .relational_programs()
+            .into_iter()
+            .filter_map(|a| {
+                let motif = a.relational_motif.as_ref()?;
+                match motif {
+                    RelationalMotif::Chain2Hop { .. } | RelationalMotif::ComposedChain { .. } => {
+                        Some((a.concept_id, a.abstraction_level, motif.clone()))
+                    }
+                    RelationalMotif::PropertyBundle { .. }
+                    | RelationalMotif::RoleGraphSchema { .. } => None,
                 }
-                RelationalMotif::PropertyBundle { .. }
-                | RelationalMotif::RoleGraphSchema { .. }
-                | RelationalMotif::EpistemicMotif { .. } => None,
             })
             .collect();
         binary_abs.sort_by_key(|&(_, lvl, _)| lvl);
 
         if !binary_abs.is_empty()
-            && memory.relational_abstractions().len() < MAX_RELATIONAL_ABSTRACTIONS
+            && memory.relational_programs().len() < MAX_RELATIONAL_ABSTRACTIONS
         {
             let mut pairs_by_pred: HashMap<ConceptId, Vec<(ConceptId, ConceptId)>> = HashMap::new();
             let mut out_by_pred: HashMap<(ConceptId, ConceptId), Vec<ConceptId>> = HashMap::new();
@@ -2263,8 +2268,7 @@ impl AbstractReasoner {
                         }
                     }
                     RelationalMotif::PropertyBundle { .. }
-                    | RelationalMotif::RoleGraphSchema { .. }
-                    | RelationalMotif::EpistemicMotif { .. } => {}
+                    | RelationalMotif::RoleGraphSchema { .. } => {}
                 }
             }
 
@@ -2286,7 +2290,7 @@ impl AbstractReasoner {
                 Vec<(ConceptId, ConceptId)>,
             );
             for _round in 0..MAX_PASS3_ROUNDS {
-                if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+                if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                     break;
                 }
                 let mut comp_candidates: Vec<CompCandidate> = Vec::new();
@@ -2304,9 +2308,9 @@ impl AbstractReasoner {
                             second_predicate: p2,
                         };
                         if memory
-                            .relational_abstractions()
+                            .relational_programs()
                             .iter()
-                            .any(|a| a.motif == motif)
+                            .any(|a| a.relational_motif.as_ref() == Some(&motif))
                         {
                             continue;
                         }
@@ -2348,7 +2352,7 @@ impl AbstractReasoner {
                 for (first_predicate, second_predicate, level, support, mdl_gain, pairs) in
                     comp_candidates.into_iter().take(MAX_NEW_PER_PASS)
                 {
-                    if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+                    if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                         break;
                     }
                     let motif = RelationalMotif::ComposedChain {
@@ -2356,9 +2360,9 @@ impl AbstractReasoner {
                         second_predicate,
                     };
                     if memory
-                        .relational_abstractions()
+                        .relational_programs()
                         .iter()
-                        .any(|a| a.motif == motif)
+                        .any(|a| a.relational_motif.as_ref() == Some(&motif))
                     {
                         continue;
                     }
@@ -2367,15 +2371,16 @@ impl AbstractReasoner {
                         None,
                         epoch,
                     ) {
-                        let abs = RelationalAbstraction {
-                            concept_id: cid,
+                        let prog = ConceptProgram::from_relational_motif(
+                            cid,
                             motif,
-                            abstraction_level: level,
+                            level,
                             support,
                             mdl_gain,
-                            created_epoch: epoch,
-                        };
-                        if memory.register_relational_abstraction(abs.clone()) {
+                            epoch,
+                            |rk| ConceptId(0xEE00_0000 + rk as u32),
+                        );
+                        if memory.register_relational_program(prog.clone()) {
                             for &(x, z) in &pairs {
                                 out_by_pred.entry((cid, x)).or_default().push(z);
                             }
@@ -2383,7 +2388,7 @@ impl AbstractReasoner {
                             if level < MAX_RELATIONAL_ABSTRACTION_LEVEL {
                                 pred_levels.push((cid, level));
                             }
-                            newly_minted.push(abs);
+                            newly_minted.push(prog);
                             minted_this_round += 1;
                         }
                     }
@@ -2404,7 +2409,7 @@ impl AbstractReasoner {
     pub fn invent_cross_domain_analogies(
         memory: &mut AssociativeMemory,
         epoch: u64,
-    ) -> Vec<RelationalAbstraction> {
+    ) -> Vec<ConceptProgram> {
         const MAX_RELATIONAL_ABSTRACTIONS: usize = 128;
         const MAX_ANALOGIES_PER_PASS: usize = 8;
 
@@ -2555,29 +2560,30 @@ impl AbstractReasoner {
         for ((rel1, rel2), support, mdl_gain, triples) in
             candidates.into_iter().take(MAX_ANALOGIES_PER_PASS)
         {
-            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+            if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                 break;
             }
             let motif = RelationalMotif::Chain2Hop { rel1, rel2 };
             if memory
-                .relational_abstractions()
+                .relational_programs()
                 .iter()
-                .any(|a| a.motif == motif)
+                .any(|a| a.relational_motif.as_ref() == Some(&motif))
             {
                 continue;
             }
             let (anchors, comp_vec) = build_chain_grounding(memory, &triples);
             if let Ok(cid) = memory.mint_abstraction_concept(&anchors, comp_vec.as_deref(), epoch) {
-                let abs = RelationalAbstraction {
-                    concept_id: cid,
+                let prog = ConceptProgram::from_relational_motif(
+                    cid,
                     motif,
-                    abstraction_level: 1,
+                    1,
                     support,
                     mdl_gain,
-                    created_epoch: epoch,
-                };
-                if memory.register_relational_abstraction(abs.clone()) {
-                    minted.push(abs);
+                    epoch,
+                    |rk| ConceptId(0xEE00_0000 + rk as u32),
+                );
+                if memory.register_relational_program(prog.clone()) {
+                    minted.push(prog);
                 }
             }
         }
@@ -2659,16 +2665,16 @@ impl AbstractReasoner {
                 .then_with(|| (a.0.1 as u8).cmp(&(b.0.1 as u8)))
         });
         for ((ra, rb), support, mdl_gain, edges) in role_cands.into_iter().take(4) {
-            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
+            if memory.relational_programs().len() >= MAX_RELATIONAL_ABSTRACTIONS {
                 break;
             }
             let motif = RelationalMotif::RoleGraphSchema {
                 relations: vec![ra, rb],
             };
             if memory
-                .relational_abstractions()
+                .relational_programs()
                 .iter()
-                .any(|a| a.motif == motif)
+                .any(|a| a.relational_motif.as_ref() == Some(&motif))
             {
                 continue;
             }
@@ -2696,103 +2702,138 @@ impl AbstractReasoner {
             let comp_vec = (delta_n > 0 && l2_norm(&delta_acc) > 1e-6)
                 .then(|| l2_normalize(&delta_acc));
             if let Ok(cid) = memory.mint_abstraction_concept(&anchors, comp_vec.as_deref(), epoch) {
-                let abs = RelationalAbstraction {
-                    concept_id: cid,
+                let prog = ConceptProgram::from_relational_motif(
+                    cid,
                     motif,
-                    abstraction_level: 1,
+                    1,
                     support,
                     mdl_gain,
-                    created_epoch: epoch,
-                };
-                if memory.register_relational_abstraction(abs.clone()) {
-                    minted.push(abs);
+                    epoch,
+                    |rk| ConceptId(0xEE00_0000 + rk as u32),
+                );
+                if memory.register_relational_program(prog.clone()) {
+                    minted.push(prog);
                 }
             }
         }
         minted
     }
 
-    /// Induces Invariant-4-safe `SemanticCategory::Abstract` concepts from recurring `M62`
-    /// `EpistemicWorldState` and `SelfModel` structural motifs (`ΔMDL > 0`, **zero `AffectModule`
-    /// reads**, `M140-4`).
+    /// Induces Invariant-4-safe `SemanticCategory::Abstract` social/epistemic `ConceptProgram`s
+    /// via `Stitch`-MDL compression over real `EpistemicEpisode`s gated by `EpistemicProgramHost`
+    /// counterfactual twin-episode perturbations (`M148-2`, `R-386`, **zero `AffectModule` reads**).
     pub fn invent_epistemic_abstractions(
         memory: &mut AssociativeMemory,
         self_model: Option<&SelfModel>,
         epoch: u64,
-    ) -> Vec<RelationalAbstraction> {
-        const MAX_RELATIONAL_ABSTRACTIONS: usize = 128;
-        let (fb_anc, fb_sup, con_anc, con_sup, conf_anc, conf_sup, unk_anc, unk_sup) =
-            memory.epistemic_state().epistemic_motif_evidence();
-        let (failed_cal, _inactive_caps) = self_model
-            .map(SelfModel::abstention_gap_summary)
-            .unwrap_or((0, 0));
-        let gap_support = unk_sup.saturating_add(failed_cal);
+    ) -> Vec<ConceptProgram> {
+        let causal_edges: Vec<(ConceptId, SemanticRelationKind, ConceptId)> = memory
+            .relations()
+            .iter()
+            .filter(|r| {
+                r.is_confirmed()
+                    && r.source != RelationSource::ThoughtHypothesis
+                    && matches!(
+                        r.relation,
+                        SemanticRelationKind::Causes
+                            | SemanticRelationKind::ActionTarget
+                            | SemanticRelationKind::UsedFor
+                    )
+            })
+            .map(|r| {
+                (
+                    memory.canonical_id(r.subject),
+                    r.relation,
+                    memory.canonical_id(r.target),
+                )
+            })
+            .collect();
+        let base_episodes = memory
+            .epistemic_state()
+            .extract_epistemic_episodes(self_model, &causal_edges);
+        if base_episodes.len() < 2 {
+            return Vec::new();
+        }
 
-        let dim = memory.dim();
-        let candidates = [
-            (EpistemicMotifKind::FalseBeliefDivergence, fb_anc, fb_sup),
-            (EpistemicMotifKind::MultiAgentConsensus, con_anc, con_sup),
-            (EpistemicMotifKind::TestimonyConflict, conf_anc, conf_sup),
-            (EpistemicMotifKind::SelfModelAbstentionGap, unk_anc, gap_support),
-        ];
+        let mut all_episodes = Vec::with_capacity(base_episodes.len() * 3);
+        let mut twin_pairs = Vec::new();
+        let mut next_ep_id = (base_episodes.len() as u64) + 100;
+        let mut traces = Vec::new();
 
-        let mut minted = Vec::new();
-        for (kind, anchors, support) in candidates {
-            if memory.relational_abstractions().len() >= MAX_RELATIONAL_ABSTRACTIONS {
-                break;
+        for (idx, ep) in base_episodes.iter().enumerate() {
+            all_episodes.push(ep.clone());
+            let mut active = ep.active_primitives();
+            // Strip raw Clever Hans distractor from trace seeding unless the caller explicitly tests it.
+            active.retain(|p| *p != EpistemicPrimitive::AgentExitedRoom);
+            if active.len() >= 2 {
+                let expr = ConceptExpr::And(
+                    active
+                        .into_iter()
+                        .map(|p| ConceptExpr::RelMatch {
+                            predicate: p.concept_id(),
+                            args: vec![ConceptExpr::Var(0)],
+                        })
+                        .collect(),
+                );
+                traces.push(ProgramTrace {
+                    task_id: (idx as u64) + 1,
+                    expr,
+                    io_samples: vec![(vec![ep.handle()], ConceptValue::Bool(true))],
+                    epoch,
+                    is_imagination: false,
+                });
             }
-            if support < 2 {
-                continue;
-            }
-            let mdl_gain = (support as f32 * 1.2) - 1.5;
-            if mdl_gain <= 0.0 {
-                continue;
-            }
-            let motif = RelationalMotif::EpistemicMotif { kind };
-            if memory
-                .relational_abstractions()
-                .iter()
-                .any(|a| a.motif == motif)
-            {
-                continue;
-            }
-            let valid_anchors: Vec<ConceptId> = anchors
-                .into_iter()
-                .filter(|c| memory.concept(*c).is_some())
-                .collect();
-            let mut sum = vec![0.0f32; dim];
-            let mut count = 0usize;
-            for &cid in &valid_anchors {
-                if let Some(emb) = memory.concept_embedding(cid) {
-                    if emb.len() == dim {
-                        for d in 0..dim {
-                            sum[d] += emb[d];
-                        }
-                        count += 1;
-                    }
-                }
-            }
-            let comp = (count > 0 && l2_norm(&sum) > 1e-6).then(|| l2_normalize(&sum));
-            if let Ok(cid) =
-                memory.mint_abstraction_concept(&valid_anchors, comp.as_deref(), epoch)
-            {
-                let abs = RelationalAbstraction {
-                    concept_id: cid,
-                    motif,
-                    abstraction_level: 1,
-                    support,
-                    mdl_gain,
-                    created_epoch: epoch,
-                };
-                if memory.register_relational_abstraction(abs.clone()) {
-                    minted.push(abs);
-                }
+            for pert in [
+                EpistemicPerturbation::ToggleObservability,
+                EpistemicPerturbation::ToggleTransparency,
+                EpistemicPerturbation::ToggleTestimonyTrust,
+            ] {
+                let tid = next_ep_id;
+                next_ep_id += 1;
+                let twin = ep.apply_perturbation(pert, tid);
+                all_episodes.push(twin);
+                twin_pairs.push(CounterfactualTwinPair {
+                    base_id: ep.id,
+                    twin_id: tid,
+                    perturbation: pert,
+                    family_hint: String::new(),
+                });
             }
         }
-        minted
+        if traces.len() < 2 {
+            return Vec::new();
+        }
+
+        let mut host = EpistemicProgramHost::new(all_episodes, twin_pairs);
+        for tr in traces {
+            let _ = memory.record_wake_program_trace(tr, false);
+        }
+        let cfg = StitchConfig {
+            min_task_support: 2,
+            min_mdl_gain: 0.5,
+            max_arity: 2,
+            max_inventions_per_cycle: 8,
+            ..StitchConfig::default()
+        };
+        let rep = memory.consolidate_concept_programs_stitch(&cfg, Some(&mut host), epoch);
+        // Drain any un-admitted epistemic traces so unrelated wake runs stay clean.
+        memory
+            .concept_programs_mut()
+            .wake_traces
+            .retain(|tr| {
+                !tr.io_samples.iter().any(|(args, _)| {
+                    args.iter().any(|v| {
+                        matches!(v, ConceptValue::Handle { domain, .. } if domain == "epistemic_ep")
+                    })
+                })
+            });
+        rep.admitted_concepts
+            .into_iter()
+            .filter_map(|cid| memory.concept_programs().get(cid).cloned())
+            .collect()
     }
 
-    /// Evaluates all invented [`RelationalAbstraction`]s on `subject` (including unseen entities
+    /// Evaluates all invented relational [`ConceptProgram`]s on `subject` (including unseen entities
     /// added after invention), resolving `ComposedChain` recursively with cycle/depth guards (`M125-6`).
     pub fn infer_relational_abstractions(
         memory: &AssociativeMemory,
@@ -2803,7 +2844,7 @@ impl AbstractReasoner {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for abs in memory.relational_abstractions() {
+        for abs in memory.relational_programs() {
             let mut visiting = HashSet::new();
             let matches = Self::eval_relational_abstraction(
                 memory,
@@ -2829,7 +2870,7 @@ impl AbstractReasoner {
 
     fn eval_relational_abstraction(
         memory: &AssociativeMemory,
-        abs: &RelationalAbstraction,
+        abs: &ConceptProgram,
         subject: ConceptId,
         depth: usize,
         max_depth: usize,
@@ -2840,8 +2881,12 @@ impl AbstractReasoner {
         }
         let mut results = Vec::new();
         let mut seen_targets: HashSet<Option<ConceptId>> = HashSet::new();
+        let Some(ref motif) = abs.relational_motif else {
+            visiting.remove(&abs.concept_id);
+            return results;
+        };
 
-        match &abs.motif {
+        match motif {
             RelationalMotif::Chain2Hop { rel1, rel2 } => {
                 for e1 in memory.all_relations_for(subject) {
                     if !e1.is_confirmed()
@@ -2911,8 +2956,8 @@ impl AbstractReasoner {
                 second_predicate,
             } => {
                 if let (Some(first_abs), Some(second_abs)) = (
-                    memory.relational_abstraction_by_concept_id(*first_predicate),
-                    memory.relational_abstraction_by_concept_id(*second_predicate),
+                    memory.relational_program_by_concept_id(*first_predicate),
+                    memory.relational_program_by_concept_id(*second_predicate),
                 ) {
                     let first_hits = Self::eval_relational_abstraction(
                         memory,
@@ -2981,7 +3026,6 @@ impl AbstractReasoner {
                     results.push((None, Vec::new(), min_weight));
                 }
             }
-            RelationalMotif::EpistemicMotif { .. } => {}
         }
 
         visiting.remove(&abs.concept_id);
@@ -4581,16 +4625,16 @@ mod tests {
 
         let invented = AbstractReasoner::invent_relational_abstractions(&mut mem, 2);
         assert!(
-            invented.iter().any(|a| matches!(a.motif, RelationalMotif::Chain2Hop { rel1: SemanticRelationKind::LocatedIn, rel2: SemanticRelationKind::PartOf })),
+            invented.iter().any(|a| matches!(a.relational_motif, Some(RelationalMotif::Chain2Hop { rel1: SemanticRelationKind::LocatedIn, rel2: SemanticRelationKind::PartOf }))),
             "expected Chain2Hop(LocatedIn, PartOf)"
         );
         assert!(
-            invented.iter().any(|a| matches!(a.motif, RelationalMotif::PropertyBundle { .. })),
+            invented.iter().any(|a| matches!(a.relational_motif, Some(RelationalMotif::PropertyBundle { .. }))),
             "expected PropertyBundle"
         );
         let l2 = invented
             .iter()
-            .find(|a| matches!(a.motif, RelationalMotif::ComposedChain { .. }))
+            .find(|a| matches!(a.relational_motif, Some(RelationalMotif::ComposedChain { .. })))
             .expect("expected Level-2 ComposedChain");
         assert!(l2.abstraction_level >= 2);
 
@@ -4687,7 +4731,7 @@ mod tests {
         let l3 = invented
             .iter()
             .find(|a| {
-                matches!(a.motif, RelationalMotif::ComposedChain { .. })
+                matches!(a.relational_motif, Some(RelationalMotif::ComposedChain { .. }))
                     && a.abstraction_level >= 3
             })
             .expect("expected organically invented Level-3+ ComposedChain");
@@ -4841,8 +4885,8 @@ mod tests {
         }
 
         let minted = AbstractReasoner::invent_cross_domain_analogies(&mut mem, 5);
-        assert!(minted.iter().any(|a| matches!(a.motif, RelationalMotif::Chain2Hop { .. })));
-        assert!(minted.iter().any(|a| matches!(a.motif, RelationalMotif::RoleGraphSchema { .. })));
+        assert!(minted.iter().any(|a| matches!(a.relational_motif, Some(RelationalMotif::Chain2Hop { .. }))));
+        assert!(minted.iter().any(|a| matches!(a.relational_motif, Some(RelationalMotif::RoleGraphSchema { .. }))));
         for abs in &minted {
             let deps = mem
                 .all_relations_for(abs.concept_id)
@@ -4854,7 +4898,7 @@ mod tests {
                 .into_iter()
                 .filter(|r| r.subject == abs.concept_id && r.relation == SemanticRelationKind::Holonym)
                 .count();
-            assert!(deps >= 2 && hols >= 2, "expected grounded child DependsOn/Holonym edges on {:?}", abs.motif);
+            assert!(deps >= 2 && hols >= 2, "expected grounded child DependsOn/Holonym edges on {:?}", abs.relational_motif);
             let emb = mem.concept_embedding(abs.concept_id).expect("emb");
             assert!(l2_norm(emb) > 0.9);
         }
@@ -4929,11 +4973,16 @@ mod tests {
         self_model.record_outcome(0.2, false);
         self_model.record_outcome(0.3, false);
 
+        // Also verify `invent_epistemic_abstractions` surfaces non-empty programs and prints report if empty.
         let minted = AbstractReasoner::invent_epistemic_abstractions(&mut mem, Some(&self_model), 12);
         assert!(
-            minted.len() >= 3,
-            "expected >=3 epistemic abstractions minted, got {:?}",
-            minted.iter().map(|a| &a.motif).collect::<Vec<_>>()
+            !minted.is_empty(),
+            "expected epistemic ConceptPrograms minted via counterfactual-gated Stitch; eps={:?}",
+            mem.epistemic_state()
+                .extract_epistemic_episodes(Some(&self_model), &[])
+                .into_iter()
+                .map(|ep| (ep.id, ep.subject.0, ep.speaker.0, ep.active_primitives()))
+                .collect::<Vec<_>>()
         );
         for abs in &minted {
             assert_eq!(
