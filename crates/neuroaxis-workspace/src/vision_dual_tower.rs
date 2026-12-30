@@ -2557,7 +2557,14 @@ mod tests {
                 concept_id: None,
             });
         }
-        let bridge = AlignedEncoderBridge::fit(&anchors, 1e-2, false).expect("bridge fit must succeed");
+        let bridge = AlignedEncoderBridge::fit_procrustes(
+            neuroaxis_core::ModalityId::vision(),
+            neuroaxis_core::ModalityId::vision(),
+            &anchors,
+            false,
+            None,
+        )
+        .expect("bridge fit must succeed");
         let cos_sum: f32 = anchors
             .iter()
             .map(|a| {

@@ -788,13 +788,20 @@ impl PerceptualAdapterBank {
         bridge: &AlignedEncoderBridge,
         device: &Device,
     ) -> Result<(), WorkspaceError> {
+        if bridge.source_modality != *modality || bridge.target_modality != *modality {
+            return Err(WorkspaceError::InvalidConfig(format!(
+                "install_aligned_bridge requires same-modality Procrustes bridge for '{modality}', got '{} -> {}' (R-376)",
+                bridge.source_modality, bridge.target_modality
+            )));
+        }
         let infer_dev = device.clone().without_autodiff();
+        let scaled_matrix = bridge.scaled_matrix();
         let module = ModalAdapterModule::new_zero_residual(bridge.in_dim, bridge.out_dim, &infer_dev)
             .valid()
             .to_device(&infer_dev);
         let cache = HostAdapterCache::from_module_with_means(
             &module,
-            bridge.matrix.clone(),
+            scaled_matrix.clone(),
             bridge.source_mean.clone(),
             bridge.target_mean.clone(),
         )?;
@@ -804,7 +811,7 @@ impl PerceptualAdapterBank {
             ManagedModalAdapter {
                 modality: modality.clone(),
                 module,
-                base_matrix_cpu: bridge.matrix.clone(),
+                base_matrix_cpu: scaled_matrix,
                 custom_base: true,
                 source_mean: bridge.source_mean.clone(),
                 target_mean: bridge.target_mean.clone(),
@@ -1280,7 +1287,14 @@ mod tests {
                 concept_id: Some(neuroaxis_core::ConceptId(i as u32)),
             })
             .collect();
-        let bridge = AlignedEncoderBridge::fit(&anchors, 1e-2, true).expect("fit bridge");
+        let bridge = AlignedEncoderBridge::fit_procrustes(
+            modality.clone(),
+            modality.clone(),
+            &anchors,
+            true,
+            None,
+        )
+        .expect("fit bridge");
 
         let mut bank = PerceptualAdapterBank::new();
         bank.install_aligned_bridge(&modality, &bridge, &device)

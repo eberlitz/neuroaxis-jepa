@@ -1024,9 +1024,15 @@ impl CognitiveEngine {
         &mut self,
         modality: ModalityId,
         anchors: &[AnchorPair],
-        ridge_lambda: f64,
+        spectral_rank: Option<usize>,
     ) -> Result<(AlignedEncoderBridge, usize), WorkspaceError> {
-        let bridge = AlignedEncoderBridge::fit(anchors, ridge_lambda, true)?;
+        let bridge = AlignedEncoderBridge::fit_procrustes(
+            modality.clone(),
+            modality.clone(),
+            anchors,
+            true,
+            spectral_rank,
+        )?;
         let old_new_anchors: Vec<(Vec<f32>, Vec<f32>)> = anchors
             .iter()
             .filter_map(|a| {
@@ -11742,7 +11748,7 @@ mod tests {
             }
         }
         let (bridge, _migrated) = engine
-            .hot_swap_encoder(ModalityId::audio(), &anchors, 1e-2)
+            .hot_swap_encoder(ModalityId::audio(), &anchors, None)
             .expect("hot swap audio encoder");
         assert_eq!(bridge.in_dim, 16);
         assert_eq!(bridge.out_dim, cfg.dim);

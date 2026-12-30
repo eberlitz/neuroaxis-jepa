@@ -275,6 +275,11 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
     let modality_str =
         parse_string_flag(args, "--modality")?.unwrap_or_else(|| "audio".to_string());
     let src_dim = parse_usize_flag(args, "--src-dim", 128)?.max(8);
+    let spectral_rank = args
+        .windows(2)
+        .find(|w| w[0] == "--rank")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .filter(|&r| r > 0);
     let embeddings_jsonl = parse_string_flag(args, "--embeddings-jsonl")?.map(PathBuf::from);
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let data_root = default_data_root();
@@ -338,7 +343,7 @@ pub(crate) fn run_swap_encoder(args: &[String]) -> Result<(), String> {
         return Err("insufficient grounded concepts for encoder swap calibration".to_string());
     }
     let (bridge, migrated) = engine
-        .hot_swap_encoder(modality.clone(), &anchors, 1e-2)
+        .hot_swap_encoder(modality.clone(), &anchors, spectral_rank)
         .map_err(|e| format!("hot_swap_encoder failed: {e}"))?;
     let mut cos_sum = 0.0f32;
     for a in &anchors {

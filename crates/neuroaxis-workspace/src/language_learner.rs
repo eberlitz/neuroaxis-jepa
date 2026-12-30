@@ -491,7 +491,13 @@ impl LanguageSelfLearner {
                 break;
             }
 
-            let bridge = AlignedEncoderBridge::fit(&anchors, 1e-1, true)?;
+            let bridge = AlignedEncoderBridge::fit_procrustes(
+                ModalityId::text(),
+                ModalityId::text(),
+                &anchors,
+                true,
+                None,
+            )?;
             let mut unbound: Vec<(String, Vec<f32>)> = Vec::new();
             for (word, vec_s) in &ppmi {
                 if anchor_words.contains(word) {
@@ -692,7 +698,13 @@ impl LanguageSelfLearner {
             });
         }
 
-        let bridge = AlignedEncoderBridge::fit(&anchors, 1e-2, true)?;
+        let bridge = AlignedEncoderBridge::fit_procrustes(
+            ModalityId::text(),
+            ModalityId::text(),
+            &anchors,
+            true,
+            None,
+        )?;
 
         // Project all unbound words in `ppmi`.
         let mut unbound: Vec<(String, Vec<f32>)> = Vec::new();

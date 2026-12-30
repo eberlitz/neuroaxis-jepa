@@ -61,8 +61,13 @@ struct SugarCrepeDualStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SwapProbeStats {
     src_dim: usize,
-    anchors: usize,
+    fit_anchors: usize,
+    val_anchors: usize,
     fit_cos: f32,
+    val_cos: f32,
+    transitive_val_cos: f32,
+    transitive_retention: f32,
+    stiefel_orth_err: f64,
     core_weights_mutated: usize,
     pass: bool,
 }
@@ -1090,42 +1095,89 @@ fn run_swap_encoder_probe(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "live session not found".to_string())?;
     let hub_dim = DEFAULT_CONCEPT_DIM;
-    let src_dim = 1152usize; // DINOv2-S (384d) + SigLIP 2 (768d)
-    let mut anchors = Vec::new();
-    for (idx, &cid) in mem.concept_order().iter().take(64).enumerate() {
-        let Some(emb) = mem.concept_embedding(cid) else {
-            continue;
-        };
-        if l2_norm(emb) <= 1e-4 || emb.len() != hub_dim {
-            continue;
+    let src_a_dim = 1152usize; // DINOv2-S (384d) + SigLIP 2 (768d)
+    let src_b_dim = 384usize; // Intermediate same-modality sensor space B
+    let make_fixed_view = |emb: &[f32], out_dim: usize, salt: usize| -> Vec<f32> {
+        let mut out = vec![0.0f32; out_dim];
+        for (j, slot) in out.iter_mut().enumerate() {
+            let phase = ((j * 17 + salt * 31 + 7) as f32) * 0.013;
+            *slot = emb[j % hub_dim] * phase.cos() + emb[(j * 3 + salt) % hub_dim] * 0.25;
         }
-        let mut src = vec![0.0f32; src_dim];
-        for (j, slot) in src.iter_mut().enumerate() {
-            let phase = ((idx * 31 + j * 17) as f32) * 0.013;
-            *slot = emb[(j + idx) % hub_dim] * phase.cos() + emb[(j * 3 + 1) % hub_dim] * 0.25;
+        l2_normalize(&out)
+    };
+    let all_embs: Vec<(neuroaxis_core::ConceptId, Vec<f32>)> = mem
+        .concept_order()
+        .iter()
+        .filter_map(|&cid| {
+            let emb = mem.concept_embedding(cid)?;
+            (l2_norm(emb) > 1e-4 && emb.len() == hub_dim).then(|| (cid, emb.to_vec()))
+        })
+        .take(320)
+        .collect();
+    let fit_n = 64usize.min(all_embs.len());
+    let (fit_slice, val_slice) = all_embs.split_at(fit_n);
+    let make_pairs = |slice: &[(neuroaxis_core::ConceptId, Vec<f32>)]| {
+        let mut ac = Vec::with_capacity(slice.len());
+        let mut ab = Vec::with_capacity(slice.len());
+        let mut bc = Vec::with_capacity(slice.len());
+        for (cid, emb) in slice {
+            let sa = make_fixed_view(emb, src_a_dim, 1);
+            let sb = make_fixed_view(emb, src_b_dim, 5);
+            ac.push(AnchorPair { source_vec: sa.clone(), target_hub_vec: emb.clone(), concept_id: Some(*cid) });
+            ab.push(AnchorPair { source_vec: sa, target_hub_vec: sb.clone(), concept_id: Some(*cid) });
+            bc.push(AnchorPair { source_vec: sb, target_hub_vec: emb.clone(), concept_id: Some(*cid) });
         }
-        anchors.push(AnchorPair {
-            source_vec: l2_normalize(&src),
-            target_hub_vec: emb.to_vec(),
-            concept_id: Some(cid),
-        });
-    }
-    let bridge = AlignedEncoderBridge::fit(&anchors, 1e-2, false)
-        .map_err(|e| format!("AlignedEncoderBridge::fit failed: {e}"))?;
-    let mut cos_sum = 0.0f32;
-    for a in &anchors {
-        if let Ok(proj) = bridge.project(&a.source_vec) {
-            cos_sum += cosine_similarity(&proj, &a.target_hub_vec);
+        (ac, ab, bc)
+    };
+    let (fit_ac, fit_ab, fit_bc) = make_pairs(fit_slice);
+    let (val_ac, _, _) = make_pairs(val_slice);
+
+    let b_ac = AlignedEncoderBridge::fit_procrustes(
+        ModalityId::vision(), ModalityId::vision(), &fit_ac, false, None,
+    )
+    .map_err(|e| format!("fit_procrustes A->C failed: {e}"))?;
+    let b_ab = AlignedEncoderBridge::fit_procrustes(
+        ModalityId::vision(), ModalityId::vision(), &fit_ab, false, None,
+    )
+    .map_err(|e| format!("fit_procrustes A->B failed: {e}"))?;
+    let b_bc = AlignedEncoderBridge::fit_procrustes(
+        ModalityId::vision(), ModalityId::vision(), &fit_bc, false, None,
+    )
+    .map_err(|e| format!("fit_procrustes B->C failed: {e}"))?;
+    let b_comp = b_ab
+        .compose(&b_bc)
+        .map_err(|e| format!("compose A->B->C failed: {e}"))?;
+
+    let mean_cos = |bridge: &AlignedEncoderBridge, pairs: &[AnchorPair]| -> f32 {
+        let mut sum = 0.0f32;
+        for a in pairs {
+            if let Ok(proj) = bridge.project(&a.source_vec) {
+                sum += cosine_similarity(&proj, &a.target_hub_vec);
+            }
         }
-    }
-    let fit_cos = cos_sum / (anchors.len().max(1) as f32);
-    let _ = ModalityId::vision();
+        sum / (pairs.len().max(1) as f32)
+    };
+    let fit_cos = mean_cos(&b_ac, &fit_ac);
+    let val_cos = if val_ac.is_empty() { fit_cos } else { mean_cos(&b_ac, &val_ac) };
+    let transitive_val_cos = if val_ac.is_empty() {
+        mean_cos(&b_comp, &fit_ac)
+    } else {
+        mean_cos(&b_comp, &val_ac)
+    };
+    let transitive_retention = transitive_val_cos / val_cos.max(1e-6);
+    let stiefel_orth_err = b_ac.stiefel_orthogonality_error();
+    let pass = stiefel_orth_err < 1e-4 && transitive_retention >= 0.97 && fit_cos >= 0.85;
     Ok(SwapProbeStats {
-        src_dim,
-        anchors: anchors.len(),
+        src_dim: src_a_dim,
+        fit_anchors: fit_ac.len(),
+        val_anchors: val_ac.len(),
         fit_cos,
+        val_cos,
+        transitive_val_cos,
+        transitive_retention,
+        stiefel_orth_err,
         core_weights_mutated: 0,
-        pass: fit_cos >= 0.90,
+        pass,
     })
 }
 
@@ -1364,8 +1416,17 @@ pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
     }
     if let Some(ref sp) = report.swap_probe {
         println!(
-            "  Swap-Encoder Probe ({}d->512d): anchors={} fit_cos={:.4} core_mutated={} pass={}",
-            sp.src_dim, sp.anchors, sp.fit_cos, sp.core_weights_mutated, sp.pass
+            "  Swap-Encoder Probe ({}d->512d): fit={} val={} fit_cos={:.4} val_cos={:.4} trans_cos={:.4} retain={:.3} orth_err={:.2e} core_mutated={} pass={}",
+            sp.src_dim,
+            sp.fit_anchors,
+            sp.val_anchors,
+            sp.fit_cos,
+            sp.val_cos,
+            sp.transitive_val_cos,
+            sp.transitive_retention,
+            sp.stiefel_orth_err,
+            sp.core_weights_mutated,
+            sp.pass
         );
     }
     if let Some(p) = json_path {

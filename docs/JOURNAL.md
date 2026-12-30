@@ -3508,3 +3508,21 @@
   - `bench video-abstraction`: **`ws_video_concepts=100.0%`** (`pred=100.0%, cf=100.0%, 0.50× nodes, max_lvl=3, noise=0, leaks=0, M67=0, CBOR=true, 12.5 ms`).
   - `eval --session data/sessions/live`: **`Composite 100.0/100.0`** (`95.87s`, `RSS 2,073.1 MiB`), **`COCO n=100 R@1=9.00% (+3.00 pp), R@10=38.00% (+5.00 pp vs 33.00%)`**, **`SugarCrepe n=740=52.16% (+0.54 pp vs 51.62%)`** (`replace_att 55.0%→62.5%, add_att 43.5%→47.2%, swap_obj 53.8%→56.4%`), `memory.cbor` unchanged.
   - `audit-licenses`: **`PASS: 0 violations`**; `clippy --offline --workspace --all-targets -- -D warnings`: **`OK (0 warnings)`**; `nextest`: **`794/794 PASS (62.083s, 0 skipped)`**.
+
+### D-177 (`M142-2d` Dorsal-3D Pose-Refine Honest Negative + `M143-1` Plato's Key Stiefel Procrustes, `R-376`) *(2026-12-30)*
+
+- **Context & Branch:** `milestone_m142_dorsal3d_p3a_p3c2` (local commits `4bdabef` master plan, `78df439` `--pose-refine-only`, plus `M143-1`). Locked baseline checkpoints, `data/sessions/live/memory.cbor`, and `AGENTS.md` untouched.
+- **`M142-2d` Dorsal-3D Closure (Honest Negative on `>= 60.0%` UE5 2D-Sunset Gate):**
+  - Controlled experiments against promoted `photoreal_ep1` (`1808119a...`, `m139_voe_dev=87.8%`, `perm=81%`, blind `IntPhys 2 Main fps=3=53.6%`):
+    - `v1 ep3` (`484be93e...`): `depth=0.8344`, `voe_dev=77.0%`, `perm=58%` (zero-retrain `.meta.json` ablations isolated `mass_gated_slots`, `d64_zbuf`, and `bidir_pres_drop` as regressions).
+    - `v2` (`8a8954f`, `ep1/ep2/ep3`): `depth=0.8620/0.8619/0.8631`, `voe_dev=85.5%/81.8%/85.8%`, `perm=71%/63%/75%`.
+    - Frozen-trunk `--pose-refine-only` (`78df439`, `SmoothL1(beta=0.01)` multi-stride `PoseRefineHead`): `pose_refine ep2` (`bdc43c1f...`) cut `dt=2` error `-15.7%/-17.7%` and `dt=3` error `-21.6%/-25.8%` (`0.7404°/0.0415`, `1.2804°/0.0572`) while preserving bit-identical `depth=0.8606459` (`voe_dev=86.5%`, `perm=77%` / `80%` @ `0.30`, `Roll=90.2%`, `td_only=69.2%`).
+  - **Single-shot blind `IntPhys 2 Main` (`pose_refine ep2`, `394` pairs, `806` scored / `206` missing MP4s, `frozen_unchanged=true`):**
+    - `fps=3` (`lam=0.15`): **`52.3% ± 4.9`** (`Fixed=58.2%, Moving=49.2%, cont=48.8%, imm=53.5%, perm=52.9%, sol=53.2%`) vs `ctrl=53.0% ± 4.9`.
+    - `fps=2` (`lam=0.15`): **`52.0% ± 4.9`** (`Fixed=47.8%, Moving=54.2%, Easy=59.6%`) vs `ctrl=52.5% ± 4.9`.
+  - **Conclusion:** Ego-motion pose is **not** the primary UE5 ceiling; the ceiling is the `10.76M` `VisionDualTower` (`COCO R@10 n=1000=7.8%`, `SugarCrepe=52.2%`) plus lack of `R-379` CWM 1-slot counterfactual masking. Keep `photoreal_ep1` (`1808119a...`) and locked 2D physics baselines untouched until `M146`.
+- **`M143-1` Same-Modality Plato's Key Stiefel Procrustes (`R-376`, `100%` CPU):**
+  - Deleted legacy Ridge alignment (`ridge_lambda`, `solve_linear_system_multi_rhs`) across `encoder_alignment.rs`, `perceptual_adapter.rs`, `engine.rs`, `runtime.rs`, `language_learner.rs`, `vision_dual_tower.rs`, `memory.rs`, and `m120.rs`.
+  - Added strict same-modality assertion (`R-376` rejects cross-modal linear Vision↔Text / Audio↔Text bridges), pure-Rust `f64` rectangular thin-SVD `AlignedEncoderBridge::fit_procrustes` (dual/primal cyclic Jacobi + 2-pass MGS), `uniform_scale`, exact transitive `compose`, `--rank <k>` CLI flag, and fixed `m120` swap-probe to concept-independent `1152d`/`384d` views with `fit=64` / held-out `val=256+` + 2-hop transitive check.
+  - **Live `bench m120 --candidate data/checkpoints --swap-probe --max-coco 16`:** `fit=64 val=256 fit_cos=0.9961 val_cos=0.9610 trans_cos=0.9609 retain=1.000 orth_err=1.07e-6 core_mutated=0 pass=true`.
+  - **Verification:** `clippy --offline --workspace --all-targets -- -D warnings` = `0` issues; full `cargo nextest run --offline --workspace` = ALL PASS.

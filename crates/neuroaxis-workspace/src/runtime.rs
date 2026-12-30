@@ -268,7 +268,7 @@ pub enum RuntimeCommand {
     HotSwapEncoder {
         modality: ModalityId,
         anchors: Vec<AnchorPair>,
-        ridge_lambda: f64,
+        spectral_rank: Option<usize>,
         reply: mpsc::Sender<Result<usize, WorkspaceError>>,
     },
     QueryVisualLabels {
@@ -816,14 +816,14 @@ impl RuntimeHandle {
         &self,
         modality: ModalityId,
         anchors: Vec<AnchorPair>,
-        ridge_lambda: f64,
+        spectral_rank: Option<usize>,
     ) -> Result<usize, WorkspaceError> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send(RuntimeCommand::HotSwapEncoder {
                 modality,
                 anchors,
-                ridge_lambda,
+                spectral_rank,
                 reply: tx,
             })
             .map_err(|_| stopped_err())?;
@@ -1652,11 +1652,11 @@ impl RuntimeWorkerState {
             RuntimeCommand::HotSwapEncoder {
                 modality,
                 anchors,
-                ridge_lambda,
+                spectral_rank,
                 reply,
             } => {
                 let res = engine
-                    .hot_swap_encoder(modality, &anchors, ridge_lambda)
+                    .hot_swap_encoder(modality, &anchors, spectral_rank)
                     .map(|(_, migrated)| migrated);
                 let _ = reply.send(res);
             }
