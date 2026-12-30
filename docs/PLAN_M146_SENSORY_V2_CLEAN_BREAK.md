@@ -13,7 +13,8 @@
 3. **No Brute-Force `500k` Vanilla `SigLIP` Scaling (`R-383`, `ARO`, `arXiv:2210.01936`):** Vanilla caption scaling yielded null results in `M65c`/`M73` because random batch negatives are solved by noun detection alone. Train on a **high-density `120k–180k` permissive core** with mandatory in-batch counterfactual relation/attribute-swap hard negatives.
 4. **No Order-Blind Global Audio Pooling (`R-384`, `T-CLAP`, `arXiv:2404.17806` & `arXiv:2609.30540`):** Global average pooling collapses `"bark then horn"` == `"horn then bark"`. Retain sequence-preserving temporal pooling and train with counterfactual chronological 2-clip concatenations.
 5. **No Linear Cross-Modal Bridges (`R-376`, `arXiv:2610.25252`):** Cross-modal Vision/Audio ↔ Text alignment **must** use nonlinear `FusionHygiene` MLPs + joint co-training, never linear Procrustes.
-6. **Zero-Retrocompatibility Rule (Invariant 6):** Delete legacy hash-bucket text, `SenseHead`, and superseded sensory weights cleanly upon gate pass; keep **`ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` untouched**.
+6. **No Inverse Chance Encoders $q_\phi(s_t, s_{t+1})$, Multi-NFE Inner-Loop ODEs, or Improper Mean-Pulling Branch Losses (`R-334`, `R-388`–`R-393`):** Inverse latent-variable encoders leak future targets and exogenous distractors (`LAOM` `R-388`); unimodal Gaussian noise smears filaments across disconnected forks (`R-392`); multi-step ODE flows slow CEM `~3.8×` (`R-391`); and `+ mean_branch_cos` / centroid-averaged rollouts break strict propriety (`R-334`). `JEPA-2 Core v3` uses 1-NFE encoder-free Afterstate-Chance Mixture-Engression $z_t = (k_t, \xi_t)$ trained under a strictly proper Variogram-augmented Energy Score (`R-390`, `R-393`).
+7. **Zero-Retrocompatibility Rule (Invariant 6):** Delete legacy hash-bucket text, `SenseHead`, improper `+ mean_branch_cos` / centroid-averaged rollout paths, legacy additive `dt_proj`, and superseded sensory weights cleanly upon gate pass; keep **`ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` untouched**.
 
 ---
 
@@ -36,13 +37,18 @@
 - **Objectives:** Masked-patch SSL + **counterfactual chronological 2-clip concatenations** (`Clip_A ⊕ Clip_B` matched to `"A followed by B"` vs counterfactual `"B followed by A"`) + 2-source acoustic mixtures.
 - **Downstream Audio Refresh:** Refresh `AudioStreamGate` and `gl16` Sound Imagination on the v2 audio tower.
 
-### `M146-4` — Clean Downstream v2 Hub Cutover
+### `M146-4` — Clean Downstream v2 Hub Cutover & Stochastic `JEPA-2 Core v3` Coda (`z_t = (k_t, \xi_t)`)
 - Re-align and retrain downstream modules onto the v2 `512d` hub (`~2–4` GPU-h on Colab BF16):
   - `grounding_512d`
   - `FusionHygiene` (nonlinear cross-modal MLP per `R-376`, no linear cross-modal Procrustes)
   - `VisionBind`
   - `Dorsal-3D` *(with optional `R-379` CWM 1-slot counterfactual masking probes, `R-387` continuous physical-time RoPE $\theta_k \Delta\tau$ + Plücker 3D ray embeddings with learned `missing_calib` token fallback [keeping passive-video collapse regularizers per Table 12 counterpoint], & dynamic `24×24` / `384px` `DorsalPyramidTap` if needed after `M142-2d`)*
-  - `Wernicke`, `DiscourseDirector`, `JEPA-2 Core v3`, `OutputRouter`, `Plausibility`
+  - `Wernicke`, `DiscourseDirector`, `OutputRouter`, `Plausibility`
+  - **`JEPA-2 Core v3` (`workspace_jepa_v3_512d.bpk`) — Part 1 True Stochastic Latent $z_t = (k_t, \xi_t)$ Upgrade (`model.rs`, `world_model.rs`, `engine.rs`, `plasticity.rs`, `R-388`–`R-393`):**
+    1. **Structural Afterstate $\to$ Chance Coda (`1 NFE`, `< 0.8M` params, `0` inverse encoder $q_\phi$):** Restrict `action_cond` injection strictly to Controllable slots `0..8` to form deterministic Afterstate $\tilde{S}_t$ (`R-389`); replace additive `dt_proj` with `R-387` continuous physical-time RoPE ($\theta_k \Delta\tau$); replace slot-collapsed `slots.mean_dim(1)` branch projection with a discrete fork prior $\pi_\theta(k_t \mid \tilde{S}_t^{\text{exog}})$ ($K = 4$, disconnecting topological modes per `R-392`) + rank-16 FiLM continuous noise $\xi_t \sim \mathcal{N}(0, I_{16})$ (`R-390`) predicting **per-slot residual transitions** $\hat{S}_{t+1}^{(k, \xi)} \in \mathbb{R}^{16 \times 512}$.
+    2. **Strictly Proper Mixture + Inter-Slot Variogram Energy Score (`R-334`, `R-390`, `R-393`):** Delete improper `+ 0.15 * mean_branch_cos` and `beta = 0.45` under-repulsion in `world_model.rs`; evaluate 2 independent noise draws $\xi^{(1)}, \xi^{(2)}$ per branch ($4 \times 2 = 8$ samples in 1 batched matmul) under the exact $\frac{1}{2}$-repulsion $\pi_\theta$-weighted Energy Score over (a) per-slot spherical distance, (b) low-dim `progress_head[32]` coordinates, and (c) inter-slot Gram variogram $\|G(\hat{S}) - G(S)\|_F$ (plus batch-marginal $\text{KL}(\text{Uniform} \,\|\, \bar{\pi}_{\text{batch}})$ anti-dead-branch floor).
+    3. **Committed Particle Rollouts & Hopfield Multi-Well Snapping (`R-269`, `R-364`):** Delete `pred_branches.mean_dim(1)` centroid averaging in open-loop BPTT (`world_model.rs`) and `M82` dreaming (`plasticity.rs`); every multi-step rollout commits to a sampled $(k_\tau, \xi_\tau) \sim \mathbb{P}_\theta$ per step and applies soft Modern-Hopfield multi-well attraction (`HopfieldStepBank` / `VramMemoryIndex` when `CSLS_sim >= tau_snap`) every 2 steps so distinct branches lock onto distinct concept wells without drifting off-manifold.
+    4. **Orthogonal `aleatoric_spread` vs. `epistemic_ignorance` Split (`R-329`, `R-366`):** Separate **`aleatoric_spread`** ($H(\pi_\theta) +$ mixture branch distance, exposed via additive `#[serde(default)] pub aleatoric_spread: f32` on `EpochTelemetry` for `M144` CVaR CEM, `M145` `CognitiveBlackboard` contingency branching, `web_cockpit.rs`, and `mcp.rs`) from **`epistemic_ignorance`** (`1 - CSLS_top1_sim(S̃_t, HopfieldStepBank)` + fast regional prediction-error EMA). Route true `epistemic_ignorance` into `WorkspaceStepOutput::epistemic_dispersion` / `EpochTelemetry::epistemic_dispersion` so every existing epistemic consumer — `Core v3` adaptive thinking steps `T` (`model.rs`), `FoveaTer` active saccades (`vision_bind.rs`), `M62` `SelfModel` abstention, `M63` `EIG` `do()` experiments, `M82` dream rejection (`plasticity.rs`), `EpistemicGap` minting (`neurogenesis.rs`), spoken certainty/hedging (`discourse_planner.rs`), `InnerVoice` reflection (`inner_voice.rs`), and mental-sketch triggers (`daemon.rs`) — stops firing on mastered stochastic forks.
   - Clean re-hydration of `data/sessions/live`
 - **Untouched Assets:** `ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` remain **100% untouched**.
 
@@ -59,5 +65,7 @@
 | Zero-shot `ESC-50 Fold 5` | `13.5%` | **`>= 45.0%`** |
 | Temporal audio-order probe (`A⊕B` vs `B⊕A`) | N/A | **`>= 80.0%`** |
 | `SpeechCmd` | `>= 90%` | **`>= 90.0%`** |
+| `Core v3` Symmetric Bimodal Fork Probe (`Left`/`Right`, `n=128`) | Centroid collapse | **`0.0%` chasm collapse** (`min_mode_cos >= 0.90`, `\|π_L - 0.5\| <= 0.08`; unimodal `max_k π_k >= 0.85`) |
+| `Core v3` Aleatoric vs. Epistemic Split Probe | Conflated (`T=6` on 50/50 fork) | Mastered 50/50 fork: **`aleatoric >= 0.55`, `epistemic <= 0.20`, `T <= 2`**; OOD unseen: **`epistemic >= 0.55`, `T >= 4`** |
 | `cargo xtask audit-licenses` | `0` | **`0` violations** (`0` `CC BY-SA` Wiki, `0` `ESC-50` ID overlap) |
-| `eval --session data/sessions/live` | `100.0/100.0` | **`Composite 100.0/100.0`** |
+| `eval --session data/sessions/live` + 4 Core Invariants | `100.0/100.0` | **`Composite 100.0/100.0`** + **4/4 invariant tests PASS** |
