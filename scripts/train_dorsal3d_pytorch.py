@@ -1688,6 +1688,7 @@ def main() -> None:
     ap.add_argument("--align-obs-targets", action="store_true", help="Supervise slot_l/pres_l/L4 directly toward unblended obs_slots/obs_pres matching dorsal_3d.rs")
     ap.add_argument("--uncollapse-slots", action="store_true", help="One-shot symmetry break for collapsed Slot Attention weights")
     ap.add_argument("--geom-lr-scale", type=float, default=None, help="LR multiplier for depth_head/pose_head (default 0.3 with --slot-discovery else 1.0)")
+    ap.add_argument("--slot-lr-scale", type=float, default=None, help="LR multiplier for slot_encoder/vis_gate_head (default 0.20 with --slot-discovery else 1.0)")
     ap.add_argument("--warmup-steps", type=int, default=100, help="Linear LR warmup steps (0.1*lr -> lr)")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on total optimizer steps (0 = full epochs)")
     ap.add_argument("--roll-prob", type=float, default=0.5, help="Probability of SE(3)-covariant in-plane ±45° roll augmentation")
@@ -1736,9 +1737,10 @@ def main() -> None:
     print(f"[init] loaded {sum(p.numel() for p in model.parameters())} dorsal params from {args.dorsal_ckpt}", flush=True)
 
     geom_lr_scale = args.geom_lr_scale if args.geom_lr_scale is not None else (0.3 if args.slot_discovery else 1.0)
+    slot_lr_scale = args.slot_lr_scale if args.slot_lr_scale is not None else (0.20 if args.slot_discovery else 1.0)
     print(
         f"[init] slot_discovery={args.slot_discovery} align_obs_targets={args.align_obs_targets} "
-        f"uncollapse_slots={args.uncollapse_slots} geom_lr_scale={geom_lr_scale} roll_prob={args.roll_prob}",
+        f"uncollapse_slots={args.uncollapse_slots} geom_lr_scale={geom_lr_scale} slot_lr_scale={slot_lr_scale} roll_prob={args.roll_prob}",
         flush=True,
     )
 
@@ -1775,22 +1777,33 @@ def main() -> None:
     if args.workers > 0:
         dl_kwargs["prefetch_factor"] = 4
     dl = DataLoader(ds, **dl_kwargs)
-    geom_params, main_params = [], []
+    geom_params, slot_nowd_params, slot_params, main_params = [], [], [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
         if pname.startswith(("depth_head.", "pose_head.")):
             geom_params.append(param)
+        elif pname.startswith(("slot_encoder.carry_proj.", "vis_gate_head.")):
+            slot_nowd_params.append(param)
+        elif pname.startswith("slot_encoder."):
+            slot_params.append(param)
         else:
             main_params.append(param)
     opt = torch.optim.AdamW(
         [
-            {"params": geom_params, "lr": args.lr * geom_lr_scale, "lr_scale": geom_lr_scale},
-            {"params": main_params, "lr": args.lr, "lr_scale": 1.0},
+            {"params": geom_params, "lr": args.lr * geom_lr_scale, "lr_scale": geom_lr_scale, "weight_decay": 1e-2},
+            {"params": slot_nowd_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 0.0},
+            {"params": slot_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 1e-2},
+            {"params": main_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2},
         ],
-        weight_decay=1e-2,
     )
-    print(f"[opt] geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) main_tensors={len(main_params)} (lr_scale=1.0)", flush=True)
+    print(
+        f"[opt] geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) "
+        f"slot_nowd_tensors={len(slot_nowd_params)} (lr_scale={slot_lr_scale}, wd=0.0) "
+        f"slot_tensors={len(slot_params)} (lr_scale={slot_lr_scale}) "
+        f"main_tensors={len(main_params)} (lr_scale=1.0)",
+        flush=True,
+    )
     total_steps = args.max_steps if args.max_steps > 0 else args.epochs * len(dl)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.amp]
     use_amp = args.amp != "fp32" and dev.type == "cuda"
@@ -2011,6 +2024,7 @@ def main() -> None:
                 sd_l2 = torch.zeros((), device=dev)
                 sd_l3 = torch.zeros((), device=dev)
                 sd_div = torch.zeros((), device=dev)
+                sd_persist = torch.zeros((), device=dev)
                 sd_l4 = torch.zeros((), device=dev)
                 sd_hp = torch.zeros((), device=dev)
                 sd_hu = torch.zeros((), device=dev)
@@ -2113,6 +2127,16 @@ def main() -> None:
                     gram = sn @ sn.transpose(1, 2)
                     sd_div = sd_div + (gram.pow(2) * off_diag_slot_mask).sum(dim=(1, 2)).mean() / float(NUM_SLOTS * (NUM_SLOTS - 1))
 
+                    # Temporal object-identity persistence (320d cosine appearance continuity when active & unoccluded).
+                    both_act = (
+                        (torch.minimum(obs_mass_t.detach(), states[t_sd - 1]["obs_mass"].float().detach()) > 0.008).float()
+                        * (1.0 - st_t["occ"].float().detach())
+                    )
+                    app_cos = F.cosine_similarity(
+                        obs_app_t, states[t_sd - 1]["obs_app"].float().detach(), dim=-1, eps=1e-6
+                    ).unsqueeze(-1)
+                    sd_persist = sd_persist + ((1.0 - app_cos) * both_act).sum() / (both_act.sum() + 1e-4)
+
                     # L4: detached-slot physical 3D cluster radius + unoccluded presence calibration.
                     dist_sq = ((patch_xyz.unsqueeze(1) - obs_xyz_t.detach().unsqueeze(2)) ** 2).sum(dim=-1)
                     r_gt = torch.sqrt((w_pool_t.detach() * dist_sq).sum(dim=2, keepdim=True) + 1e-4).clamp(0.08, 1.5)
@@ -2134,7 +2158,9 @@ def main() -> None:
                         active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
                         pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     elif args.null_sink_bias is not None:
-                        pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
+                        pres_fg = torch.sigmoid((obs_mass_t[:, :FG_SLOTS].detach() - 0.006) * 250.0)
+                        pres_bg = 0.20 * torch.sigmoid((obs_mass_t[:, FG_SLOTS:].detach() - 0.025) * 120.0)
+                        pres_tgt = torch.cat([pres_fg, pres_bg], dim=1)
                     else:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.018) * 120.0)
                     unocc_m = (1.0 - st_t["occ"].float().detach())
@@ -2146,16 +2172,17 @@ def main() -> None:
                 sd_l2 = sd_l2 / 4.0
                 sd_l3 = sd_l3 / 4.0
                 sd_div = sd_div / 4.0
+                sd_persist = sd_persist / 4.0
                 sd_l4 = sd_l4 / 4.0
                 l_fine = l_fine_sum / 4.0
-                l_slot_disc = 1.00 * sd_l1 + 0.60 * sd_l2 + 0.40 * sd_l3 + 0.50 * sd_div + 0.30 * sd_l4 + 0.04 * l_fine
+                l_slot_disc = 1.00 * sd_l1 + 0.60 * sd_l2 + 0.40 * sd_l3 + 0.50 * sd_div + 0.35 * sd_persist + 0.30 * sd_l4 + 0.12 * l_fine
                 loss = loss + l_slot_disc
                 l_slot_disc_val = float(l_slot_disc.detach().cpu())
                 sd_dbg = (
                     f" slot_disc={l_slot_disc_val:.4f}"
                     f"(l1={float(sd_l1.detach()):.3f},hp={float(sd_hp.detach())/4.0:.3f},"
                     f"hu={float(sd_hu.detach())/4.0:.3f},{(f'sink={float(sd_sink.detach())/4.0:.3f},' if args.null_sink_bias is not None else '')}l3={float(sd_l3.detach()):.3f},"
-                    f"div={float(sd_div.detach()):.3f},l4={float(sd_l4.detach()):.3f},fn={float(l_fine.detach()):.3f})"
+                    f"div={float(sd_div.detach()):.3f},per={float(sd_persist.detach()):.3f},l4={float(sd_l4.detach()):.3f},fn={float(l_fine.detach()):.3f})"
                 )
 
             # 5. All 4 foreground-isolated object-centric counterfactuals (time, swap, vanish, shift).
