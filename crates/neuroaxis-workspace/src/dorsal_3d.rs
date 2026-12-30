@@ -954,6 +954,28 @@ impl DorsalSlotEncoder3D {
         focal_norm: Tensor<2>,
         grids: &PhysicsStaticGrids,
     ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
+        self.bind_3d_slots_with_pose(
+            patches_t,
+            d16_tok,
+            sigma16_tok,
+            prior_slots,
+            focal_norm,
+            None,
+            grids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_3d_slots_with_pose(
+        &self,
+        patches_t: Tensor<3>,
+        d16_tok: Tensor<3>,
+        sigma16_tok: Tensor<3>,
+        prior_slots: Option<Tensor<3>>,
+        focal_norm: Tensor<2>,
+        pose_t2s: Option<(Tensor<2>, Tensor<3>)>,
+        grids: &PhysicsStaticGrids,
+    ) -> (Tensor<3>, Tensor<3>, Tensor<3>) {
         let [b, _n, _c] = patches_t.dims();
         let dev = patches_t.device();
         let log_d = d16_tok.clone().clamp_min(1e-3).log();
@@ -970,9 +992,9 @@ impl DorsalSlotEncoder3D {
         let c12_b = grids.c12.clone().repeat_dim(0, b);
         let inp = Tensor::cat(
             vec![
-                patches_in,
+                patches_in.clone(),
                 log_d,
-                sigma16_tok,
+                sigma16_tok.clone(),
                 rx_t.clone(),
                 ry_t.clone(),
                 c12_b,
@@ -981,19 +1003,76 @@ impl DorsalSlotEncoder3D {
         );
         let h1 = activation::gelu(self.in_norm1.forward(self.in_proj1.forward(inp)));
         let h2 = self.in_norm2.forward(self.in_proj2.forward(h1));
-        let k_feat = self.k_proj.forward(h2.clone());
+        let kf_cur = self.k_proj.forward(h2.clone());
         let v_feat = self.v_proj.forward(h2);
-        let kf_att = if self.bind_cfg.qk_norm_tau.is_some() {
-            let kn = k_feat
-                .clone()
-                .powf_scalar(2.0)
-                .sum_dim(2)
-                .sqrt()
-                .clamp_min(1e-6);
-            k_feat / kn
+
+        let kf_prev_opt = if prior_slots.is_some() {
+            pose_t2s.map(|(trans_t, rot_d)| {
+                let z_c = d16_tok.clone().clamp(0.04, 20.0).recip();
+                let p_cur = Tensor::cat(
+                    vec![rx_t.clone() * z_c.clone(), ry_t.clone() * z_c.clone(), z_c],
+                    2,
+                );
+                let t_p = trans_t
+                    .reshape([b, 1, 3])
+                    .repeat_dim(1, PHYSICS_NUM_PATCHES);
+                // `P_prev = R_d * P_cur + t_d` -> row-vector `[B, 256, 3]` uses `R_d^T`.
+                let p_prev = p_cur.matmul(rot_d.swap_dims(1, 2)) + t_p;
+                let x_p = p_prev.clone().slice([0..b, 0..PHYSICS_NUM_PATCHES, 0..1]);
+                let y_p = p_prev.clone().slice([0..b, 0..PHYSICS_NUM_PATCHES, 1..2]);
+                let z_p = p_prev
+                    .slice([0..b, 0..PHYSICS_NUM_PATCHES, 2..3])
+                    .clamp(0.05, 25.0);
+                let log_d_p = z_p.clone().recip().clamp_min(1e-3).log();
+                let half_w = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+                let half_h = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+                let xn = ((x_p / z_p.clone()) * f_px.clone() / half_w).clamp(-1.05, 1.05);
+                let yn = ((y_p / z_p) * f_px.clone() / half_h).clamp(-1.05, 1.05);
+                let rx_p = xn.clone() * (half_w / f_px.clone());
+                let ry_p = yn.clone() * (half_h / f_px.clone());
+                let pi = std::f32::consts::PI;
+                let c12_p = Tensor::cat(
+                    vec![
+                        xn.clone(),
+                        yn.clone(),
+                        (xn.clone() * pi).sin(),
+                        (xn.clone() * pi).cos(),
+                        (yn.clone() * pi).sin(),
+                        (yn.clone() * pi).cos(),
+                        (xn.clone() * (2.0 * pi)).sin(),
+                        (xn.clone() * (2.0 * pi)).cos(),
+                        (yn.clone() * (2.0 * pi)).sin(),
+                        (yn.clone() * (2.0 * pi)).cos(),
+                        xn.clone() * xn.clone() + yn.clone() * yn.clone(),
+                        (xn * yn).abs(),
+                    ],
+                    2,
+                );
+                let inp_p = Tensor::cat(
+                    vec![patches_in, log_d_p, sigma16_tok, rx_p, ry_p, c12_p],
+                    2,
+                );
+                let h1_p = activation::gelu(self.in_norm1.forward(self.in_proj1.forward(inp_p)));
+                let h2_p = self.in_norm2.forward(self.in_proj2.forward(h1_p));
+                self.k_proj.forward(h2_p)
+            })
         } else {
-            k_feat
+            None
         };
+
+        let norm_k = |k: Tensor<3>| -> Tensor<3> {
+            if self.bind_cfg.qk_norm_tau.is_some() {
+                let kn = k.clone().powf_scalar(2.0).sum_dim(2).sqrt().clamp_min(1e-6);
+                k / kn
+            } else {
+                k
+            }
+        };
+        let kf_cur_att = norm_k(kf_cur.clone());
+        let kf_prev_mid_opt = kf_prev_opt.map(|kf_prev| {
+            let kf_mid = (kf_prev.clone() + kf_cur) * 0.5;
+            (norm_k(kf_prev), norm_k(kf_mid))
+        });
 
         let mut slots = if let Some(ps) = prior_slots {
             self.slot_norm.forward(self.carry_proj.forward(ps))
@@ -1002,7 +1081,12 @@ impl DorsalSlotEncoder3D {
         };
         let scale = (PHYSICS_SLOT_DIM as f32).sqrt().recip();
         let mut last_masks = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, PHYSICS_NUM_PATCHES], &dev);
-        for _ in 0..PHYSICS_SLOT_ITERS {
+        for it in 0..PHYSICS_SLOT_ITERS {
+            let kf_att = match &kf_prev_mid_opt {
+                Some((kf_prev_att, _)) if it == 0 => kf_prev_att,
+                Some((_, kf_mid_att)) if it == 1 => kf_mid_att,
+                _ => &kf_cur_att,
+            };
             let q = self.q_proj.forward(self.slot_norm.forward(slots.clone()));
             let logits = if let Some(tau) = self.bind_cfg.qk_norm_tau {
                 let qn = q
@@ -1248,12 +1332,14 @@ impl Dorsal3dPhysicsWorldModel {
         let d16_tok = d16.clone().reshape([b, 1, h * w]).swap_dims(1, 2);
         let s16_tok = sigma16.clone().reshape([b, 1, h * w]).swap_dims(1, 2);
 
-        let (obs_slots, obs_xyz, obs_masks) = self.slot_encoder.bind_3d_slots(
+        let rot_d_opt = prior.map(|_| rodrigues_so3_batched_with_eye(rot_omega, &grids.eye_3));
+        let (obs_slots, obs_xyz, obs_masks) = self.slot_encoder.bind_3d_slots_with_pose(
             patches_tok.clone(),
             d16_tok,
             s16_tok,
             prior.map(|p| p.slots.clone()),
             focal_t.clone(),
+            rot_d_opt.as_ref().map(|r| (trans_t.clone(), r.clone())),
             grids,
         );
         let obs_mass = obs_masks.clone().mean_dim(2); // [B, K, 1]
@@ -1261,11 +1347,10 @@ impl Dorsal3dPhysicsWorldModel {
         let obs_app = w_pool.matmul(patches_tok);
 
         let (slots, slot_app, xyz, vel_xyz, vis_gate, occ_score, prior_pres, in_frustum_out) =
-            if let Some(pr) = prior {
+            if let (Some(pr), Some(rot_d)) = (prior, rot_d_opt) {
                 // Batched differentiable SE(3) rigid transform of coasting 3D slot centroids.
                 // `pose_t` is `T_{prev <- cur}` (`P_prev = R_d * P_cur + t_d`), so
                 // `P_cur = R_d^T * (P_prev - t_d)` which in row-vector form is `(p - t) * R_d`.
-                let rot_d = rodrigues_so3_batched_with_eye(rot_omega, &grids.eye_3); // [B, 3, 3]
                 let t_t = trans_t.reshape([b, 1, 3]).repeat_dim(1, PHYSICS_NUM_SLOTS);
                 let prev_xyz_in_cur = (pr.xyz.clone() - t_t).matmul(rot_d.clone());
                 let prev_vel_in_cur = pr.vel_xyz.clone().matmul(rot_d);
@@ -3909,5 +3994,97 @@ mod tests {
         assert!(max_d(sl1, sl_r) <= 1e-5, "reloaded slot mismatch");
         assert!(max_d(xyz1, xyz_r) <= 1e-5, "reloaded xyz mismatch");
         assert!(max_d(m1, m_r) <= 1e-5, "reloaded mask mismatch");
+    }
+
+    #[test]
+    fn m142_se3_slot_keys_identity_pose_exact_parity() {
+        let dev = Device::flex();
+        dev.seed(14_201);
+        let grids = PhysicsStaticGrids::new(&dev);
+        let p_t = Tensor::<3>::random(
+            [2, PHYSICS_NUM_PATCHES, PHYSICS_PATCH_DIM],
+            burn::tensor::Distribution::Normal(0.0, 1.0),
+            &dev,
+        );
+        let d16 = Tensor::<3>::random(
+            [2, PHYSICS_NUM_PATCHES, 1],
+            burn::tensor::Distribution::Uniform(0.1, 4.0),
+            &dev,
+        );
+        let s16 = Tensor::<3>::random(
+            [2, PHYSICS_NUM_PATCHES, 1],
+            burn::tensor::Distribution::Uniform(0.2, 1.0),
+            &dev,
+        );
+        let prior = Tensor::<3>::random(
+            [2, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM],
+            burn::tensor::Distribution::Normal(0.0, 0.5),
+            &dev,
+        );
+        let focal = Tensor::<2>::full([2, 1], 0.85, &dev);
+        let zero_t = Tensor::<2>::zeros([2, 3], &dev);
+        let eye_r = grids.eye_3.clone().repeat_dim(0, 2);
+        let max_d = |a: Tensor<3>, b: Tensor<3>| -> f32 { a.sub(b).abs().max().into_scalar() };
+
+        for bind_cfg in [
+            DorsalSlotBindConfig::default(),
+            DorsalSlotBindConfig {
+                spatial_demean: false,
+                null_sink_bias: Some(5.75),
+                qk_norm_tau: Some(20.0),
+            },
+        ] {
+            let mut enc = DorsalSlotEncoder3D::new(&dev);
+            enc.bind_cfg = bind_cfg;
+            let (sl0, xyz0, m0) = enc.bind_3d_slots(
+                p_t.clone(),
+                d16.clone(),
+                s16.clone(),
+                Some(prior.clone()),
+                focal.clone(),
+                &grids,
+            );
+            let (sl1, xyz1, m1) = enc.bind_3d_slots_with_pose(
+                p_t.clone(),
+                d16.clone(),
+                s16.clone(),
+                Some(prior.clone()),
+                focal.clone(),
+                Some((zero_t.clone(), eye_r.clone())),
+                &grids,
+            );
+            assert!(max_d(sl0, sl1) <= 1e-5, "identity pose slot mismatch");
+            assert!(max_d(xyz0, xyz1) <= 1e-5, "identity pose xyz mismatch");
+            assert!(max_d(m0, m1) <= 1e-5, "identity pose mask mismatch");
+
+            let r30 = std::f32::consts::FRAC_PI_6;
+            let roll = Tensor::<2>::from_data(
+                TensorData::new(vec![0.0_f32, 0.0, r30, 0.0, 0.0, -r30], [2, 3]),
+                &dev,
+            );
+            let r_roll = rodrigues_so3_batched_with_eye(roll, &grids.eye_3);
+            let t_mov = Tensor::<2>::from_data(
+                TensorData::new(vec![0.15_f32, -0.05, 0.1, -0.1, 0.05, -0.1], [2, 3]),
+                &dev,
+            );
+            let (sl_r, xyz_r, m_r) = enc.bind_3d_slots_with_pose(
+                p_t.clone(),
+                d16.clone(),
+                s16.clone(),
+                Some(prior.clone()),
+                focal.clone(),
+                Some((t_mov, r_roll)),
+                &grids,
+            );
+            for (name, t) in [("sl_r", sl_r), ("xyz_r", xyz_r), ("m_r", m_r)] {
+                let vals = t
+                    .try_into_data()
+                    .expect("finite read")
+                    .convert::<f32>()
+                    .try_to_vec::<f32>()
+                    .expect("finite vec");
+                assert!(vals.iter().all(|v| v.is_finite()), "{name} produced non-finite value");
+            }
+        }
     }
 }
