@@ -11,11 +11,65 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
 use neuroaxis_core::{
-    ACTION_COND_DIM, DT_COND_DIM, MAX_CORE_V3_ENTITIES, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES,
-    PROGRESS_DIM,
+    ACTION_COND_DIM, MAX_CORE_V3_ENTITIES, MAX_SENSORY_ENTITIES, NUM_FUTURE_BRANCHES, PROGRESS_DIM,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Continuous within-mode Engression noise width (`z_t = (k_t, xi_t)`, `M146-4`, `R-390`/`R-392`).
+pub const CHANCE_NOISE_DIM: usize = 16;
+/// Compact hidden width for the 1-NFE encoder-free Mixture-Engression Chance Coda (`~0.20M` params).
+pub const CHANCE_HIDDEN_DIM: usize = 128;
+
+/// Applies zero-parameter **continuous physical-time RoPE** ($\theta_m \cdot \Delta\tau$ in seconds,
+/// `ORIGIN-0` `R-387`) across the feature dimension of `[B, S, D]`. `dt_secs == 0.0` is the exact
+/// identity; distinct horizons/frame rates share one continuous phase-rotation operator.
+pub fn apply_physical_time_rope(x: Tensor<3>, dt_secs: f32) -> Tensor<3> {
+    let dt = if dt_secs.is_finite() {
+        dt_secs.clamp(0.0, 1.0e4)
+    } else {
+        0.0
+    };
+    if dt <= 1.0e-7 {
+        return x;
+    }
+    let [b, s, d] = x.dims();
+    let half = d / 2;
+    if half == 0 {
+        return x;
+    }
+    let device = x.device();
+    let dtype = x.dtype();
+    let mut cos_v = Vec::with_capacity(half);
+    let mut sin_v = Vec::with_capacity(half);
+    for m in 0..half {
+        let theta = 1.0f32 / 10_000.0f32.powf((2 * m) as f32 / d.max(1) as f32);
+        let angle = dt * theta;
+        cos_v.push(angle.cos());
+        sin_v.push(angle.sin());
+    }
+    let cos_t = Tensor::<3>::from_data(TensorData::new(cos_v, [1, 1, half]), &device).cast(dtype);
+    let sin_t = Tensor::<3>::from_data(TensorData::new(sin_v, [1, 1, half]), &device).cast(dtype);
+    let x1 = x.clone().slice([0..b, 0..s, 0..half]);
+    let x2 = x.clone().slice([0..b, 0..s, half..(half * 2)]);
+    let y1 = x1.clone() * cos_t.clone() - x2.clone() * sin_t.clone();
+    let y2 = x2 * cos_t + x1 * sin_t;
+    if half * 2 == d {
+        Tensor::cat(vec![y1, y2], 2)
+    } else {
+        let tail = x.slice([0..b, 0..s, (half * 2)..d]);
+        Tensor::cat(vec![y1, y2, tail], 2)
+    }
+}
+
+/// Computes orthogonal `epistemic_ignorance` in `[0, 2]` from Modern-Hopfield `CSLS` top-1
+/// similarity and fast prediction-error EMA (`M146-4`, `R-329`/`R-366`).
+#[inline]
+pub fn compute_epistemic_ignorance(csls_top1_sim: f32, error_ema: f32) -> f32 {
+    let sim_gap = (1.0 - csls_top1_sim.clamp(-1.0, 1.0)) * 0.5;
+    let err = error_ema.clamp(0.0, 2.0);
+    (0.65 * sim_gap + 0.35 * err).clamp(0.0, 2.0)
+}
 
 /// Errors raised during `neuroaxis-workspace` tensor execution, checkpointing, or training.
 #[derive(Debug, Error)]
@@ -347,22 +401,24 @@ pub struct WorkspaceStepOutput {
     pub pred_raw: Tensor<2>,
     pub pred_branches: Tensor<3>,
     pub pred_branches_raw: Tensor<3>,
+    /// Per-branch per-slot residual next-state predictions `[B, NB, K_slots, D]` (`M146-4`).
+    pub pred_branch_slots: Tensor<4>,
+    /// Discrete fork regime prior $\pi_\theta(k_t \mid \tilde{S}_t^{\text{exog}})$ `[B, NB]` (`R-392`).
+    pub branch_pi: Tensor<2>,
+    /// Orthogonal aleatoric uncertainty (`H(pi_theta)/ln(K) + pi_theta-weighted branch spread`, `[B]`).
+    pub aleatoric_spread: Tensor<1>,
     pub epistemic_dispersion: Tensor<1>,
     pub context_state: Tensor<2>,
     pub context_raw: Tensor<2>,
     pub progress_coords: Tensor<2>,
 }
 
-/// Core v2 multi-timescale Global Workspace paired with ordered entity-set slot cross-attention
-/// (`GOLeWM`), residual 8-slot multi-head self-attention (`Slot-JEPA`), per-slot residual
-/// dynamics prediction, action & $\Delta t$ horizon conditioning (`HEPA`), an asymmetric
-/// quasimetric progression head (`Intrinsic-Energy JEPA` / `SD-JEPA`), $K$-branch JEPA future
-/// prediction (`NUM_FUTURE_BRANCHES = 4`), and a persistent slow context readout head.
-///
-/// Each slot receives a learned symmetry-breaking `slot_embed` and a linearly spaced
-/// keep-gate bias from fast sensory slots (`-0.4`) to slow persistent context slots (`+2.0`),
-/// followed by `LayerNorm` so state energy stays strictly bounded across arbitrarily long
-/// `Idle` runs.
+/// Core v3 multi-timescale Global Workspace with:
+/// - Controllable `0..k/2` Afterstate `action_cond` + Exogenous `k/2..k` Chance partition (`R-389`),
+/// - Continuous physical-time RoPE ($\theta_m \Delta\tau$, `R-387`; legacy additive `dt_proj` deleted),
+/// - 1-NFE encoder-free Mixture-Engression Chance Coda $z_t = (k_t \in \{0..3\}, \xi_t \in \mathbb{R}^{16})$
+///   (`~0.20M` params, `0` inverse encoder $q_\phi$, `R-388`/`R-390`/`R-392`),
+/// - Asymmetric quasimetric progression head & persistent slow context readout head.
 #[derive(Module, Debug)]
 pub struct WorkspaceModel {
     slot_embed: Embedding,
@@ -377,12 +433,18 @@ pub struct WorkspaceModel {
     self_norm: LayerNorm,
     slot_pred_proj: Linear,
     pub(crate) action_proj: Linear,
-    pub(crate) dt_proj: Linear,
     gate_proj: Linear,
     cand_proj: Linear,
     slot_norm: LayerNorm,
-    jepa_hidden: Linear,
-    jepa_branches: Linear,
+    /// Discrete fork regime prior $\pi_\theta(k_t \mid \tilde{S}_t^{\text{exog}})$ (`R-392`).
+    prior_head_h: Linear,
+    prior_head_out: Linear,
+    /// Discrete mode embedding `k_t` + rank-16 FiLM continuous noise $\xi_t$ (`R-390`).
+    branch_embed: Embedding,
+    noise_film: Linear,
+    /// Shared per-slot residual transition MLP (`[B, NB, K_slots, D]`).
+    slot_delta_in: Linear,
+    slot_delta_out: Linear,
     context_hidden: Linear,
     context_out: Linear,
     pub(crate) progress_head: Linear,
@@ -393,7 +455,6 @@ pub struct WorkspaceModel {
     action_dim: usize,
     attn_dim: usize,
     num_heads: usize,
-    dt_dim: usize,
     progress_dim: usize,
     max_entities: usize,
     #[module(skip)]
@@ -417,7 +478,6 @@ impl WorkspaceModel {
         let in_dim = config.dim * 4;
         let num_branches = NUM_FUTURE_BRANCHES.max(1);
         let action_dim = ACTION_COND_DIM.max(1);
-        let dt_dim = DT_COND_DIM.max(1);
         let progress_dim = PROGRESS_DIM.max(1);
         let num_heads = if is_v3 { 8usize } else { 4usize };
         let attn_dim = if is_v3 {
@@ -445,14 +505,15 @@ impl WorkspaceModel {
             action_proj: LinearConfig::new(action_dim, config.dim)
                 .with_bias(false)
                 .init(device),
-            dt_proj: LinearConfig::new(dt_dim, config.dim)
-                .with_bias(false)
-                .init(device),
             gate_proj: LinearConfig::new(in_dim, config.dim).init(device),
             cand_proj: LinearConfig::new(in_dim, config.dim).init(device),
             slot_norm: LayerNormConfig::new(config.dim).init(device),
-            jepa_hidden: LinearConfig::new(config.dim, config.dim).init(device),
-            jepa_branches: LinearConfig::new(config.dim, config.dim * num_branches).init(device),
+            prior_head_h: LinearConfig::new(config.dim, CHANCE_HIDDEN_DIM).init(device),
+            prior_head_out: LinearConfig::new(CHANCE_HIDDEN_DIM, num_branches).init(device),
+            branch_embed: EmbeddingConfig::new(num_branches, CHANCE_HIDDEN_DIM).init(device),
+            noise_film: LinearConfig::new(CHANCE_NOISE_DIM, CHANCE_HIDDEN_DIM * 2).init(device),
+            slot_delta_in: LinearConfig::new(config.dim, CHANCE_HIDDEN_DIM).init(device),
+            slot_delta_out: LinearConfig::new(CHANCE_HIDDEN_DIM, config.dim).init(device),
             context_hidden: LinearConfig::new(config.dim, config.dim).init(device),
             context_out: LinearConfig::new(config.dim, config.dim).init(device),
             progress_head: LinearConfig::new(config.dim, progress_dim).init(device),
@@ -463,7 +524,6 @@ impl WorkspaceModel {
             action_dim,
             attn_dim,
             num_heads,
-            dt_dim,
             progress_dim,
             max_entities,
             profile: config.profile,
@@ -503,11 +563,6 @@ impl WorkspaceModel {
     /// Optional action/skill conditioning input width (`ACTION_COND_DIM`).
     pub fn action_dim(&self) -> usize {
         self.action_dim
-    }
-
-    /// Multi-scale horizon conditioning input width (`DT_COND_DIM`).
-    pub fn dt_dim(&self) -> usize {
-        self.dt_dim
     }
 
     /// Asymmetric progression coordinate width (`PROGRESS_DIM`).
@@ -591,60 +646,175 @@ impl WorkspaceModel {
         })
     }
 
-    fn predict_branches_from_dt_embed(
+    /// Evaluates the 1-NFE encoder-free Mixture-Engression Chance Coda (`M146-4`, `R-388`–`R-393`).
+    /// Returns `(pred_next, pred_raw, pred_branches, pred_branches_raw, pred_branch_slots, branch_pi, aleatoric_spread, epistemic_dispersion)`.
+    #[allow(clippy::type_complexity)]
+    pub fn predict_mixture_chance(
         &self,
         slots: &Tensor<3>,
-        dt_embed: Option<Tensor<2>>,
-    ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<3>, Tensor<1>) {
-        let [b, _, d] = slots.dims();
+        dt_secs: f32,
+        noise_opt: Option<&Tensor<3>>,
+    ) -> (
+        Tensor<2>,
+        Tensor<2>,
+        Tensor<3>,
+        Tensor<3>,
+        Tensor<4>,
+        Tensor<2>,
+        Tensor<1>,
+        Tensor<1>,
+    ) {
+        let [b, k_slots, d] = slots.dims();
         let nb = self.num_branches.max(1);
+        let h = CHANCE_HIDDEN_DIM;
         let device = slots.device();
 
-        let mut pooled_all = slots.clone().mean_dim(1).reshape([b, d]);
-        if let Some(dt_e) = dt_embed {
-            pooled_all = pooled_all + dt_e;
-        }
-        let jepa_hidden = activation::gelu(self.jepa_hidden.forward(pooled_all));
-        let pred_branches_raw = self
-            .jepa_branches
-            .forward(jepa_hidden)
-            .reshape([b, nb, d]);
-        let pred_branches =
-            l2_normalize_rows(pred_branches_raw.clone().reshape([b * nb, d]), d)
-                .reshape([b, nb, d]);
-        let pred_raw = pred_branches_raw.clone().mean_dim(1).reshape([b, d]);
-        let pred_next = l2_normalize_rows(pred_branches.clone().mean_dim(1).reshape([b, d]), d);
+        let exo_sum = Self::exogenous_slot_summary(slots);
+        let p_hid = activation::gelu(self.prior_head_h.forward(exo_sum));
+        let branch_pi = activation::softmax(self.prior_head_out.forward(p_hid), 1);
 
-        let epistemic_dispersion = if nb > 1 {
+        let slots_t = apply_physical_time_rope(slots.clone(), dt_secs);
+        let h_base = self
+            .slot_delta_in
+            .forward(slots_t.reshape([b * k_slots, d]))
+            .reshape([b, 1, k_slots, h]);
+
+        let b_ids = Tensor::<1, Int>::arange(0..(nb as i64), &device).unsqueeze_dim::<2>(0);
+        let b_emb = self.branch_embed.forward(b_ids).reshape([1, nb, 1, h]);
+
+        let xi = match noise_opt {
+            Some(n) => n.clone(),
+            None => Tensor::<3>::zeros([b, nb, CHANCE_NOISE_DIM], &device),
+        };
+        let film = self
+            .noise_film
+            .forward(xi.reshape([b * nb, CHANCE_NOISE_DIM]))
+            .reshape([b, nb, 2 * h]);
+        let gamma = activation::tanh(film.clone().slice([0..b, 0..nb, 0..h]))
+            .mul_scalar(0.5)
+            .reshape([b, nb, 1, h]);
+        let beta = film
+            .slice([0..b, 0..nb, h..(2 * h)])
+            .reshape([b, nb, 1, h]);
+
+        let h_mod = activation::gelu((h_base + b_emb) * gamma.add_scalar(1.0) + beta);
+        let delta = self
+            .slot_delta_out
+            .forward(h_mod.reshape([b * nb * k_slots, h]))
+            .reshape([b, nb, k_slots, d]);
+        let pred_branch_slots_raw = slots.clone().unsqueeze_dim::<4>(1) + delta.mul_scalar(0.5);
+        let pred_branch_slots = l2_normalize_rows(
+            pred_branch_slots_raw.clone().reshape([b * nb * k_slots, d]),
+            d,
+        )
+        .reshape([b, nb, k_slots, d]);
+
+        let pred_branches_raw = pred_branch_slots_raw.mean_dim(2).reshape([b, nb, d]);
+        let pred_branches = l2_normalize_rows(
+            pred_branch_slots
+                .clone()
+                .mean_dim(2)
+                .reshape([b * nb, d]),
+            d,
+        )
+        .reshape([b, nb, d]);
+
+        let pi_w = branch_pi.clone().unsqueeze_dim::<3>(2);
+        let pred_raw = (pred_branches_raw.clone() * pi_w.clone())
+            .sum_dim(1)
+            .reshape([b, d]);
+        let pred_next = l2_normalize_rows(
+            (pred_branches.clone() * pi_w).sum_dim(1).reshape([b, d]),
+            d,
+        );
+
+        let aleatoric_spread = if nb > 1 {
+            let log_pi = branch_pi.clone().clamp_min(1e-7).log();
+            let entropy = (branch_pi.clone() * log_pi)
+                .sum_dim(1)
+                .reshape([b])
+                .mul_scalar(-1.0 / (nb as f32).ln().max(1e-6));
             let gram = pred_branches
                 .clone()
-                .matmul(pred_branches.clone().swap_dims(1, 2)); // [b, nb, nb]
+                .matmul(pred_branches.clone().swap_dims(1, 2));
+            let pi_outer = branch_pi
+                .clone()
+                .unsqueeze_dim::<3>(2)
+                .matmul(branch_pi.clone().unsqueeze_dim::<3>(1));
             let eye_b = Tensor::<2>::eye(nb, &device).unsqueeze_dim::<3>(0);
             let off_mask = eye_b.mul_scalar(-1.0).add_scalar(1.0);
-            let off_sum = (gram * off_mask).sum_dims(&[1, 2]).reshape([b]);
-            let mean_pair_cos = off_sum.div_scalar((nb * (nb - 1)) as f32);
-            mean_pair_cos.mul_scalar(-1.0).add_scalar(1.0).clamp(0.0, 2.0)
+            let pi_dist = (pi_outer * gram.mul_scalar(-1.0).add_scalar(1.0) * off_mask)
+                .sum_dims(&[1, 2])
+                .reshape([b]);
+            (entropy * 0.55 + pi_dist * 0.45).clamp(0.0, 1.0)
         } else {
             Tensor::<1>::zeros([b], &device)
         };
+        let epistemic_dispersion = aleatoric_spread.clone();
 
         (
             pred_next,
             pred_raw,
             pred_branches,
             pred_branches_raw,
+            pred_branch_slots,
+            branch_pi,
+            aleatoric_spread,
             epistemic_dispersion,
         )
     }
 
-    /// Predicts $K$-branch future latents and epistemic dispersion at an explicit horizon `dt_cond`.
+    /// Evaluates `M` arbitrary `(branch_idx, noise)` chance particles in **one batched matmul**
+    /// (`[B, M, K_slots, D]`) for exact Variogram Energy Score (`M146-4`) and batched CVaR CEM (`M144`).
+    pub fn sample_chance_particles(
+        &self,
+        slots: &Tensor<3>,
+        dt_secs: f32,
+        branch_idxs: &Tensor<2, Int>,
+        noises: &Tensor<3>,
+    ) -> Tensor<4> {
+        let [b, k_slots, d] = slots.dims();
+        let [_bn, m, _nd] = noises.dims();
+        let h = CHANCE_HIDDEN_DIM;
+
+        let slots_t = apply_physical_time_rope(slots.clone(), dt_secs);
+        let h_base = self
+            .slot_delta_in
+            .forward(slots_t.reshape([b * k_slots, d]))
+            .reshape([b, 1, k_slots, h]);
+        let b_emb = self
+            .branch_embed
+            .forward(branch_idxs.clone())
+            .reshape([b, m, 1, h]);
+        let film = self
+            .noise_film
+            .forward(noises.clone().reshape([b * m, CHANCE_NOISE_DIM]))
+            .reshape([b, m, 2 * h]);
+        let gamma = activation::tanh(film.clone().slice([0..b, 0..m, 0..h]))
+            .mul_scalar(0.5)
+            .reshape([b, m, 1, h]);
+        let beta = film
+            .slice([0..b, 0..m, h..(2 * h)])
+            .reshape([b, m, 1, h]);
+
+        let h_mod = activation::gelu((h_base + b_emb) * gamma.add_scalar(1.0) + beta);
+        let delta = self
+            .slot_delta_out
+            .forward(h_mod.reshape([b * m * k_slots, h]))
+            .reshape([b, m, k_slots, d]);
+        let raw = slots.clone().unsqueeze_dim::<4>(1) + delta.mul_scalar(0.5);
+        l2_normalize_rows(raw.reshape([b * m * k_slots, d]), d).reshape([b, m, k_slots, d])
+    }
+
+    /// Predicts $K$-branch future latents and aleatoric/epistemic spread at continuous physical horizon `dt_secs`.
     pub fn predict_branches_at_horizon(
         &self,
         slots: &Tensor<3>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<3>, Tensor<1>) {
-        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
-        self.predict_branches_from_dt_embed(slots, dt_embed)
+        let (pn, pr, pb, pbr, _pbs, _pi, _alea, disp) =
+            self.predict_mixture_chance(slots, dt_secs.unwrap_or(1.0), None);
+        (pn, pr, pb, pbr, disp)
     }
 
     /// Advances a batch of Global Workspaces with ordered/role-tagged sensory entities
@@ -657,7 +827,7 @@ impl WorkspaceModel {
         entity_mask: Option<Tensor<2>>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
         slot_keep_bias_delta: Option<Tensor<3>>,
     ) -> WorkspaceStepOutput {
         self.forward_step_batched_entities_with_think_steps(
@@ -666,7 +836,7 @@ impl WorkspaceModel {
             entity_mask,
             memory,
             action_cond,
-            dt_cond,
+            dt_secs,
             slot_keep_bias_delta,
             1,
             0,
@@ -765,8 +935,19 @@ impl WorkspaceModel {
             attn.matmul(v_ent) * any_active
         };
 
+        // Strictly isolate `action_cond` to Controllable Afterstate slots `0..ctrl_end` (`R-389`).
         let slot_sensory = match action_cond {
-            Some(act) => slot_sensory_raw + self.action_proj.forward(act).unsqueeze_dim::<3>(1),
+            Some(act) => {
+                let act_emb = self.action_proj.forward(act).unsqueeze_dim::<3>(1);
+                let ctrl_end = (k / 2).max(1).min(k);
+                let mut mask_v = vec![0.0f32; k];
+                for m in mask_v.iter_mut().take(ctrl_end) {
+                    *m = 1.0;
+                }
+                let ctrl_mask =
+                    Tensor::<3>::from_data(TensorData::new(mask_v, [1, k, 1]), &device);
+                slot_sensory_raw + act_emb * ctrl_mask
+            }
             None => slot_sensory_raw,
         };
         let memory_rep = memory.unsqueeze_dim::<3>(1).repeat_dim(1, k);
@@ -815,24 +996,26 @@ impl WorkspaceModel {
             .reshape([b, k, d])
     }
 
-    fn run_coda(&self, next_slots: Tensor<3>, dt_embed: Option<Tensor<2>>) -> WorkspaceStepOutput {
+    fn run_coda(&self, next_slots: Tensor<3>, dt_secs: f32) -> WorkspaceStepOutput {
         let [b, k, d] = next_slots.dims();
-        // Per-slot residual next-state predictor (`Slot-JEPA`).
-        let slot_pred_in = match &dt_embed {
-            Some(dt_e) => next_slots.clone() + dt_e.clone().unsqueeze_dim::<3>(1),
-            None => next_slots.clone(),
-        };
+        let slot_pred_in = apply_physical_time_rope(next_slots.clone(), dt_secs);
         let slot_delta = self
             .slot_pred_proj
             .forward(slot_pred_in.reshape([b * k, d]))
             .reshape([b, k, d]);
         let pred_next_slots = next_slots.clone() + slot_delta.mul_scalar(0.5);
 
-        // K-branch JEPA latent prediction over all workspace slots (`[B, nb, D]`).
-        let (pred_next, pred_raw, pred_branches, pred_branches_raw, epistemic_dispersion) =
-            self.predict_branches_from_dt_embed(&next_slots, dt_embed);
+        let (
+            pred_next,
+            pred_raw,
+            pred_branches,
+            pred_branches_raw,
+            pred_branch_slots,
+            branch_pi,
+            aleatoric_spread,
+            epistemic_dispersion,
+        ) = self.predict_mixture_chance(&next_slots, dt_secs, None);
 
-        // Persistent context readout anchored in the slow half of the workspace slots.
         let slow_start = (k / 2).min(k.saturating_sub(1));
         let pooled_slow = next_slots
             .clone()
@@ -843,7 +1026,6 @@ impl WorkspaceModel {
         let context_raw = self.context_out.forward(ctx_hidden);
         let context_state = l2_normalize_rows(context_raw.clone(), d);
 
-        // Compact asymmetric quasimetric progression coordinates (`Intrinsic-Energy JEPA` / `SD-JEPA`).
         let pooled_norm = l2_normalize_rows(next_slots.clone().mean_dim(1).reshape([b, d]), d);
         let progress_coords = self.progress_head.forward(pooled_norm);
 
@@ -854,6 +1036,9 @@ impl WorkspaceModel {
             pred_raw,
             pred_branches,
             pred_branches_raw,
+            pred_branch_slots,
+            branch_pi,
+            aleatoric_spread,
             epistemic_dispersion,
             context_state,
             context_raw,
@@ -863,7 +1048,6 @@ impl WorkspaceModel {
 
     /// Advances a batch of Global Workspaces with explicit `JEPA-2 Core v3` recurrent depth
     /// `think_steps` (`T in 1..=12`, `R-089`) and optional truncated BPTT (`truncate_grad_last_k`).
-    /// On `Compact` (`core_v3 = None`), behaves identically to single-step Core v2.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_batched_entities_with_think_steps(
         &self,
@@ -872,7 +1056,7 @@ impl WorkspaceModel {
         entity_mask: Option<Tensor<2>>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
         slot_keep_bias_delta: Option<Tensor<3>>,
         think_steps: usize,
         truncate_grad_last_k: usize,
@@ -889,13 +1073,11 @@ impl WorkspaceModel {
             Some(core) => core.forward_recurrent(prelude_slots, think_steps, truncate_grad_last_k),
             None => prelude_slots,
         };
-        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
-        self.run_coda(next_slots, dt_embed)
+        self.run_coda(next_slots, dt_secs.unwrap_or(1.0))
     }
 
-    /// Adaptive epistemic-dispersion-gated `Deliberative` step (`M55`, `R-089`): runs Prelude
-    /// once, then iterates `CoreV3RecurrentCore` from `1..=max_steps`, stopping early once
-    /// `step >= min_steps` and mean `epistemic_dispersion <= dispersion_threshold`.
+    /// Adaptive **epistemic-ignorance**-gated `Deliberative` step (`M146-4`, `R-089`/`R-329`):
+    /// stops early when true `epistemic_ignorance <= dispersion_threshold`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_step_adaptive_think(
         &self,
@@ -904,11 +1086,12 @@ impl WorkspaceModel {
         entity_mask: Option<Tensor<2>>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
         slot_keep_bias_delta: Option<Tensor<3>>,
         min_steps: usize,
         max_steps: usize,
         dispersion_threshold: f32,
+        epistemic_ignorance_override: Option<f32>,
     ) -> (WorkspaceStepOutput, usize) {
         let prelude_slots = self.run_prelude(
             slots,
@@ -918,9 +1101,9 @@ impl WorkspaceModel {
             action_cond,
             slot_keep_bias_delta,
         );
-        let dt_embed = dt_cond.map(|dt| self.dt_proj.forward(dt));
+        let dt_v = dt_secs.unwrap_or(1.0);
         let Some(ref core) = self.core_v3 else {
-            return (self.run_coda(prelude_slots, dt_embed), 1);
+            return (self.run_coda(prelude_slots, dt_v), 1);
         };
         let min_s = min_steps.clamp(1, 12);
         let max_s = max_steps.clamp(min_s, 12);
@@ -931,19 +1114,36 @@ impl WorkspaceModel {
             steps_used = step;
             if step >= min_s && step < max_s {
                 let normed = core.apply_coda_norm(h.clone(), &prelude_slots);
-                let (_, _, _, _, disp_t) =
-                    self.predict_branches_from_dt_embed(&normed, dt_embed.clone());
-                let mean_disp = disp_t
-                    .mean()
-                    .try_into_scalar::<f32>()
-                    .unwrap_or(dispersion_threshold + 1.0);
+                let mean_disp = match epistemic_ignorance_override {
+                    Some(epi) => epi,
+                    None => {
+                        let (_, _, _, _, _, _, _, disp_t) =
+                            self.predict_mixture_chance(&normed, dt_v, None);
+                        disp_t
+                            .mean()
+                            .try_into_scalar::<f32>()
+                            .unwrap_or(dispersion_threshold + 1.0)
+                    }
+                };
                 if mean_disp.is_finite() && mean_disp <= dispersion_threshold {
-                    return (self.run_coda(normed, dt_embed), steps_used);
+                    let mut out = self.run_coda(normed, dt_v);
+                    if let Some(epi) = epistemic_ignorance_override {
+                        let b = out.epistemic_dispersion.dims()[0];
+                        let dev = out.epistemic_dispersion.device();
+                        out.epistemic_dispersion = Tensor::<1>::full([b], epi, &dev);
+                    }
+                    return (out, steps_used);
                 }
             }
         }
         let final_slots = core.apply_coda_norm(h, &prelude_slots);
-        (self.run_coda(final_slots, dt_embed), steps_used)
+        let mut out = self.run_coda(final_slots, dt_v);
+        if let Some(epi) = epistemic_ignorance_override {
+            let b = out.epistemic_dispersion.dims()[0];
+            let dev = out.epistemic_dispersion.device();
+            out.epistemic_dispersion = Tensor::<1>::full([b], epi, &dev);
+        }
+        (out, steps_used)
     }
 
     /// Advances a batch of multi-slot Global Workspaces by one epoch with optional action
@@ -982,7 +1182,7 @@ impl WorkspaceModel {
         entity_mask: Option<Tensor<2>>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
         slot_keep_bias_delta: Option<Tensor<3>>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<3>, Tensor<2>, Tensor<1>) {
         let out = self.forward_step_batched_entities(
@@ -991,7 +1191,7 @@ impl WorkspaceModel {
             entity_mask,
             memory,
             action_cond,
-            dt_cond,
+            dt_secs,
             slot_keep_bias_delta,
         );
         (
@@ -1013,7 +1213,7 @@ impl WorkspaceModel {
         entity_mask: Option<Tensor<2>>,
         memory: Tensor<2>,
         action_cond: Option<Tensor<2>>,
-        dt_cond: Option<Tensor<2>>,
+        dt_secs: Option<f32>,
         slot_keep_bias_delta: Option<Tensor<3>>,
     ) -> (Tensor<2>, Tensor<2>, Tensor<2>, Tensor<1>) {
         let (next_slots, pred_next, _pred_branches, context_state, epistemic_dispersion) = self
@@ -1023,7 +1223,7 @@ impl WorkspaceModel {
                 entity_mask,
                 memory,
                 action_cond,
-                dt_cond,
+                dt_secs,
                 slot_keep_bias_delta,
             );
         (next_slots, pred_next, context_state, epistemic_dispersion)
@@ -1457,30 +1657,17 @@ mod tests {
             assert!((a - b).abs() < 1e-6, "M=1 mismatch: {a} vs {b}");
         }
 
-        // 2. dt_cond = None matches zeros and encode_dt_features(1.0); dt=8.0 modulates branches.
-        let dt_zeros = Tensor::<2>::zeros([1, DT_COND_DIM], &device);
-        let dt_one = Tensor::<2>::from_data(
-            TensorData::new(neuroaxis_core::encode_dt_features(1.0).to_vec(), [1, DT_COND_DIM]),
-            &device,
-        );
-        let dt_eight = Tensor::<2>::from_data(
-            TensorData::new(neuroaxis_core::encode_dt_features(8.0).to_vec(), [1, DT_COND_DIM]),
-            &device,
-        );
+        // 2. dt_secs = None matches Some(1.0); dt=8.0 modulates branches via physical-time RoPE.
         let (_, _, b_none, _, _) = model.predict_branches_at_horizon(&out_ent1.next_slots, None);
-        let (_, _, b_zero, _, _) =
-            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_zeros));
         let (_, _, b_one, _, _) =
-            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_one));
+            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(1.0));
         let (_, _, b_eight, _, _) =
-            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(dt_eight));
+            model.predict_branches_at_horizon(&out_ent1.next_slots, Some(8.0));
 
         let bn_v = b_none.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
-        let bz_v = b_zero.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
         let bo_v = b_one.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
         let be_v = b_eight.try_into_data().unwrap().try_to_vec::<f32>().unwrap();
         for i in 0..bn_v.len() {
-            assert!((bn_v[i] - bz_v[i]).abs() < 1e-6);
             assert!((bn_v[i] - bo_v[i]).abs() < 1e-6);
         }
         let dt_diff: f32 = bn_v.iter().zip(be_v.iter()).map(|(a, b)| (a - b).abs()).sum();
@@ -1571,13 +1758,14 @@ mod tests {
     fn core_v3_param_budget_recurrent_depth_and_compact_checkpoint_compat() {
         let device = Device::flex();
 
-        // 1. CoreV3 at 512d must fall cleanly inside the 12M..20M budget (~14.45M).
+        // 1. CoreV3 at 512d must fall cleanly inside the 11M..20M budget (~11.80M after the
+        //    `M146-4` 1-NFE Afterstate-Chance Coda replaced the `~2.65M` `jepa_hidden`/`jepa_branches`/`dt_proj` heads).
         let v3_cfg_512 = WorkspaceConfig::core_v3(512);
         let v3_512 = WorkspaceModel::new(&v3_cfg_512, &device);
         let params_512 = v3_512.param_count();
         assert!(
-            (12_000_000..=20_000_000).contains(&params_512),
-            "expected CoreV3 512d params in 12M..20M, got {params_512}"
+            (11_000_000..=20_000_000).contains(&params_512),
+            "expected CoreV3 512d params in 11M..20M, got {params_512}"
         );
         assert_eq!(v3_512.num_slots(), 16);
         assert_eq!(v3_512.max_entities(), 16);
@@ -1641,6 +1829,7 @@ mod tests {
             1,
             4,
             0.0, // force max_steps=4
+            None,
         );
         assert_eq!(steps_used, 4);
         let pred = adapt_out

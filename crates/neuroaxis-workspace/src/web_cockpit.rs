@@ -101,6 +101,8 @@ pub struct ThinkingFlowEvent {
     pub prediction_surprise: f32,
     pub free_energy: f32,
     pub epistemic_dispersion: f32,
+    #[serde(default)]
+    pub aleatoric_spread: f32,
     pub affect: AffectSnapshot,
     pub s1_snapshot: S1TelemetrySnapshot,
     pub audio_spatial: AudioSpatialTelemetry,
@@ -787,6 +789,7 @@ pub fn thinking_flow_event_from_eeg(
         prediction_surprise: tel.prediction_surprise,
         free_energy: tel.free_energy,
         epistemic_dispersion: tel.epistemic_dispersion,
+        aleatoric_spread: tel.aleatoric_spread,
         affect: tel.affect,
         s1_snapshot: s1.clone(),
         audio_spatial: audio.clone(),
@@ -2277,6 +2280,7 @@ mod tests {
             prediction_surprise: 0.12,
             free_energy: -0.4,
             epistemic_dispersion: 0.08,
+            aleatoric_spread: 0.0,
             affect: AffectSnapshot::default(),
             s1_snapshot: S1TelemetrySnapshot {
                 active_skill: Some("drive_corridor".to_string()),

@@ -1367,6 +1367,7 @@ fn verify_zero_memory_writes_via_routed_decoder(
             ],
             free_energy: 0.1,
             epistemic_dispersion: 0.1,
+            aleatoric_spread: 0.0,
             elapsed_dt_secs: 0.1,
             subjective_time_density: 1.0,
             timestamp_unix_secs: 0,

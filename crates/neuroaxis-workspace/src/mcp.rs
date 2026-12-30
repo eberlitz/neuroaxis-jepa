@@ -1359,6 +1359,7 @@ fn format_thought_summary(thought: &ThoughtState) -> Value {
         "prediction_surprise": tel.prediction_surprise,
         "free_energy": tel.free_energy,
         "epistemic_dispersion": tel.epistemic_dispersion,
+        "aleatoric_spread": tel.aleatoric_spread,
         "active_specialists": active_specialists,
         "active_dynamic_specialists": active_dynamic_specialists,
         "policy_probs": policy_probs,

@@ -1357,6 +1357,7 @@ pub fn run_cognitive_eval(
                 ],
                 free_energy: 0.3,
                 epistemic_dispersion: 0.1,
+                aleatoric_spread: 0.0,
                 elapsed_dt_secs: 0.48,
                 subjective_time_density: 0.4,
                 timestamp_unix_secs: now_unix + step as u64,

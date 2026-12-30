@@ -913,6 +913,9 @@ pub struct EpochTelemetry {
     pub free_energy: f32,
     #[serde(default)]
     pub epistemic_dispersion: f32,
+    /// Orthogonal aleatoric uncertainty (`H(pi_theta) + mixture branch spread`, `M146-4`, `R-389`/`R-392`).
+    #[serde(default)]
+    pub aleatoric_spread: f32,
     #[serde(default)]
     pub elapsed_dt_secs: f32,
     #[serde(default)]

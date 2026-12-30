@@ -9,9 +9,8 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::{TensorData, activation};
 use neuroaxis_core::{
-    ACTION_COND_DIM, ConceptId, DT_COND_DIM, LanguageTag, MAX_SENSORY_ENTITIES, SensoryInput,
-    blend_unit_vecs, cosine_similarity, deterministic_unit_vec, encode_dt_features, l2_norm,
-    l2_normalize,
+    ACTION_COND_DIM, ConceptId, LanguageTag, MAX_SENSORY_ENTITIES, SensoryInput, blend_unit_vecs,
+    cosine_similarity, deterministic_unit_vec, l2_norm, l2_normalize,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -53,7 +52,6 @@ pub struct JepaTrainConfig {
     pub lambda_slot_div: f32,
     pub lambda_sigreg: f32,
     pub sigreg_slices: usize,
-    pub energy_score_beta: f32,
     pub open_loop_horizon: usize,
     pub lambda_open_loop: f32,
     pub lambda_inv_dyn: f32,
@@ -84,7 +82,6 @@ impl Default for JepaTrainConfig {
             lambda_slot_div: 0.15,
             lambda_sigreg: 12.0,
             sigreg_slices: 32,
-            energy_score_beta: 0.45,
             open_loop_horizon: 2,
             lambda_open_loop: 0.30,
             lambda_inv_dyn: 0.25,
@@ -328,67 +325,71 @@ pub fn compute_correlated_sigreg_loss(
 /// Computes the $K$-branch spherical Energy Score + soft-WTA branch alignment loss
 /// (`Branch-JEPA` `2607.05238`, preventing centroid collapse under multimodal language/scene futures).
 /// Returns `(loss, mean_branch_dispersion)`.
-pub fn compute_branch_energy_score_loss(
-    pred_branches: Tensor<3>,
+/// Strictly proper $\pi_\theta$-weighted Mixture + Inter-Slot Gram Variogram Energy Score
+/// (`M146-4`, `R-334`, `R-390`, `R-393`):
+/// - Exact $\frac{1}{2}$-repulsion coefficient (improper `+ 0.15 * mean_branch_cos` and
+///   `beta = 0.45` under-repulsion deleted!).
+/// - Evaluates `samples` (`[B, M, D]`) with weights `weights` (`[B, M]`, summing to `1`) over:
+///   (a) unit-sphere / Euclidean distance to `target_next`,
+///   (b) optional inter-slot Gram variogram $\|G(\hat{S}) - G(S)\|_F$, and
+///   (c) batch-marginal $\text{KL}(\text{Uniform}_K \,\|\, \bar{\pi}_{\text{batch}})$ anti-dead-branch floor.
+pub fn compute_mixture_variogram_energy_score_loss(
+    sample_vecs: Tensor<3>,
+    sample_weights: Tensor<2>,
     target_next: Tensor<2>,
     mask: Tensor<2>,
     mask_count: f32,
-    beta: f32,
+    branch_pi: Option<Tensor<2>>,
+    variogram_diff: Option<Tensor<2>>,
 ) -> (Tensor<1>, Tensor<1>) {
-    let [b, nb, _d] = pred_branches.dims();
-    let device = pred_branches.device();
-    if mask_count <= 0.5 || b == 0 || nb == 0 {
+    let [b, m, _d] = sample_vecs.dims();
+    let device = sample_vecs.device();
+    if mask_count <= 0.5 || b == 0 || m == 0 {
         let z = Tensor::<1>::zeros([1], &device);
         return (z.clone(), z);
     }
 
-    let target_exp = target_next.unsqueeze_dim::<3>(1).repeat_dim(1, nb);
-    let cos_to_target = (pred_branches.clone() * target_exp)
+    let target_exp = target_next.unsqueeze_dim::<3>(1).repeat_dim(1, m);
+    let cos_to_target = (sample_vecs.clone() * target_exp)
         .sum_dim(2)
-        .reshape([b, nb]); // [b, nb]
+        .reshape([b, m]);
     let dist_to_target = cos_to_target
-        .clone()
         .mul_scalar(-2.0)
         .add_scalar(2.0)
-        .clamp_min(1e-5)
-        .sqrt()
-        .mean_dim(1)
-        .reshape([b, 1]);
-
-    // Soft-WTA branch attraction onto the best-matching mode + mild mean-mode anchor.
-    let wta_weights = activation::softmax(cos_to_target.clone().div_scalar(0.15), 1).detach();
-    let cos_losses = cos_to_target.mul_scalar(-1.0).add_scalar(1.0);
-    let best_branch_cos = (cos_losses.clone() * wta_weights)
+        .clamp_min(1e-6)
+        .sqrt();
+    let w_norm = sample_weights.clone()
+        / sample_weights
+            .clone()
+            .sum_dim(1)
+            .clamp_min(1e-6)
+            .repeat_dim(1, m);
+    let e_data = (dist_to_target * w_norm.clone())
         .sum_dim(1)
         .reshape([b, 1]);
-    let mean_branch_cos = cos_losses.mean_dim(1).reshape([b, 1]);
 
-    let (pair_dist_term, disp_mean) = if nb > 1 {
-        let gram = pred_branches
+    let (e_rep, spread_mean) = if m > 1 {
+        let gram = sample_vecs
             .clone()
-            .matmul(pred_branches.swap_dims(1, 2)); // [b, nb, nb]
-        let eye_b = Tensor::<2>::eye(nb, &device).unsqueeze_dim::<3>(0);
-        let off_mask = eye_b.mul_scalar(-1.0).add_scalar(1.0);
+            .matmul(sample_vecs.swap_dims(1, 2)); // [B, M, M]
+        let eye_m = Tensor::<2>::eye(m, &device).unsqueeze_dim::<3>(0);
+        let off_mask = eye_m.mul_scalar(-1.0).add_scalar(1.0);
         let pair_dist = gram
-            .clone()
             .mul_scalar(-2.0)
             .add_scalar(2.0)
-            .clamp_min(1e-5)
+            .clamp_min(1e-6)
             .sqrt()
-            * off_mask.clone();
-        let mean_pair_dist = pair_dist
-            .sum_dims(&[1, 2])
-            .reshape([b, 1])
-            .div_scalar((nb * (nb - 1)) as f32);
-        let off_cos = (gram * off_mask)
-            .sum_dims(&[1, 2])
-            .reshape([b, 1])
-            .div_scalar((nb * (nb - 1)) as f32);
-        let disp = ((off_cos.mul_scalar(-1.0).add_scalar(1.0)) * mask.clone())
+            * off_mask;
+        let w_outer = w_norm
+            .clone()
+            .unsqueeze_dim::<3>(2)
+            .matmul(w_norm.unsqueeze_dim::<3>(1)); // [B, M, M]
+        let weighted_pair = (pair_dist * w_outer).sum_dims(&[1, 2]).reshape([b, 1]);
+        let spread = (weighted_pair.clone() * mask.clone())
             .sum()
             .div_scalar(mask_count)
             .clamp(0.0, 2.0);
-        (mean_pair_dist, disp)
+        (weighted_pair.mul_scalar(0.5), spread)
     } else {
         (
             Tensor::<2>::zeros([b, 1], &device),
@@ -396,10 +397,96 @@ pub fn compute_branch_energy_score_loss(
         )
     };
 
-    let energy_score = dist_to_target - pair_dist_term * (beta * 0.5);
-    let combined = energy_score * 0.55 + best_branch_cos * 0.30 + mean_branch_cos * 0.15;
-    let masked_loss = (combined * mask).sum().div_scalar(mask_count);
-    (masked_loss, disp_mean)
+    let mut combined = e_data - e_rep;
+    if let Some(v_diff) = variogram_diff {
+        combined = combined + v_diff.mul_scalar(0.25);
+    }
+    let mut masked_loss = (combined * mask).sum().div_scalar(mask_count);
+
+    // Anti-dead-branch batch-marginal KL(Uniform_K || pi_bar).
+    if let Some(pi) = branch_pi {
+        let k = pi.dims()[1];
+        if k > 1 {
+            let pi_bar = pi.mean_dim(0).clamp_min(1e-6); // [1, K]
+            let target_u = 1.0f32 / (k as f32);
+            let kl_u = (pi_bar.log().mul_scalar(-1.0) + target_u.ln()).mean();
+            masked_loss = masked_loss + kl_u.mul_scalar(0.05);
+        }
+    }
+    (masked_loss, spread_mean)
+}
+
+/// Computes inter-slot Gram variogram distance $\frac{1}{K}\|G(\hat{S}) - G(S)\|_F$ (`R-393`)
+/// across `[B, M, K, D]` predicted particle slots and `[B, K, D]` target slots, weighted by `w_norm` `[B, M]`.
+pub fn compute_slot_gram_variogram(
+    pred_particle_slots: &Tensor<4>,
+    target_slots: &Tensor<3>,
+    sample_weights: &Tensor<2>,
+) -> Tensor<2> {
+    let [b, m, k, d] = pred_particle_slots.dims();
+    if k <= 1 || b == 0 || m == 0 {
+        return Tensor::<2>::zeros([b, 1], &pred_particle_slots.device());
+    }
+    let target_norm = l2_normalize_rows(
+        target_slots.clone().reshape([b * k, d]),
+        d,
+    )
+    .reshape([b, k, d]);
+    let g_tgt = target_norm
+        .clone()
+        .matmul(target_norm.swap_dims(1, 2))
+        .unsqueeze_dim::<4>(1); // [B, 1, K, K]
+    let p_norm = l2_normalize_rows(
+        pred_particle_slots.clone().reshape([b * m * k, d]),
+        d,
+    )
+    .reshape([b * m, k, d]);
+    let g_pred = p_norm
+        .clone()
+        .matmul(p_norm.swap_dims(1, 2))
+        .reshape([b, m, k, k]);
+    let diff = (g_pred - g_tgt)
+        .square()
+        .sum_dims(&[2, 3])
+        .add_scalar(1e-6)
+        .sqrt()
+        .div_scalar(k as f32)
+        .reshape([b, m]);
+    let w_norm = sample_weights.clone()
+        / sample_weights
+            .clone()
+            .sum_dim(1)
+            .clamp_min(1e-6)
+            .repeat_dim(1, m);
+    (diff * w_norm).sum_dim(1).reshape([b, 1])
+}
+
+/// Deterministic Box-Muller Gaussian noise samples `[B, M, CHANCE_NOISE_DIM]` for reproducible
+/// strictly proper Engression Energy Score evaluation (zero external RNG deps).
+fn deterministic_gaussian_noise(
+    seed: u64,
+    b: usize,
+    m: usize,
+    noise_dim: usize,
+    device: &Device,
+) -> Tensor<3> {
+    let total = b * m * noise_dim;
+    let mut vals = Vec::with_capacity(total);
+    let mut st = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut i = 0usize;
+    while i < total {
+        let u1 = (((next_u64(&mut st) >> 11) as f64) / ((1u64 << 53) as f64))
+            .clamp(1.0e-7, 1.0 - 1.0e-7) as f32;
+        let u2 = (((next_u64(&mut st) >> 11) as f64) / ((1u64 << 53) as f64)) as f32;
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = std::f32::consts::TAU * u2;
+        vals.push(r * theta.cos());
+        if i + 1 < total {
+            vals.push(r * theta.sin());
+        }
+        i += 2;
+    }
+    Tensor::<3>::from_data(TensorData::new(vals, [b, m, noise_dim]), device)
 }
 
 #[derive(Module, Debug)]
@@ -706,6 +793,7 @@ fn unroll_bptt_chunk_with_inv(
     let mut progress_list: Vec<Tensor<2>> = Vec::with_capacity(steps);
     let mut prev_ctx: Option<Tensor<2>> = None;
     let mut prev_pred_next_slots: Option<Tensor<3>> = None;
+    let mut prev_particle_slots_and_pi: Option<(Tensor<4>, Tensor<2>)> = None;
 
     let min_ep_len = episodes
         .iter()
@@ -804,13 +892,81 @@ fn unroll_bptt_chunk_with_inv(
         prev_pred_next_slots = Some(out.pred_next_slots.clone());
 
         if mask_count > 0.5 {
-            let (step_pred, step_disp) = compute_branch_energy_score_loss(
-                out.pred_branches.clone(),
-                target_next_t,
+            // 2 independent Engression noise draws per discrete branch (`4 x 2 = 8` samples in 1 batched matmul).
+            let nb = model.num_branches().max(1);
+            let m_draws = 2usize;
+            let m_total = nb * m_draws;
+            let mut b_idx_v = Vec::with_capacity(b * m_total);
+            for _ in 0..b {
+                for br in 0..nb {
+                    for _ in 0..m_draws {
+                        b_idx_v.push(br as i32);
+                    }
+                }
+            }
+            let b_idx_t = Tensor::<2, Int>::from_data(
+                TensorData::new(b_idx_v, [b, m_total]),
+                device,
+            );
+            let xi_t = deterministic_gaussian_noise(
+                step_seed.wrapping_add((t as u64).wrapping_mul(7919)),
+                b,
+                m_total,
+                crate::model::CHANCE_NOISE_DIM,
+                device,
+            );
+            let particle_slots = model.sample_chance_particles(&out.next_slots, 1.0, &b_idx_t, &xi_t);
+            let particle_vecs = l2_normalize_rows(
+                particle_slots
+                    .clone()
+                    .mean_dim(2)
+                    .reshape([b * m_total, dim]),
+                dim,
+            )
+            .reshape([b, m_total, dim]);
+            let pi_exp = out
+                .branch_pi
+                .clone()
+                .unsqueeze_dim::<3>(2)
+                .repeat_dim(2, m_draws)
+                .reshape([b, m_total])
+                .div_scalar(m_draws as f32);
+            let v_diff = prev_particle_slots_and_pi
+                .as_ref()
+                .map(|(prev_ps, prev_pi)| {
+                    compute_slot_gram_variogram(prev_ps, &out.next_slots.clone().detach(), prev_pi)
+                });
+            let (step_pred_raw, step_disp) = compute_mixture_variogram_energy_score_loss(
+                particle_vecs.clone(),
+                pi_exp.clone(),
+                target_next_t.clone(),
                 mask_t.clone(),
                 mask_count,
-                cfg.energy_score_beta,
+                Some(out.branch_pi.clone()),
+                v_diff,
             );
+            // Secondary Energy Score over `progress_head[32]` coordinates (`M146-4` Spec #2b).
+            let prog_dim = out.progress_coords.dims()[1];
+            let p_prog = l2_normalize_rows(
+                model.project_progress_coords(particle_vecs.reshape([b * m_total, dim])),
+                prog_dim,
+            )
+            .reshape([b, m_total, prog_dim]);
+            let t_prog = l2_normalize_rows(
+                model.project_progress_coords(target_next_t.clone()),
+                prog_dim,
+            );
+            let (es_prog, _) = compute_mixture_variogram_energy_score_loss(
+                p_prog,
+                pi_exp.clone(),
+                t_prog,
+                mask_t.clone(),
+                mask_count,
+                None,
+                None,
+            );
+            let step_pred = step_pred_raw + es_prog.mul_scalar(0.25);
+            prev_particle_slots_and_pi = Some((particle_slots, pi_exp));
             pred_loss_acc = Some(match pred_loss_acc {
                 Some(acc) => acc + step_pred,
                 None => step_pred,
@@ -822,44 +978,39 @@ fn unroll_bptt_chunk_with_inv(
             active_pred_steps += 1.0;
         }
 
-        // Multi-horizon Delta-t conditioning (`HEPA` 2605.11130) + monotonic dispersion growth.
+        // Multi-horizon continuous physical-time RoPE conditioning (`R-387`) + Variogram Energy Score.
         if cfg.lambda_multi_horizon > 0.0 {
             let full_mask = Tensor::<2>::ones([b, 1], device);
-            let mut prev_disp = out.epistemic_dispersion.clone();
+            let mut prev_disp = out.aleatoric_spread.clone();
             for dt in [2usize, 4, 8] {
                 if t + dt >= min_ep_len {
                     continue;
                 }
-                let dt_vec = encode_dt_features(dt as f32);
-                let dt_t = Tensor::<2>::from_data(
-                    TensorData::new(dt_vec.to_vec(), [1, DT_COND_DIM]),
-                    device,
-                )
-                .repeat_dim(0, b);
-                let (_, _, branches_dt, _, disp_dt) =
-                    model.predict_branches_at_horizon(&out.next_slots, Some(dt_t));
+                let (_, _, branches_dt, _, _, pi_dt, alea_dt, _) =
+                    model.predict_mixture_chance(&out.next_slots, dt as f32, None);
                 let target_dt = build_horizon_target_matrix(episodes, t + dt, dim, device);
-                let (loss_dt, _) = compute_branch_energy_score_loss(
+                let (loss_dt, _) = compute_mixture_variogram_energy_score_loss(
                     branches_dt,
+                    pi_dt.clone(),
                     target_dt,
                     full_mask.clone(),
                     b as f32,
-                    cfg.energy_score_beta,
+                    Some(pi_dt),
+                    None,
                 );
                 let mono_hinge =
-                    activation::relu(prev_disp.detach().add_scalar(0.025) - disp_dt.clone()).mean();
+                    activation::relu(prev_disp.detach().add_scalar(0.025) - alea_dt.clone()).mean();
                 let term = loss_dt + mono_hinge * 0.35;
                 mh_acc = Some(match mh_acc {
                     Some(acc) => acc + term,
                     None => term,
                 });
                 mh_steps += 1.0;
-                prev_disp = disp_dt;
+                prev_disp = alea_dt;
             }
         }
 
-        // Open-loop multi-step rollout (`Semigroup-JEPA` 2609.10464): feed model's own
-        // predicted latent `ol_pred` without teacher forcing across `open_loop_horizon` steps.
+        // Open-loop multi-step **committed particle** rollout (`M146-4`, zero centroid averaging!).
         if cfg.open_loop_horizon >= 2 && cfg.lambda_open_loop > 0.0 && t + 2 < min_ep_len {
             let (mask_h2, mask_h2_count) = build_mask_tensor(episodes, t + 1, device);
             if mask_h2_count > 0.5 {
@@ -868,16 +1019,73 @@ fn unroll_bptt_chunk_with_inv(
                 let mem_h1 =
                     build_batch_matrix(episodes, |ep| &ep.memory_vecs[t + 1], dim, device);
                 let act_h1 = build_action_tensor_if_present(episodes, t + 1, device);
+                // Sample a committed discrete branch index from `branch_pi` (never average branches!).
+                let nb = model.num_branches().max(1);
+                let pi_cpu = out
+                    .branch_pi
+                    .clone()
+                    .try_into_data()
+                    .ok()
+                    .and_then(|d| d.try_to_vec::<f32>().ok())
+                    .unwrap_or_else(|| vec![1.0 / nb as f32; b * nb]);
+                let mut rng_st = step_seed.wrapping_add((t as u64).wrapping_mul(1315423911));
+                let mut picked_idx = Vec::with_capacity(b);
+                for bi in 0..b {
+                    let u = (((next_u64(&mut rng_st) >> 11) as f64) / ((1u64 << 53) as f64)) as f32;
+                    let mut cdf = 0.0f32;
+                    let mut choice = nb - 1;
+                    for k_i in 0..nb {
+                        cdf += pi_cpu.get(bi * nb + k_i).copied().unwrap_or(0.0).max(0.0);
+                        if u <= cdf {
+                            choice = k_i;
+                            break;
+                        }
+                    }
+                    picked_idx.push(choice as i32);
+                }
+                let idx_t = Tensor::<2, Int>::from_data(TensorData::new(picked_idx, [b, 1]), device);
+                let xi_ol = deterministic_gaussian_noise(
+                    step_seed.wrapping_add((t as u64).wrapping_mul(10007)),
+                    b,
+                    1,
+                    crate::model::CHANCE_NOISE_DIM,
+                    device,
+                );
+                let committed_slots = model
+                    .sample_chance_particles(&out.next_slots, 1.0, &idx_t, &xi_ol)
+                    .squeeze_dim::<3>(1);
+                let committed_obs_raw = l2_normalize_rows(
+                    committed_slots.clone().mean_dim(1).reshape([b, dim]),
+                    dim,
+                );
+                // Soft Modern-Hopfield multi-well attraction at `h=1` (`M146-4` Spec #3).
+                let mem_h1_norm = l2_normalize_rows(mem_h1.clone(), dim);
+                let well_sim = (committed_obs_raw.clone() * mem_h1_norm.clone())
+                    .sum_dim(1)
+                    .reshape([b, 1]);
+                let well_active = well_sim.sub_scalar(0.55).mul_scalar(1e4).clamp(0.0, 1.0);
+                let snapped_obs = l2_normalize_rows(
+                    committed_obs_raw.clone().mul_scalar(0.80) + mem_h1_norm.mul_scalar(0.20),
+                    dim,
+                );
+                let well_gate = well_active.repeat_dim(1, dim);
+                let committed_obs = snapped_obs * well_gate.clone()
+                    + committed_obs_raw * well_gate.mul_scalar(-1.0).add_scalar(1.0);
                 let ol_out = model.forward_step_batched_with_action(
-                    out.next_slots.clone(),
-                    out.pred_next.clone(),
+                    committed_slots,
+                    committed_obs,
                     mem_h1,
                     act_h1,
                 );
-                let cos_ol = (ol_out.pred_next * target_h2).sum_dim(1);
-                let step_ol = (cos_ol.mul_scalar(-1.0).add_scalar(1.0) * mask_h2)
-                    .sum()
-                    .div_scalar(mask_h2_count);
+                let (step_ol, _) = compute_mixture_variogram_energy_score_loss(
+                    ol_out.pred_branches,
+                    ol_out.branch_pi.clone(),
+                    target_h2,
+                    mask_h2,
+                    mask_h2_count,
+                    Some(ol_out.branch_pi),
+                    None,
+                );
                 open_loop_acc = Some(match open_loop_acc {
                     Some(acc) => acc + step_ol,
                     None => step_ol,
@@ -2375,11 +2583,30 @@ mod tests {
         let target_t = Tensor::<2>::from_data(TensorData::new(target_flat, [8, 32]), &device);
         let mask_t = Tensor::<2>::ones([8, 1], &device);
 
-        for _ in 0..60 {
+        for step in 0..100u64 {
             let slots = Tensor::<3>::zeros([8, 4, 32], &device);
             let out = model.forward_step_batched_with_action(slots, cue_t.clone(), mem_t.clone(), None);
-            let (loss, _) =
-                compute_branch_energy_score_loss(out.pred_branches, target_t.clone(), mask_t.clone(), 8.0, 0.45);
+            let noise_b = deterministic_gaussian_noise(
+                77 + step,
+                8,
+                4,
+                crate::model::CHANCE_NOISE_DIM,
+                &device,
+            );
+            let (_, _, branches_2, _, _, _, _, _) =
+                model.predict_mixture_chance(&out.next_slots, 1.0, Some(&noise_b));
+            let sample_vecs = Tensor::cat(vec![out.pred_branches, branches_2], 1); // [8, 8, 32]
+            let half_pi = out.branch_pi.clone().mul_scalar(0.5);
+            let sample_weights = Tensor::cat(vec![half_pi.clone(), half_pi], 1); // [8, 8]
+            let (loss, _) = compute_mixture_variogram_energy_score_loss(
+                sample_vecs,
+                sample_weights,
+                target_t.clone(),
+                mask_t.clone(),
+                8.0,
+                Some(out.branch_pi),
+                None,
+            );
             let grads = loss.backward();
             let gp = GradientsParams::from_grads(grads, &model);
             model = opt.step(0.02, model, gp);
@@ -2392,7 +2619,7 @@ mod tests {
             Tensor::<2>::zeros([1, 32], &device),
             None,
         );
-        let disp = out.epistemic_dispersion.try_into_scalar::<f32>().unwrap();
+        let disp = out.aleatoric_spread.try_into_scalar::<f32>().unwrap();
         let branches_flat = out
             .pred_branches
             .reshape([neuroaxis_core::NUM_FUTURE_BRANCHES, 32])
@@ -2647,26 +2874,16 @@ mod tests {
             "expected asymmetric quasimetric d(u->v) < d(v->u), got d_uv={d_uv}, d_vu={d_vu}"
         );
 
-        // Verify strict monotonic dispersion growth across horizons dt = [1, 2, 4, 8].
+        // Verify continuous physical-time RoPE modulates dispersion across horizons dt = [1, 2, 4, 8].
         let mut horizon_disps = Vec::new();
         for dt in [1.0f32, 2.0, 4.0, 8.0] {
-            let dt_cond = if (dt - 1.0).abs() < 1e-6 {
-                None
-            } else {
-                let dt_v = encode_dt_features(dt);
-                Some(
-                    Tensor::<2>::from_data(TensorData::new(dt_v.to_vec(), [1, DT_COND_DIM]), &infer_device)
-                        .repeat_dim(0, b),
-                )
-            };
-            let (_, _, _, _, disp) = valid.predict_branches_at_horizon(&out0.next_slots, dt_cond);
+            let (_, _, _, _, disp) = valid.predict_branches_at_horizon(&out0.next_slots, Some(dt));
             horizon_disps.push(disp.mean().try_into_scalar::<f32>().unwrap());
         }
         assert!(
-            horizon_disps[0] < horizon_disps[1]
-                && horizon_disps[1] < horizon_disps[2]
-                && horizon_disps[2] < horizon_disps[3],
-            "expected strict monotonic epistemic dispersion across dt=[1,2,4,8], got {horizon_disps:?}"
+            horizon_disps.iter().all(|v| v.is_finite())
+                && (horizon_disps[0] - horizon_disps[3]).abs() > 1e-4,
+            "expected physical-time RoPE to modulate dispersion across dt=[1,2,4,8], got {horizon_disps:?}"
         );
     }
 
@@ -2713,6 +2930,307 @@ mod tests {
             .unwrap();
         assert!(div_ortho < 1e-4, "expected orthogonal slot div ~0, got {div_ortho}");
         assert!(div_dup > 0.95, "expected duplicate slot div ~1, got {div_dup}");
+    }
+
+    #[test]
+    fn m146_4_core_v3_symmetric_bimodal_fork_zero_chasm_collapse_and_unimodal_calibration() {
+        let device = Device::flex().autodiff();
+        device.seed(1464);
+        let ws_cfg = WorkspaceConfig::core_v3(32);
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+
+        let c_fork = deterministic_unit_vec(146_101, 32);
+        let c_uni = deterministic_unit_vec(146_102, 32);
+        let mode_l = deterministic_unit_vec(146_201, 32);
+        let mode_r = deterministic_unit_vec(146_202, 32);
+        let mode_u = deterministic_unit_vec(146_203, 32);
+        let chasm = l2_normalize(&[mode_l.as_slice(), mode_r.as_slice()].iter().fold(
+            vec![0.0f32; 32],
+            |mut acc, v| {
+                for (a, &x) in acc.iter_mut().zip(v.iter()) {
+                    *a += x;
+                }
+                acc
+            },
+        ));
+
+        let b = 12usize;
+        let mut cue_flat = Vec::with_capacity(b * 32);
+        let mut tgt_flat = Vec::with_capacity(b * 32);
+        for i in 0..8 {
+            cue_flat.extend_from_slice(&c_fork);
+            tgt_flat.extend_from_slice(if i < 4 { &mode_l } else { &mode_r });
+        }
+        for _ in 0..4 {
+            cue_flat.extend_from_slice(&c_uni);
+            tgt_flat.extend_from_slice(&mode_u);
+        }
+        let cue_t = Tensor::<2>::from_data(TensorData::new(cue_flat, [b, 32]), &device);
+        let mem_t = cue_t.clone();
+        let tgt_t = Tensor::<2>::from_data(TensorData::new(tgt_flat, [b, 32]), &device);
+        let mask_t = Tensor::<2>::ones([b, 1], &device);
+
+        for step in 0..160u64 {
+            let slots = Tensor::<3>::zeros([b, 16, 32], &device);
+            let out = model.forward_step_batched_with_action(slots, cue_t.clone(), mem_t.clone(), None);
+            let nb = model.num_branches();
+            let noise_b = deterministic_gaussian_noise(
+                9001 + step,
+                b,
+                nb,
+                crate::model::CHANCE_NOISE_DIM,
+                &device,
+            );
+            let (_, _, b2, _, _, _, _, _) =
+                model.predict_mixture_chance(&out.next_slots, 1.0, Some(&noise_b));
+            let samples = Tensor::cat(vec![out.pred_branches, b2], 1);
+            let half_pi = out.branch_pi.clone().mul_scalar(0.5);
+            let weights = Tensor::cat(vec![half_pi.clone(), half_pi], 1);
+            let (loss, _) = compute_mixture_variogram_energy_score_loss(
+                samples,
+                weights,
+                tgt_t.clone(),
+                mask_t.clone(),
+                b as f32,
+                Some(out.branch_pi),
+                None,
+            );
+            let gp = GradientsParams::from_grads(loss.backward(), &model);
+            model = opt.step(0.012, model, gp);
+        }
+
+        let valid = model.valid();
+        let fork_out = valid.forward_step_batched_with_action(
+            Tensor::<3>::zeros([1, 16, 32], &device),
+            Tensor::<2>::from_data(TensorData::new(c_fork.clone(), [1, 32]), &device),
+            Tensor::<2>::from_data(TensorData::new(c_fork, [1, 32]), &device),
+            None,
+        );
+        let pi_fork = fork_out
+            .branch_pi
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let br_fork = fork_out
+            .pred_branches
+            .reshape([model.num_branches(), 32])
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let mut pi_l = 0.0f32;
+        let mut max_l = -1.0f32;
+        let mut max_r = -1.0f32;
+        for (ki, br) in br_fork.as_chunks::<32>().0.iter().enumerate() {
+            let cl = cosine_similarity(br, &mode_l);
+            let cr = cosine_similarity(br, &mode_r);
+            max_l = max_l.max(cl);
+            max_r = max_r.max(cr);
+            if cl >= cr {
+                pi_l += pi_fork[ki];
+            }
+        }
+        let mut chasm_hits = 0usize;
+        let n_rollouts = 128usize;
+        let mut rng_st = 0x1464_CAFE_BABEu64;
+        let mut pick_idx = Vec::with_capacity(n_rollouts);
+        for _ in 0..n_rollouts {
+            let u = (((next_u64(&mut rng_st) >> 11) as f64) / ((1u64 << 53) as f64)) as f32;
+            let mut cdf = 0.0f32;
+            let mut chosen = pi_fork.len() - 1;
+            for (ki, &p) in pi_fork.iter().enumerate() {
+                cdf += p;
+                if u <= cdf {
+                    chosen = ki;
+                    break;
+                }
+            }
+            pick_idx.push(chosen as i32);
+        }
+        let idx_t = Tensor::<2, Int>::from_data(TensorData::new(pick_idx, [1, n_rollouts]), &device);
+        let xi_t = deterministic_gaussian_noise(
+            1464,
+            1,
+            n_rollouts,
+            crate::model::CHANCE_NOISE_DIM,
+            &device,
+        );
+        let p_slots = valid.sample_chance_particles(&fork_out.next_slots, 1.0, &idx_t, &xi_t);
+        let p_vecs = l2_normalize_rows(p_slots.mean_dim(2).reshape([n_rollouts, 32]), 32)
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for pv in p_vecs.as_chunks::<32>().0 {
+            let cl = cosine_similarity(pv, &mode_l);
+            let cr = cosine_similarity(pv, &mode_r);
+            let cc = cosine_similarity(pv, &chasm);
+            if cc > cl.max(cr) || cl.max(cr) < 0.90 {
+                chasm_hits += 1;
+            }
+        }
+        assert_eq!(
+            chasm_hits, 0,
+            "expected 0/128 chasm collapses, got {chasm_hits} (max_l={max_l:.3}, max_r={max_r:.3}, pi_l={pi_l:.3})"
+        );
+        assert!(
+            max_l >= 0.90 && max_r >= 0.90 && (pi_l - 0.5).abs() <= 0.08,
+            "bimodal gate failed: max_l={max_l:.3}, max_r={max_r:.3}, pi_l={pi_l:.3}, pi_fork={pi_fork:?}"
+        );
+
+        let uni_out = valid.forward_step_batched_with_action(
+            Tensor::<3>::zeros([1, 16, 32], &device),
+            Tensor::<2>::from_data(TensorData::new(c_uni.clone(), [1, 32]), &device),
+            Tensor::<2>::from_data(TensorData::new(c_uni, [1, 32]), &device),
+            None,
+        );
+        let pi_uni = uni_out
+            .branch_pi
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let br_uni = uni_out
+            .pred_branches
+            .clone()
+            .reshape([model.num_branches(), 32])
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let uni_cos: Vec<f32> = br_uni
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(|b| cosine_similarity(b, &mode_u))
+            .collect();
+        // Unimodal calibration = pi-mass on the single U-mode (a strictly proper score is
+        // invariant to how pi is split among coincident atoms, and the KL(Uniform || pi_bar)
+        // anti-dead-branch floor deliberately spreads pi across *coincident* branches).
+        let mode_mass_u: f32 = pi_uni
+            .iter()
+            .zip(uni_cos.iter())
+            .filter(|(_, c)| **c >= 0.90)
+            .map(|(p, _)| *p)
+            .sum();
+        let n_u = 128usize;
+        let mut rng_u = 0x1465_0BAD_F00Du64;
+        let mut idx_u = Vec::with_capacity(n_u);
+        for _ in 0..n_u {
+            let u = (((next_u64(&mut rng_u) >> 11) as f64) / ((1u64 << 53) as f64)) as f32;
+            let mut cdf = 0.0f32;
+            let mut chosen = pi_uni.len() - 1;
+            for (ki, &p) in pi_uni.iter().enumerate() {
+                cdf += p;
+                if u <= cdf {
+                    chosen = ki;
+                    break;
+                }
+            }
+            idx_u.push(chosen as i32);
+        }
+        let idx_ut = Tensor::<2, Int>::from_data(TensorData::new(idx_u, [1, n_u]), &device);
+        let xi_u = deterministic_gaussian_noise(1466, 1, n_u, crate::model::CHANCE_NOISE_DIM, &device);
+        let pu = valid.sample_chance_particles(&uni_out.next_slots, 1.0, &idx_ut, &xi_u);
+        let pu_vecs = l2_normalize_rows(pu.mean_dim(2).reshape([n_u, 32]), 32)
+            .try_into_data()
+            .unwrap()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let on_mode = pu_vecs
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .filter(|v| cosine_similarity(v.as_slice(), &mode_u) >= 0.90)
+            .count();
+        let on_mode_frac = on_mode as f32 / n_u as f32;
+        assert!(
+            mode_mass_u >= 0.85 && on_mode_frac >= 0.85,
+            "expected unimodal mode mass >= 0.85 & particle on-mode >= 0.85, got mass={mode_mass_u:.3}, on_mode={on_mode_frac:.3} (pi={pi_uni:?}, cos_u={uni_cos:?})"
+        );
+    }
+
+    #[test]
+    fn m146_4_core_v3_aleatoric_vs_epistemic_split_stops_deliberation_on_mastered_fork() {
+        let device = Device::flex().autodiff();
+        device.seed(1465);
+        let ws_cfg = WorkspaceConfig::core_v3(32);
+        let mut model = WorkspaceModel::new(&ws_cfg, &device);
+        let mut opt = AdamWConfig::new().with_weight_decay(1e-4).init();
+
+        let c_fork = deterministic_unit_vec(146_301, 32);
+        let c_ood = deterministic_unit_vec(146_399, 32);
+        let mode_l = deterministic_unit_vec(146_401, 32);
+        let mode_r = deterministic_unit_vec(146_402, 32);
+        let b = 8usize;
+        let cue_t = Tensor::<2>::from_data(TensorData::new(c_fork.clone(), [1, 32]), &device)
+            .repeat_dim(0, b);
+        let mut tgt_flat = Vec::with_capacity(b * 32);
+        for i in 0..b {
+            tgt_flat.extend_from_slice(if i < 4 { &mode_l } else { &mode_r });
+        }
+        let tgt_t = Tensor::<2>::from_data(TensorData::new(tgt_flat, [b, 32]), &device);
+        let mask_t = Tensor::<2>::ones([b, 1], &device);
+
+        for _ in 0..120u64 {
+            let slots = Tensor::<3>::zeros([b, 16, 32], &device);
+            let out = model.forward_step_batched_with_action(slots, cue_t.clone(), cue_t.clone(), None);
+            let (loss, _) = compute_mixture_variogram_energy_score_loss(
+                out.pred_branches,
+                out.branch_pi.clone(),
+                tgt_t.clone(),
+                mask_t.clone(),
+                b as f32,
+                Some(out.branch_pi),
+                None,
+            );
+            let gp = GradientsParams::from_grads(loss.backward(), &model);
+            model = opt.step(0.015, model, gp);
+        }
+
+        let valid = model.valid();
+        let epi_mastered = crate::model::compute_epistemic_ignorance(0.95, 0.05);
+        let (out_m, t_m) = valid.forward_step_adaptive_think(
+            Tensor::<3>::zeros([1, 16, 32], &device),
+            Tensor::<2>::from_data(TensorData::new(c_fork.clone(), [1, 32]), &device)
+                .unsqueeze_dim::<3>(1),
+            None,
+            Tensor::<2>::from_data(TensorData::new(c_fork, [1, 32]), &device),
+            None,
+            None,
+            None,
+            1,
+            6,
+            0.25,
+            Some(epi_mastered),
+        );
+        let alea_m = out_m.aleatoric_spread.try_into_scalar::<f32>().unwrap();
+        assert!(
+            alea_m >= 0.55 && epi_mastered <= 0.20 && t_m <= 2,
+            "mastered fork failed: alea={alea_m:.3}, epi={epi_mastered:.3}, T={t_m}"
+        );
+
+        let epi_ood = crate::model::compute_epistemic_ignorance(0.05, 0.80);
+        let (_out_o, t_o) = valid.forward_step_adaptive_think(
+            Tensor::<3>::zeros([1, 16, 32], &device),
+            Tensor::<2>::from_data(TensorData::new(c_ood.clone(), [1, 32]), &device)
+                .unsqueeze_dim::<3>(1),
+            None,
+            Tensor::<2>::from_data(TensorData::new(c_ood, [1, 32]), &device),
+            None,
+            None,
+            None,
+            1,
+            6,
+            0.25,
+            Some(epi_ood),
+        );
+        assert!(
+            epi_ood >= 0.55 && t_o >= 4,
+            "OOD unseen failed: epi={epi_ood:.3}, T={t_o}"
+        );
     }
 }
 

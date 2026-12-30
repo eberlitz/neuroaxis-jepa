@@ -1151,6 +1151,7 @@ mod tests {
                 ],
                 free_energy: 0.42,
                 epistemic_dispersion: 0.18,
+                aleatoric_spread: 0.0,
                 elapsed_dt_secs: 0.1,
                 subjective_time_density: 0.4,
                 timestamp_unix_secs: 1_700_000_000,

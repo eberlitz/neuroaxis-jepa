@@ -19,8 +19,8 @@ use burn::optim::{AdamWConfig, GradientsParams};
 use burn::prelude::*;
 use burn::tensor::TensorData;
 use neuroaxis_core::{
-    DT_COND_DIM, LanguageTag, ModalityId, NUM_FUTURE_BRANCHES, PROGRESS_DIM, TactileSnapshot,
-    cosine_similarity, encode_dt_features, l2_norm, l2_normalize,
+    LanguageTag, ModalityId, NUM_FUTURE_BRANCHES, PROGRESS_DIM, TactileSnapshot,
+    cosine_similarity, l2_norm, l2_normalize,
 };
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, encode_raw_glosses_matrix,
@@ -488,14 +488,11 @@ fn eval_workspace_on_robotics(
             let step = ((ep.frame_vecs.len() - dt) / 10).max(1);
             let mut s_vecs = Vec::new();
             let mut a_vecs = Vec::new();
-            let mut dt_vecs = Vec::new();
             let mut tgts = Vec::new();
-            let dt_feat = encode_dt_features(dt as f32);
             for t in (0..(ep.frame_vecs.len() - dt)).step_by(step) {
                 s_vecs.extend_from_slice(&ep.frame_vecs[t]);
                 s_vecs.extend_from_slice(&ep.state_vecs[t]);
                 a_vecs.extend_from_slice(&ep.actions[t]);
-                dt_vecs.extend_from_slice(&dt_feat);
                 tgts.push(&ep.frame_vecs[t + dt]);
             }
             let b = tgts.len();
@@ -509,14 +506,13 @@ fn eval_workspace_on_robotics(
                 TensorData::new(a_vecs, [b, TEMPORAL_VISION_ACTION_DIM]),
                 infer_dev,
             );
-            let dt_t = Tensor::<2>::from_data(TensorData::new(dt_vecs, [b, DT_COND_DIM]), infer_dev);
             let out = valid.forward_step_batched_entities(
                 slots,
                 sens,
                 None,
                 mem_hint,
                 Some(act_t),
-                Some(dt_t),
+                Some(dt as f32),
                 None,
             );
             if let (Ok(preds), Ok(branches)) = (
@@ -985,11 +981,10 @@ pub fn train_robotics_world_model(
         let bs = cfg.batch_size.clamp(4, 48).min(robo_trans.len());
         let mut step_seed = cfg.seed ^ 0xA5A5;
 
-        // Phase 3a: Decoupled action_proj + dt_proj warm-up (zero WordNet core drift because
-        // WordNet anchor replay uses action_cond = None and dt_cond = None).
+        // Phase 3a: Decoupled action_proj warm-up (zero WordNet core drift because
+        // WordNet anchor replay uses action_cond = None and dt_secs = None).
         let warmup_epochs = 6usize.min(cfg.jepa_epochs.max(2));
         let mut opt_act = AdamWConfig::new().with_weight_decay(1e-4).init();
-        let mut opt_dt = AdamWConfig::new().with_weight_decay(1e-4).init();
         for ep_i in 0..warmup_epochs {
             let decay = 1.0 - 0.5 * (ep_i as f64) / (warmup_epochs.max(1) as f64);
             for start in (0..robo_trans.len()).step_by(bs) {
@@ -1000,14 +995,12 @@ pub fn train_robotics_world_model(
                 }
                 let mut s_flat = Vec::with_capacity(n * 2 * dim);
                 let mut a_flat = Vec::with_capacity(n * TEMPORAL_VISION_ACTION_DIM);
-                let mut dt_flat = Vec::with_capacity(n * DT_COND_DIM);
                 let mut y_flat = Vec::with_capacity(n * dim);
                 let mut w_flat = Vec::with_capacity(n);
-                for (u_frame, u_state, act, dt, v, w) in &robo_trans[start..end] {
+                for (u_frame, u_state, act, _dt, v, w) in &robo_trans[start..end] {
                     s_flat.extend_from_slice(u_frame);
                     s_flat.extend_from_slice(u_state);
                     a_flat.extend_from_slice(act);
-                    dt_flat.extend_from_slice(&encode_dt_features(*dt as f32));
                     y_flat.extend_from_slice(v);
                     w_flat.push(*w);
                 }
@@ -1019,8 +1012,6 @@ pub fn train_robotics_world_model(
                     TensorData::new(a_flat, [n, TEMPORAL_VISION_ACTION_DIM]),
                     &train_dev,
                 );
-                let dt_t =
-                    Tensor::<2>::from_data(TensorData::new(dt_flat, [n, DT_COND_DIM]), &train_dev);
                 let y_t = Tensor::<2>::from_data(TensorData::new(y_flat, [n, dim]), &train_dev);
                 let w_t = Tensor::<1>::from_data(TensorData::new(w_flat, [n]), &train_dev);
 
@@ -1030,7 +1021,7 @@ pub fn train_robotics_world_model(
                     None,
                     mem,
                     Some(act_t),
-                    Some(dt_t),
+                    None,
                     None,
                 );
                 let pred_loss = crate::jepa_geom::weighted_k_branch_wta_loss(
@@ -1045,9 +1036,7 @@ pub fn train_robotics_world_model(
 
                 let mut raw_grads = total.backward();
                 let g_act = GradientsParams::from_module(&mut raw_grads, &ws_model.action_proj);
-                let g_dt = GradientsParams::from_module(&mut raw_grads, &ws_model.dt_proj);
                 ws_model.action_proj = opt_act.step(2.5e-3 * decay, ws_model.action_proj, g_act);
-                ws_model.dt_proj = opt_dt.step(6.0e-4 * decay, ws_model.dt_proj, g_dt);
             }
         }
 
@@ -1065,14 +1054,12 @@ pub fn train_robotics_world_model(
                 }
                 let mut s_flat = Vec::with_capacity(n * 2 * dim);
                 let mut a_flat = Vec::with_capacity(n * TEMPORAL_VISION_ACTION_DIM);
-                let mut dt_flat = Vec::with_capacity(n * DT_COND_DIM);
                 let mut y_flat = Vec::with_capacity(n * dim);
                 let mut w_flat = Vec::with_capacity(n);
-                for (u_frame, u_state, act, dt, v, w) in &robo_trans[start..end] {
+                for (u_frame, u_state, act, _dt, v, w) in &robo_trans[start..end] {
                     s_flat.extend_from_slice(u_frame);
                     s_flat.extend_from_slice(u_state);
                     a_flat.extend_from_slice(act);
-                    dt_flat.extend_from_slice(&encode_dt_features(*dt as f32));
                     y_flat.extend_from_slice(v);
                     w_flat.push(*w);
                 }
@@ -1085,8 +1072,6 @@ pub fn train_robotics_world_model(
                     TensorData::new(a_flat, [n, TEMPORAL_VISION_ACTION_DIM]),
                     &train_dev,
                 );
-                let dt_t =
-                    Tensor::<2>::from_data(TensorData::new(dt_flat, [n, DT_COND_DIM]), &train_dev);
                 let y_t = Tensor::<2>::from_data(TensorData::new(y_flat, [n, dim]), &train_dev);
                 let w_t = Tensor::<1>::from_data(TensorData::new(w_flat, [n]), &train_dev);
 
@@ -1096,7 +1081,7 @@ pub fn train_robotics_world_model(
                     None,
                     mem,
                     Some(act_t),
-                    Some(dt_t),
+                    None,
                     None,
                 );
                 let pred_loss = crate::jepa_geom::weighted_k_branch_wta_loss(

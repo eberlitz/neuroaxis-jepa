@@ -626,8 +626,8 @@ pub use speech_stream::{
 };
 pub use world_model::{
     JepaDiagnostics, JepaTrainConfig, PersistenceProbe, WorldEpisode, WorldModelEpochReport,
-    build_core_v3_episodes, build_narrative_episodes, compute_branch_energy_score_loss,
-    compute_correlated_sigreg_loss, compute_sigreg_loss, compute_slot_diversity_loss,
-    compute_subspace_sigreg_loss, evaluate_multitopic_slot_retention, evaluate_persistence_probe,
-    evaluate_world_model, train_jepa_bptt,
+    build_core_v3_episodes, build_narrative_episodes, compute_correlated_sigreg_loss,
+    compute_mixture_variogram_energy_score_loss, compute_sigreg_loss, compute_slot_diversity_loss,
+    compute_slot_gram_variogram, compute_subspace_sigreg_loss, evaluate_multitopic_slot_retention,
+    evaluate_persistence_probe, evaluate_world_model, train_jepa_bptt,
 };

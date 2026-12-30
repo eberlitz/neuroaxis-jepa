@@ -1277,7 +1277,7 @@ pub fn run_jepa_geom_bench(
             let act_t = Tensor::<2>::from_data(TensorData::new(pb_acts[t].to_vec(), [1, ACTION_COND_DIM]), &infer_dev);
             let dt_t = Tensor::<2>::from_data(TensorData::new(dt1_feat.to_vec(), [1, DT_COND_DIM]), &infer_dev);
             let out = ws_model.forward_step_batched_entities(
-                slots, sens, None, mem, Some(act_t.clone()), Some(dt_t.clone()), None,
+                slots, sens, None, mem, Some(act_t.clone()), Some(1.0), None,
             );
             let pred_t = if let Some(ref sg) = stasis_gate {
                 let zc = Tensor::<2>::from_data(TensorData::new(pb_zs[t].clone(), [1, dim]), &infer_dev);
@@ -1365,7 +1365,7 @@ pub fn run_jepa_geom_bench(
             let act_t = Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), &infer_dev);
             let dt_t = Tensor::<2>::from_data(TensorData::new(dt1_feat.to_vec(), [1, DT_COND_DIM]), &infer_dev);
             let out = ws_model.forward_step_batched_entities(
-                slots, sens, None, mem, Some(act_t.clone()), Some(dt_t.clone()), None,
+                slots, sens, None, mem, Some(act_t.clone()), Some(1.0), None,
             );
             let (pred_t, g_val) = if let Some(ref sg) = stasis_gate {
                 let zc = Tensor::<2>::from_data(TensorData::new(z_before.clone(), [1, dim]), &infer_dev);
@@ -1400,7 +1400,7 @@ pub fn run_jepa_geom_bench(
             let act_t = Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), &infer_dev);
             let dt_t = Tensor::<2>::from_data(TensorData::new(dt1_feat.to_vec(), [1, DT_COND_DIM]), &infer_dev);
             let out = ws_model.forward_step_batched_entities(
-                slots, sens, None, mem, Some(act_t.clone()), Some(dt_t.clone()), None,
+                slots, sens, None, mem, Some(act_t.clone()), Some(1.0), None,
             );
             let g_val = if let Some(ref sg) = stasis_gate {
                 let zc = Tensor::<2>::from_data(TensorData::new(z_before.clone(), [1, dim]), &infer_dev);
@@ -1466,7 +1466,7 @@ pub fn run_jepa_geom_bench(
                     let act_t = Tensor::<2>::from_data(TensorData::new(af, [cands.len(), ACTION_COND_DIM]), &infer_dev);
                     let dt_t = Tensor::<2>::from_data(TensorData::new(df, [cands.len(), DT_COND_DIM]), &infer_dev);
                     let out = ws_model.forward_step_batched_entities(
-                        slots, sens, None, mem, Some(act_t.clone()), Some(dt_t.clone()), None,
+                        slots, sens, None, mem, Some(act_t.clone()), Some(1.0), None,
                     );
                     let (pred_t, gates) = if let Some(ref sg) = stasis_gate {
                         let mut zf = Vec::with_capacity(cands.len() * dim);
@@ -1670,7 +1670,7 @@ fn eval_libero_stratified_contact(
             let act_t = Tensor::<2>::from_data(TensorData::new(act.to_vec(), [1, ACTION_COND_DIM]), infer_dev);
             let dt1_t = Tensor::<2>::from_data(TensorData::new(dt1_feat.to_vec(), [1, DT_COND_DIM]), infer_dev);
             let out1 = ws_model.forward_step_batched_entities(
-                slots.clone(), sens.clone(), None, mem.clone(), Some(act_t.clone()), Some(dt1_t.clone()), None,
+                slots.clone(), sens.clone(), None, mem.clone(), Some(act_t.clone()), Some(1.0), None,
             );
             let pred1 = if let Some(sg) = stasis_gate {
                 let zc = Tensor::<2>::from_data(TensorData::new(zs[t].clone(), [1, dim]), infer_dev);
@@ -1694,7 +1694,7 @@ fn eval_libero_stratified_contact(
             if is_spike {
                 let dt4_t = Tensor::<2>::from_data(TensorData::new(dt4_feat.to_vec(), [1, DT_COND_DIM]), infer_dev);
                 let out4 = ws_model.forward_step_batched_entities(
-                    slots, sens, None, mem, Some(act_t.clone()), Some(dt4_t.clone()), None,
+                    slots, sens, None, mem, Some(act_t.clone()), Some(4.0), None,
                 );
                 let pred4 = if let Some(sg) = stasis_gate {
                     let zc = Tensor::<2>::from_data(TensorData::new(zs[t].clone(), [1, dim]), infer_dev);
@@ -2282,10 +2282,10 @@ pub fn train_m59_causal_geometric(
             let mv_t = Tensor::<1>::from_data(TensorData::new(mv_vec, [n]), &train_dev);
 
             let out = ws_model.forward_step_batched_entities(
-                slots.clone(), sens.clone(), None, mem.clone(), Some(act_t.clone()), Some(dt_t.clone()), None,
+                slots.clone(), sens.clone(), None, mem.clone(), Some(act_t.clone()), Some(1.0), None,
             );
             let out_perm = ws_model.forward_step_batched_entities(
-                slots, sens, None, mem, Some(act_p), Some(dt_t.clone()), None,
+                slots, sens, None, mem, Some(act_p), Some(1.0), None,
             );
 
             // 1. Kurtosis-and-contact-weighted K=4 WTA prediction loss + controllable-slot visual

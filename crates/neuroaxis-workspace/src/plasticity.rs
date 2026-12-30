@@ -228,6 +228,14 @@ pub fn synthesize_dream_jepa_windows(
     let k = ws_cfg.num_slots.max(1);
     let mut accepted = Vec::with_capacity(cap);
     let mut rejected = 0usize;
+    let mut well_bank: Vec<Vec<f32>> = Vec::new();
+    for s in seed_eps {
+        for v in &s.sensory_vecs {
+            if v.len() == d && well_bank.len() < 256 {
+                well_bank.push(l2_normalize(v));
+            }
+        }
+    }
 
     for seed in seed_eps.iter().take(cap) {
         let Some(first_sen) = seed.sensory_vecs.first() else {
@@ -259,7 +267,7 @@ pub fn synthesize_dream_jepa_windows(
         memory_vecs.push(cur_mem.clone());
         context_targets.push(first_ctx);
 
-        for _ in 0..(win_len - 1) {
+        for step_idx in 0..(win_len - 1) {
             let sen_t = Tensor::<2>::from_data(
                 burn::tensor::TensorData::new(cur_sen.clone(), [1, d]),
                 &infer_dev,
@@ -269,16 +277,44 @@ pub fn synthesize_dream_jepa_windows(
                 &infer_dev,
             );
             let out = teacher.forward_step_batched(slots, sen_t, mem_t);
-            slots = out.next_slots;
-            let disp_v = out
+            // Sample a committed discrete branch from `branch_pi` (zero centroid averaging, `M146-4`, `R-389`).
+            let nb = out.branch_pi.dims()[1].max(1);
+            let pi_vec = out
+                .branch_pi
+                .try_into_data()
+                .ok()
+                .and_then(|dt| dt.try_to_vec::<f32>().ok())
+                .unwrap_or_else(|| vec![1.0 / nb as f32; nb]);
+            let mut h = (step_idx as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((accepted.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let u = (((h ^ (h >> 27)) >> 11) as f64 / ((1u64 << 53) as f64)) as f32;
+            let mut cdf = 0.0f32;
+            let mut picked = nb - 1;
+            for (ki, &p) in pi_vec.iter().enumerate() {
+                cdf += p.max(0.0);
+                if u <= cdf {
+                    picked = ki;
+                    break;
+                }
+            }
+            let k_slots = out.pred_branch_slots.dims()[2];
+            slots = out
+                .pred_branch_slots
+                .clone()
+                .slice([0..1, picked..(picked + 1), 0..k_slots, 0..d])
+                .squeeze_dim::<3>(1);
+            let model_disp_v = out
                 .epistemic_dispersion
                 .try_into_data()
                 .ok()
                 .and_then(|dt| dt.try_to_vec::<f32>().ok())
                 .and_then(|v| v.first().copied())
                 .unwrap_or(f32::INFINITY);
-            let pred_v = out
-                .pred_next
+            let mut pred_v = out
+                .pred_branches
+                .slice([0..1, picked..(picked + 1), 0..d])
                 .try_into_data()
                 .ok()
                 .and_then(|dt| dt.try_to_vec::<f32>().ok())
@@ -289,7 +325,7 @@ pub fn synthesize_dream_jepa_windows(
                 .ok()
                 .and_then(|dt| dt.try_to_vec::<f32>().ok())
                 .unwrap_or_default();
-            if !disp_v.is_finite()
+            if !model_disp_v.is_finite()
                 || pred_v.len() != d
                 || ctx_v.len() != d
                 || !pred_v.iter().all(|v| v.is_finite())
@@ -298,8 +334,36 @@ pub fn synthesize_dream_jepa_windows(
                 ok = false;
                 break;
             }
+            let pred_norm = l2_normalize(&pred_v);
+            let mut best_well_sim = 0.0f32;
+            let mut best_well_idx: Option<usize> = None;
+            for (wi, wv) in well_bank.iter().enumerate() {
+                let sim = cosine_similarity(&pred_norm, wv);
+                if sim > best_well_sim {
+                    best_well_sim = sim;
+                    best_well_idx = Some(wi);
+                }
+            }
+            // Soft Modern-Hopfield multi-well attraction every 2 steps (`M146-4` Spec #3).
+            if (step_idx + 1) % 2 == 0 && best_well_sim >= 0.55 {
+                if let Some(wi) = best_well_idx {
+                    let wv = &well_bank[wi];
+                    let mut blended = Vec::with_capacity(d);
+                    for j in 0..d {
+                        blended.push(0.80 * pred_norm[j] + 0.20 * wv[j]);
+                    }
+                    pred_v = l2_normalize(&blended);
+                }
+            } else {
+                pred_v = pred_norm;
+            }
+            let disp_v = if !well_bank.is_empty() {
+                crate::model::compute_epistemic_ignorance(best_well_sim, 0.0)
+            } else {
+                model_disp_v
+            };
             disp_sum += disp_v.max(0.0);
-            cur_sen = l2_normalize(&pred_v);
+            cur_sen = pred_v;
             sensory_vecs.push(cur_sen.clone());
             memory_vecs.push(cur_mem.clone());
             context_targets.push(l2_normalize(&ctx_v));

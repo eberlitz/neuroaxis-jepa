@@ -1157,7 +1157,6 @@ impl CognitiveEngine {
             idle_streak_norm: 0.0,
         };
         let act_vec = [0.25f32; ACTION_COND_DIM];
-        let dt_vec = encode_dt_features(2.0);
 
         let dev_slots = if let Some(ref hfp) = self.host_fast_path {
             hfp.slots.clone().to_device(&self.device)
@@ -1212,17 +1211,13 @@ impl CognitiveEngine {
                 TensorData::new(act_vec.to_vec(), [1, ACTION_COND_DIM]),
                 dev,
             ));
-            let dt_t = Some(Tensor::<2>::from_data(
-                TensorData::new(dt_vec.to_vec(), [1, DT_COND_DIM]),
-                dev,
-            ));
             let (next_slots, next_pred, next_ctx, disp_t) = mdl.forward_step_single_entities(
                 slots_t.clone(),
                 ents_t,
                 None,
                 m_t,
                 act_t,
-                dt_t,
+                Some(2.0),
                 slot_bias,
             );
             let cue_t = Tensor::<2>::from_data(
@@ -1602,30 +1597,16 @@ impl CognitiveEngine {
         };
         let dt_ratio = (safe_horizon / self.nominal_tick_secs.max(1e-3)).clamp(1.0, 1e6);
         let (pred_next_t, disp_t) = if let Some(ref hfp) = self.host_fast_path {
-            let dt_cond_h = if dt_ratio > 1.05 {
-                let feats = encode_dt_features(dt_ratio);
-                Some(Tensor::<2>::from_data(
-                    TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
-                    &hfp.device,
-                ))
-            } else {
-                None
-            };
             let slots_3d = hfp.slots.clone().unsqueeze_dim::<3>(0);
-            let (pn, _, _, _, d) = hfp.model.predict_branches_at_horizon(&slots_3d, dt_cond_h);
+            let (pn, _, _, _, d) =
+                hfp.model
+                    .predict_branches_at_horizon(&slots_3d, (dt_ratio > 1.05).then_some(dt_ratio));
             (pn, d)
         } else {
-            let dt_cond_t = if dt_ratio > 1.05 {
-                let feats = encode_dt_features(dt_ratio);
-                Some(Tensor::<2>::from_data(
-                    TensorData::new(feats.to_vec(), [1, DT_COND_DIM]),
-                    &self.device,
-                ))
-            } else {
-                None
-            };
             let slots_3d = self.slots.clone().unsqueeze_dim::<3>(0);
-            let (pn, _, _, _, d) = self.model.predict_branches_at_horizon(&slots_3d, dt_cond_t);
+            let (pn, _, _, _, d) =
+                self.model
+                    .predict_branches_at_horizon(&slots_3d, (dt_ratio > 1.05).then_some(dt_ratio));
             (pn, d)
         };
         let dim = self.config.dim;
@@ -2245,14 +2226,9 @@ impl CognitiveEngine {
         max_hazard_risk: f32,
         max_dispersion: f32,
     ) -> Result<crate::concept_runtime::ProgramSimulationOutcome, WorkspaceError> {
-        let slots_3d = self.slots.clone().unsqueeze::<3>();
-        let (_primary, _branches, _ctx, _coords, disp_t) =
-            self.model.predict_branches_at_horizon(&slots_3d, None);
-        let disp_vec = disp_t
-            .to_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| WorkspaceError::TensorRead(format!("{e:?}")))?;
-        let epistemic_dispersion = disp_vec.first().copied().unwrap_or(0.0);
+        let (_, hits) = self.memory.recall(current_z, &[], &self.preferred_lang, 1);
+        let top1_sim = hits.first().map(|(_, _, s)| *s).unwrap_or(0.0);
+        let epistemic_dispersion = crate::model::compute_epistemic_ignorance(top1_sim, 0.0);
 
         let (predicted_next_z, used_h_jepa_1hop) =
             if let Some(pred) = self.concept_runtime.h_jepa_predictors.get(&cid) {
@@ -6232,7 +6208,11 @@ impl CognitiveEngine {
                 None
             };
 
-            let (next_slots, next_pred, next_pred_branches, next_context, epistemic_disp_t, think_used) =
+            let epistemic_ignorance_val = crate::model::compute_epistemic_ignorance(
+                top_recall_strength.max(top_active_strength),
+                surprise_norm,
+            );
+            let (next_slots, next_pred, next_pred_branches, next_context, aleatoric_spread_t, epistemic_disp_t, think_used) =
                 if self.execution_mode == neuroaxis_core::ExecutionMode::Deliberative
                     && step_model.profile() == crate::model::WorkspaceProfile::CoreV3
                 {
@@ -6242,31 +6222,41 @@ impl CognitiveEngine {
                         None,
                         effective_memory_t,
                         action_cond_t.clone(),
-                        dt_cond_t.clone(),
+                        (dt_secs > 1.0e-3).then_some(dt_secs),
                         slot_bias_delta,
                         1,
                         self.deliberative_max_think_steps,
                         self.deliberative_dispersion_threshold,
+                        (!is_idle).then_some(epistemic_ignorance_val),
                     );
                     (
                         out.next_slots.squeeze_dim::<2>(0),
                         out.pred_next,
                         out.pred_branches,
                         out.context_state,
+                        out.aleatoric_spread,
                         out.epistemic_dispersion,
                         steps_used,
                     )
                 } else {
-                    let (ns, np, npb, nc, ed) = step_model.forward_step_single_entities_with_branches(
-                        step_slots.clone(),
+                    let out = step_model.forward_step_batched_entities(
+                        step_slots.clone().unsqueeze_dim::<3>(0),
                         sensory_entities_t,
                         None,
                         effective_memory_t,
                         action_cond_t.clone(),
-                        dt_cond_t.clone(),
+                        (dt_secs > 1.0e-3).then_some(dt_secs),
                         slot_bias_delta,
                     );
-                    (ns, np, npb, nc, ed, 1usize)
+                    (
+                        out.next_slots.squeeze_dim::<2>(0),
+                        out.pred_next,
+                        out.pred_branches,
+                        out.context_state,
+                        out.aleatoric_spread,
+                        out.epistemic_dispersion,
+                        1usize,
+                    )
                 };
             self.last_think_steps = think_used;
             let next_pred = if let (Some(sg), Some(act_t)) = (step_stasis_gate, action_cond_t) {
@@ -6321,6 +6311,7 @@ impl CognitiveEngine {
                     policy_probs_t.reshape([NUM_POLICY_ACTIONS]),
                     free_energy_t.reshape([1]),
                     epistemic_disp_t.reshape([1]),
+                    aleatoric_spread_t.reshape([1]),
                     next_pred_branches.reshape([NUM_FUTURE_BRANCHES * dim]),
                 ],
                 0,
@@ -6408,12 +6399,26 @@ impl CognitiveEngine {
             .copied()
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
-        let epistemic_dispersion = combined_vals
+        let model_dispersion = combined_vals
             .get(p_start + NUM_POLICY_ACTIONS + 1)
             .copied()
             .filter(|v| v.is_finite())
             .unwrap_or(0.0)
             .clamp(0.0, 2.0);
+        let aleatoric_spread_val = combined_vals
+            .get(p_start + NUM_POLICY_ACTIONS + 2)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(0.0, 2.0);
+        let epistemic_dispersion = if is_idle {
+            model_dispersion
+        } else {
+            crate::model::compute_epistemic_ignorance(
+                top_recall_strength.max(top_active_strength),
+                surprise_norm,
+            )
+        };
 
         let direct_top_strength = direct_active
             .iter()
@@ -7152,6 +7157,7 @@ impl CognitiveEngine {
             policy_probs,
             free_energy,
             epistemic_dispersion,
+            aleatoric_spread: aleatoric_spread_val,
             elapsed_dt_secs: dt_secs,
             subjective_time_density: self.subjective_time_density,
             timestamp_unix_secs: now_unix_secs,
