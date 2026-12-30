@@ -8588,6 +8588,8 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
     let aud_fast_cos = parse_f32_flag(args, "--aud-fast-cos", 0.80)?;
     let json_out = parse_optional_path_flag(args, "--json")?;
     let sound_imagination_dir = parse_optional_path_flag(args, "--sound-imagination-dir")?;
+    let imagination_dir = parse_optional_path_flag(args, "--imagination-dir")?;
+    let vis_ckpt_override = parse_optional_path_flag(args, "--vis-ckpt")?;
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
@@ -8595,12 +8597,25 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
     print_hardware_report(&adapter_desc);
     let infer_dev = gpu_device.clone().without_autodiff();
 
-    let (vis_enc, vis_ckpt) = neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
-        &ckpt_dir,
-        DEFAULT_CONCEPT_DIM,
-        &infer_dev,
-    )
-    .map_err(|e| format!("load vision encoder: {e}"))?;
+    let (vis_enc, vis_ckpt) = if let Some(vp) = vis_ckpt_override {
+        let dual = neuroaxis_workspace::vision_dual_tower::VisionDualTowerEncoder::new(
+            DEFAULT_CONCEPT_DIM,
+            &infer_dev,
+        )
+        .load_checkpoint(&vp)
+        .map_err(|e| format!("load vision dual tower '{}': {e}", vp.display()))?;
+        (
+            neuroaxis_workspace::VisualMonitorEncoder::DualTower(Box::new(dual)),
+            vp,
+        )
+    } else {
+        neuroaxis_workspace::VisualMonitorEncoder::load_preferred(
+            &ckpt_dir,
+            DEFAULT_CONCEPT_DIM,
+            &infer_dev,
+        )
+        .map_err(|e| format!("load vision encoder: {e}"))?
+    };
     let (sound_ckpt, staged_requests_env) = if let Some(ref sdir) = sound_imagination_dir {
         let meta_p = sdir.join("sound_imagination_512d.meta.json");
         let req_env = fs::read_to_string(&meta_p)
@@ -8641,12 +8656,14 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         s_meta.as_ref().map(|m| m.default_cfg_scale).unwrap_or(1.5),
     )?;
     let s_gl16 = s_meta.as_ref().filter(|m| m.is_sound_gl16()).cloned();
-    let arm_c_ref_ckpt = ckpt_dir.join("imagination_arm_c_ref_512d.bpk");
+    let imag_dir = imagination_dir.as_deref().unwrap_or(ckpt_dir.as_path());
+    let arm_b_ckpt = imag_dir.join("imagination_arm_b_512d.bpk");
+    let arm_c_ref_ckpt = imag_dir.join("imagination_arm_c_ref_512d.bpk");
     let vocos_ckpt = ckpt_dir.join("voice_vocos_16k.bpk");
     let mut frozen_paths = vec![
         vis_ckpt,
         aud_ckpt,
-        ckpt_dir.join("imagination_arm_b_512d.bpk"),
+        arm_b_ckpt,
         arm_c_ref_ckpt.clone(),
         sound_ckpt.clone(),
     ];

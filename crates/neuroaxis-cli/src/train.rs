@@ -3143,11 +3143,44 @@ pub(crate) fn run_train_imagination(args: &[String]) -> Result<(), String> {
     let ref_mismatch = parse_prob_flag("--ref-mismatch", 0.15_f32)?;
     let init_from_arm_b = args.iter().any(|a| a == "--init-from-arm-b");
     let out_override = parse_optional_path_flag(args, "--out")?;
+    let export_simworld_raw = parse_optional_path_flag(args, "--export-simworld-raw")?;
     let batch_size = 32usize;
     let lr_max = if use_ref_guided { 2e-4_f64 } else { 3e-4_f64 };
     let lr_min = if use_ref_guided { 2e-5_f64 } else { 3e-5_f64 };
     let weight_decay = 1e-4_f32;
     let sim_frames = 512usize;
+
+    if let Some(export_path) = export_simworld_raw {
+        let mut world = SimWorld2D::default_arena();
+        let mut raw = Vec::with_capacity(sim_frames * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        let mut exported = 0usize;
+        for step in 0..sim_frames {
+            let frac = (step as f32) / (sim_frames.max(1) as f32);
+            let angle = (step as f32) * 0.37;
+            let radius = 1.0 + 2.2 * frac;
+            let x = (4.0 + radius * angle.cos()).clamp(1.2, 6.8);
+            let y = (4.0 + radius * angle.sin()).clamp(1.2, 6.8);
+            world.reset_pose(x, y, angle * 1.7);
+            if let Ok(frame) = world.render_egocentric_rgb() {
+                raw.extend_from_slice(&rgb_frame_to_u8_hwc(&frame));
+                exported += 1;
+            }
+        }
+        if let Some(parent) = export_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir '{}': {e}", parent.display()))?;
+            }
+        }
+        fs::write(&export_path, &raw)
+            .map_err(|e| format!("write '{}': {e}", export_path.display()))?;
+        println!(
+            "Exported {exported} SimWorld2D::default_arena() frames ({} bytes) to {}",
+            raw.len(),
+            export_path.display()
+        );
+        return Ok(());
+    }
 
     let data_root = default_data_root();
     let ckpt_dir = parse_optional_path_flag(args, "--out-dir")?
