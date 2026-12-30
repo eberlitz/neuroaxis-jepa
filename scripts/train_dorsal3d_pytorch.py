@@ -1290,7 +1290,7 @@ if torch is not None:
             }
             meta_path.write_text(json.dumps(meta, indent=2))
 
-        def step_persistent(self, tap, prev_tap, prior, use_hr: bool = True):
+        def step_persistent(self, tap, prev_tap, prior, use_hr: bool = True, detach_pose_slots: bool = False):
             s1, s2, s3 = tap
             b, c, h, w = s3.shape
             d64, s64, d16, s16, h_next = self.depth_head(s1, s2, s3, prior["h"] if prior else None)
@@ -1304,7 +1304,8 @@ if torch is not None:
             d16_tok = d16.flatten(2).transpose(1, 2)
             s16_tok = s16.flatten(2).transpose(1, 2)
             obs_slots, obs_xyz, obs_masks, obs_sink_mask, obs_masks_full = self.slot_encoder.bind_3d_slots(
-                patches_tok, d16_tok, s16_tok, prior["slots"] if prior else None, focal_t, self.c12
+                patches_tok, d16_tok, s16_tok, prior["slots"] if prior else None,
+                focal_t.detach() if detach_pose_slots else focal_t, self.c12
             )
             obs_mass = obs_masks.mean(dim=2, keepdim=True)
             w_pool = obs_masks / (obs_masks.sum(dim=2, keepdim=True) + 1e-5)
@@ -1814,7 +1815,7 @@ def main() -> None:
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 states, poses, depths64 = [], [], []
                 for i in range(t_len):
-                    st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr)
+                    st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr, detach_pose_slots=args.slot_discovery)
                     states.append(st)
                     poses.append(pt)
                     depths64.append(d64)
@@ -1892,7 +1893,7 @@ def main() -> None:
             sw_h = [(states[i]["slots"].detach() if args.slot_discovery else states[i]["slots"]).unsqueeze(1) for i in range(WINDOW_FRAMES)]
             xw_h = [(states[i]["xyz"].detach() if args.slot_discovery else states[i]["xyz"]).unsqueeze(1) for i in range(WINDOW_FRAMES)]
             vw_h = [(states[i]["vel"].detach() if args.slot_discovery else states[i]["vel"]).unsqueeze(1) for i in range(WINDOW_FRAMES)]
-            pw_h = [poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)]
+            pw_h = [(poses[i].detach() if args.slot_discovery else poses[i]).unsqueeze(1) for i in range(WINDOW_FRAMES)]
             fp1, fp2, fp3 = taps[7][2], taps[6][2], taps[5][2]
             l_roll = torch.zeros((), device=dev)
             l_fine_sum = torch.zeros((), device=dev)
@@ -1902,7 +1903,7 @@ def main() -> None:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     ps, px, pp, pm, vm = model.predict_next(
                         torch.cat(sw_h, 1), torch.cat(xw_h, 1), torch.cat(vw_h, 1), torch.cat(pw_h, 1),
-                        poses[tt], states[tt - 1]["d16"].detach(), states[tt]["d16"].detach(), states[tt]["s16"].detach(),
+                        poses[tt].detach() if args.slot_discovery else poses[tt], states[tt - 1]["d16"].detach(), states[tt]["d16"].detach(), states[tt]["s16"].detach(),
                         states[tt - 1]["slot_app"].detach() if args.slot_discovery else states[tt - 1]["slot_app"], fp1, fp2, fp3,
                     )
                 if args.slot_discovery and model.patch_dynamics._last_fine_l2 is not None:
@@ -1926,11 +1927,8 @@ def main() -> None:
                           + (px_f - safe_gt_x).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
                 if args.align_obs_targets:
                     obs_mass_tt = states[tt]["obs_mass"].float().detach()
-                    if args.null_sink_bias is not None:
-                        obs_pres_tgt = (obs_mass_tt * 80.0).clamp(0.0, 1.0)
-                    else:
-                        active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                        obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
+                    active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                    obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
                     pres_l = ((pp_f - obs_pres_tgt).abs() * unocc_t).sum() / (unocc_t.sum() + 1e-4)
                 else:
                     pres_l = (pp_f - states[tt]["pres"].float().detach()).abs().mean()
@@ -1955,11 +1953,12 @@ def main() -> None:
                         rebound_m = (F.relu(d_pred - d_lin + 0.08) * contact_mask).sum() / contact_mask.sum().clamp_min(1.0)
                         l_roll = l_roll + args.rebound_weight * rebound_m
                     e8_pl, pm8, vm8 = e_pl, pm_f, vm_f
-                pvel = px - xw_h[-1].squeeze(1)
+                last_x_cur = (xw_h[-1].squeeze(1).float() - trans_tt) @ rot_tt
+                pvel = (px.float() - last_x_cur).to(px.dtype)
                 sw_h.pop(0); sw_h.append(ps.unsqueeze(1))
                 xw_h.pop(0); xw_h.append(px.unsqueeze(1))
                 vw_h.pop(0); vw_h.append(pvel.unsqueeze(1))
-                pw_h.pop(0); pw_h.append(poses[tt].unsqueeze(1))
+                pw_h.pop(0); pw_h.append((poses[tt].detach() if args.slot_discovery else poses[tt]).unsqueeze(1))
                 fp3, fp2, fp1 = fp2, fp1, pm
             l_roll = l_roll / 2.95
             loss = loss + 1.40 * l_roll
@@ -2092,11 +2091,8 @@ def main() -> None:
                     pres_l4 = torch.sigmoid(model.presence_head(pres_in_det)).clamp(1e-5, 1.0 - 1e-5)
                     if args.align_obs_targets:
                         obs_mass_det = obs_mass_t.detach()
-                        if args.null_sink_bias is not None:
-                            pres_tgt = (obs_mass_det * 80.0).clamp(0.0, 1.0)
-                        else:
-                            active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                            pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
+                        active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                        pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     elif args.null_sink_bias is not None:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
                     else:
