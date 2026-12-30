@@ -135,6 +135,7 @@ fn dispatch_bench(args: &[String]) -> Result<(), String> {
     match target {
         "dialogue" => bench::run_dialogue_bench_cli(rest),
         "dialogue-fluid" => bench::run_dialogue_fluid_bench_cli(rest),
+        "dialogue-stress" => bench::run_dialogue_stress_bench_cli(rest),
         "l3" => bench::run_l3_immersion_bench_cli(rest),
         "m64" => bench::run_m64_bench_cli(rest),
         "m66" => bench::run_m66_bench_cli(rest),
@@ -297,6 +298,7 @@ fn print_bench_usage() {
     println!("USAGE: neuroaxis-cli bench <target> [flags...]");
     println!("  dialogue      M97/M98 60-dialogue EN/PT/ES/DE bench [--noisy] [--wernicke PATH] [--baseline] [--suite PATH] [--session PATH] [--compare PATH] [--json PATH]");
     println!("  dialogue-fluid M138 24-scenario live multi-turn EN/PT/ES/DE fluidity bench [--session PATH] [--realizer-ckpt PATH] [--broca-url URL] [--broca-model M] [--brain-only] [--deterministic] [--show-samples] [--compare PATH] [--out PATH] [--strict-gates]");
+    println!("  dialogue-stress M143-3 64-turn adversarial EN/PT/ES/DE MouthCycleMonitor bench [--session PATH] [--realizer-ckpt PATH] [--realizer-bpe PATH] [--realizer-lora-dir DIR] [--realizer-gpu] [--out PATH] [--dump-ftpo-jsonl PATH] [--show-failures] [--strict-gates]");
     println!("  l3            M65 6-probe unsupervised L3 immersion & legacy table retirement");
     println!("  m64           M64 4-probe natural interface (DedicatedNeuralRealizer, SpeechStream, NeuralVoice, Cam)");
     println!("  m66           M66 detached ImaginationRenderer trivial-baseline & Arm A/B benchmark");

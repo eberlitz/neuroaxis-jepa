@@ -116,6 +116,28 @@ impl ThoughtIrRealizer for SharedDedicatedRealizer {
     }
 }
 
+impl SharedDedicatedRealizer {
+    pub fn drain_ftpo_failures(&self) -> Vec<crate::thought_realizer::FtpoFailureExample> {
+        self.0
+            .lock()
+            .map(|g| g.drain_ftpo_failures())
+            .unwrap_or_default()
+    }
+
+    pub fn mouth_monitor_stats(&self) -> crate::thought_realizer::MouthMonitorStats {
+        self.0
+            .lock()
+            .map(|g| g.mouth_monitor_stats())
+            .unwrap_or_default()
+    }
+
+    pub fn reset_mouth_monitor_stats(&self) {
+        if let Ok(g) = self.0.lock() {
+            g.reset_mouth_monitor_stats();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DedicatedRealizerConfig {
     pub ckpt_path: PathBuf,
@@ -204,6 +226,8 @@ pub struct DedicatedNeuralRealizer {
     model_id: String,
     lora_dir: Option<PathBuf>,
     recent_prose_openers: std::sync::Mutex<HashMap<String, std::collections::VecDeque<Vec<u16>>>>,
+    ftpo_failures: std::sync::Mutex<std::collections::VecDeque<crate::thought_realizer::FtpoFailureExample>>,
+    monitor_stats: std::sync::Mutex<crate::thought_realizer::MouthMonitorStats>,
 }
 
 impl DedicatedNeuralRealizer {
@@ -317,6 +341,8 @@ impl DedicatedNeuralRealizer {
             model_id: format!("thought_realizer_{}", meta.profile),
             lora_dir: cfg.lora_dir.clone(),
             recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
+            ftpo_failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            monitor_stats: std::sync::Mutex::new(Default::default()),
         })
     }
 
@@ -369,6 +395,8 @@ impl DedicatedNeuralRealizer {
             model_id: "thought_realizer_inmem".to_string(),
             lora_dir: None,
             recent_prose_openers: std::sync::Mutex::new(HashMap::new()),
+            ftpo_failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            monitor_stats: std::sync::Mutex::new(Default::default()),
         })
     }
 
@@ -386,6 +414,36 @@ impl DedicatedNeuralRealizer {
 
     pub fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    pub fn drain_ftpo_failures(&self) -> Vec<crate::thought_realizer::FtpoFailureExample> {
+        self.ftpo_failures
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn mouth_monitor_stats(&self) -> crate::thought_realizer::MouthMonitorStats {
+        self.monitor_stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn reset_mouth_monitor_stats(&self) {
+        if let Ok(mut s) = self.monitor_stats.lock() {
+            *s = Default::default();
+        }
+    }
+
+    fn record_ftpo_failure(&self, ex: crate::thought_realizer::FtpoFailureExample) {
+        const MAX_FTPO_FAILURES: usize = 256;
+        if let Ok(mut q) = self.ftpo_failures.lock() {
+            q.push_back(ex);
+            while q.len() > MAX_FTPO_FAILURES {
+                q.pop_front();
+            }
+        }
     }
 
     pub fn model_size_mib(&self) -> f32 {
@@ -1117,7 +1175,7 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
 
     fn realize(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
         if ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit {
-            return self.realize_with_prefix(ir, None);
+            return self.realize_code_edit_ir(ir);
         }
         let mut intent = neuroaxis_core::SpeakIntent::from_thought_ir(ir);
         // Preserve any non-dictionary (Jabberwocky nonce) span from legacy ThoughtIR verbatim_spans.
@@ -1147,7 +1205,7 @@ impl ThoughtIrRealizer for DedicatedNeuralRealizer {
     ) -> Result<RealizedUtterance, WorkspaceError> {
         let ir = intent.to_thought_ir();
         if intent.act == neuroaxis_core::SpeakAct::EmitCodeEdit {
-            return self.realize_with_prefix(&ir, None);
+            return self.realize_code_edit_ir(&ir);
         }
         let sexpr = intent.to_sexpr();
         let ctx = intent.context.to_ctx_prefix();
@@ -1241,11 +1299,27 @@ impl DedicatedNeuralRealizer {
             Some(&mut burn_prefill),
             Some(&mut q8_prefill),
         )?;
-        let faith0 = crate::thought_realizer::verify_speak_intent_faithfulness(intent, &text0);
-        let (score0, issues0) = self.score_candidate(ir, &text0, &faith0);
-        let (best_text, best_faith) = if issues0 == 0 {
-            (text0, faith0)
+        let mon0 = crate::thought_realizer::MouthCycleMonitor::inspect(intent, &text0);
+        let faith0 = mon0.faithfulness.clone();
+        let (mut score0, mut issues0) = self.score_candidate(ir, &text0, &faith0);
+        if mon0.doom_loop_detected {
+            score0 -= 40;
+            issues0 += 1;
+        }
+        if mon0.tag_leak_detected {
+            score0 -= 60;
+            issues0 += 1;
+        }
+        let mut total_mon_us = mon0.latency_us;
+        let mut retries_triggered = 0usize;
+        let mut retries_recovered = 0usize;
+        let (best_text, best_faith, best_mon, best_ids) = if issues0 == 0 && mon0.hard_passed {
+            (text0, faith0, mon0, ids0)
         } else {
+            retries_triggered = 1;
+            let orig_text0 = text0.clone();
+            let orig_ids0 = ids0.clone();
+            let orig_reasons0 = mon0.reasons.clone();
             let max_retries = if !faith0.extra_entities.is_empty()
                 || !faith0.missing_spans.is_empty()
                 || issues0 > 0
@@ -1256,6 +1330,8 @@ impl DedicatedNeuralRealizer {
             };
             let mut best_t = text0.clone();
             let mut best_f = faith0.clone();
+            let mut best_m = mon0.clone();
+            let mut best_i = ids0.clone();
             let mut last_t = text0;
             let mut last_ids = ids0;
             let mut last_f = faith0;
@@ -1264,7 +1340,7 @@ impl DedicatedNeuralRealizer {
             let mut banned: HashSet<u16> = HashSet::new();
 
             for attempt in 0..max_retries {
-                if best_iss == 0 {
+                if best_iss == 0 && best_m.hard_passed {
                     break;
                 }
                 let gib_prev = LeveltSelfMonitor::unknown_gibberish_words(
@@ -1350,12 +1426,23 @@ impl DedicatedNeuralRealizer {
                     Some(&mut burn_prefill),
                     Some(&mut q8_prefill),
                 )?;
-                let faith_k =
-                    crate::thought_realizer::verify_speak_intent_faithfulness(intent, &text_k);
-                let (score_k, issues_k) = self.score_candidate(ir, &text_k, &faith_k);
+                let mon_k = crate::thought_realizer::MouthCycleMonitor::inspect(intent, &text_k);
+                total_mon_us += mon_k.latency_us;
+                let faith_k = mon_k.faithfulness.clone();
+                let (mut score_k, mut issues_k) = self.score_candidate(ir, &text_k, &faith_k);
+                if mon_k.doom_loop_detected {
+                    score_k -= 40;
+                    issues_k += 1;
+                }
+                if mon_k.tag_leak_detected {
+                    score_k -= 60;
+                    issues_k += 1;
+                }
                 if score_k > best_sc || (score_k == best_sc && issues_k < best_iss) {
                     best_t = text_k.clone();
                     best_f = faith_k.clone();
+                    best_m = mon_k;
+                    best_i = ids_k.clone();
                     best_sc = score_k;
                     best_iss = issues_k;
                 }
@@ -1363,8 +1450,49 @@ impl DedicatedNeuralRealizer {
                 last_ids = ids_k;
                 last_f = faith_k;
             }
-            (best_t, best_f)
+            if best_m.hard_passed && !mon0.hard_passed {
+                retries_recovered = 1;
+            }
+            let (fail_pos, rejected_token_id, preferred_token_ids) =
+                crate::thought_realizer::locate_ftpo_fail_pos(&orig_ids0, &best_i);
+            let repaired_text = if best_t != orig_text0 {
+                Some(best_t.clone())
+            } else {
+                None
+            };
+            self.record_ftpo_failure(crate::thought_realizer::FtpoFailureExample {
+                prefix_ids: prefix_ids.clone(),
+                output_ids: orig_ids0,
+                fail_pos,
+                rejected_token_id,
+                preferred_token_ids,
+                reasons: orig_reasons0,
+                lang: lang.to_string(),
+                act: intent.act.as_sexpr_tag().to_string(),
+                rejected_text: orig_text0,
+                repaired_text,
+            });
+            (best_t, best_f, best_m, best_i)
         };
+        let _ = best_ids;
+        if let Ok(mut st) = self.monitor_stats.lock() {
+            st.inspected += 1;
+            st.total_monitor_us += total_mon_us;
+            st.retries_triggered += retries_triggered;
+            st.retries_recovered += retries_recovered;
+            if !best_mon.hard_passed {
+                st.hard_failures += 1;
+            }
+            if best_mon.doom_loop_detected {
+                st.doom_loops += 1;
+            }
+            if best_mon.tag_leak_detected {
+                st.tag_leaks += 1;
+            }
+            if best_mon.opener_repeat_detected {
+                st.opener_repeats += 1;
+            }
+        }
         if use_opener_diversity {
             let mut opener_ids: Vec<u16> = Vec::new();
             let is_verify = intent.act == neuroaxis_core::SpeakAct::VerifyPolarity;
@@ -1407,18 +1535,15 @@ impl DedicatedNeuralRealizer {
         })
     }
 
-    fn realize_with_prefix(
-        &self,
-        ir: &ThoughtIR,
-        ctx: Option<&str>,
-    ) -> Result<RealizedUtterance, WorkspaceError> {
+    /// Dedicated `CodeEditIR` realization path (`M143-3`: legacy non-`EmitCodeEdit` v1 prose
+    /// branches deleted; all prose flows exclusively through `realize_speak_internal` + `MouthCycleMonitor`).
+    fn realize_code_edit_ir(&self, ir: &ThoughtIR) -> Result<RealizedUtterance, WorkspaceError> {
         let t0 = Instant::now();
         let sexpr = ir.to_sexpr();
-        let prefix_ids = self.bpe.encode_ctx_and_ir_prefix(ctx, &sexpr);
+        let prefix_ids = self.bpe.encode_ctx_and_ir_prefix(None, &sexpr);
         let lang = ir.target_lang.as_str();
 
-        // Protect verbatim + semantic grounding span subwords (incl. :gap and nonces) from
-        // repetition penalty and Levelt k=1 suppression across leading-space/case variants.
+        // Protect verbatim + semantic grounding span subwords from suppression.
         let copy_spans = ir.collect_grounding_spans();
         let protected = collect_protected_span_tokens(
             &self.bpe,
@@ -1428,28 +1553,18 @@ impl DedicatedNeuralRealizer {
                 .map(String::as_str),
         );
 
-        let is_code = ir.speech_act == neuroaxis_core::ThoughtSpeechAct::EmitCodeEdit;
-        let lora_lang = if is_code {
-            ir.nodes
-                .iter()
-                .find_map(|n| match n {
-                    neuroaxis_core::ThoughtNode::CodeEdit { lang, .. } if !lang.trim().is_empty() => {
-                        Some(lang.as_str())
-                    }
-                    _ => None,
-                })
-                .unwrap_or(lang)
-        } else {
-            lang
-        };
-        let max_tok_override = is_code.then_some(self.max_new_tokens.max(192));
+        let lora_lang = ir
+            .nodes
+            .iter()
+            .find_map(|n| match n {
+                neuroaxis_core::ThoughtNode::CodeEdit { lang, .. } if !lang.trim().is_empty() => {
+                    Some(lang.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or(lang);
+        let max_tok_override = Some(self.max_new_tokens.max(192));
 
-        // k = 0: greedy T=0.0 for code or deterministic mode; low-temp nucleus for natural prose.
-        let (init_temp, init_top_p, init_rp) = if is_code || self.deterministic {
-            (0.0, 1.0, 1.0)
-        } else {
-            (self.prose_temp, self.prose_top_p, self.prose_rep_penalty)
-        };
         let empty_banned: HashSet<u16> = HashSet::new();
         let mut burn_prefill: Option<RealizerKvCache> = None;
         let mut q8_prefill: Option<Q8KvCache> = None;
@@ -1457,9 +1572,9 @@ impl DedicatedNeuralRealizer {
         let (text0, ids0) = self.decode_once(
             &prefix_ids,
             lora_lang,
-            init_temp,
-            init_top_p,
-            init_rp,
+            0.0,
+            1.0,
+            1.0,
             0,
             &protected,
             &empty_banned,
@@ -1477,36 +1592,23 @@ impl DedicatedNeuralRealizer {
         let (best_text, best_faith) = if issues0 == 0 {
             (text0, faith0)
         } else {
-            let max_retries = if is_code { 5 } else { 1 };
+            let max_retries = 5usize;
             let mut best_t = text0.clone();
             let mut best_f = faith0.clone();
             let mut last_t = text0;
-            let mut last_ids = ids0;
             let mut last_f = faith0;
             let mut best_sc = score0;
             let mut best_iss = issues0;
             let mut banned: HashSet<u16> = HashSet::new();
             let seed = stable_hash(sexpr.as_bytes());
+            let _ = ids0;
 
             for attempt in 0..max_retries {
                 if best_iss == 0 {
                     break;
                 }
                 let prev_banned_len = banned.len();
-                if !is_code {
-                    let gib_prev = LeveltSelfMonitor::unknown_gibberish_words(
-                        &last_t,
-                        lang,
-                        &copy_spans,
-                        &ir.verbatim_spans,
-                        self.surface_lexicon.as_ref(),
-                        None,
-                    );
-                    for word in &gib_prev {
-                        ban_word_bpe_variants(&self.bpe, word, &protected, &mut banned);
-                        ban_emitted_word_tokens(&self.bpe, &last_ids, word, &protected, &mut banned);
-                    }
-                } else if !last_f.missing_spans.is_empty() {
+                if !last_f.missing_spans.is_empty() {
                     let emitted_idents: Vec<&str> = last_t
                         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                         .filter(|w| w.len() >= 4)
@@ -1545,9 +1647,9 @@ impl DedicatedNeuralRealizer {
                                     }
                                 }
                                 if div_idx == 0 && common >= 3 {
-                                    if let Some(&t0) = em_toks.first() {
-                                        if t0 >= 16 && !protected.contains(&t0) {
-                                            banned.insert(t0);
+                                    if let Some(&t0_id) = em_toks.first() {
+                                        if t0_id >= 16 && !protected.contains(&t0_id) {
+                                            banned.insert(t0_id);
                                         }
                                     }
                                 }
@@ -1555,15 +1657,15 @@ impl DedicatedNeuralRealizer {
                         }
                     }
                 }
-                if is_code && banned.len() == prev_banned_len {
+                if banned.len() == prev_banned_len {
                     break;
                 }
-                let (t_k, rp_k) = if !banned.is_empty() && (best_f.faithful || is_code) {
+                let (t_k, rp_k) = if !banned.is_empty() {
                     (0.0, 1.0)
                 } else {
                     (self.retry_temp, self.retry_rep_penalty)
                 };
-                let (text_k, ids_k) = self.decode_once(
+                let (text_k, _ids_k) = self.decode_once(
                     &prefix_ids,
                     lora_lang,
                     t_k,
@@ -1589,7 +1691,6 @@ impl DedicatedNeuralRealizer {
                     best_iss = issues_k;
                 }
                 last_t = text_k;
-                last_ids = ids_k;
                 last_f = faith_k;
             }
             (best_t, best_f)

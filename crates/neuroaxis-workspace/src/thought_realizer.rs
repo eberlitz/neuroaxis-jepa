@@ -1290,6 +1290,229 @@ pub fn verify_speak_intent_faithfulness(
     rep
 }
 
+/// Structured failure reason emitted by [`MouthCycleMonitor`] (`M143-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouthMonitorReason {
+    PolarityMismatch,
+    MissingVerbatimSpan,
+    ExtraEntity,
+    DoomLoop3Gram,
+    ControlTagLeak,
+    OpenerRepeat,
+    StructuralIssue,
+    LexicalGibberish,
+}
+
+/// Lightweight `< 5 ms` CPU round-trip report produced by [`MouthCycleMonitor::inspect`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MouthCycleMonitorReport {
+    pub passed: bool,
+    pub hard_passed: bool,
+    #[serde(default)]
+    pub reasons: Vec<MouthMonitorReason>,
+    pub latency_us: u64,
+    pub doom_loop_detected: bool,
+    pub tag_leak_detected: bool,
+    pub opener_repeat_detected: bool,
+    pub polarity_mismatch: bool,
+    pub faithfulness: FaithfulnessReport,
+}
+
+/// Quarantined pinpoint failure record consumed by `M143-4` likelihood-locked FTPO (`R-378`).
+/// Never written to `AssociativeMemory` and never mints concepts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtpoFailureExample {
+    pub prefix_ids: Vec<u16>,
+    pub output_ids: Vec<u16>,
+    pub fail_pos: usize,
+    pub rejected_token_id: u16,
+    #[serde(default)]
+    pub preferred_token_ids: Vec<u16>,
+    #[serde(default)]
+    pub reasons: Vec<MouthMonitorReason>,
+    pub lang: String,
+    pub act: String,
+    pub rejected_text: String,
+    #[serde(default)]
+    pub repaired_text: Option<String>,
+}
+
+/// Cumulative runtime telemetry for the default-on [`MouthCycleMonitor`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouthMonitorStats {
+    pub inspected: usize,
+    pub hard_failures: usize,
+    pub retries_triggered: usize,
+    pub retries_recovered: usize,
+    pub doom_loops: usize,
+    pub tag_leaks: usize,
+    pub opener_repeats: usize,
+    pub total_monitor_us: u64,
+}
+
+/// Default-on pure-CPU (`< 5 ms`, zero GPU, zero memory writes) post-realization monitor (`M143-3`).
+pub struct MouthCycleMonitor;
+
+impl MouthCycleMonitor {
+    const LEAK_MARKERS: &'static [&'static str] = &[
+        "<ir>",
+        "</ir>",
+        "<out>",
+        "<ctx>",
+        "</ctx>",
+        "<bos>",
+        "<eos>",
+        "(thought ",
+        "(speak ",
+        ":act ",
+        ":lang ",
+        ":verbatim ",
+    ];
+
+    /// Inspects a realized utterance against its [`SpeakIntent`] in `< 1 ms` CPU time.
+    pub fn inspect(intent: &SpeakIntent, realized_text: &str) -> MouthCycleMonitorReport {
+        let t0 = Instant::now();
+        let faithfulness = verify_speak_intent_faithfulness(intent, realized_text);
+        let tag_leak_detected = Self::detect_control_tag_leak(realized_text);
+        let doom_loop_detected = if intent.act == SpeakAct::EmitCodeEdit {
+            false
+        } else {
+            Self::detect_doom_loop_3gram(realized_text)
+        };
+        let opener_repeat_detected = if matches!(
+            intent.act,
+            SpeakAct::VerifyPolarity | SpeakAct::EmitCodeEdit
+        ) {
+            false
+        } else {
+            Self::detect_opener_repeat(realized_text, &intent.context.prev_spoken)
+        };
+        let polarity_mismatch = !faithfulness.polarity_ok;
+
+        let mut reasons = Vec::new();
+        if polarity_mismatch {
+            reasons.push(MouthMonitorReason::PolarityMismatch);
+        }
+        if !faithfulness.missing_spans.is_empty() {
+            reasons.push(MouthMonitorReason::MissingVerbatimSpan);
+        }
+        if !faithfulness.extra_entities.is_empty() {
+            reasons.push(MouthMonitorReason::ExtraEntity);
+        }
+        if doom_loop_detected {
+            reasons.push(MouthMonitorReason::DoomLoop3Gram);
+        }
+        if tag_leak_detected {
+            reasons.push(MouthMonitorReason::ControlTagLeak);
+        }
+        if opener_repeat_detected {
+            reasons.push(MouthMonitorReason::OpenerRepeat);
+        }
+        if !faithfulness.faithful
+            && !polarity_mismatch
+            && faithfulness.missing_spans.is_empty()
+            && faithfulness.extra_entities.is_empty()
+        {
+            reasons.push(MouthMonitorReason::StructuralIssue);
+        }
+
+        let hard_passed = faithfulness.faithful && !doom_loop_detected && !tag_leak_detected;
+        let passed = hard_passed && !opener_repeat_detected;
+        let latency_us = t0.elapsed().as_micros() as u64;
+
+        MouthCycleMonitorReport {
+            passed,
+            hard_passed,
+            reasons,
+            latency_us,
+            doom_loop_detected,
+            tag_leak_detected,
+            opener_repeat_detected,
+            polarity_mismatch,
+            faithfulness,
+        }
+    }
+
+    pub fn detect_control_tag_leak(text: &str) -> bool {
+        let lc = text.to_lowercase();
+        Self::LEAK_MARKERS.iter().any(|m| lc.contains(m))
+    }
+
+    pub fn detect_doom_loop_3gram(text: &str) -> bool {
+        let words: Vec<String> = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(fold_diacritics_lower)
+            .filter(|w| !w.chars().all(|c| c.is_ascii_digit()))
+            .collect();
+        if words.len() >= 3 {
+            // Flag any single word repeated >= 3 consecutive times.
+            for win in words.windows(3) {
+                if win[0] == win[1] && win[1] == win[2] {
+                    return true;
+                }
+            }
+        }
+        if words.len() >= 4 {
+            let mut counts: std::collections::HashMap<(&str, &str, &str), usize> =
+                std::collections::HashMap::new();
+            for win in words.windows(3) {
+                let entry = counts
+                    .entry((win[0].as_str(), win[1].as_str(), win[2].as_str()))
+                    .or_insert(0);
+                *entry += 1;
+                if *entry >= 2 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn detect_opener_repeat(text: &str, prev_spoken: &[String]) -> bool {
+        let Some(cur) = normalized_two_word_opener(text) else {
+            return false;
+        };
+        prev_spoken.iter().any(|prev| {
+            normalized_two_word_opener(prev).is_some_and(|p| p == cur)
+        })
+    }
+}
+
+fn normalized_two_word_opener(text: &str) -> Option<(String, String)> {
+    let mut it = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(fold_diacritics_lower);
+    let w0 = it.next()?;
+    let w1 = it.next()?;
+    Some((w0, w1))
+}
+
+/// Finds the first token divergence index `(fail_pos, rejected_token_id, preferred_token_ids)`
+/// between a rejected output sequence and its repaired preferred sequence (`M143-3` / `M143-4`).
+pub fn locate_ftpo_fail_pos(rejected_ids: &[u16], preferred_ids: &[u16]) -> (usize, u16, Vec<u16>) {
+    let min_len = rejected_ids.len().min(preferred_ids.len());
+    for i in 0..min_len {
+        if rejected_ids[i] != preferred_ids[i] {
+            let pref = vec![preferred_ids[i]];
+            return (i, rejected_ids[i], pref);
+        }
+    }
+    if rejected_ids.len() > min_len {
+        return (min_len, rejected_ids[min_len], Vec::new());
+    }
+    if preferred_ids.len() > min_len {
+        return (
+            min_len,
+            rejected_ids.last().copied().unwrap_or(0),
+            vec![preferred_ids[min_len]],
+        );
+    }
+    (0, rejected_ids.first().copied().unwrap_or(0), Vec::new())
+}
+
 /// Builds natural, template-free system/user prompts for Option 2 (`LocalBrocaRealizer`) on a
 /// [`SpeakIntent`] v2 (`M138`).
 pub fn build_speak_intent_prompts(intent: &SpeakIntent) -> (String, String) {
@@ -3222,5 +3445,64 @@ mod tests {
         assert_eq!(engine.memory().relations().len(), rels_before);
         assert_eq!(engine.memory().episodes().len(), eps_before);
         assert_eq!(engine.memory().procedural_skills().len(), skills_before);
+    }
+
+    #[test]
+    fn m143_3_mouth_cycle_monitor_detects_doom_loop_tag_leak_polarity_and_opener_repeat() {
+        let intent = SpeakIntent {
+            act: SpeakAct::Answer,
+            target_lang: LanguageTag::new("en"),
+            strict_verbatim: vec!["Ada".to_string()],
+            expected_polarity: Some(true),
+            nodes: vec![ThoughtNode::NamedConcept {
+                id: ConceptId(1),
+                surface: "Ada".to_string(),
+            }],
+            context: neuroaxis_core::SpeakContext {
+                user_cue: None,
+                prev_spoken: vec!["I think Ada is ready now.".to_string()],
+            },
+            ..Default::default()
+        };
+
+        let clean = MouthCycleMonitor::inspect(&intent, "Yes, Ada is ready to continue.");
+        assert!(clean.passed, "clean={clean:?}");
+        assert!(clean.hard_passed);
+        assert!(clean.latency_us < 5_000, "latency_us={}", clean.latency_us);
+
+        let doom = MouthCycleMonitor::inspect(
+            &intent,
+            "Ada goes to the park goes to the park today.",
+        );
+        assert!(!doom.hard_passed);
+        assert!(doom.doom_loop_detected);
+        assert!(doom.reasons.contains(&MouthMonitorReason::DoomLoop3Gram));
+
+        let triple = MouthCycleMonitor::inspect(&intent, "Ada really really really likes tea.");
+        assert!(triple.doom_loop_detected);
+
+        let leak = MouthCycleMonitor::inspect(&intent, "Ada <ir> :act answer </ir> replied.");
+        assert!(!leak.hard_passed);
+        assert!(leak.tag_leak_detected);
+        assert!(leak.reasons.contains(&MouthMonitorReason::ControlTagLeak));
+
+        let pol = MouthCycleMonitor::inspect(&intent, "No, Ada is not ready.");
+        assert!(!pol.hard_passed);
+        assert!(pol.polarity_mismatch);
+        assert!(pol.reasons.contains(&MouthMonitorReason::PolarityMismatch));
+
+        let opener = MouthCycleMonitor::inspect(&intent, "I think Ada will start soon.");
+        assert!(opener.hard_passed);
+        assert!(!opener.passed);
+        assert!(opener.opener_repeat_detected);
+        assert!(opener.reasons.contains(&MouthMonitorReason::OpenerRepeat));
+    }
+
+    #[test]
+    fn m143_3_locate_ftpo_fail_pos_pinpoints_first_divergence() {
+        assert_eq!(locate_ftpo_fail_pos(&[10, 20, 30], &[10, 99, 30]), (1, 20, vec![99]));
+        assert_eq!(locate_ftpo_fail_pos(&[10, 20, 30], &[10, 20]), (2, 30, vec![]));
+        assert_eq!(locate_ftpo_fail_pos(&[10, 20], &[10, 20, 42]), (2, 20, vec![42]));
+        assert_eq!(locate_ftpo_fail_pos(&[], &[]), (0, 0, vec![]));
     }
 }

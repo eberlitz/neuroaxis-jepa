@@ -35,6 +35,7 @@ pub mod deep_sleep;
 pub mod dedicated_realizer;
 pub mod dialogue_bench;
 pub mod dialogue_fluid_bench;
+pub mod dialogue_stress_bench;
 pub mod discourse;
 pub mod discourse_director;
 pub mod discourse_planner;
@@ -203,6 +204,11 @@ pub use dialogue_fluid_bench::{
     DialogueFluidTurnSpec, M138_DIALOGUE_FLUID_SUITE_VERSION, build_m138_dialogue_fluid_suite,
     dialogue_fluid_eval_dedup_texts, print_dialogue_fluid_comparison,
     print_dialogue_fluid_report, run_dialogue_fluid_bench,
+};
+pub use dialogue_stress_bench::{
+    DialogueStressFailureSample, DialogueStressLangStats, DialogueStressReport,
+    DialogueStressTurn, M143_DIALOGUE_STRESS_SUITE_VERSION, build_m143_dialogue_stress_suite,
+    print_dialogue_stress_report, run_dialogue_stress_bench,
 };
 pub use wernicke::{
     WERNICKE_CHECKPOINT_REL, WERNICKE_META_REL, WernickeConfig, WernickeHead, WernickeMeta,
@@ -475,7 +481,10 @@ pub use dedicated_realizer::{
     SharedDedicatedRealizer, default_realizer_bpe_for_ckpt, default_realizer_paths,
 };
 pub use neuroaxis_grounding::{CodeLangRegistry, CodeLangSpec, ToolchainSpec};
-pub use thought_realizer::VerifiedReplyMeta;
+pub use thought_realizer::{
+    FtpoFailureExample, MouthCycleMonitor, MouthCycleMonitorReport, MouthMonitorReason,
+    MouthMonitorStats, VerifiedReplyMeta, locate_ftpo_fail_pos,
+};
 pub use runtime::{
     CognitiveRuntime, ConceptInspection, RuntimeCommand, RuntimeConfig, RuntimeEngineSnapshot,
     RuntimeHandle, RuntimeLoopStats,

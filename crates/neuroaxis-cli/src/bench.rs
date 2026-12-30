@@ -3350,6 +3350,132 @@ pub(crate) fn run_dialogue_fluid_bench_cli(args: &[String]) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn run_dialogue_stress_bench_cli(args: &[String]) -> Result<(), String> {
+    let data_root = default_data_root();
+    let session_dir = parse_optional_path_flag(args, "--session")?
+        .unwrap_or_else(|| data_root.join("sessions").join("live"));
+    let realizer_ckpt = parse_optional_path_flag(args, "--realizer-ckpt")?;
+    let realizer_bpe = parse_optional_path_flag(args, "--realizer-bpe")?;
+    let realizer_lora_dir = parse_optional_path_flag(args, "--realizer-lora-dir")?;
+    let realizer_gpu = args.iter().any(|a| a == "--realizer-gpu");
+    let show_failures = args.iter().any(|a| a == "--show-failures");
+    let strict_gates = args.iter().any(|a| a == "--strict-gates");
+    let out_path = parse_optional_path_flag(args, "--out")?
+        .or(parse_optional_path_flag(args, "--json")?);
+    let dump_ftpo_path = parse_optional_path_flag(args, "--dump-ftpo-jsonl")?;
+    let max_concepts = parse_usize_flag(args, "--concepts", DEFAULT_INTERACTIVE_CONCEPTS)?;
+    let max_tokens = parse_usize_flag(args, "--max-tokens", 120)?;
+
+    let (device, adapter_desc) = init_gpu_device()?;
+    print_hardware_report(&adapter_desc);
+    let (engine, _) = load_engine_for_session_with_options(
+        &session_dir,
+        false,
+        max_concepts,
+        device,
+        EngineLoadOptions {
+            prefer_core_v3: true,
+            execution_mode: neuroaxis_core::ExecutionMode::Deliberative,
+        },
+    )?;
+
+    let lex_path = data_root.join("checkpoints/surface_lexicon.tsv");
+    let surface_lexicon_path = lex_path.is_file().then_some(lex_path);
+    let (ckpt_path, bpe_path, default_lora) = if let Some(ckpt) = realizer_ckpt {
+        let bpe = realizer_bpe.unwrap_or_else(|| {
+            neuroaxis_workspace::default_realizer_bpe_for_ckpt(&data_root, &ckpt)
+        });
+        (ckpt, bpe, realizer_lora_dir)
+    } else if let Some((ckpt, bpe, lora)) =
+        neuroaxis_workspace::dedicated_realizer::default_realizer_paths(&data_root)
+    {
+        (ckpt, bpe, realizer_lora_dir.or(lora))
+    } else {
+        return Err("no realizer checkpoint found; pass --realizer-ckpt".to_string());
+    };
+
+    let device_mode = if realizer_gpu {
+        neuroaxis_workspace::DedicatedRealizerDeviceMode::BurnGpu
+    } else {
+        neuroaxis_workspace::DedicatedRealizerDeviceMode::CpuQ8
+    };
+    let dcfg = neuroaxis_workspace::DedicatedRealizerConfig {
+        ckpt_path,
+        bpe_path,
+        lora_dir: default_lora,
+        surface_lexicon_path,
+        device_mode,
+        max_new_tokens: max_tokens,
+        ..Default::default()
+    };
+    let realizer = neuroaxis_workspace::DedicatedNeuralRealizer::load(&dcfg)
+        .map_err(|e| format!("load DedicatedNeuralRealizer failed: {e}"))?;
+
+    let (report, ftpo_examples) =
+        neuroaxis_workspace::run_dialogue_stress_bench(&engine, &realizer)?;
+    neuroaxis_workspace::print_dialogue_stress_report(&report, show_failures);
+
+    if let Some(p) = out_path {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create out dir: {e}"))?;
+            }
+        }
+        let body = serde_json::to_vec_pretty(&report)
+            .map_err(|e| format!("serialize dialogue-stress report: {e}"))?;
+        fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+        println!("Saved dialogue-stress report -> {}", p.display());
+    }
+    if let Some(fp) = dump_ftpo_path {
+        if let Some(parent) = fp.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("create ftpo dir: {e}"))?;
+            }
+        }
+        let mut lines = String::new();
+        for ex in &ftpo_examples {
+            let row = serde_json::to_string(ex)
+                .map_err(|e| format!("serialize ftpo example: {e}"))?;
+            lines.push_str(&row);
+            lines.push('\n');
+        }
+        fs::write(&fp, lines).map_err(|e| format!("write {}: {e}", fp.display()))?;
+        println!(
+            "Dumped {} quarantined FTPO failure example(s) -> {}",
+            ftpo_examples.len(),
+            fp.display()
+        );
+    }
+
+    if strict_gates {
+        let mut fails = Vec::new();
+        if report.pol_inv > 0 || report.cf_parity_rate < 1.0 {
+            fails.push(format!(
+                "cf_parity={:.1}%(pol_inv={})",
+                report.cf_parity_rate * 100.0,
+                report.pol_inv
+            ));
+        }
+        if report.tag_leak_count > 0 {
+            fails.push(format!("tag_leaks={}", report.tag_leak_count));
+        }
+        if report.doom_loop_count > 0 {
+            fails.push(format!("doom_loops={}", report.doom_loop_count));
+        }
+        if report.mean_monitor_ms >= 5.0 {
+            fails.push(format!("mean_monitor_ms={:.3}", report.mean_monitor_ms));
+        }
+        if !report.zero_mem_writes {
+            fails.push("zero_mem_writes=false".to_string());
+        }
+        if !fails.is_empty() {
+            return Err(format!("M143-3 strict gates FAILED: {}", fails.join(", ")));
+        }
+        println!("M143-3 strict gates: ALL PASS");
+    }
+    Ok(())
+}
+
 pub(crate) fn run_brain_code_bench_cli(args: &[String]) -> Result<(), String> {
     let seed = parse_usize_flag(args, "--seed", 42)? as u64;
     let show_samples = args.iter().any(|a| a == "--show-samples");
