@@ -720,6 +720,11 @@ pub struct MotionGatedCanvas {
 
 impl MotionGatedCanvas {
     pub fn new(device: &Device) -> Self {
+        let mut gate_fc2 = LinearConfig::new(64, 1).init(device);
+        gate_fc2.bias = Some(burn::module::Param::from_tensor(Tensor::<1>::from_data(
+            TensorData::new(vec![-1.5_f32], [1]),
+            device,
+        )));
         Self {
             grid_pos_proj: LinearConfig::new(18, CANVAS_DIM).init(device),
             read_q: LinearConfig::new(CANVAS_DIM, CANVAS_DIM).init(device),
@@ -731,7 +736,7 @@ impl MotionGatedCanvas {
             write_v: LinearConfig::new(CANVAS_DIM, CANVAS_DIM).init(device),
             write_o: LinearConfig::new(CANVAS_DIM, CANVAS_DIM).init(device),
             gate_fc1: LinearConfig::new(CANVAS_DIM * 3, 64).init(device),
-            gate_fc2: LinearConfig::new(64, 1).init(device),
+            gate_fc2,
             pos_head1: LinearConfig::new(CANVAS_CELLS * 4, 128).init(device),
             pos_head2: LinearConfig::new(128, 4).init(device),
         }
@@ -791,7 +796,7 @@ impl MotionGatedCanvas {
         );
         let wv = self.write_v.forward(refined);
         let w_attn = activation::softmax(wq.matmul(wk.swap_dims(1, 2)).mul_scalar(scale), 2);
-        let cand = self.write_o.forward(w_attn.matmul(wv));
+        let cand = Self::rms_rescale(self.write_o.forward(w_attn.matmul(wv)));
 
         // 3. Motion-Gated Overwrite (alpha -> 1 on fast-moving cells, alpha -> 0 on unchanged peripheral cells).
         let alpha = if use_motion_gate {
@@ -3527,8 +3532,8 @@ pub fn train_m60_vision_bind(
         fovea_labels.push(-1);
     }
 
-    // 4. Pre-extract 6-frame Dynamic Canvas clips (strictly train seeds 0..400).
-    let n_clips = 400usize;
+    // 4. Pre-extract 6-frame Dynamic Canvas clips (strictly train seeds 0..1200).
+    let n_clips = 1200usize;
     let mut clip_glimpses: Vec<[FoveatedGlimpse; 6]> = Vec::with_capacity(n_clips);
     let mut clip_targets: Vec<[f32; 4]> = Vec::with_capacity(n_clips);
     for i in 0..n_clips {
@@ -3560,6 +3565,7 @@ pub fn train_m60_vision_bind(
     };
     let mut opt_binder = AdamWConfig::new().with_weight_decay(1e-4).init();
     let mut opt_fc = AdamWConfig::new().with_weight_decay(1e-4).init();
+    let mut opt_canvas = AdamWConfig::new().with_weight_decay(1e-4).init();
     let bs = cfg.batch_size.clamp(8, 48);
 
     let mut order_slot: Vec<usize> = (0..slot_items.len()).collect();
@@ -3809,7 +3815,7 @@ pub fn train_m60_vision_bind(
         // Stage C: Motion-Gated Persistent Canvas (6-Frame Dynamic Lag + Static Retention)
         let mut c_loss_acc = Tensor::<1>::zeros([1], &train_dev).cast(burn::tensor::FloatDType::F32);
         let mut c_steps = 0usize;
-        let cbs = 16usize.min(n_clips);
+        let cbs = 32usize.min(n_clips);
         for start in (0..order_clip.len()).step_by(cbs) {
             let end = (start + cbs).min(order_clip.len());
             let cn = end - start;
@@ -3817,6 +3823,7 @@ pub fn train_m60_vision_bind(
                 continue;
             }
             let mut canvas = model.canvas.init_canvas(cn, &train_dev);
+            let mut alpha_acc = Tensor::<1>::zeros([1], &train_dev);
             #[allow(clippy::needless_range_loop)]
             for t in 0..6usize {
                 let mut pf = Vec::with_capacity(cn * FOVEA_NUM_TOKENS * FOVEA_PATCH_DIM);
@@ -3835,8 +3842,10 @@ pub fn train_m60_vision_bind(
                 let c3t = Tensor::<3>::from_data(TensorData::new(c3f, [cn, FOVEA_NUM_TOKENS, 3]), &train_dev);
                 let cost = Tensor::<3>::from_data(TensorData::new(cosf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
                 let sint = Tensor::<3>::from_data(TensorData::new(sinf, [cn, FOVEA_NUM_TOKENS, SR_ROPE_HALF_DIM]), &train_dev);
-                let (toks, _) = model.fovea.forward(pt, c3t, cost.clone(), sint.clone());
-                let (nc, _) = model.canvas.step_canvas(canvas, toks, cost, sint, true);
+                let (toks_raw, _) = model.fovea.forward(pt, c3t, cost.clone(), sint.clone());
+                let toks = toks_raw.clone().mul_scalar(0.2) + toks_raw.detach().mul_scalar(0.8);
+                let (nc, alpha) = model.canvas.step_canvas(canvas, toks, cost, sint, true);
+                alpha_acc = alpha_acc + alpha.mean();
                 canvas = nc;
             }
             let pred = model.canvas.predict_dynamic_and_static_pos(canvas);
@@ -3845,10 +3854,14 @@ pub fn train_m60_vision_bind(
                 tf.extend_from_slice(&clip_targets[idx]);
             }
             let tgt = Tensor::<2>::from_data(TensorData::new(tf, [cn, 4]), &train_dev);
-            let loss = (pred - tgt).square().mean();
+            let diff2 = (pred - tgt).square();
+            let dyn_mse = diff2.clone().slice([0..cn, 0..2]).mean();
+            let stat_mse = diff2.slice([0..cn, 2..4]).mean();
+            let alpha_mean = alpha_acc.mul_scalar(1.0 / 6.0);
+            let loss = dyn_mse + stat_mse.mul_scalar(2.0) + alpha_mean.mul_scalar(0.04);
             c_loss_acc = c_loss_acc + loss.clone().detach();
             let grads = GradientsParams::from_grads(loss.backward(), &model);
-            model = opt_fc.step(cur_lr, model, grads);
+            model = opt_canvas.step(cur_lr, model, grads);
             c_steps += 1;
         }
         let c_loss_sum = c_loss_acc
