@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use burn::module::Module;
-use burn::tensor::Device;
+use burn::tensor::{Device, Tensor, TensorData};
 use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ModalityId, PartOfSpeech, cosine_similarity, l2_norm, l2_normalize};
 use neuroaxis_grounding::{
     ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
@@ -460,9 +460,10 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
     let arch_cfg = match arch_name.as_str() {
         "legacy" => VisionDualTowerConfig::default(),
         "19m" => VisionDualTowerConfig::m142_19m(),
+        "looped_v2" => VisionDualTowerConfig::m142_looped_v2(),
         other => {
             return Err(format!(
-                "invalid --arch '{other}': expected 'legacy' or '19m'"
+                "invalid --arch '{other}': expected 'legacy', '19m', or 'looped_v2'"
             ));
         }
     };
@@ -502,6 +503,16 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
             best_val_negclip_acc: 0.0,
             default_input_size: [256, 256],
             arch_cfg,
+            rgb_mean: if arch_cfg.convnext_v2 {
+                Some([0.481, 0.458, 0.408])
+            } else {
+                None
+            },
+            rgb_std: if arch_cfg.convnext_v2 {
+                Some([0.268, 0.261, 0.276])
+            } else {
+                None
+            },
         };
         let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
         meta.save(&meta_path)
@@ -510,6 +521,47 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
             "Saved VisionDualTower template (arch={arch_name}): {} ({params} params, {fp32_mib:.2} MiB FP32)",
             ckpt_path.display()
         );
+        if arch_cfg.convnext_v2 {
+            let mut img_v = vec![0.0_f32; 3 * 256 * 256];
+            for c in 0..3usize {
+                for y in 0..256usize {
+                    for x in 0..256usize {
+                        img_v[c * 65_536 + y * 256 + x] =
+                            ((y as f32) * 0.07 + (x as f32) * 0.05 + (c as f32) * 1.1).sin() * 0.5;
+                    }
+                }
+            }
+            let img = Tensor::<4>::from_data(TensorData::new(img_v, [1, 3, 256, 256]), &infer_dev);
+            let mean_f = |v: &[f32]| -> f64 {
+                v.iter().map(|&x| x as f64).sum::<f64>() / (v.len().max(1) as f64)
+            };
+            let to_vec = |d: burn::tensor::TensorData| -> Result<Vec<f32>, String> {
+                d.convert::<f32>().try_to_vec::<f32>().map_err(|e| format!("{e:?}"))
+            };
+            let mut entries = Vec::new();
+            for r3 in [1usize, 2, 4] {
+                let fwd = dual.forward_with_passes(img.clone(), arch_cfg.convnext_repeats[1], r3);
+                let pyr = dual.forward_dorsal_pyramid_with_passes(
+                    img.clone(),
+                    arch_cfg.convnext_repeats[1],
+                    r3,
+                );
+                let zv = to_vec(fwd.z_shared.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+                let s1v = to_vec(pyr.s1_64.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+                let s2v = to_vec(pyr.s2_32.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+                let s3v = to_vec(pyr.spatial_16.try_into_data().map_err(|e| format!("{e:?}"))?)?;
+                entries.push(serde_json::json!({
+                    "r3": r3,
+                    "z_shared_0_4": [zv[0], zv[1], zv[2], zv[3]],
+                    "z_mean": mean_f(&zv),
+                    "s1_mean": mean_f(&s1v),
+                    "s2_mean": mean_f(&s2v),
+                    "s3_mean": mean_f(&s3v),
+                    "s3_0_0_0": s3v[0],
+                }));
+            }
+            println!("[template_parity] {}", serde_json::json!({ "runs": entries }));
+        }
         return Ok(());
     }
     let export_targets_dir = parse_string_flag(args, "--export-siglip-targets")?.map(PathBuf::from);
@@ -772,6 +824,8 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         best_val_negclip_acc: best_rep.map(|r| r.val_negclip_acc).unwrap_or(0.0),
         default_input_size: [input_hw.0, input_hw.1],
         arch_cfg: trained_dual.arch_cfg,
+        rgb_mean: None,
+        rgb_std: None,
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)
@@ -972,6 +1026,8 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         best_val_negclip_acc: best_neg5,
         default_input_size: [128, 128],
         arch_cfg: best_model.arch_cfg,
+        rgb_mean: None,
+        rgb_std: None,
     };
     let meta_path = VisionDualTowerMeta::meta_path_for(&ckpt_path);
     meta.save(&meta_path)
