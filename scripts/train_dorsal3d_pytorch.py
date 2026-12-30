@@ -1689,6 +1689,7 @@ def main() -> None:
     ap.add_argument("--uncollapse-slots", action="store_true", help="One-shot symmetry break for collapsed Slot Attention weights")
     ap.add_argument("--geom-lr-scale", type=float, default=None, help="LR multiplier for depth_head/pose_head (default 0.3 with --slot-discovery else 1.0)")
     ap.add_argument("--slot-lr-scale", type=float, default=None, help="LR multiplier for slot_encoder/vis_gate_head (default 0.20 with --slot-discovery else 1.0)")
+    ap.add_argument("--pres-lr-scale", type=float, default=1.0, help="LR multiplier for presence_head/pres_pred_head (default 1.0)")
     ap.add_argument("--warmup-steps", type=int, default=100, help="Linear LR warmup steps (0.1*lr -> lr)")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional cap on total optimizer steps (0 = full epochs)")
     ap.add_argument("--roll-prob", type=float, default=0.5, help="Probability of SE(3)-covariant in-plane ±45° roll augmentation")
@@ -1738,9 +1739,10 @@ def main() -> None:
 
     geom_lr_scale = args.geom_lr_scale if args.geom_lr_scale is not None else (0.3 if args.slot_discovery else 1.0)
     slot_lr_scale = args.slot_lr_scale if args.slot_lr_scale is not None else (0.20 if args.slot_discovery else 1.0)
+    pres_lr_scale = float(args.pres_lr_scale)
     print(
         f"[init] slot_discovery={args.slot_discovery} align_obs_targets={args.align_obs_targets} "
-        f"uncollapse_slots={args.uncollapse_slots} geom_lr_scale={geom_lr_scale} slot_lr_scale={slot_lr_scale} roll_prob={args.roll_prob}",
+        f"uncollapse_slots={args.uncollapse_slots} geom_lr_scale={geom_lr_scale} slot_lr_scale={slot_lr_scale} pres_lr_scale={pres_lr_scale} roll_prob={args.roll_prob}",
         flush=True,
     )
 
@@ -1777,7 +1779,7 @@ def main() -> None:
     if args.workers > 0:
         dl_kwargs["prefetch_factor"] = 4
     dl = DataLoader(ds, **dl_kwargs)
-    geom_params, slot_nowd_params, slot_params, main_params = [], [], [], []
+    geom_params, slot_nowd_params, slot_params, pres_params, main_params = [], [], [], [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
@@ -1787,6 +1789,8 @@ def main() -> None:
             slot_nowd_params.append(param)
         elif pname.startswith("slot_encoder."):
             slot_params.append(param)
+        elif pname.startswith(("presence_head.", "pres_pred_head.")):
+            pres_params.append(param)
         else:
             main_params.append(param)
     opt = torch.optim.AdamW(
@@ -1794,6 +1798,7 @@ def main() -> None:
             {"params": geom_params, "lr": args.lr * geom_lr_scale, "lr_scale": geom_lr_scale, "weight_decay": 1e-2},
             {"params": slot_nowd_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 0.0},
             {"params": slot_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 1e-2},
+            {"params": pres_params, "lr": args.lr * pres_lr_scale, "lr_scale": pres_lr_scale, "weight_decay": 1e-2},
             {"params": main_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2},
         ],
     )
@@ -1801,6 +1806,7 @@ def main() -> None:
         f"[opt] geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) "
         f"slot_nowd_tensors={len(slot_nowd_params)} (lr_scale={slot_lr_scale}, wd=0.0) "
         f"slot_tensors={len(slot_params)} (lr_scale={slot_lr_scale}) "
+        f"pres_tensors={len(pres_params)} (lr_scale={pres_lr_scale}) "
         f"main_tensors={len(main_params)} (lr_scale=1.0)",
         flush=True,
     )
@@ -2158,9 +2164,7 @@ def main() -> None:
                         active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
                         pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     elif args.null_sink_bias is not None:
-                        pres_fg = torch.sigmoid((obs_mass_t[:, :FG_SLOTS].detach() - 0.006) * 250.0)
-                        pres_bg = 0.20 * torch.sigmoid((obs_mass_t[:, FG_SLOTS:].detach() - 0.025) * 120.0)
-                        pres_tgt = torch.cat([pres_fg, pres_bg], dim=1)
+                        pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
                     else:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.018) * 120.0)
                     unocc_m = (1.0 - st_t["occ"].float().detach())
