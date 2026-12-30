@@ -999,7 +999,7 @@ if torch is not None:
             self.upd_fc2 = nn.Linear(FF_DIM, SLOT_DIM)
             self.pos_queries = nn.Parameter(torch.zeros(1, NUM_PATCHES, DEC_DIM))
 
-        def bind_3d_slots(self, patches_t, d16_tok, s16_tok, prior_slots, focal_norm, c12):
+        def bind_3d_slots(self, patches_t, d16_tok, s16_tok, prior_slots, focal_norm, c12, pose_t2s=None):
             b = patches_t.shape[0]
             dev = patches_t.device
             f_px = focal_norm.clamp(0.35, 3.0).view(b, 1, 1) * float(GRID_H)
@@ -1016,18 +1016,52 @@ if torch is not None:
             )
             h1 = F.gelu(self.in_norm1(self.in_proj1(inp)))
             h2 = self.in_norm2(self.in_proj2(h1))
-            kf, vf = self.k_proj(h2), self.v_proj(h2)
+            kf_cur, vf = self.k_proj(h2), self.v_proj(h2)
+            kf_prev = None
+            if prior_slots is not None and pose_t2s is not None:
+                trans_t, rot_d = pose_t2s
+                z_c = d16_tok.clamp(0.04, 20.0).reciprocal()
+                p_cur = torch.cat([rx * z_c, ry * z_c, z_c], dim=2)
+                p_prev = p_cur @ rot_d.transpose(1, 2) + trans_t.unsqueeze(1)
+                z_p = p_prev[:, :, 2:3].clamp(0.05, 25.0)
+                log_d_p = z_p.reciprocal().clamp_min(1e-3).log()
+                xn = ((p_prev[:, :, 0:1] / z_p) * f_px / cx).clamp(-1.05, 1.05)
+                yn = ((p_prev[:, :, 1:2] / z_p) * f_px / cy).clamp(-1.05, 1.05)
+                rx_p = xn * (cx / f_px)
+                ry_p = yn * (cy / f_px)
+                c12_p = torch.cat(
+                    [
+                        xn, yn,
+                        torch.sin(xn * math.pi), torch.cos(xn * math.pi),
+                        torch.sin(yn * math.pi), torch.cos(yn * math.pi),
+                        torch.sin(xn * (2.0 * math.pi)), torch.cos(xn * (2.0 * math.pi)),
+                        torch.sin(yn * (2.0 * math.pi)), torch.cos(yn * (2.0 * math.pi)),
+                        xn * xn + yn * yn, (xn * yn).abs(),
+                    ],
+                    dim=2,
+                )
+                inp_p = torch.cat([patches_in, log_d_p, s16_tok, rx_p, ry_p, c12_p], dim=2)
+                h1_p = F.gelu(self.in_norm1(self.in_proj1(inp_p)))
+                h2_p = self.in_norm2(self.in_proj2(h1_p))
+                kf_prev = self.k_proj(h2_p)
             slots = (
                 self.slot_norm(self.carry_proj(prior_slots))
                 if prior_slots is not None
                 else self.slot_init.expand(b, -1, -1)
             )
             scale = SLOT_DIM ** -0.5
-            kf_att = F.normalize(kf, dim=-1, eps=1e-6) if self.qk_norm_tau is not None else kf
+            kf_cur_att = F.normalize(kf_cur, dim=-1, eps=1e-6) if self.qk_norm_tau is not None else kf_cur
+            if kf_prev is not None:
+                kf_mid = (kf_prev + kf_cur) * 0.5
+                kf_prev_att = F.normalize(kf_prev, dim=-1, eps=1e-6) if self.qk_norm_tau is not None else kf_prev
+                kf_mid_att = F.normalize(kf_mid, dim=-1, eps=1e-6) if self.qk_norm_tau is not None else kf_mid
+            else:
+                kf_prev_att = kf_mid_att = kf_cur_att
             last_masks = None
             last_sink_mask = None
             last_masks_full = None
-            for _ in range(SLOT_ITERS):
+            for it in range(SLOT_ITERS):
+                kf_att = kf_prev_att if (kf_prev is not None and it == 0) else (kf_mid_att if (kf_prev is not None and it == 1) else kf_cur_att)
                 q = self.q_proj(self.slot_norm(slots))
                 if self.qk_norm_tau is not None:
                     q_att = F.normalize(q, dim=-1, eps=1e-6)
@@ -1303,15 +1337,21 @@ if torch is not None:
             patches_tok = s3.flatten(2).transpose(1, 2)
             d16_tok = d16.flatten(2).transpose(1, 2)
             s16_tok = s16.flatten(2).transpose(1, 2)
+            rot_d = rodrigues_so3(rot_w) if prior is not None else None
+            pose_t2s = (
+                ((trans_t.detach(), rot_d.detach()) if detach_pose_slots else (trans_t, rot_d))
+                if rot_d is not None
+                else None
+            )
             obs_slots, obs_xyz, obs_masks, obs_sink_mask, obs_masks_full = self.slot_encoder.bind_3d_slots(
                 patches_tok, d16_tok, s16_tok, prior["slots"] if prior else None,
-                focal_t.detach() if detach_pose_slots else focal_t, self.c12
+                focal_t.detach() if detach_pose_slots else focal_t, self.c12,
+                pose_t2s=pose_t2s,
             )
             obs_mass = obs_masks.mean(dim=2, keepdim=True)
             w_pool = obs_masks / (obs_masks.sum(dim=2, keepdim=True) + 1e-5)
             obs_app = w_pool @ patches_tok
             if prior is not None:
-                rot_d = rodrigues_so3(rot_w)
                 prev_xyz_in_cur = (prior["xyz"] - trans_t.unsqueeze(1)) @ rot_d
                 prev_vel_in_cur = prior["vel"] @ rot_d
                 coast_xyz = prev_xyz_in_cur + prev_vel_in_cur
