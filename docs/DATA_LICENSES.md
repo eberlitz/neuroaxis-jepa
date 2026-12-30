@@ -73,8 +73,9 @@
 | Checkpoint | Direct training sources | Upstream checkpoints | Resulting tier | Blocker for permissive pack |
 |---|---|---|---|---|
 | `grounding_512d.bpk` | WordNet 3.0 (**Permissive**) + OpenWordNet-PT `CC BY 4.0` + permissive vision (**Permissive**) | None | **Permissive** | None |
-| `vision_dual_tower_512d.bpk` *(2D-RoPE `256×256` multi-scale)* | `PD12M` (`CC0` images; Florence-2 `MIT` captions disclosed) + `DOCCI` (`CC BY 4.0`) + `Open Images` (`CC BY 2.0`) | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
-| `vision_bind_512d.bpk` *(native `16×16` fovea + `hub_proj`)* | `PD12M` / `DOCCI` / `Open Images` (`CC BY 2.0` boxes) | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `vision_dual_tower_512d.bpk` *(`M142-2c` `Looped ConvNeXt V2`, `10.76M`, `d=[2,2,3]×r=[1,2,4]=18`, `k=7`, `GRN`+LayerScale, `256×256`)* | `PD12M` (`CC0` images; Florence-2 `MIT` captions disclosed) + `DOCCI` (`CC BY 4.0`) + `Open Images` (`CC BY 2.0`) | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `vision_bind_512d.bpk` *(`M142-2c` `256×256` native `16×16` fovea + `hub_proj`)* | `PD12M` / `DOCCI` / `Open Images` (`CC BY 2.0` boxes) | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
+| `dorsal_3d_physics_512d.bpk` *(`M142-2c` `photoreal_ep1`, `8.53M`, `NullSink 5.75`/`τ=20`)* | `Kubric/MOVi-C..E` (`Apache-2.0`) + `TartanAir` (`CC BY 4.0`) + `PointOdyssey` (`MIT`) + `CLEVRER` (`CC BY 4.0`) + `neuroaxis-mujoco` (`MIT`) | `vision_dual_tower_512d.bpk` | **Synthetic-distillable** *(via upstream)* | None (`D-066` disclosure) |
 | `audio_encoder_512d.bpk` | Speech Commands v2 train (`CC BY 4.0`, **Permissive**) | `grounding_512d.bpk` | **Permissive** | None |
 | `audio_env_encoder_512d.bpk` *(HTS-AT-Tiny)* | `FSD50K` dev `CC0`/`CC BY` (`shared_esc50_ids=0`, `31,498` train clips, `permissive_only=true`) | `grounding_512d.bpk` | **Permissive** | None |
 | `contextual_text_512d.bpk` | `Common Pile` (non-SA filtered) + `Cosmopedia` (`Apache-2.0`, disclosed) + `childhood_m110` | `grounding_512d.bpk` | **Synthetic-distillable** *(disclosed)* | None (`D-066` disclosure) |
