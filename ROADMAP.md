@@ -91,8 +91,13 @@
 | `M139` | **End-to-end video concept abstraction (`VideoTrajectoryProgramHost`), Dorsal-3D scale-up (un-collapsed `K=16` 3D slots, `k=1..3` rollout VoE, `85.8%` `m139_voe_dev`), `5–6×` batched Vulkan eval & live loop closure** *(Completed — `M139-0/1/2/5-Wiring` PASS; `M139-4` blind `IntPhys 2` & 2D sunset Honest Partial → `M142-2`, `D-167`/`D-170`, [`docs/PLAN_M139_VIDEO_CONCEPT_ABSTRACTION.md`](docs/PLAN_M139_VIDEO_CONCEPT_ABSTRACTION.md))* | `VISION-8` | Vision / Physics / Brain |
 | `M140` | **Live runtime wiring, polyglot `CodeRealizerPipeline`, metadata-driven `AudioMonitorEncoder`, emergent/re-entrant `InnerVoice` steering, grounded analogies, `M62` epistemic abstractions & OOD-gated live `JEPA-1` reflex closure** *(Completed — `D-171`, [`docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md`](docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md))* | `CLOSURE-2` | Full Stack / Runtime |
 | `M141` | **Learned Visual Object-Files ↔ `ConceptExpr` Hopfield pure-delta bridge (`128..396` soft-attention object-file deltas, live `M139` 3D↔2D kinematic bridge, bottom-up `Precedes` seeding, CBOR-v4 Wake episodic case bank & `512d` effects, [`docs/PLAN_M141_OBJECT_FILE_HOPFIELD_BRIDGE.md`](docs/PLAN_M141_OBJECT_FILE_HOPFIELD_BRIDGE.md))** *(Completed — Honest Charter Partial on `ConceptARC` `45%/50%`, `D-172`)* | `BRAIN-13` | Brain / Vision |
-| `M142` | **Permissive sensory pre-training scale-up: `M142-1` `M93` Sound Imagination retrain onto `HTS-AT-Tiny` (`sound_imagination_512d.meta.json`), `M142-2` `SigLIP`/`VisionBind` + `DorsalSlotEncoder3D` `R-216` `NullSink` & spatial demeaning scale-up (`IntPhys 2 >= 60%`), `M142-3` residual `SenseHead` `WiC` gate** *(Planned)* | `DATA-7` | Audio / Vision / Text |
-| `M143` | **Mouth cycle-consistency guardrails (`SpeakIntent → Realizer → Wernicke`) & `M76c` reproducible starter pack** *(Planned)* | `IO-4` | Output / Packaging |
+| `M142` | **Permissive sensory pre-training scale-up: `M142-1` `gl16` Sound Imagination (`esc50_k1=0.8034`), `M142-2c` `Looped ConvNeXt V2 s2v3` + `VisionBind` + `Imagination` + `Dorsal-3D` (`53.6%` blind `IntPhys 2 Main`), `M142-3` `WiC` honest negative (`D-174`–`D-176`); `M142-2d` active (`R-379` CWM 1-slot contingency, `>= 60.0%` blind sunset gate)** | `DATA-7` | Audio / Vision / Text |
+| `M143` | **Same-modality Stiefel Procrustes (`R-376`), `KnOTS`+`TIES` prose/guardrail LoRA merge (`R-377`), `MouthCycleMonitor` + `dialogue-stress`, and likelihood-locked `Antidoom` FTPO (`R-378`, `CF-Parity == 100.0%`)** ([`docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md)) *(Planned)* | `IO-4` | Geometry / Output |
+| `M144` | **3-Way Denoised Embodied World Model (`R-380`, Controllable `0..8` & Hazard-Relevant Exogenous `8..16` exempt from VIB KL; online VIB on `NullSinkPatchAdapter` clutter; delete `StasisGateModule`/`stasis_gate_512d.bpk`; batched `H=3..8` geodesic CEM)** ([`docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md)) *(Planned)* | `WORLD-2` | Embodied / Planning |
+| `M145` | **Hydra $K=4$ `CognitiveBlackboard` deliberation (`R-381` `MAST`: zero soft peer chatter, oracle-verified typed states, shared canonical state-hash dedup)** ([`docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md)) *(Planned)* | `BRAIN-14` | Reasoning / Search |
+| `M146` | **Sensory v2 clean hub break: 6L `16k`-BPE RoPE `ContextualTextEncoder v2` (delete hash v1 & `SenseHead`), `ARO`-hardened `120k–180k` Vision (`R-383`), `T-CLAP`-hardened `HTS-AT-Tiny v2` (`R-384`), clean downstream v2 `512d` hub cutover** ([`docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md`](docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md)) *(Planned)* | `DATA-8` | Multimodal / Hub |
+| `M147` | **Hybrid symbolic induction + leave-one-demo-out verified amortized in-context object-file transducer (`R-382` drops 2-demo gradient TTT; delete `134`-op `OgOp`)** ([`docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md`](docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md)) *(Planned)* | `BRAIN-15` | Visual / Reasoning |
+| `M148` | **Context-only `SemanticCategory::Abstract` with `Hyponym`-concreteness veto (`R-385`) + unified `ConceptProgramLibrary` & counterfactual twin-episode `Stitch` admission (`R-386`) + `bench social-abstract`** ([`docs/PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md`](docs/PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md)) *(Planned)* | `BRAIN-16` | Language / Social |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -225,6 +230,16 @@ flowchart TD
   M136 -.-> M91
   M136 -.-> M66
   M136 -.-> M76c
+  M136 --> M142d["M142-2d Dorsal-3D + 2D Sunset"]
+  M142d --> M146["M146 Sensory v2 Clean Hub Break"]
+  M143["M143 Procrustes + KnOTS + FTPO"] --> M146
+  M145["M145 Hydra K=4 Blackboard"] --> M147["M147 Hybrid Induction + Transducer"]
+  M142d --> M147
+  M146 --> M144["M144 3-Way Denoised VIB + CEM"]
+  M146 --> M76c
+  M144 --> M76c
+  M147 --> M76c
+  M148["M148 Abstract + Counterfactual Social"] --> M76c
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -736,7 +751,43 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 2. **Track B — Visual Mind, Associative-Memory `ConceptExpr` Search & Dorsal-3D Physics (`D-156`, `D-162` — `M129k` & `M136b` Active/Planned):**
    - **`M129j` (`D-156`, Completed — Honest Charter Partial) → `M129k` (Planned Pure-CPU Associative Search Closure):** Connect `AssociativeMemory` (`512d` `SharedQuantizedSlab` effect deltas + Modern Hopfield 1-shot step exemplars `R-363`/`R-364` + CSLS anti-hubness `R-366` + Hebbian `prev_op → next_op` spreading activation `R-365`, populating slots `396..512` of `task_graph_delta_512d` and scaling `M67`-quarantined Dream/Play to `4,000+` dreams) directly into `visual_micro_kernel.rs` and `object_graph_synth.rs` to clear `ConceptARC stratified-50-50 >= 45.0% / 50.0%` and `WS > flat` across all 3 splits inside `eval_max_nodes = 250` ([`docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md`](docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md)).
    - **`M136` (`D-162`) → `M139` (`D-167`/`D-170`) → `M142` (`D-174`–`D-176`, COMPLETED — `M142-1` & `M142-2c` Promoted; `M142-3` Closed Honest Negative; 2D Sunset Deferred → `M143`–`M146`):** Promoted `gl16` `SoundImagination` on frozen `HTS-AT-Tiny` (`esc50_single_k1=0.8034`, `k2=0.8571`), `Looped ConvNeXt V2` (`s2v3`, `10.76M`, `41.1 MiB`, `eval COCO n=100 R@10=38.0% [+5.0 pp]`, `SugarCrepe=52.2% [+0.54 pp]`), `VisionBind 256×256` (`anchor_cos=0.9563`), retrained `ImaginationRenderer` (`coco_k1=0.9520`, `simworld_k1=0.9936`) + `motion_lora` (`453 KiB`, `best_val=0.0622`), and `Dorsal-3D` `photoreal_ep1` (`8.53M`, `NullSink=5.75`/`τ=20`, **`m139_voe_dev=87.8%`**, `Mov=81.8%`, `dFM=10.1 pp`, single-shot blind **`IntPhys 2 Main fps=3 = 53.6%`** [`Fixed=59.0% +8.3 pp`, `Medium=57.3% +10.1 pp`, `perm=56.5% +5.9 pp` from top-down vs BU `52.3%`]). `temporal_vision_512d.bpk` & `slot_physics_256_512d.bpk` stay preserved below `>= 60.0%` sunset bar. Next tracks: `M143`–`M145` ([`docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md)) + `Phase 3A+` / `Phase 3C Stage 2` Dorsal-3D (`ee983959` audit: `80×` pres fix, `g_mass` gating, `d64` ray z-buffer, multi-stride `Δt`, `85/15` photoreal/primitive+bar curriculum). ([`docs/PLAN_M142_PERMISSIVE_SENSORY_SCALEUP.md`](docs/PLAN_M142_PERMISSIVE_SENSORY_SCALEUP.md))
-3. **`M76c` — Reproducible Permissive Starter Pack & Release Hygiene:** Export the ultra-lean permissive starter pack after `M136b` (and optionally `M129k`) complete.
+3. **Merged & Counterpoint-Hardened Master Gap-Closure Plan (`M142-2d` → `M148` + `M76c`, Zero Retrocompatibility, `R-376`–`R-386`):**
+
+```mermaid
+flowchart LR
+  subgraph PA["Phase A — Parallel Now (1 GPU + 3 Pure-CPU Tracks)"]
+    T1["M142-2d: Dorsal-3D P3A+/3C2 + CWM Probes + Delete 2D Vision"]
+    T2["M143: Same-Modality Procrustes + KnOTS LoRA + MouthCycle + Anchored FTPO"]
+    T3["M148: Zero-Clue Abstract Words + Counterfactual-Verified Social Stitch"]
+    T4["M145: Hydra K=4 Typed Blackboard + Shared Grid-Hash Dedup"]
+  end
+  subgraph PB["Phase B — Sensory v2 Hub Break, Clutter Action & Visual Intuition"]
+    T5["M146: Sensory v2 Clean Hub Break — Text v2 + ARO Vision + T-CLAP Audio"]
+    T6["M144: 3-Way Denoised VIB + NullSink + Geodesic Batched CEM"]
+    T7["M147: Ellis Hybrid Induction + Amortized Visual Transducer (Delete OgOp)"]
+  end
+  subgraph PC["Phase C — Lean Q8_0 Release Pack"]
+    T8["M76c: Q8_0 Realizer Pack v2 (~550-650 MiB) + Final Legacy Purge"]
+  end
+  T1 --> T5
+  T2 --> T5
+  T4 --> T7
+  T1 --> T7
+  T5 --> T6
+  T5 --> T8
+  T6 --> T8
+  T7 --> T8
+  T3 --> T8
+```
+
+   - **`M142-2d` (Active, `milestone_m142_dorsal3d_p3a_p3c2`):** Close blind `IntPhys 2 Main >= 60.0%` (`|Fix - Mov| <= 5.0 pp`, `>= +8.0 pp` vs warped `copy_last`; `R-379` CWM 1-slot counterfactual masking contingency if `Moving < 60.0%`). **Zero-retrocompat deletions on gate pass (`~97 MiB` reclaimed):** `temporal_vision_512d.{bpk,meta.json}`, `vision_encoder_512d.bpk`, `data/checkpoints_m133_physics/`, `data/checkpoints_m136_dorsal3d/`, legacy v1 `workspace_jepa_512d.bpk`, `SpatialResSeVisionTower`, `SpatialTemporalPredictor`, `SlotPhysicsWorldModel`.
+   - **`M143` ([`PLAN_M143`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md), `R-376`–`R-378`):** Same-modality Stiefel Procrustes (delete Ridge; forbid linear cross-modal Vision↔Text bridges), `KnOTS`+`TIES` prose/guardrail LoRA merge (code LoRAs stay hot-swapped), default-on `< 5 ms` `MouthCycleMonitor` + `bench dialogue-stress` (delete legacy v1 `ThoughtIR` decoder branches), and positive-anchor-locked FTPO (`alpha = 0.5`, high-`CHES` filter, `CF-Parity == 100.0%` / `pol_inv == 0`, `anchor_ppl_ratio <= 1.03`).
+   - **`M148` ([`PLAN_M148`](docs/PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md), `R-385`–`R-386`, `100%` CPU):** 5-target `SemanticCategory::Abstract` induction with `Hyponym`-concreteness superordinate veto (`>= 85%`, `< 5%` FP, `0` `AffectModule` reads); unify `ProceduralSkillLibrary` + `Vec<RelationalAbstraction>` + `enum EpistemicMotifKind` into one canonical `ConceptProgramLibrary` gated by counterfactual 1-edge twin-episode flips inside `Stitch` (`>= 90%`, `max_lvl >= 3`); held-out `bench social-abstract`.
+   - **`M145` ([`PLAN_M143`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md), `R-381`, `100%` CPU):** Hydra $K=4$ `CognitiveBlackboard` with zero soft peer chatter, oracle-verified typed states, and one canonical state-hash dedup table (`M67 == 0`, `2×` bit-exact; keep $K=1$ wherever equal-budget $K=4$ does not win).
+   - **`M146` ([`PLAN_M146`](docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md), `R-383`–`R-384`, Colab BF16):** 6L `16,384`-BPE RoPE `ContextualTextEncoder v2` (delete `16k`-hash v1, `sense_head*`, `data/checkpoints_m118/`, `0` `CC BY-SA` Wiki); `ARO`-hardened `120k–180k` permissive Vision + `VisionBind` with mandatory in-batch counterfactual swap hard negatives; `T-CLAP`-hardened `HTS-AT-Tiny v2` with sequence-preserving temporal pooling, chronological 2-clip concatenations, and per-clip `CC0`/`CC-BY` filtering (`0` `ESC-50` ID overlap); clean downstream v2 `512d` hub cutover leaving `ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` untouched.
+   - **`M144` ([`PLAN_M143`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md), `R-380`, local GPU):** 3-way factor split (Controllable `0..8` & Hazard-Relevant Exogenous `8..16` exempt from VIB KL; online amortized VIB only on `NullSinkPatchAdapter` clutter) with counterfactual contact-step $\beta$ calibration, `GoalPost` snapping, `lambda_sigreg = 0.0` during control fine-tuning, and batched `H=3..8` geodesic CEM (`>= 10×` faster, `>= 50%` distractor-drop cut, `0` erased small hazards); **delete** standalone `StasisGateModule`, `stasis_gate_512d.bpk`, and legacy unbatched `H=3` planning.
+   - **`M147` ([`PLAN_M147`](docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md), `R-382`):** Drop 2-demo gradient weight-TTT; pair demo-verified `ConceptExpr` induction (`25`-atom micro-kernel on `M145` $K=4$) with leave-one-demo-out verified amortized in-context object-file transduction trained strictly on `M67`-quarantined Dream/Play + 2D/3D `SlotTrack3D` episodes (`0` `ConceptARC` overlap); **delete** the `134`-op `OgOp` table once beaten (`stratified-50-50 >= 55%/60%`, `cross-group >= 60%`, zero-accel `>= 45%`, `open-visual >= 95%`, `WS > flat`).
+   - **`M76c` — Lean `Q8_0` Release Pack v2 (`~550–650 MiB`):** Export `thought_realizer_136m` directly in quantized **`Q8_0`** (`~147 MiB` vs `520.6 MiB` FP32 — **`-373 MiB` saved**), purge staged/backup directories (`data/checkpoints_m118/`, `data/backup_pre_m122/`, `data/checkpoints/backups/`), obsolete CBOR v1–v3 decoders, and superseded CLI flags; bump `PackManifest` (`crates/neuroaxis-cli/src/pack.rs`) to **`format_version = 2`** with per-file `audit-licenses` provenance + `neuroaxis-cli pack verify`. Certify clean-checkout `pack unpack → pack verify → doctor → eval (Composite 100.0) → chat`.
    - *(Recent completed milestones: **`M140` `D-171`** [`docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md`](docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md) polyglot `CodeRealizerPipeline` + lazy `CodeEye` + LoRA auto-attach + gated `verify_thought_with_code`, metadata-driven `AudioMonitorEncoder` (`M93` `BcResNet` default pending `M142-1`), emergent `z_pred` line-of-thought + mid-turn re-entrant `InnerVoice`, grounded cross-domain analogies + `M62` epistemic abstractions + OOD-gated `JEPA-1` reflex & NMI `Fallback`, `enable_inner_voice: true` with `corpus_study_mode` guard, `eval 100.0/100.0`, `769/769` nextest; **`M129k` `D-168`/`D-169`** pure-delta Hopfield keys + Wake-only `R-342` confidence; `M138b` `D-164` conversational live-chat polish & audit hardening (`ThoughtIrRoutedDecoder` `SpeakIntent` v2 parity, ordinary-concept lemma recall, real `SurfaceLexicon` gibberish check, deduped `rep_penalty`, soft sentence-stop budget, exact-lemma disambiguation), `M138` `D-163` [`docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md`](docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md) conversational `SpeakIntent` v2, Pointer-Copy Gate & promoted `thought_realizer_136m_m138.bpk` (`100.0%` `dialogue-fluid`, `100.0%` `CF/Jabber`, `24/24` polyglot code), `M129h` `D-149` [`docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md`](docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md), `M133`/`M133b` `D-150`/`D-152` [`docs/PLAN_M133_INTUITIVE_PHYSICS.md`](docs/PLAN_M133_INTUITIVE_PHYSICS.md), `M129i` `D-153`, `M135` `D-154` [`docs/HANDOVER_VISUAL_MIND.md`](docs/HANDOVER_VISUAL_MIND.md), `M126` `D-159`, `M134` `D-160`, and `M137` `D-161` zero-dictionary abstract induction, cross-domain analogy, sleep unification remapping & live `JEPA-1` reflex auto-dispatch; prior `M124-1..7`, `M125-1..6`, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129`–`M129g` `D-137`/`D-138`/`D-144`–`D-148`, `M130`/`M130b` `D-139`/`D-143`, `M131` `D-140`, `M132`–`M132c` `D-141`–`D-143`.)*
 
 ## Open Questions for the User

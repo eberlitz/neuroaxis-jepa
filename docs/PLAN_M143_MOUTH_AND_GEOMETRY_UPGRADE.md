@@ -1,6 +1,9 @@
-# Milestone `M143`–`M146` — Unified 5-Pillar Post-`M142` Upgrade Plan & Handover (`M143` Plato's Key & Broca Mouth Guardrails, `M144` ViT-FCG-JEPA v3.1 Embodied World Model, `M145` Hydra `CognitiveBlackboard`, `M142-2c`/`M146` `Looped ConvNeXt V2`)
+# Milestone `M143`–`M145` — Counterpoint-Hardened Mouth, Geometry, Blackboard & Embodied World-Model Plan (Zero Retrocompatibility)
 
-> **Status (`2026-12-30`, Branch `milestone_m142_sensory_scaleup` → `M143`–`M146`):** Pre-registered engineering specification and durable handover covering (1) closure of active `M142` sensory scale-up tracks (`M142-1`, `M142-2b`, `M142-3`) and (2) the validated 5-pillar upgrade roadmap (`M143`, `M144`, `M145`, and `M142-2c`/`M146` `Looped ConvNeXt V2`).
+> **Status (`2026-12-30`, Aligned to `main @ e805b5a` `D-176` & Active `M142-2d` @ `milestone_m142_dorsal3d_p3a_p3c2`):** Updated with verified counterpoint hardening (`R-376`–`R-381`, [`docs/REFERENCES.md`](REFERENCES.md)) and zero-retrocompatibility deletion contracts. Companion tracks: [`PLAN_M146_SENSORY_V2_CLEAN_BREAK.md`](PLAN_M146_SENSORY_V2_CLEAN_BREAK.md), [`PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md`](PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md), and [`PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md`](PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md).
+
+> [!IMPORTANT]
+> **Zero-Retrocompatibility Rule (Invariant 6):** Every winning upgrade in `M143`–`M145` **deletes and replaces** its legacy path (legacy Ridge alignment, legacy v1 `ThoughtIR` non-`SpeakIntent` v2 decoder branches, standalone `StasisGateModule`/`stasis_gate_512d.bpk`, and unbatched `H=3` planning).
 
 ---
 
@@ -60,15 +63,11 @@ Detailed `M142` contract: [`docs/PLAN_M142_PERMISSIVE_SENSORY_SCALEUP.md`](PLAN_
      - **`oracle_mel_uncl_gl16 = 0.9812` (`37.65 ms/chunk`)** — unclipped `[-14.0, 5.0]` `50–7900 Hz` scaled-power mel (`stft_sound_features_16khz`) + 12-iter Richardson-Lucy (`mel_to_mag_richardson_lucy_16khz`) + 16-iter Fast Griffin-Lim (`fast_griffin_lim_16khz`, **zero neural vocoder weights!**).
    - **4 CFM Bugs Fixed in `SoundImaginationRenderer` & `train sound-imagination`:** (1) `Normal(0, 0.02)` `slot_pos` init breaking the zero-gradient cross-attention symmetry lock, (2) decoupled `detail` CFG (`1.5` slots-only / `1.0` when `detail` present), (3) standardized `[-14.0, 5.0]` flow target (`mean=-7.5, std=3.5, noise_std=1.0`), (4) deduplicated `16,000`-clip stratified FSD50K training (`70` ep, `val_loss <= 0.3011` at Ep 65) with exact 16-frame seam alignment (`p_mel[0..16] == mel_target[0..16]`), staged at `/var/home/eberlitz/.cache/neuroaxis_m142_1/candidate_gl16/` (logs: `/tmp/m142_1_gl16_train.log`, `/tmp/m142_1_gl16_m113.json`).
 
-### 1.2 Remaining `M142` Closure Steps (Before Starting `M143`)
-1. **Verify `M142-1` (`candidate_gl16`):** Confirm `bench m113` clears `esc50_single_k1 >= 0.80`, `recall[Audio] acc >= 14/16`, `frozen_hashes_unchanged = true`.
-2. **Verify `M142-2b` (`19.42M v2` Dorsal-3D Arms `dorsal_19m_ns6` & `dorsal_19m_p12ctrl` + `VisionBind`):**
-   - Verify PyTorch↔Rust FP32 parity (`<= 1e-4`), evaluate `internal_val (n=500)` and `m139_voe_dev (n=400)` (`all >= 84.5%`, `perm >= 75.0%`, `Mov >= 88.0%`, `|Fix - Mov| <= 4.0 pp`).
-   - **Decision Gate on `19.42M v2`:**
-     - If `null_sink_bias=6.0` still over-drains moving FG relative to `dorsal_19m_p12ctrl`: apply **`R-216` v3.1's softer `+2.5` effective sink regime + explicit `(m_q, e_u, e_v)` 2D UV centroid coasting** (Phase 3A).
-     - Once a candidate clears all `m139_voe_dev` gates, run single-shot blind `IntPhys 2 Main` (`>= 60.0%` @ `fps=3` unlocks 2D `temporal_vision_512d.bpk` & `slot_physics_256_512d.bpk` retirement) and refresh `VisionBind` (`vision_bind_512d.bpk`, `val_negclip_bound > 91.92%`).
-     - **If `19.42M v2` (shallow 11-block `5×5` ConvNeXt-v1 without `GRN`) plateaus below `60.0%` blind `IntPhys 2 Main` or `VisionBind` `SugarCrepe` gates:** immediately execute **Phase 3C (`M142-2c`: `Looped ConvNeXt V2` + Looped `DorsalDepthHead`)** on Colab G4 BF16. Otherwise, promote `19.42M v2` to close `M142` and schedule `Looped ConvNeXt V2` as **`M146`** (compressing `19.42M` / `74.08 MiB` → `<= 12.5M` / `<= 50 MiB` while adding adaptive System-1 / System-2 test-time passes).
-3. **Execute `M142-3` (Residual `SenseHead` `WiC` Gate):** Beat Step-0 `WiC dev = 54.2%` (`n=638`) with `SimLex-999 EN rho >= 0.429` and `eval --session data/sessions/live` `Composite 100.0/100.0`, promote winning `M142` checkpoints, update `PLAN_M142`, `JOURNAL.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `README.md`, and commit `M142`.
+### 1.2 `M142` Closeout Status (`D-176`) → Active `M142-2d`
+- **`M142-1` (`gl16` Sound Imagination):** Completed & promoted (`esc50_single_k1=0.8034`, `k2=0.8571`).
+- **`M142-2c` (`Looped ConvNeXt V2 s2v3`, `VisionBind`, `Imagination`, `motion_lora`, `Dorsal-3D photoreal_ep1`):** Completed & promoted (`eval Composite 100.0/100.0`, `COCO n=100 R@10=38.0%`, `SugarCrepe=52.2%`, `m139_voe_dev=87.8%`, blind `IntPhys 2 Main fps=3 = 53.6%`).
+- **`M142-3` (`SenseHead` WiC):** Closed honest negative (`54.2%` baseline → superseded by `M146-1` `ContextualTextEncoder v2`).
+- **Active `M142-2d` (`milestone_m142_dorsal3d_p3a_p3c2`):** Closing the UE5 transfer gap (`>= 60.0%` blind `IntPhys 2 Main`, `|Fix - Mov| <= 5.0 pp`, `+8.0 pp` vs `ctrl`, optional `R-379` CWM 1-slot counterfactual masking contingency) to unlock the `~97 MiB` 2D vision sunset (`temporal_vision_512d.bpk`, `vision_encoder_512d.bpk`, `data/checkpoints_m133_physics/`, `data/checkpoints_m136_dorsal3d/`, legacy v1 `workspace_jepa_512d.bpk`).
 
 ---
 
@@ -116,64 +115,66 @@ What we **explicitly reject** upfront across all five external inspirations (*LF
 
 ---
 
-### Phase 1 (`M143-1`) — "Plato's Key" Geometry-Preserving Procrustes Alignment (`100%` CPU, `$0` GPU)
+### Phase 1 (`M143-1`) — Same-Modality "Plato's Key" Stiefel Procrustes Alignment (`R-376`, `100%` CPU, `$0` GPU)
 
-- **Why:** [`AlignedEncoderBridge::fit`](../crates/neuroaxis-workspace/src/encoder_alignment.rs) currently implements only unconstrained ridge regression (which shears/shrinks singular values when `anchors <= in_dim`), and [`run_swap_encoder_probe`](../crates/neuroaxis-cli/src/m120.rs) evaluates `fit_cos` in-sample on its 64 fitting anchors (`fit_cos = 1.0000` trivially) rather than held-out concepts.
+- **Counterpoint Guardrail (`R-376`, `arXiv:2610.25252`):** Linear orthogonal Procrustes **cannot** align unimodal vision/audio spaces to text at any scale and induces spatial/counting blindness and text-prior hallucination. **Restrict linear Stiefel Procrustes strictly to same-modality sensor/version swaps ($V_1 \to V_2$, $A_1 \to A_2$); explicitly forbid linear cross-modal Vision↔Text bridges** (cross-modal alignment in [`M146`](PLAN_M146_SENSORY_V2_CLEAN_BREAK.md) uses nonlinear `FusionHygiene` MLPs + joint co-training).
+- **Zero-Retrocompat Deletion:** **Delete legacy Ridge alignment** once Stiefel Procrustes passes its gates (no `AlignmentMethod::Ridge` fallback retained).
 - **Exact Scope:**
   1. **Rectangular Rank-$r$ Thin-SVD Partial Isometry (`crates/neuroaxis-workspace/src/encoder_alignment.rs`):**
-     - Add `#[derive(Default)] pub enum AlignmentMethod { #[default] Procrustes, Ridge }` (defaulting to the A/B winner per Invariant 6) and `spectral_rank: Option<usize>` (e.g. `256` PC truncation for `1152d` SigLIP+DINOv2 or `384d` DINOv2).
      - Implement `AlignedEncoderBridge::fit_procrustes(anchors, debias_modality_gap, spectral_rank)` in `f64`:
        1. Optional centering $X_c = X - \mu_s$, $Y_c = Y - \mu_t$ when `debias_modality_gap = true`.
        2. For rectangular or rank-deficient cross-covariance $M = X_c^\top Y_c \in \mathbb{R}^{d_{\text{in}} \times d_{\text{out}}}$ with effective rank $r \le \min(m, d_{\text{in}}, d_{\text{out}}, \text{spectral\_rank})$, compute pure-Rust thin SVD $M = U_r \Sigma_r V_r^\top$ via dual-basis reduction + symmetric cyclic Jacobi eigensolver (`< 50 ms` for `1152×512`).
-       3. Form the **Stiefel partial isometry** $W = U_r V_r^\top$ ($W^\top W = I_r$), which strictly preserves angles inside $\text{span}(U_r)$ while zeroing unanchored nullspace noise directions (avoiding random orthogonal completion noise when $m < \min(d_{\text{in}}, d_{\text{out}})$), scaled by uniform Frobenius/trace gain $\alpha = \text{tr}(\Sigma_r) / \|X_c U_r\|_F^2$ (`uniform_scale: f32`).
+       3. Form the **Stiefel partial isometry** $W = U_r V_r^\top$ ($W^\top W = I_r$), scaled by uniform Frobenius/trace gain $\alpha = \text{tr}(\Sigma_r) / \|X_c U_r\|_F^2$ (`uniform_scale: f32`).
+     - Enforce **modality-match assertion** rejecting cross-modal linear Vision↔Text / Audio↔Text fits.
      - Implement **exact transitive composition** `AlignedEncoderBridge::compose(&self, next: &AlignedEncoderBridge) -> Result<AlignedEncoderBridge, WorkspaceError>` ($A \to B \to C$ without running encoder $B$) and additive `#[serde(default)]` persistence.
   2. **CLI & Diagnostic Wiring:**
-     - Expose `--method procrustes|ridge` and `--rank <k>` in `engine.rs`, `runtime.rs`, `crates/neuroaxis-cli/src/memory.rs`, and `crates/neuroaxis-cli/src/m120.rs`.
+     - Expose `--rank <k>` in `engine.rs`, `runtime.rs`, `crates/neuroaxis-cli/src/memory.rs`, and `crates/neuroaxis-cli/src/m120.rs`.
      - Upgrade `run_swap_encoder_probe` to split anchors into `fit` (64) and **held-out `val` (256+)** plus a 2-hop transitive $A \to B \to C$ check.
-     - Run diagnostic centered-Procrustes probes on `VisionDualTower` (`z_shared → eval_space` text cone) and `HTS-AT-Tiny ↔ BcResNet` *(note: as proven in `M142-1`, no `512d` rotation onto legacy `BcResNet` `M93` can exceed speech-Vocos's `0.7524` waveform phase-cancellation ceiling on `HTS-AT-Tiny`, so `M142-1`'s native `gl16` retrain remains authoritative)*.
 - **Pre-Registered Gates (`M143-1`):**
-  - Partial-isometry orthogonality $\|W^\top W - I_r\|_F < 10^{-5}$; `0.000` cosine distortion for uncentered origin rotations (`debias_modality_gap = false`) inside $\text{span}(U_r)$; transitive $A \to B \to C$ retains `>= 97%` of direct $A \to C$ held-out cosine.
-  - Held-out `val_cos` on `m120` `swap-encoder` matches or beats Ridge, with `0` frozen `.bpk` writes.
+  - Partial-isometry orthogonality $\|W^\top W - I_r\|_F < 10^{-5}$; `0.000` cosine distortion for uncentered origin rotations inside $\text{span}(U_r)$; transitive $A \to B \to C$ retains `>= 97%` of direct $A \to C$ held-out `val_cos`; `0` frozen `.bpk` writes.
 
 ---
 
-### Phase 2A (`M143-2` .. `M143-4`) — Broca Mouth Guardrails, Iterative LoRA Merging & Surgical `Antidoom` / FTPO
+### Phase 2A (`M143-2` .. `M143-4`) — `KnOTS` LoRA Merge, `MouthCycleMonitor` & Likelihood-Locked `Antidoom` FTPO (`R-377`, `R-378`)
 
-- **Why:** [`DedicatedNeuralRealizer`](../crates/neuroaxis-workspace/src/dedicated_realizer.rs) currently attaches only a single [`RealizerLoraPack`](../crates/neuroaxis-grounding/src/prefix_realizer.rs) with no composition primitive, and [`style_consolidation.rs`](../crates/neuroaxis-workspace/src/style_consolidation.rs) uses full-sequence CE SFT rather than pinpoint token-level preference updates at surface failure indices.
+- **Why:** [`DedicatedNeuralRealizer`](../crates/neuroaxis-workspace/src/dedicated_realizer.rs) currently attaches only a single [`RealizerLoraPack`](../crates/neuroaxis-grounding/src/prefix_realizer.rs), and [`style_consolidation.rs`](../crates/neuroaxis-workspace/src/style_consolidation.rs) uses full-sequence CE SFT rather than pinpoint displacement-safe token preference updates at surface failure indices.
+- **Zero-Retrocompat Deletions:** **Delete legacy v1 `ThoughtIR` (non-`SpeakIntent` v2) prompt/decoder branches** cleanly once `M143-3` lands.
 - **Exact Scope:**
-  1. **`M143-2` — Constant-Rank Iterative LoRA Merging (`crates/neuroaxis-grounding/src/prefix_realizer.rs`, `dedicated_realizer.rs`):**
-     - Implement `RealizerLoraPack::merge_weighted(&[(pack, weight)])`, `merge_slerp(pack_a, pack_b, t)`, and `merge_ties(&[(pack, weight)], trim_density)` (sign-consensus merge in $\Delta W = B A$ space followed by rank-$r$ thin-SVD re-factorization so rank stays `r=8` with **zero extra CPU runtime latency** in `ThoughtRealizerQ8Cpu` / `Q8LoraPack::from_burn`).
+  1. **`M143-2` — `KnOTS` Joint-SVD Shared-Basis + `TIES` LoRA Merge (`R-377`, `arXiv:2410.19735`):**
+     - Naive `TIES` + magnitude-SVD truncation of unaligned LoRAs to `r=8` causes SVD rank collapse and erases smaller-norm guardrail directions.
+     - Align prose/style/guardrail `RealizerLoraPack`s in a **`KnOTS` joint-SVD shared basis** *before* `TIES` sign election and rank-$r$ re-factorization (`RealizerLoraPack::merge_knots_ties`, keeping zero extra CPU runtime latency in `ThoughtRealizerQ8Cpu`).
+     - **Keep domain-disjoint specialist code LoRAs (`zig`/`rust`/`ts`) hot-swapped per language** rather than squashing code + prose + guardrail into one `r=8` matrix.
      - Expose CLI `neuroaxis-cli train realizer-merge`.
-  2. **`M143-3` — On-Policy `SpeakIntent → Realizer → Wernicke` `MouthCycleMonitor` & `bench dialogue-stress` (`thought_realizer.rs`, `dedicated_realizer.rs`):**
-     - Build read-only `MouthCycleMonitor` chaining `Wernicke` round-trip parse + [`verify_realization_faithfulness`](../crates/neuroaxis-workspace/src/thought_realizer.rs) + 3-gram doom-loop & opener-diversity detector (checking polarity agreement, `:verbatim` span preservation, predicate/role consistency, zero control-tag leaks).
-     - On mismatch: trigger bounded retry (at most 1 retry) and emit a quarantined `FtpoFailureExample { prefix_ids, output_ids, fail_pos, rejected_token_id, preferred_token_ids, reason }` (`0` memory writes, `0` concept minting).
-     - Build 60+ turn adversarial **`bench dialogue-stress`** (multi-clause elaborations, rapid polarity corrections, tricky PT/ES/DE inflections, polyglot `CodeEditIR` hunks) to measure real failure rates where `dialogue-fluid` (`39/39`) is saturated.
-  3. **`M143-4` — Surgical `Antidoom` / FTPO Sleep LoRA Consolidation (`style_consolidation.rs`, `realizer_train.rs`):**
-     - Implement **Final Token Preference Optimization (FTPO)** operating strictly at `fail_pos`:
-       $$\mathcal{L}_{\text{FTPO}} = -\log \sigma\!\left(\beta \left[\log p_\theta(y^+ \mid x_{<t}) - \log p_\theta(y^- \mid x_{<t}) - \left(\log p_{\text{ref}}(y^+ \mid x_{<t}) - \log p_{\text{ref}}(y^- \mid x_{<t})\right)\right]\right) + \lambda_{\text{KL}}\,\text{KL}(p_{\text{ref}} \,\|\, p_\theta)$$
-       paired with `>= 50%` external anchor replay (`R-075`) into an `r=8` (`~3.9 MiB`) `realizer_lora_guardrail.bpk`, with atomic rollback if `anchor_ppl_ratio > 1.03`.
-     - Merge `realizer_lora_guardrail.bpk` with language/code specialist LoRAs via `M143-2` `TIES`/`SLERP` and verify zero capability interference.
+  2. **`M143-3` — Default-On `MouthCycleMonitor` & `bench dialogue-stress` (`thought_realizer.rs`, `dedicated_realizer.rs`):**
+     - Build default-on `< 5 ms` `MouthCycleMonitor` chaining `SpeakIntent → Realizer → Wernicke` round-trip parse + `verify_speak_intent_faithfulness` + 3-gram doom-loop & opener-diversity guard (checking polarity agreement, `:verbatim` span preservation, predicate/role consistency, zero control-tag leaks).
+     - On mismatch: trigger bounded 1-shot retry and emit a quarantined `FtpoFailureExample { prefix_ids, output_ids, fail_pos, rejected_token_id, preferred_token_ids, reason }` (`0` memory writes, `0` concept minting).
+     - Build 60+ turn adversarial **`bench dialogue-stress`** across `EN`/`PT`/`ES`/`DE` + polyglot `CodeEditIR` hunks.
+  3. **`M143-4` — Likelihood-Locked `Antidoom` FTPO Sleep LoRA (`R-378`, `arXiv:2410.08847`):**
+     - Contrastive token DPO/FTPO on similar hidden states (`CHES`) lowers $\log p(y^+)$ alongside $\log p(y^-)$ and displaces probability mass onto opposite polarity (`"Yes"` vs `"No"`) or gibberish tokens.
+     - Operate strictly at `fail_pos` with a **mandatory positive-anchor NLL lock** ($+\alpha [-\log p_\theta(y^+ \mid x_{<t})]$, **$\alpha = 0.5$**):
+       $$\mathcal{L}_{\text{FTPO}} = -\log \sigma\!\left(\beta \left[\log p_\theta(y^+ \mid x_{<t}) - \log p_\theta(y^- \mid x_{<t}) - \left(\log p_{\text{ref}}(y^+ \mid x_{<t}) - \log p_{\text{ref}}(y^- \mid x_{<t})\right)\right]\right) + \alpha\,[-\log p_\theta(y^+ \mid x_{<t})] + \lambda_{\text{KL}}\,\text{KL}(p_{\text{ref}} \,\|\, p_\theta)$$
+     - Filter high-`CHES` near-synonym pairs, replay `>= 50%` external anchors (`R-075`) into `r=8` (`~3.9 MiB`) `realizer_lora_guardrail.bpk`, and trigger **atomic rollback if `anchor_ppl_ratio > 1.03` or `pol_inv > 0`**.
+     - Merge prose/style/guardrail LoRAs via `M143-2` `KnOTS`+`TIES` (code LoRAs remain hot-swapped).
 - **Pre-Registered Gates (`M143-2..4`):**
-  - `bench dialogue-fluid`: `39/39 (100%/100%)`, `gib_tok=0`, `pol_inv=0`, `repeated_opener <= 7.7%`, `zero_mem_writes=true`.
-  - `bench dialogue-stress`: reduces on-policy cycle-consistency / loop / opener failures by `>= 50%` vs Step-0 with `anchor_ppl_ratio <= 1.03` and `< 5 ms` monitor overhead.
-  - `bench brain-code --strict-gates`: **`ALL_PASS = true`** (`Polyglot 24/24`, `Code-Jabber 16/16`, `Multi-file 13/13`) with merged LoRA attached.
+  - **`CF-Parity == 100.0%` (`pol_inv == 0`)**; `bench dialogue-fluid`: `39/39 (100%/100%)`, `gib_tok=0`, `repeated_opener <= 7.7%`, `zero_mem_writes=true`.
+  - `bench dialogue-stress`: `>= 50%` error reduction vs Step-0, `anchor_ppl_ratio <= 1.03`, `< 5 ms` monitor overhead.
+  - `bench brain-code --strict-gates`: **`ALL_PASS = true`** (`Polyglot 24/24`, `Code-Jabber 16/16`, `Multi-file 13/13`).
   - Frozen `thought_realizer_136m_m138.bpk` SHA-256 (`e27e12c6...`) **100% unchanged**.
 
 ---
 
-### Phase 2B (`M145`) — Hydra Cooperative $K$-Peer `CognitiveBlackboard` Deliberation (`100%` CPU, `$0` GPU)
+### Phase 2B (`M145`) — Hydra Cooperative $K=4$ `CognitiveBlackboard` Deliberation (`R-381`, `100%` CPU, `$0` GPU)
 
+- **Counterpoint Guardrail (`R-381`, `MAST`, `arXiv:2503.13657`):** Multi-agent harnesses fail `41%–86%` of the time from unverified peer claims, duplicate search, and soft inter-agent cross-talk. **Zero free-form or soft peer chatter on `CognitiveBlackboard`.**
 - **Core Primitive (`crates/neuroaxis-workspace/src/blackboard.rs`):**
-  - Bounded, `M67`-quarantined `CognitiveBlackboard` shared across $K=2..4$ read-only peer workers operating on an immutable `Arc` snapshot of `AssociativeMemory` (zero wake mutation races, zero private `AffectModule` reads per Invariant 4):
-    - Typed non-verbal entries: `TaskClaim(u64)`, `EvidenceFinding { concepts, belief, provenance }`, `DeadEndWarning(u64)`, `ContradictionFlag`, **shared canonical partial-state/grid equivalence hash table**, and running `(tool_cost, critical_path_depth)`.
-    - **Peer 0 (Global Workspace Synthesizer):** deterministic reduction order, AGM belief revision (`M36`) conflict resolution, single commit (`0` `M67` imagination leaks).
+  - Bounded, `M67`-quarantined `CognitiveBlackboard` shared across $K=4$ deterministic peer workers reading an immutable `Arc` snapshot of `AssociativeMemory` (zero wake mutation races, zero private `AffectModule` reads per Invariant 4):
+    - Peers post **only execution/oracle-verified typed states** into **one canonical intermediate-state/grid equivalence hash table** (`TaskClaim(u64)`, `EvidenceFinding { concepts, belief, provenance }`, `DeadEndWarning(u64)`, `ContradictionFlag`, and running `(tool_cost, critical_path_depth)`).
+    - **Peer 0 (Global Workspace Synthesizer):** deterministic reduction order, AGM belief revision (`M36`) conflict resolution, strict per-peer node budgets, single commit (`0` `M67` imagination leaks).
 - **Two High-ROI Pure-CPU Targets:**
-  1. **Parallel Open-Book & Code Investigation ([`code_brain.rs`](../crates/neuroaxis-workspace/src/code_brain.rs), [`scientist.rs`](../crates/neuroaxis-workspace/src/scientist.rs), `workspace_agent_bench.rs`):**
-     - Score probes by `EIG / (cost + λ · critical_path)` across $K=2..4$ parallel peers (API/caller foveation peer, local code-oracle counterfactual peer, contradicting-belief memory peer), and score consolidated sleep schemas by critical-path latency + tool cost.
-  2. **Cooperative $K=4$ Peer `ConceptARC` Portfolio Search (`object_graph_synth.rs` / `visual_micro_kernel.rs`):**
-     - Partition fixed `eval_max_nodes = 250` across 4 diverse priors (Hopfield-delta peer, Hebbian-`Precedes` peer, subgoal-witness peer, structural-symmetry peer) **sharing one canonical partial-grid hash dedup table** on the blackboard so peers never re-expand equivalent intermediate grids (preventing depth-3 starvation while testing width > depth toward `ConceptARC stratified-50-50 >= 45% / 50%`).
+  1. **Parallel Open-Book & Code Investigation ([`code_brain.rs`](../crates/neuroaxis-workspace/src/code_brain.rs), [`scientist.rs`](../crates/neuroaxis-workspace/src/scientist.rs), `workspace_agent_bench.rs`):** Score probes by `EIG / (cost + λ · critical_path)`.
+  2. **Cooperative $K=4$ Peer `ConceptARC` Portfolio Search (`object_graph_synth.rs` / `visual_micro_kernel.rs`):** Partition fixed `eval_max_nodes = 250` across 4 diverse priors (Hopfield-delta, Hebbian-`Precedes`, subgoal-witness, structural-symmetry) sharing one canonical partial-grid hash dedup table.
 - **Pre-Registered Gates (`M145`):**
-  - `K=4` beats `K=1` sequential baseline on **both** accuracy/recall and critical-path wall-clock latency under identical total node/tool budget across `bench workspace-agent`, `bench brain-code --strict-gates`, and `bench concept-arc` (deterministic reduction, `M67 == 0`, `CBOR v4 PASS`; retain `K=1` default on any domain where `K=4` does not win under equal budget and log honest negative).
+  - $K=4$ beats $K=1$ on **both** solve rate and critical-path latency under **identical total node/tool budget** across `workspace-agent`, `brain-code --strict-gates`, and `ConceptARC` (`2×` bit-exact, `M67 == 0`, `CBOR v4 PASS`; keep $K=1$ on any domain where equal-budget $K=4$ does not win).
 
 ---
 
@@ -183,13 +184,15 @@ What we **explicitly reject** upfront across all five external inspirations (*LF
 - Softer `NullSink` KV sink bias (`~+2.5` effective threshold vs `M142-2a`'s `+10.0`) + **explicit attention-weighted spatial centroid readout `(m_q, e_u, e_v)`** coasting `(e_u, e_v, Z)` from the prior track whenever foreground mass `m_q` drops under occlusion/motion (eliminating the `obs_xyz → [0,0,0]` teleportation bug `RC-2`), paired with `19.42M v2` `VisionDualTower` (`16×16` ViT + `96/192/320` ConvNeXt pyramid).
 - **Gate:** `m139_voe_dev >= 85.8%` (all 4 principles `>= 75%`, `|Fix - Mov| <= 4.0 pp`) $\to$ single-shot blind `IntPhys 2 Main >= 60.0%` @ `fps=3` (`>= 57.5%` @ `fps=2`, `|Fix - Mov| <= 5.0 pp`) $\to$ retire 2D `temporal_vision_512d.bpk` & `slot_physics_256_512d.bpk`.
 
-#### Track 3B — Action-Conditioned Distractor-Invariant Embodied World Model (`M144`, [`jepa_geom.rs`](../crates/neuroaxis-workspace/src/jepa_geom.rs), [`planner.rs`](../crates/neuroaxis-workspace/src/planner.rs), `crates/neuroaxis-mujoco/`)
-- Build a compact **`~1–2M` online causal-geodesic dynamics head** over frozen Ventral/Dorsal patch tokens:
-  - `NullSinkPatchAdapter` (absorbs moving background clutter with zero masks)
-  - **Online amortized VIB bottleneck** ($\mathcal{L}_{\text{pred}} + \beta\,\text{KL}(q_\phi(z \mid x) \,\|\, \mathcal{N}(0, I))$, strictly online — zero offline ZCA/RFF batch stage)
-  - **Geodesic / quasimetric latent consistency** wired directly into batched `H=3..8` CEM rollout planning in `planner.rs`.
-- Add held-out **natural-video distractor overlay stress suite** (unseen permissive moving-texture backgrounds composited onto `SimWorld2D` / `DMControl` / `LIBERO`).
-- **Gate:** Match or beat clean `DMControl` (`662.1/1000`) & `SimWorld2D` baselines, cut distractor-overlay reward/success drop by `>= 50%`, and achieve `>= 10×` faster CEM rollout planning vs full-patch rollouts.
+#### Track 3B — 3-Way Denoised Embodied World Model in Visual Clutter (`M144`, `R-380`, [`jepa_geom.rs`](../crates/neuroaxis-workspace/src/jepa_geom.rs), [`planner.rs`](../crates/neuroaxis-workspace/src/planner.rs), [`jepa1.rs`](../crates/neuroaxis-workspace/src/jepa1.rs), [`plasticity.rs`](../crates/neuroaxis-workspace/src/plasticity.rs), `crates/neuroaxis-mujoco/`)
+- **Counterpoint Guardrail (`R-380`, `Denoised MDPs` `arXiv:2206.15477` & `arXiv:2611.35226`):** World state splits into 4 factors `(Controllable vs. Exogenous) × (Reward/Safety-Relevant vs. Noise)`. Applying $\beta$-VIB or heavy `NullSink` to all non-controllable features **erases exogenous hazards/obstacles**, and mean MSE hides contact-step failures.
+- **3-Way Factorized Dynamics Head (`~1.5M` params):**
+  1. **Controllable slots (`0..8`):** action-conditioned causal dynamics, **zero VIB KL compression**.
+  2. **Hazard/Contact-Relevant Exogenous slots (`8..16`):** contact/pain/proximity-predictive dynamics (incoming obstacles, targets, doors), **exempt from VIB KL compression** so small hazards never vanish.
+  3. **Irrelevant Distractor Sink (`NullSinkPatchAdapter` + Online Amortized VIB $\beta$-KL):** applied **only** to moving background textures/foliage clutter with zero masks and zero offline ZCA/RFF stage.
+- **Counterfactual Calibration & Safety:** Tune $\beta$ using **counterfactual contact-step rollout attribution** (`R-380`) rather than mean latent MSE; enforce `GoalPost` codebook goal-snapping on `JEPA-1` reflexes and `lambda_sigreg = 0.0` during action/control fine-tuning; feed batched `H=3..8` quasimetric geodesic CEM planning in `planner.rs`.
+- **Zero-Retrocompat Deletions:** **Delete standalone `StasisGateModule`, `stasis_gate_512d.bpk`, and legacy unbatched `H=3` planning** once subsumed.
+- **Gate:** Match or beat clean `DMControl` (`662.1/1000`) & `SimWorld2D` baselines, cut moving-video distractor drop by **`>= 50%`** (**`0` small-hazard collisions erased by VIB**), and achieve **`>= 10×`** faster CEM rollout planning.
 
 #### Track 3C — `Looped ConvNeXt V2` Compact Deep Ventral & Depth Backbone (`M142-2c` Fallback *or* `M146` Efficiency + Adaptive-Pass Upgrade)
 - **Why It Targets Our Exact Bottleneck:**
