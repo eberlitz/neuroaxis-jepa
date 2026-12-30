@@ -3,15 +3,21 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashSet};
+use std::sync::Arc;
 
 use neuroaxis_core::{
     CausalHypothesis, CausalPosterior, ConceptId, ConceptProgramLibrary, GroundedActionStep,
-    GroundedAtom, InterventionAction, SelfModel, SemanticRelationKind,
-    cosine_similarity, deterministic_unit_vec, l2_normalize, select_best_intervention,
+    GroundedAtom, InterventionAction, SelfModel, SemanticRelationKind, cosine_similarity,
+    deterministic_unit_vec, expected_information_gain, l2_normalize, select_best_intervention,
     update_causal_posterior,
 };
 pub use neuroaxis_core::unfold_grounded_step;
 use neuroaxis_memory::{AssociativeMemory, RelationSource};
+
+use crate::blackboard::{
+    BlackboardEvidence, BlackboardMetrics, CognitiveBlackboard, PeerId, VerificationProof,
+    canonical_task_key, score_critical_path_eig,
+};
 
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -216,6 +222,204 @@ pub fn run_active_causal_experiment(
         refused_unsafe_or_offline,
         agm_retracted_false: agm_retracted,
     }
+}
+
+/// Hydra cooperative `K`-peer `CognitiveBlackboard` active causal experiment (`M145`, `R-381`).
+///
+/// Peers share an immutable `Arc<AssociativeMemory>` snapshot and execute up to `k_peers`
+/// distinct safe, manipulable `do()` interventions per synchronous wave inside exact total
+/// `max_budget`, ranked by `score_critical_path_eig`. Peer `0` applies deterministic Bayesian
+/// updates and commits the final AGM-revised causal conclusion once into `memory`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_active_causal_experiment_blackboard(
+    memory: &mut AssociativeMemory,
+    self_model: &SelfModel,
+    a: ConceptId,
+    b: ConceptId,
+    env: &CausalLabEnv,
+    candidates: &[InterventionAction],
+    max_budget: usize,
+    confidence_stop: f32,
+    k_peers: usize,
+    lambda_cp: f32,
+    epoch: u64,
+    rng: &mut u64,
+) -> (CausalExperimentOutcome, BlackboardMetrics) {
+    if k_peers <= 1 {
+        let out = run_active_causal_experiment(
+            memory,
+            self_model,
+            a,
+            b,
+            env,
+            candidates,
+            max_budget,
+            confidence_stop,
+            epoch,
+            rng,
+        );
+        let used = out.interventions_used;
+        return (
+            out,
+            BlackboardMetrics {
+                k_peers: 1,
+                total_nodes: used,
+                total_tool_calls: used,
+                critical_path_depth: used,
+                peer_work: [used, 0, 0, 0],
+                ..BlackboardMetrics::default()
+            },
+        );
+    }
+
+    let (n00, n01, n10, n11) = env.sample_observational(60, rng);
+    let mut post = CausalPosterior::from_observational_counts(n00, n01, n10, n11);
+    let refused_unsafe_or_offline = candidates
+        .iter()
+        .filter(|c| {
+            !c.safe
+                || !c.manipulable
+                || c.required_capability
+                    .as_deref()
+                    .is_some_and(|cap| !self_model.is_capability_active(cap))
+        })
+        .count();
+
+    let safe_indices: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.safe
+                && c.manipulable
+                && c.required_capability
+                    .as_deref()
+                    .is_none_or(|cap| self_model.is_capability_active(cap))
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    let snapshot = Arc::new(memory.clone());
+    let k = k_peers.clamp(2, 4);
+    let mut bb = CognitiveBlackboard::new(k, max_budget, Some(snapshot));
+    let mut wave: u32 = 0;
+
+    while bb.remaining_budget() > 0 {
+        let (_, map_p) = post.map_hypothesis();
+        if map_p >= confidence_stop {
+            break;
+        }
+        let wave_cp = bb.metrics().critical_path_depth;
+        let mut ranked: Vec<(f32, usize, f32)> = safe_indices
+            .iter()
+            .filter_map(|&idx| {
+                let act = &candidates[idx];
+                let eig = expected_information_gain(&post, act);
+                let sc = score_critical_path_eig(eig, act.cost, wave_cp, lambda_cp);
+                (sc > 1e-4).then_some((sc, idx, eig))
+            })
+            .collect();
+        if ranked.is_empty() {
+            break;
+        }
+        ranked.sort_by(|x, y| {
+            y.0.partial_cmp(&x.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| x.1.cmp(&y.1))
+        });
+
+        let top_sc = ranked[0].0;
+        let top_band: Vec<(f32, usize, f32)> = ranked
+            .into_iter()
+            .filter(|(sc, _, _)| *sc >= 0.85 * top_sc)
+            .collect();
+        let dispatch = k.min(bb.remaining_budget());
+        let mut wave_obs: Vec<(usize, bool, f32, PeerId)> = Vec::with_capacity(dispatch);
+        for slot in 0..dispatch {
+            let (_sc, idx, eig) = top_band[slot % top_band.len()];
+            let peer = PeerId(slot as u8);
+            let act = &candidates[idx];
+            // Wave+peer scoped canonical key lets all k peers execute max-EIG replicates in
+            // parallel without wasting budget on low-EIG variables.
+            let key = canonical_task_key("causal_do", &format!("w{wave}:p{slot}:i{idx}"));
+            if !bb.claim_task(peer, key, wave) || !bb.record_tool_probe(peer, wave, 1) {
+                continue;
+            }
+            let obs_other = env.execute_do(act.target_is_a, act.set_value, rng);
+            bb.post_evidence(BlackboardEvidence {
+                key,
+                peer,
+                wave,
+                concepts: vec![a, b],
+                confidence: eig.clamp(0.0, 1.0),
+                provenance: format!("do({}={})->{obs_other}", act.target_is_a, act.set_value),
+                proof: VerificationProof::OracleVerified,
+            });
+            wave_obs.push((idx, obs_other, eig, peer));
+        }
+        bb.finish_wave(wave);
+        wave += 1;
+
+        if wave_obs.is_empty() {
+            break;
+        }
+        // Peer 0 deterministic Bayesian reduction over wave observations.
+        wave_obs.sort_by_key(|&(idx, _, _, peer)| (peer, idx));
+        for (idx, obs_other, _, _) in wave_obs {
+            post = update_causal_posterior(&post, &candidates[idx], obs_other);
+        }
+    }
+
+    let (inferred, map_prob) = post.map_hypothesis();
+    let mut agm_retracted = false;
+    match inferred {
+        CausalHypothesis::Forward => {
+            memory.learn_relation_with_source(
+                a,
+                SemanticRelationKind::Causes,
+                b,
+                map_prob.clamp(0.65, 0.98),
+                epoch,
+                RelationSource::HumanDirect,
+            );
+            if memory.contradict_relation(b, Some(SemanticRelationKind::Causes), a, epoch) {
+                agm_retracted = true;
+            }
+        }
+        CausalHypothesis::Reverse => {
+            memory.learn_relation_with_source(
+                b,
+                SemanticRelationKind::Causes,
+                a,
+                map_prob.clamp(0.65, 0.98),
+                epoch,
+                RelationSource::HumanDirect,
+            );
+            if memory.contradict_relation(a, Some(SemanticRelationKind::Causes), b, epoch) {
+                agm_retracted = true;
+            }
+        }
+        CausalHypothesis::Confounded | CausalHypothesis::Independent => {
+            if memory.contradict_relation(a, Some(SemanticRelationKind::Causes), b, epoch) {
+                agm_retracted = true;
+            }
+            if memory.contradict_relation(b, Some(SemanticRelationKind::Causes), a, epoch) {
+                agm_retracted = true;
+            }
+        }
+    }
+
+    let metrics = bb.metrics();
+    (
+        CausalExperimentOutcome {
+            inferred,
+            map_prob,
+            posterior: post,
+            interventions_used: metrics.total_tool_calls,
+            refused_unsafe_or_offline,
+            agm_retracted_false: agm_retracted,
+        },
+        metrics,
+    )
 }
 
 // =============================================================================

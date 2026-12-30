@@ -8250,6 +8250,381 @@ pub(crate) fn synthesize_hybrid_visual_expr(
     syn
 }
 
+/// Hydra cooperative `K=4` `CognitiveBlackboard` hybrid visual synthesis (`M145`, `R-381`).
+///
+/// Strictly enforces `total_nodes_used <= max_nodes` across 4 diverse peer priors sharing one
+/// canonical 128-bit `grids_semantic_hash` dedup table:
+/// - `!bootstrap_accelerator`: delegates to `synthesize_micro_kernel_blackboard_k4`.
+/// - `bootstrap_accelerator`:
+///   - Wave 0 Peer 0 (`HopfieldDelta`): associative skill probes (`<= 16` nodes when non-empty).
+///   - Wave 0 Peer 1 (`SubgoalWitness`): micro-kernel blackboard probe (`<= 64` on 250 / `40` on 120).
+///   - Wave 0 Peer 2 (`HebbianPrecedes`): `ObjectGraph` structural search over remaining Wave-0 slice.
+///   - Wave 0 Peer 3 (`StructuralSymmetry`): reserved inside Wave-1 cross-peer bridge pool.
+///   - Wave 1: cooperative cross-peer residual chaining (`Micro -> OG`, `OG -> Micro`, `Skill -> Micro`)
+///     across distinct canonical intermediates claimed from `CognitiveBlackboard`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_hybrid_visual_blackboard_k4(
+    train: &[GridPair],
+    reg: &ObjectGraphRegistry,
+    micro_reg: Option<&crate::visual_micro_kernel::MicroKernelRegistry>,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    h_jepa: Option<&HashMap<ConceptId, HJepaMacroPredictor>>,
+    assoc_mem: Option<(&AssociativeMemory, AssociativeSearchConfig)>,
+    max_nodes: usize,
+    max_depth: usize,
+    bootstrap_accelerator: bool,
+) -> (SynthOutput, crate::blackboard::BlackboardMetrics) {
+    use crate::blackboard::{
+        CognitiveBlackboard, PeerId, VerificationProof, VerifiedGridState, VerifiedSolution,
+        canonical_task_key,
+    };
+
+    let Some(mreg) = micro_reg else {
+        let mut bb = CognitiveBlackboard::new(4, max_nodes, None);
+        let syn = synthesize_concept_arc_expr(
+            train,
+            reg,
+            library,
+            proposer,
+            h_jepa,
+            max_nodes,
+            max_depth,
+            false,
+        );
+        let used = syn.nodes_expanded.min(max_nodes);
+        let _ = bb.record_work(PeerId(2), 0, used, syn.candidate_evals);
+        bb.finish_wave(0);
+        return (syn, bb.metrics());
+    };
+
+    if !bootstrap_accelerator {
+        let (ms, _inters, metrics) =
+            crate::visual_micro_kernel::synthesize_micro_kernel_blackboard_k4(
+                train, mreg, library, proposer, assoc_mem, max_nodes, true, true,
+            );
+        let mut attempts: Vec<SynthAttempt> = ms
+            .expr
+            .clone()
+            .into_iter()
+            .map(|expr| SynthAttempt {
+                expr,
+                train_exact: ms.train_exact,
+                train_heuristic: 1.0 - ms.best_acc,
+                skill_invocations: ms.skill_invocations,
+                depth: 1,
+            })
+            .collect();
+        if ms.train_exact {
+            if let Some(alt) = ms.alt_expr {
+                let top_sig = attempts
+                    .first()
+                    .map(|a| a.expr.canonical_signature(0))
+                    .unwrap_or_default();
+                if alt.canonical_signature(0) != top_sig {
+                    attempts.push(SynthAttempt {
+                        expr: alt,
+                        train_exact: true,
+                        train_heuristic: 0.0,
+                        skill_invocations: 0,
+                        depth: 1,
+                    });
+                }
+            }
+        }
+        return (
+            SynthOutput {
+                attempts,
+                nodes_expanded: metrics.total_nodes,
+                candidate_evals: metrics.total_nodes,
+                on_path_states: Vec::new(),
+                off_path_states: Vec::new(),
+            },
+            metrics,
+        );
+    }
+
+    let mut bb = CognitiveBlackboard::new(4, max_nodes, None);
+    let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let total_cells = outputs
+        .iter()
+        .map(|g| g.height * g.width)
+        .sum::<usize>()
+        .max(1) as f32;
+    let same_dims = !train.is_empty()
+        && train
+            .iter()
+            .all(|p| p.input.height == p.output.height && p.input.width == p.output.width);
+
+    // Wave 0 non-overlapping peer budget slices (strictly summing <= max_nodes).
+    let w1_reserve = if max_nodes >= 200 {
+        42usize
+    } else {
+        20usize.min(max_nodes / 5)
+    };
+    let micro_budget = if same_dims {
+        if max_nodes >= 200 {
+            76usize
+        } else {
+            48usize.min(max_nodes / 2)
+        }
+    } else {
+        56usize.min(max_nodes / 3)
+    };
+    let og_budget = max_nodes
+        .saturating_sub(micro_budget + w1_reserve)
+        .min(if max_nodes >= 200 { 132 } else { 52 });
+
+    // --- Wave 0, Peer 1 (SubgoalWitness + Symmetry): micro-kernel portfolio probe ---
+    let (ms_probe, micro_inters, ms_metrics) =
+        crate::visual_micro_kernel::synthesize_micro_kernel_blackboard_k4(
+            train,
+            mreg,
+            library,
+            proposer,
+            assoc_mem,
+            micro_budget,
+            true,
+            !library.programs.is_empty(),
+        );
+    let p1_used = ms_metrics.total_nodes.min(micro_budget);
+    let _ = bb.record_work(PeerId(1), 0, p1_used, p1_used);
+    bb.merge_child_telemetry(ms_metrics.dedup_hits, ms_metrics.cross_peer_compositions);
+    if ms_probe.train_exact {
+        if let Some(ex) = ms_probe.expr.clone() {
+            bb.post_verified_solution(
+                VerifiedSolution {
+                    expr_sig: ex.canonical_signature(0),
+                    peer: PeerId(1),
+                    wave: 0,
+                    expr: ex,
+                    mdl_cost: unfolded_occam_cost(
+                        ms_probe.expr.as_ref().unwrap_or(&ConceptExpr::Var(0)),
+                        library,
+                        0,
+                    ),
+                    skill_invocations: ms_probe.skill_invocations,
+                    depth: 1,
+                    proof: VerificationProof::ExecutionExact,
+                },
+                Some(PeerId(1)),
+            );
+        }
+        if let Some(alt) = ms_probe.alt_expr.clone() {
+            bb.post_verified_solution(
+                VerifiedSolution {
+                    expr_sig: alt.canonical_signature(0),
+                    peer: PeerId(1),
+                    wave: 0,
+                    mdl_cost: unfolded_occam_cost(&alt, library, 0) + 0.01,
+                    expr: alt,
+                    skill_invocations: 0,
+                    depth: 1,
+                    proof: VerificationProof::ExecutionExact,
+                },
+                Some(PeerId(1)),
+            );
+        }
+    }
+    let mut bridge_seeds: Vec<(ConceptExpr, Vec<Grid>, usize)> = Vec::new();
+    for (m_expr, m_grids, m_acc) in micro_inters {
+        if m_acc >= 1.0 - 1e-6 || m_grids == inputs {
+            continue;
+        }
+        let prog_sc = crate::visual_micro_kernel::compose_progress_score(
+            &m_expr, &m_grids, &inputs, &outputs, m_acc, library,
+        );
+        if bb.post_verified_grid_state(VerifiedGridState {
+            state_hash: hash_grid_batch_128(&m_grids),
+            peer: PeerId(1),
+            wave: 0,
+            mdl_cost: unfolded_occam_cost(&m_expr, library, 0),
+            expr: m_expr.clone(),
+            grids: m_grids.clone(),
+            progress_score: prog_sc,
+            proof: VerificationProof::MonotoneProgress {
+                score_bps: (prog_sc.clamp(0.0, 1.0) * 10_000.0) as u32,
+            },
+        }) && bridge_seeds.len() < 2
+        {
+            bridge_seeds.push((m_expr, m_grids, 1));
+        }
+    }
+
+    // --- Wave 0, Peer 2 (HebbianPrecedes / Structural OG): ObjectGraph search ---
+    let mut og_fallback: Vec<SynthAttempt> = Vec::new();
+    if og_budget > 0 && bb.remaining_budget() > 0 && !bb.has_exact_solution() {
+        let b2 = og_budget.min(bb.remaining_budget());
+        let og_syn = synthesize_concept_arc_expr_with_micro(
+            train,
+            reg,
+            Some(mreg),
+            library,
+            proposer,
+            h_jepa,
+            assoc_mem,
+            b2,
+            max_depth,
+            false,
+            &bridge_seeds,
+        );
+        let p2_used = og_syn.nodes_expanded.min(b2);
+        let _ = bb.record_work(PeerId(2), 0, p2_used, og_syn.candidate_evals);
+        for att in og_syn.attempts {
+            if att.train_exact {
+                let cost = unfolded_occam_cost(&att.expr, library, 0);
+                bb.post_verified_solution(
+                    VerifiedSolution {
+                        expr_sig: att.expr.canonical_signature(0),
+                        peer: PeerId(2),
+                        wave: 0,
+                        expr: att.expr,
+                        mdl_cost: cost,
+                        skill_invocations: att.skill_invocations,
+                        depth: att.depth,
+                        proof: VerificationProof::ExecutionExact,
+                    },
+                    Some(PeerId(2)),
+                );
+            } else {
+                og_fallback.push(att);
+            }
+        }
+    }
+    bb.finish_wave(0);
+
+    // --- Wave 1 (Cooperative Cross-Peer Residual Composition): Peer 0 + Peer 3 ---
+    if !bb.has_exact_solution() && bb.remaining_budget() >= 12 {
+        let tops = bb.top_verified_intermediates(4);
+        for (idx, state) in tops.into_iter().take(2).enumerate() {
+            if bb.has_exact_solution() || bb.remaining_budget() < 12 {
+                break;
+            }
+            let worker = if idx % 2 == 0 { PeerId(3) } else { PeerId(0) };
+            let ckey = canonical_task_key(
+                "hyb_w1",
+                &format!("{:x}:{:x}", state.state_hash.0, state.state_hash.1),
+            );
+            if !bb.claim_task(worker, ckey, 1) {
+                continue;
+            }
+            let rem = bb.remaining_budget().min(28);
+            let res_train: Vec<GridPair> = state
+                .grids
+                .iter()
+                .cloned()
+                .zip(train.iter())
+                .map(|(input, p)| GridPair {
+                    input,
+                    output: p.output.clone(),
+                })
+                .collect();
+            let (res_ms, _, r_m) =
+                crate::visual_micro_kernel::synthesize_micro_kernel_blackboard_k4(
+                    &res_train, mreg, library, proposer, assoc_mem, rem, false, true,
+                );
+            bb.merge_child_telemetry(r_m.dedup_hits, r_m.cross_peer_compositions);
+            let used = res_ms.nodes_used.min(rem);
+            let _ = bb.record_work(worker, 1, used, used);
+            if res_ms.train_exact {
+                if let Some(r_expr) = res_ms.expr {
+                    let composed = ConceptExpr::Compose {
+                        first: Box::new(state.expr.clone()),
+                        second: Box::new(r_expr),
+                    };
+                    let cost = unfolded_occam_cost(&composed, library, 0);
+                    let sk = expr_skill_ids(&composed, library).len();
+                    bb.post_verified_solution(
+                        VerifiedSolution {
+                            expr_sig: composed.canonical_signature(0),
+                            peer: worker,
+                            wave: 1,
+                            expr: composed,
+                            mdl_cost: cost,
+                            skill_invocations: sk,
+                            depth: 2,
+                            proof: VerificationProof::ExecutionExact,
+                        },
+                        Some(state.peer),
+                    );
+                }
+            }
+        }
+        // Leftover budget: deep micro-kernel pass on Peer 3.
+        if !bb.has_exact_solution() && bb.remaining_budget() >= 12 {
+            let rem = bb.remaining_budget().min(64);
+            let (ms_deep, _, d_m) =
+                crate::visual_micro_kernel::synthesize_micro_kernel_blackboard_k4(
+                    train, mreg, library, proposer, assoc_mem, rem, true, true,
+                );
+            let used = d_m.total_nodes.min(rem);
+            let _ = bb.record_work(PeerId(3), 1, used, used);
+            bb.merge_child_telemetry(d_m.dedup_hits, d_m.cross_peer_compositions);
+            if ms_deep.train_exact {
+                if let Some(mexpr) = ms_deep.expr {
+                    let cost = unfolded_occam_cost(&mexpr, library, 0);
+                    bb.post_verified_solution(
+                        VerifiedSolution {
+                            expr_sig: mexpr.canonical_signature(0),
+                            peer: PeerId(3),
+                            wave: 1,
+                            expr: mexpr,
+                            mdl_cost: cost,
+                            skill_invocations: ms_deep.skill_invocations,
+                            depth: 2,
+                            proof: VerificationProof::ExecutionExact,
+                        },
+                        Some(PeerId(3)),
+                    );
+                }
+            }
+        }
+        bb.finish_wave(1);
+    }
+
+    let _ = total_cells;
+    let metrics = bb.metrics();
+    let sols = bb.synthesize_deterministic_solutions();
+    let attempts: Vec<SynthAttempt> = if !sols.is_empty() {
+        sols.into_iter()
+            .take(2)
+            .map(|s| SynthAttempt {
+                expr: s.expr,
+                train_exact: true,
+                train_heuristic: 0.0,
+                skill_invocations: s.skill_invocations,
+                depth: s.depth,
+            })
+            .collect()
+    } else if !og_fallback.is_empty() {
+        og_fallback.into_iter().take(2).collect()
+    } else {
+        ms_probe
+            .expr
+            .into_iter()
+            .map(|expr| SynthAttempt {
+                expr,
+                train_exact: false,
+                train_heuristic: 1.0 - ms_probe.best_acc,
+                skill_invocations: ms_probe.skill_invocations,
+                depth: 1,
+            })
+            .collect()
+    };
+
+    (
+        SynthOutput {
+            attempts,
+            nodes_expanded: metrics.total_nodes,
+            candidate_evals: metrics.total_nodes,
+            on_path_states: Vec::new(),
+            off_path_states: Vec::new(),
+        },
+        metrics,
+    )
+}
+
 type OgSingleTaskEval = (usize, usize, bool, usize, usize, OgTaskOutcome);
 
 struct OgEvalArmSpec<'a> {

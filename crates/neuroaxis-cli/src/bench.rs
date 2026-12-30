@@ -1884,6 +1884,41 @@ pub(crate) fn run_tom_bench_cli(args: &[String]) -> Result<(), String> {
 }
 
 
+pub(crate) fn run_blackboard_bench_cli(args: &[String]) -> Result<(), String> {
+    let json_out = parse_optional_path_flag(args, "--json")?;
+    let corpus_dir = parse_optional_path_flag(args, "--corpus-dir")?;
+    let strict_gates = args.iter().any(|a| a == "--strict-gates");
+    let seed = parse_usize_flag(args, "--seed", 145)? as u64;
+    let cfg = neuroaxis_workspace::BlackboardBenchConfig {
+        seed,
+        corpus_dir,
+        strict_gates,
+    };
+    let report = neuroaxis_workspace::run_blackboard_bench(&cfg)?;
+    neuroaxis_workspace::print_blackboard_bench_report(&report);
+
+    if let Some(out_path) = json_out {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        let body = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("failed to serialize report: {e}"))?;
+        fs::write(&out_path, body)
+            .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+        println!(
+            "Wrote M145 blackboard benchmark JSON to {}",
+            out_path.display()
+        );
+    }
+    if strict_gates && !report.all_gates_passed {
+        return Err("M145 blackboard strict gates failed".to_string());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_social_abstract_bench_cli(args: &[String]) -> Result<(), String> {
     let json_out = parse_optional_path_flag(args, "--json")?;
     let strict_gates = args.iter().any(|a| a == "--strict-gates");

@@ -6247,6 +6247,580 @@ pub(crate) fn synthesize_micro_kernel_with_intermediates_opts(
     (best, saved_inter)
 }
 
+/// Hydra cooperative `K=4` `CognitiveBlackboard` micro-kernel portfolio search (`M145`, `R-381`).
+///
+/// Strictly enforces `total_nodes_used <= max_nodes` across 4 diverse peer priors sharing one
+/// canonical 128-bit `grids_semantic_hash` dedup table inside [`crate::blackboard::CognitiveBlackboard`]:
+/// - Peer 0 (`HopfieldDelta`): Hopfield/CSLS skills + Wake analogical episodes (0 cost when empty).
+/// - Peer 1 (`SubgoalWitness`): deductive single-stage witness mask factoring.
+/// - Peer 2 (`HebbianPrecedes`): alternate-budget 2-hop composition seed candidates.
+/// - Peer 3 (`StructuralSymmetry`): symmetry, periodic tile, subgrid, resample & slide candidates.
+///
+/// Wave 1 performs deterministic cross-peer residual composition over deduplicated Wave-0 states.
+pub(crate) type MicroBlackboardOutput = (
+    MicroSynthResult,
+    Vec<(ConceptExpr, Vec<Grid>, f32)>,
+    crate::blackboard::BlackboardMetrics,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn synthesize_micro_kernel_blackboard_k4(
+    train: &[GridPair],
+    reg: &MicroKernelRegistry,
+    library: &ConceptProgramLibrary,
+    proposer: Option<&JepaProgramProposer>,
+    assoc_mem: Option<(&AssociativeMemory, AssociativeSearchConfig)>,
+    max_nodes: usize,
+    allow_compose: bool,
+    allow_p0_skills: bool,
+) -> MicroBlackboardOutput {
+    use crate::blackboard::{
+        BlackboardMetrics, CognitiveBlackboard, PeerId, VerificationProof, VerifiedGridState,
+        VerifiedSolution, canonical_task_key,
+    };
+
+    if train.is_empty() || max_nodes == 0 {
+        return (
+            MicroSynthResult {
+                expr: None,
+                alt_expr: None,
+                train_exact: false,
+                best_acc: 0.0,
+                nodes_used: 0,
+                skill_invocations: 0,
+            },
+            Vec::new(),
+            BlackboardMetrics {
+                k_peers: 4,
+                ..BlackboardMetrics::default()
+            },
+        );
+    }
+
+    let same_dims = train
+        .iter()
+        .all(|p| p.input.height == p.output.height && p.input.width == p.output.width);
+    if !same_dims {
+        let mut bb = CognitiveBlackboard::new(4, max_nodes, None);
+        let res = synthesize_micro_vardim_expr(
+            train, reg, library, proposer, assoc_mem, None, max_nodes,
+        );
+        let used = res.nodes_used.min(max_nodes);
+        let _ = bb.record_work(PeerId(1), 0, used, used);
+        bb.finish_wave(0);
+        return (res, Vec::new(), bb.metrics());
+    }
+
+    let inputs: Vec<Grid> = train.iter().map(|p| p.input.clone()).collect();
+    let outputs: Vec<Grid> = train.iter().map(|p| p.output.clone()).collect();
+    let total_cells = grid_total_cells(&outputs).max(1) as f32;
+    let mut bb = CognitiveBlackboard::new(4, max_nodes, None);
+    let mut best_partial: Option<(ConceptExpr, f32, usize)> = None;
+    let mut record_partial = |expr: ConceptExpr, acc: f32, sk: usize| {
+        if best_partial
+            .as_ref()
+            .is_none_or(|(_, ba, _)| acc > *ba + 1e-5)
+        {
+            best_partial = Some((expr, acc, sk));
+        }
+    };
+
+    // Wave 0 Peer 1 gets K=1's exact Stage-1 discovery budget; Peer 0 & Peer 3 only spend up to
+    // `p1_used.min(12)` on misses so they never bloat critical path or waste nodes on fast hits.
+    let has_skills = allow_p0_skills && !library.programs.is_empty();
+    let has_ep = allow_p0_skills
+        && assoc_mem.is_some_and(|(m, c)| c.enabled && m.hopfield_step_bank().episode_count() > 0);
+    let stage1_budget = if allow_compose {
+        (max_nodes * 45 / 100).max(36).min(max_nodes)
+    } else {
+        max_nodes
+    };
+
+    let root_q512: Option<Vec<f32>> = assoc_mem
+        .filter(|(m, c)| c.enabled && !m.hopfield_step_bank().is_empty())
+        .map(|_| encode_residual_512d(&inputs, &outputs));
+
+    // --- Wave 0, Peer 1 (SubgoalWitness): primary single-stage witness mask factoring FIRST ---
+    let mut saved_inters: Vec<(ConceptExpr, Vec<Grid>, f32)> = Vec::new();
+    let mut p1_used = 0usize;
+    if stage1_budget > 0 && bb.remaining_budget() > 0 {
+        let b1 = stage1_budget.min(bb.remaining_budget());
+        let (p1_res, p1_inters) = synthesize_micro_single_stage(
+            train,
+            reg,
+            library,
+            proposer,
+            assoc_mem,
+            None,
+            b1,
+            allow_p0_skills,
+            root_q512.as_deref(),
+        );
+        p1_used = p1_res.nodes_used.min(b1);
+        let _ = bb.record_work(PeerId(1), 0, p1_used, p1_used);
+        if p1_res.train_exact {
+            if let Some(ex) = p1_res.expr {
+                let cost = unfolded_micro_cost(&ex, library, 0) as f32;
+                bb.post_verified_solution(
+                    VerifiedSolution {
+                        expr_sig: ex.canonical_signature(0),
+                        peer: PeerId(1),
+                        wave: 0,
+                        expr: ex,
+                        mdl_cost: cost,
+                        skill_invocations: p1_res.skill_invocations,
+                        depth: 1,
+                        proof: VerificationProof::ExecutionExact,
+                    },
+                    Some(PeerId(1)),
+                );
+            }
+        } else if let Some(ex) = p1_res.expr {
+            record_partial(ex, p1_res.best_acc, p1_res.skill_invocations);
+        }
+        for (expr, grids, acc) in p1_inters {
+            let prog_sc =
+                compose_progress_score(&expr, &grids, &inputs, &outputs, acc, library);
+            bb.post_verified_grid_state(VerifiedGridState {
+                state_hash: grids_semantic_hash(&grids),
+                peer: PeerId(1),
+                wave: 0,
+                mdl_cost: unfolded_micro_cost(&expr, library, 0) as f32,
+                expr: expr.clone(),
+                grids: grids.clone(),
+                progress_score: prog_sc,
+                proof: VerificationProof::MonotoneProgress {
+                    score_bps: (prog_sc.clamp(0.0, 1.0) * 10_000.0) as u32,
+                },
+            });
+            saved_inters.push((expr, grids, acc));
+        }
+    }
+
+    let p0_cap = if !bb.has_exact_solution() && (has_skills || has_ep) {
+        p1_used.min(12).min(bb.remaining_budget())
+    } else {
+        0
+    };
+    let p3_cap = if !bb.has_exact_solution() && max_nodes >= 40 {
+        p1_used.min(12).min(bb.remaining_budget())
+    } else {
+        0
+    };
+
+    // --- Wave 0, Peer 0 (HopfieldDelta): associative skills + Wake episodes ---
+    if p0_cap > 0 {
+        let mut p0_used = 0usize;
+        if let Some((am, acfg)) =
+            assoc_mem.filter(|(m, c)| c.enabled && !m.hopfield_step_bank().is_empty())
+        {
+            let active_ms_skills: HashSet<ConceptId> = library
+                .programs
+                .iter()
+                .filter(|p| {
+                    p.status != AbstractionStatus::Retired
+                        && (p.arity == 1 || p.arity == 2)
+                        && expr_uses_only_micro_and_skills(&p.body, reg, library)
+                })
+                .map(|p| p.concept_id)
+                .collect();
+            let cmodes = infer_witness_color_modes(train);
+            if let Some(ref rq) = root_q512 {
+                let ar =
+                    retrieve_associative_operators(am, rq, None, Some(&active_ms_skills), acfg);
+                for (cid, _) in ar.top_skills.into_iter().take(4) {
+                    if p0_used >= p0_cap || bb.remaining_budget() == 0 {
+                        break;
+                    }
+                    let Some(prog) = library.get(cid) else {
+                        continue;
+                    };
+                    if prog.support == 0 {
+                        continue;
+                    }
+                    let expr = if prog.arity == 1 {
+                        ConceptExpr::Call {
+                            concept: prog.concept_id,
+                            args: vec![ConceptExpr::Var(0)],
+                        }
+                    } else if let Some(&cm) = cmodes.first() {
+                        ConceptExpr::Call {
+                            concept: prog.concept_id,
+                            args: vec![
+                                ConceptExpr::Var(0),
+                                ConceptExpr::Const(ConceptValue::Int(cm)),
+                            ],
+                        }
+                    } else {
+                        continue;
+                    };
+                    let tkey = canonical_task_key("mk_expr", &expr.canonical_signature(0));
+                    if !bb.claim_task(PeerId(0), tkey, 0) {
+                        continue;
+                    }
+                    if !bb.record_work(PeerId(0), 0, 1, 1) {
+                        break;
+                    }
+                    p0_used += 1;
+                    let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) else {
+                        bb.mark_dead_end(PeerId(0), tkey, 0);
+                        continue;
+                    };
+                    if preds == inputs {
+                        bb.mark_dead_end(PeerId(0), tkey, 0);
+                        continue;
+                    }
+                    let sk = expr_count_skills(&expr, library);
+                    if preds == outputs {
+                        let cost = unfolded_micro_cost(&expr, library, 0) as f32;
+                        bb.post_verified_solution(
+                            VerifiedSolution {
+                                expr_sig: expr.canonical_signature(0),
+                                peer: PeerId(0),
+                                wave: 0,
+                                expr,
+                                mdl_cost: cost,
+                                skill_invocations: sk,
+                                depth: 1,
+                                proof: VerificationProof::ExecutionExact,
+                            },
+                            Some(PeerId(0)),
+                        );
+                        break;
+                    }
+                    let same_m = preds
+                        .iter()
+                        .zip(&outputs)
+                        .all(|(m, o)| m.height == o.height && m.width == o.width);
+                    if same_m {
+                        let acc = grid_matches_count(&preds, &outputs) as f32 / total_cells;
+                        record_partial(expr.clone(), acc, sk);
+                        let prog_sc = compose_progress_score(
+                            &expr, &preds, &inputs, &outputs, acc, library,
+                        );
+                        if prog_sc > 0.45 {
+                            bb.post_verified_grid_state(VerifiedGridState {
+                                state_hash: grids_semantic_hash(&preds),
+                                peer: PeerId(0),
+                                wave: 0,
+                                mdl_cost: unfolded_micro_cost(&expr, library, 0) as f32,
+                                expr,
+                                grids: preds,
+                                progress_score: prog_sc,
+                                proof: VerificationProof::MonotoneProgress {
+                                    score_bps: (prog_sc.clamp(0.0, 1.0) * 10_000.0) as u32,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            if !bb.has_exact_solution() && has_ep && p0_used < p0_cap {
+                if let Some(ref rq) = root_q512 {
+                    let ep_hits = retrieve_associative_episodes(am, rq, acfg, 4);
+                    for (ep_expr, _, raw_cos) in ep_hits {
+                        if raw_cos < 0.72 || p0_used >= p0_cap || bb.remaining_budget() == 0 {
+                            break;
+                        }
+                        if !expr_uses_only_micro_and_skills(&ep_expr, reg, library) {
+                            continue;
+                        }
+                        for vexpr in
+                            instantiate_micro_episode_variants(&ep_expr, reg, &cmodes, 2)
+                        {
+                            if p0_used >= p0_cap || bb.remaining_budget() == 0 {
+                                break;
+                            }
+                            let tkey =
+                                canonical_task_key("mk_expr", &vexpr.canonical_signature(0));
+                            if !bb.claim_task(PeerId(0), tkey, 0)
+                                || !bb.record_work(PeerId(0), 0, 1, 1)
+                            {
+                                continue;
+                            }
+                            p0_used += 1;
+                            let Some(preds) =
+                                eval_grid_expr_batch(&vexpr, &inputs, reg, library)
+                            else {
+                                continue;
+                            };
+                            if preds == inputs {
+                                continue;
+                            }
+                            let sk = expr_count_skills(&vexpr, library);
+                            if preds == outputs {
+                                let cost = unfolded_micro_cost(&vexpr, library, 0) as f32;
+                                bb.post_verified_solution(
+                                    VerifiedSolution {
+                                        expr_sig: vexpr.canonical_signature(0),
+                                        peer: PeerId(0),
+                                        wave: 0,
+                                        expr: vexpr,
+                                        mdl_cost: cost,
+                                        skill_invocations: sk,
+                                        depth: 1,
+                                        proof: VerificationProof::ExecutionExact,
+                                    },
+                                    Some(PeerId(0)),
+                                );
+                                break;
+                            }
+                            let same_m = preds
+                                .iter()
+                                .zip(&outputs)
+                                .all(|(m, o)| m.height == o.height && m.width == o.width);
+                            if same_m {
+                                let acc =
+                                    grid_matches_count(&preds, &outputs) as f32 / total_cells;
+                                record_partial(vexpr.clone(), acc, sk);
+                                let prog_sc = compose_progress_score(
+                                    &vexpr, &preds, &inputs, &outputs, acc, library,
+                                );
+                                if prog_sc > 0.45 {
+                                    bb.post_verified_grid_state(VerifiedGridState {
+                                        state_hash: grids_semantic_hash(&preds),
+                                        peer: PeerId(0),
+                                        wave: 0,
+                                        mdl_cost: unfolded_micro_cost(&vexpr, library, 0) as f32,
+                                        expr: vexpr,
+                                        grids: preds,
+                                        progress_score: prog_sc,
+                                        proof: VerificationProof::MonotoneProgress {
+                                            score_bps: (prog_sc.clamp(0.0, 1.0) * 10_000.0) as u32,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Wave 0, Peer 3 (StructuralSymmetry): fast symmetry/periodic/slide/subgrid probes ---
+    if !bb.has_exact_solution() && p3_cap > 0 {
+        let nz_cid = reg.cid(VisualMicroOp::MaskNonZero);
+        let paint_cid = reg.cid(VisualMicroOp::GridPaintMask);
+        let sym_cid = reg.cid(VisualMicroOp::MaskSymmetryAxis);
+        let per_cid = reg.cid(VisualMicroOp::GridPeriodicTile);
+        let slide_cid = reg.cid(VisualMicroOp::GridSlideMask);
+        let cmodes = infer_witness_color_modes(train);
+        let cm0 = cmodes.first().copied().unwrap_or(-1);
+        let mut p3_cands: Vec<ConceptExpr> = Vec::new();
+        for mode in [0i64, 2] {
+            p3_cands.push(ConceptExpr::Call {
+                concept: per_cid,
+                args: vec![ConceptExpr::Var(0), ConceptExpr::Const(ConceptValue::Int(mode))],
+            });
+        }
+        for ax in 0..=4i64 {
+            for &cm in cmodes.iter().take(2) {
+                p3_cands.push(ConceptExpr::Call {
+                    concept: paint_cid,
+                    args: vec![
+                        ConceptExpr::Var(0),
+                        ConceptExpr::Call {
+                            concept: sym_cid,
+                            args: vec![
+                                ConceptExpr::Call {
+                                    concept: nz_cid,
+                                    args: vec![ConceptExpr::Var(0)],
+                                },
+                                ConceptExpr::Const(ConceptValue::Int(ax)),
+                            ],
+                        },
+                        ConceptExpr::Const(ConceptValue::Int(cm)),
+                    ],
+                });
+            }
+        }
+        for dir in 0..12i64 {
+            p3_cands.push(ConceptExpr::Call {
+                concept: slide_cid,
+                args: vec![
+                    ConceptExpr::Var(0),
+                    ConceptExpr::Call {
+                        concept: nz_cid,
+                        args: vec![ConceptExpr::Var(0)],
+                    },
+                    ConceptExpr::Const(ConceptValue::Int(dir)),
+                ],
+            });
+        }
+        let _ = cm0;
+        let mut p3_used = 0usize;
+        for expr in p3_cands {
+            if p3_used >= p3_cap || bb.remaining_budget() == 0 {
+                break;
+            }
+            let tkey = canonical_task_key("mk_expr", &expr.canonical_signature(0));
+            if !bb.claim_task(PeerId(3), tkey, 0) || !bb.record_work(PeerId(3), 0, 1, 1) {
+                continue;
+            }
+            p3_used += 1;
+            let Some(preds) = eval_grid_expr_batch(&expr, &inputs, reg, library) else {
+                bb.mark_dead_end(PeerId(3), tkey, 0);
+                continue;
+            };
+            if preds == inputs {
+                bb.mark_dead_end(PeerId(3), tkey, 0);
+                continue;
+            }
+            let sk = expr_count_skills(&expr, library);
+            if preds == outputs {
+                let cost = unfolded_micro_cost(&expr, library, 0) as f32;
+                bb.post_verified_solution(
+                    VerifiedSolution {
+                        expr_sig: expr.canonical_signature(0),
+                        peer: PeerId(3),
+                        wave: 0,
+                        expr,
+                        mdl_cost: cost,
+                        skill_invocations: sk,
+                        depth: 1,
+                        proof: VerificationProof::ExecutionExact,
+                    },
+                    Some(PeerId(3)),
+                );
+                break;
+            }
+            let same_m = preds
+                .iter()
+                .zip(&outputs)
+                .all(|(m, o)| m.height == o.height && m.width == o.width);
+            if same_m {
+                let acc = grid_matches_count(&preds, &outputs) as f32 / total_cells;
+                record_partial(expr.clone(), acc, sk);
+                let prog_sc =
+                    compose_progress_score(&expr, &preds, &inputs, &outputs, acc, library);
+                if prog_sc > 0.45 {
+                    bb.post_verified_grid_state(VerifiedGridState {
+                        state_hash: grids_semantic_hash(&preds),
+                        peer: PeerId(3),
+                        wave: 0,
+                        mdl_cost: unfolded_micro_cost(&expr, library, 0) as f32,
+                        expr,
+                        grids: preds,
+                        progress_score: prog_sc,
+                        proof: VerificationProof::MonotoneProgress {
+                            score_bps: (prog_sc.clamp(0.0, 1.0) * 10_000.0) as u32,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    bb.finish_wave(0);
+
+    // --- Wave 1 (Cooperative Cross-Peer Composition): Peers 0..3 claim distinct Wave-0 states ---
+    if !bb.has_exact_solution() && allow_compose && bb.remaining_budget() >= 12 {
+        let tops = bb.top_verified_intermediates(6);
+        let branch_cnt = tops.len().clamp(1, 4);
+        let per_branch = (bb.remaining_budget() / branch_cnt).max(16);
+        for (bi, state) in tops.into_iter().take(4).enumerate() {
+            if bb.has_exact_solution() || bb.remaining_budget() == 0 {
+                break;
+            }
+            let worker_peer = PeerId(((bi + 2) % 4) as u8);
+            let claim_k = canonical_task_key(
+                "mk_w1_mid",
+                &format!("{:x}:{:x}", state.state_hash.0, state.state_hash.1),
+            );
+            if !bb.claim_task(worker_peer, claim_k, 1) {
+                continue;
+            }
+            let rem = per_branch.min(bb.remaining_budget());
+            if rem < 4 {
+                break;
+            }
+            let mid_train: Vec<GridPair> = state
+                .grids
+                .iter()
+                .cloned()
+                .zip(outputs.iter().cloned())
+                .map(|(input, output)| GridPair { input, output })
+                .collect();
+            let tail_prev = expr_tail_concept(&state.expr);
+            let (sub, _) = synthesize_micro_single_stage(
+                &mid_train,
+                reg,
+                library,
+                proposer,
+                assoc_mem,
+                tail_prev,
+                rem,
+                allow_p0_skills,
+                None,
+            );
+            let used = sub.nodes_used.min(rem);
+            let _ = bb.record_work(worker_peer, 1, used, used);
+            if let Some(second_expr) = sub.expr {
+                let composed = ConceptExpr::Compose {
+                    first: Box::new(state.expr.clone()),
+                    second: Box::new(second_expr),
+                };
+                let sk = expr_count_skills(&composed, library);
+                if sub.train_exact {
+                    let cost = unfolded_micro_cost(&composed, library, 0) as f32;
+                    bb.post_verified_solution(
+                        VerifiedSolution {
+                            expr_sig: composed.canonical_signature(0),
+                            peer: worker_peer,
+                            wave: 1,
+                            expr: composed,
+                            mdl_cost: cost,
+                            skill_invocations: sk,
+                            depth: 2,
+                            proof: VerificationProof::ExecutionExact,
+                        },
+                        Some(state.peer),
+                    );
+                } else {
+                    record_partial(composed, sub.best_acc, sk);
+                }
+            }
+        }
+        bb.finish_wave(1);
+    }
+
+    let metrics = bb.metrics();
+    let sols = bb.synthesize_deterministic_solutions();
+    if let Some(top) = sols.first() {
+        let alt = sols.get(1).map(|s| s.expr.clone());
+        return (
+            MicroSynthResult {
+                expr: Some(top.expr.clone()),
+                alt_expr: alt,
+                train_exact: true,
+                best_acc: 1.0,
+                nodes_used: metrics.total_nodes,
+                skill_invocations: top.skill_invocations,
+            },
+            saved_inters,
+            metrics,
+        );
+    }
+
+    let (expr, best_acc, skill_invocations) = match best_partial {
+        Some((e, a, s)) => (Some(e), a, s),
+        None => (None, 0.0, 0),
+    };
+    (
+        MicroSynthResult {
+            expr,
+            alt_expr: None,
+            train_exact: false,
+            best_acc,
+            nodes_used: metrics.total_nodes,
+            skill_invocations,
+        },
+        saved_inters,
+        metrics,
+    )
+}
+
 /// Instantiates clean literal-color/direction variants of a Hopfield-retrieved Wake `ConceptExpr`
 /// (`M141-3`, Gentner Structure-Mapping `R-372`, strictly bounded to `<= max_variants`).
 pub(crate) fn instantiate_micro_episode_variants(

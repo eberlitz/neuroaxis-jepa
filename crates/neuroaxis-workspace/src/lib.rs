@@ -3,6 +3,8 @@
 
 pub mod audio_dual_stream;
 pub mod audio_spatial;
+pub mod blackboard;
+pub mod blackboard_bench;
 pub mod brain_code_bench;
 pub mod camera;
 pub mod code_brain;
@@ -116,6 +118,15 @@ pub mod web_cockpit;
 pub mod wernicke;
 pub mod world_model;
 
+pub use blackboard::{
+    BlackboardEvidence, BlackboardMetrics, CognitiveBlackboard, ContradictionFlag, PeerId,
+    PeerPriorKind, VerificationProof, VerifiedGridState, VerifiedSolution, canonical_task_key,
+    score_critical_path_eig,
+};
+pub use blackboard_bench::{
+    BlackboardBenchConfig, BlackboardBenchReport, BlackboardDomainAb,
+    print_blackboard_bench_report, run_blackboard_bench,
+};
 pub use style_consolidation::{
     FtpoTrainConfig, FtpoTrainReport, ches_token_cosine, train_ftpo_guardrail_lora,
 };

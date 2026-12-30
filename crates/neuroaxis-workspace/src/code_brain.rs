@@ -12,14 +12,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use neuroaxis_core::LanguageTag;
 use neuroaxis_core::epistemic::SelfModel;
 use neuroaxis_core::thought_ir::{
     AffectToneHint, THOUGHT_IR_SCHEMA_VERSION, ThoughtIR, ThoughtNode, ThoughtSpeechAct,
 };
+use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
+use crate::blackboard::{
+    BlackboardEvidence, BlackboardMetrics, CognitiveBlackboard, ContradictionFlag, PeerId,
+    VerificationProof, canonical_task_key, score_critical_path_eig,
+};
 use crate::code_eye::RepoStructuralIndex;
 
 /// Hard dlPFC-inspired working-memory slot limit for foveated code inspection.
@@ -1175,6 +1181,579 @@ impl CodeBrain {
             used_sleep_schema,
         }
     }
+
+    /// Hydra cooperative `K`-peer `CognitiveBlackboard` diagnosis (`M145`, `R-381`).
+    ///
+    /// Executes independent read-only saccades (`ReadSpan`, `VerifySymbol`, `TraceCallers`) across
+    /// parallel wave slots with canonical task-hash dedup and critical-path `EIG` ranking. Zero
+    /// soft peer chatter: peers post only oracle-verified [`BlackboardEvidence`] and
+    /// [`ContradictionFlag`]s over an immutable `Arc<AssociativeMemory>` snapshot; Peer `0`
+    /// resolves AGM supersessions deterministically and commits once into `self.fovea`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diagnose_and_plan_blackboard(
+        &mut self,
+        lang: CodeLangKind,
+        repo: &RepoStructuralIndex,
+        files: &BTreeMap<String, String>,
+        task_prompt: &str,
+        requested_api: Option<&str>,
+        oracle_result: &OracleRunResult,
+        k_peers: usize,
+        memory_snapshot: Option<Arc<AssociativeMemory>>,
+    ) -> CodeBrainBlackboardOutcome {
+        if k_peers <= 1 {
+            let plan = self.diagnose_and_plan(
+                lang,
+                repo,
+                files,
+                task_prompt,
+                requested_api,
+                oracle_result,
+            );
+            let probes = plan.probes_used;
+            return CodeBrainBlackboardOutcome {
+                plan,
+                metrics: BlackboardMetrics {
+                    k_peers: 1,
+                    total_nodes: probes,
+                    total_tool_calls: probes,
+                    critical_path_depth: probes,
+                    peer_work: [probes, 0, 0, 0],
+                    ..BlackboardMetrics::default()
+                },
+            };
+        }
+
+        self.reset_task_fovea();
+        let k = k_peers.clamp(2, 4);
+        let max_probe_budget = 8usize;
+        let mut bb = CognitiveBlackboard::new(k, max_probe_budget, memory_snapshot);
+        let mut probe_trace: Vec<CodeSaccadeAction> = Vec::new();
+        let mut agm_retractions = 0usize;
+        let mut used_sleep_schema = false;
+
+        // Wave 0: Peer 0 runs oracle check; Peer 1 verifies requested API in parallel (if any);
+        // Peer 2 pre-foveates diagnostic line span; Peer 3 traces callers from diagnostic file.
+        let run_key = canonical_task_key("code_probe", "run_test");
+        if bb.claim_task(PeerId(0), run_key, 0) && bb.record_tool_probe(PeerId(0), 0, 1) {
+            probe_trace.push(CodeSaccadeAction::RunTest);
+        }
+
+        let mut req_api_outcome: Option<ApiVerificationOutcome> = None;
+        if let Some(api_name) = requested_api {
+            let key = canonical_task_key("code_verify", api_name);
+            let peer = PeerId((1 % k) as u8);
+            if bb.claim_task(peer, key, 0) && bb.record_tool_probe(peer, 0, 1) {
+                let (outcome, saccade) =
+                    self.verify_or_foveate_symbol(api_name, None, repo, files);
+                if let Some(act) = saccade {
+                    probe_trace.push(act);
+                }
+                if let ApiVerificationOutcome::VerifiedInFovea(ref sig) = outcome {
+                    bb.post_evidence(BlackboardEvidence {
+                        key,
+                        peer,
+                        wave: 0,
+                        concepts: Vec::new(),
+                        confidence: 0.95,
+                        provenance: format!("verify:{}:{}", sig.file_path, sig.symbol),
+                        proof: VerificationProof::OracleVerified,
+                    });
+                }
+                req_api_outcome = Some(outcome);
+            }
+        }
+
+        if let (Some(api_name), Some(ApiVerificationOutcome::UnknownAbstain { .. })) =
+            (requested_api, req_api_outcome.as_ref())
+        {
+            bb.finish_wave(0);
+            let ir = ThoughtIR {
+                schema_version: THOUGHT_IR_SCHEMA_VERSION,
+                speech_act: ThoughtSpeechAct::Abstain,
+                target_lang: LanguageTag::en(),
+                listener_id: None,
+                nodes: vec![ThoughtNode::EpistemicState {
+                    known: false,
+                    uncertainty: 0.95,
+                    gap: Some(format!("unknown api symbol {api_name}")),
+                }],
+                verbatim_spans: vec![api_name.to_string()],
+                affect_tone_hint: AffectToneHint::default(),
+                expected_polarity: None,
+                epoch: self.fovea.epoch,
+            };
+            return CodeBrainBlackboardOutcome {
+                plan: CodeBrainPlan {
+                    thought_ir: ir,
+                    target_file: None,
+                    target_symbol: None,
+                    op: "abstain_unknown_api".to_string(),
+                    contract: format!("refuse to invent nonexistent symbol {api_name}"),
+                    abstained: true,
+                    probes_used: bb.metrics().total_tool_calls,
+                    probe_trace,
+                    agm_retractions,
+                    max_fovea_slots: self.fovea.max_slots_observed,
+                    used_sleep_schema,
+                },
+                metrics: bb.metrics(),
+            };
+        }
+
+        let Some(diag) = oracle_result.diag.as_ref() else {
+            bb.finish_wave(0);
+            let ir = ThoughtIR {
+                schema_version: THOUGHT_IR_SCHEMA_VERSION,
+                speech_act: ThoughtSpeechAct::Assert,
+                target_lang: LanguageTag::en(),
+                listener_id: None,
+                nodes: vec![ThoughtNode::EpistemicState {
+                    known: true,
+                    uncertainty: 0.05,
+                    gap: None,
+                }],
+                verbatim_spans: Vec::new(),
+                affect_tone_hint: AffectToneHint::default(),
+                expected_polarity: None,
+                epoch: self.fovea.epoch,
+            };
+            return CodeBrainBlackboardOutcome {
+                plan: CodeBrainPlan {
+                    thought_ir: ir,
+                    target_file: None,
+                    target_symbol: None,
+                    op: "noop_passing".to_string(),
+                    contract: "all tests pass".to_string(),
+                    abstained: false,
+                    probes_used: bb.metrics().total_tool_calls,
+                    probe_trace,
+                    agm_retractions,
+                    max_fovea_slots: self.fovea.max_slots_observed,
+                    used_sleep_schema,
+                },
+                metrics: bb.metrics(),
+            };
+        };
+
+        let sleep_macro = self.probe_library.lookup(diag.kind).cloned();
+        let entry_file = diag.file_path.clone();
+
+        // Build independent read-only probe candidates scored by critical-path EIG.
+        enum PendingProbe {
+            ReadDiagSpan { file: String, line: usize, eig: f32 },
+            VerifySym { sym: String, eig: f32 },
+            TraceCallers { sym: String, eig: f32 },
+        }
+        let mut candidates: Vec<(f32, PendingProbe)> = Vec::new();
+        if sleep_macro.is_some() {
+            used_sleep_schema = true;
+        } else if let Some(ref ef) = entry_file {
+            let ln = diag.line.unwrap_or(1);
+            let sc = score_critical_path_eig(0.75, 1.0, 0, 0.35);
+            candidates.push((
+                sc,
+                PendingProbe::ReadDiagSpan {
+                    file: ef.clone(),
+                    line: ln,
+                    eig: 0.75,
+                },
+            ));
+        }
+
+        let primary_sym = diag
+            .symbol_hint
+            .clone()
+            .filter(|s| !repo.find_symbol(s).is_empty())
+            .or_else(|| {
+                let ef = entry_file.as_deref()?;
+                repo.call_edges
+                    .iter()
+                    .find(|e| {
+                        e.caller_file == ef
+                            && e.target_file.as_deref() != Some(ef)
+                            && diag.line.is_none_or(|l| e.line == l)
+                    })
+                    .or_else(|| {
+                        repo.call_edges.iter().find(|e| {
+                            e.caller_file == ef && e.target_file.as_deref() != Some(ef)
+                        })
+                    })
+                    .and_then(|e| e.target_symbol.clone())
+            })
+            .or_else(|| {
+                repo.symbols
+                    .iter()
+                    .find(|s| task_prompt.contains(&s.name))
+                    .map(|s| s.name.clone())
+            })
+            .or_else(|| {
+                if diag.kind == CodeDiagKind::UndefinedSymbol {
+                    diag.symbol_hint.clone()
+                } else {
+                    None
+                }
+            });
+
+        if let Some(ref sym) = primary_sym {
+            candidates.push((
+                score_critical_path_eig(1.0, 1.0, 0, 0.35),
+                PendingProbe::VerifySym {
+                    sym: sym.clone(),
+                    eig: 1.0,
+                },
+            ));
+            if !used_sleep_schema && diag.kind != CodeDiagKind::UndefinedSymbol {
+                candidates.push((
+                    score_critical_path_eig(0.85, 1.0, 0, 0.35),
+                    PendingProbe::TraceCallers {
+                        sym: sym.clone(),
+                        eig: 0.85,
+                    },
+                ));
+            }
+        }
+        candidates.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Dispatch candidates across peers `0..k` inside Wave 0 (deduping identical task hashes!).
+        let mut primary_outcome: Option<ApiVerificationOutcome> = None;
+        let start_peer = if requested_api.is_some() {
+            2usize
+        } else {
+            1usize
+        };
+        for (peer_cursor, (_sc, probe)) in (start_peer..).zip(candidates) {
+            let peer = PeerId((peer_cursor % k) as u8);
+            match probe {
+                PendingProbe::ReadDiagSpan { file, line, eig } => {
+                    let key = canonical_task_key("code_read", &format!("{file}:{line}"));
+                    if !bb.claim_task(peer, key, 0) || !bb.record_tool_probe(peer, 0, 1) {
+                        continue;
+                    }
+                    let start = line.saturating_sub(3).max(1);
+                    let end = line + 5;
+                    let span = Self::extract_span(files, &file, start, end);
+                    self.fovea.push_slot(FoveaSlot {
+                        key: format!("diag:{file}:{line}"),
+                        file_path: file.clone(),
+                        symbol: None,
+                        start_line: start,
+                        end_line: end,
+                        verbatim_span: span,
+                        salience: eig,
+                        last_epoch: 0,
+                    });
+                    probe_trace.push(CodeSaccadeAction::ReadSpan {
+                        file_path: file.clone(),
+                        start_line: start,
+                        end_line: end,
+                    });
+                    bb.post_evidence(BlackboardEvidence {
+                        key,
+                        peer,
+                        wave: 0,
+                        concepts: Vec::new(),
+                        confidence: eig,
+                        provenance: format!("span:{file}:{start}-{end}"),
+                        proof: VerificationProof::OracleVerified,
+                    });
+                }
+                PendingProbe::VerifySym { sym, eig } => {
+                    let key = canonical_task_key("code_verify", &sym);
+                    if !bb.claim_task(peer, key, 0) {
+                        if primary_sym.as_deref() == Some(sym.as_str()) {
+                            primary_outcome = req_api_outcome.clone();
+                        }
+                        continue;
+                    }
+                    if !bb.record_tool_probe(peer, 0, 1) {
+                        continue;
+                    }
+                    let (outcome, saccade) =
+                        self.verify_or_foveate_symbol(&sym, None, repo, files);
+                    if let Some(act) = saccade {
+                        probe_trace.push(act);
+                    }
+                    if let ApiVerificationOutcome::VerifiedInFovea(ref sig) = outcome {
+                        bb.post_evidence(BlackboardEvidence {
+                            key,
+                            peer,
+                            wave: 0,
+                            concepts: Vec::new(),
+                            confidence: eig,
+                            provenance: format!("verify:{}:{}", sig.file_path, sig.symbol),
+                            proof: VerificationProof::OracleVerified,
+                        });
+                        if diag.kind == CodeDiagKind::ArityMismatch {
+                            bb.post_contradiction(ContradictionFlag {
+                                subject_key: format!("api_sig:{sym}"),
+                                stale_claim: "stale v1 arity call".to_string(),
+                                superseding_claim: sig.signature_span.clone(),
+                                peer,
+                                wave: 0,
+                                proof: VerificationProof::AgmSupersession,
+                            });
+                        }
+                    }
+                    primary_outcome = Some(outcome);
+                }
+                PendingProbe::TraceCallers { sym, eig } => {
+                    let key = canonical_task_key("code_callers", &sym);
+                    if !bb.claim_task(peer, key, 0) || !bb.record_tool_probe(peer, 0, 1) {
+                        continue;
+                    }
+                    probe_trace.push(CodeSaccadeAction::TraceCallers {
+                        symbol: sym.clone(),
+                    });
+                    bb.post_evidence(BlackboardEvidence {
+                        key,
+                        peer,
+                        wave: 0,
+                        concepts: Vec::new(),
+                        confidence: eig,
+                        provenance: format!("callers:{sym}"),
+                        proof: VerificationProof::OracleVerified,
+                    });
+                }
+            }
+        }
+        bb.finish_wave(0);
+
+        // Peer 0 deterministic AGM resolution & single ThoughtIR commit.
+        let resolved_contradictions = bb.synthesize_agm_contradictions();
+        let probes_used = bb.metrics().total_tool_calls;
+
+        if diag.kind == CodeDiagKind::UndefinedSymbol {
+            let missing = diag
+                .symbol_hint
+                .clone()
+                .unwrap_or_else(|| "unknown_symbol".to_string());
+            if matches!(
+                primary_outcome,
+                Some(ApiVerificationOutcome::UnknownAbstain { .. })
+            ) {
+                self.probe_library.record_trace(diag.kind, probes_used);
+                let ir = ThoughtIR {
+                    schema_version: THOUGHT_IR_SCHEMA_VERSION,
+                    speech_act: ThoughtSpeechAct::Abstain,
+                    target_lang: LanguageTag::en(),
+                    listener_id: None,
+                    nodes: vec![ThoughtNode::EpistemicState {
+                        known: false,
+                        uncertainty: 0.95,
+                        gap: Some(format!("missing symbol {missing}")),
+                    }],
+                    verbatim_spans: vec![missing],
+                    affect_tone_hint: AffectToneHint::default(),
+                    expected_polarity: None,
+                    epoch: self.fovea.epoch,
+                };
+                return CodeBrainBlackboardOutcome {
+                    plan: CodeBrainPlan {
+                        thought_ir: ir,
+                        target_file: None,
+                        target_symbol: None,
+                        op: "abstain_unknown_api".to_string(),
+                        contract: "symbol absent from repository".to_string(),
+                        abstained: true,
+                        probes_used,
+                        probe_trace,
+                        agm_retractions,
+                        max_fovea_slots: self.fovea.max_slots_observed,
+                        used_sleep_schema,
+                    },
+                    metrics: bb.metrics(),
+                };
+            }
+        }
+
+        if let (
+            CodeDiagKind::ArityMismatch,
+            Some(callee),
+            Some(ApiVerificationOutcome::VerifiedInFovea(new_sig)),
+        ) = (diag.kind, primary_sym.as_ref(), primary_outcome.as_ref())
+        {
+            if !resolved_contradictions.is_empty() {
+                self.fovea.supersede_api_signature(
+                    callee,
+                    "stale v1 arity call",
+                    new_sig.clone(),
+                    "compiler_arity_mismatch_v2_supersession",
+                );
+                agm_retractions += 1;
+            }
+            let caller_edge = repo
+                .call_edges
+                .iter()
+                .find(|e| {
+                    e.target_symbol.as_deref() == Some(callee.as_str())
+                        && entry_file.as_deref().is_none_or(|ef| e.caller_file == ef)
+                })
+                .or_else(|| {
+                    repo.call_edges
+                        .iter()
+                        .find(|e| e.target_symbol.as_deref() == Some(callee.as_str()))
+                });
+            let (tgt_file, tgt_sym, ctx_line) = if let Some(edge) = caller_edge {
+                (
+                    edge.caller_file.clone(),
+                    edge.caller_symbol.clone(),
+                    Self::extract_span(files, &edge.caller_file, edge.line, edge.line),
+                )
+            } else {
+                let ef = entry_file
+                    .clone()
+                    .unwrap_or_else(|| new_sig.file_path.clone());
+                let ln = diag.line.unwrap_or(1);
+                (
+                    ef.clone(),
+                    callee.clone(),
+                    Self::extract_span(files, &ef, ln, ln),
+                )
+            };
+            let verbatim = vec![tgt_sym.clone(), callee.clone()];
+            let contract = format!(
+                "update call to {callee} to match superseding signature: {}",
+                new_sig.signature_span
+            );
+            self.probe_library.record_trace(diag.kind, probes_used);
+            let ir = ThoughtIR {
+                schema_version: THOUGHT_IR_SCHEMA_VERSION,
+                speech_act: ThoughtSpeechAct::EmitCodeEdit,
+                target_lang: LanguageTag::new(lang.as_str()),
+                listener_id: None,
+                nodes: vec![ThoughtNode::CodeEdit {
+                    lang: lang.as_str().to_string(),
+                    file_path: tgt_file.clone(),
+                    symbol: tgt_sym.clone(),
+                    op: "update_call_signature".to_string(),
+                    contract: contract.clone(),
+                    local_context: ctx_line,
+                    verbatim_identifiers: verbatim.clone(),
+                }],
+                verbatim_spans: verbatim,
+                affect_tone_hint: AffectToneHint::default(),
+                expected_polarity: None,
+                epoch: self.fovea.epoch,
+            };
+            return CodeBrainBlackboardOutcome {
+                plan: CodeBrainPlan {
+                    thought_ir: ir,
+                    target_file: Some(tgt_file),
+                    target_symbol: Some(tgt_sym),
+                    op: "update_call_signature".to_string(),
+                    contract,
+                    abstained: false,
+                    probes_used,
+                    probe_trace,
+                    agm_retractions,
+                    max_fovea_slots: self.fovea.max_slots_observed,
+                    used_sleep_schema,
+                },
+                metrics: bb.metrics(),
+            };
+        }
+
+        if let Some(ApiVerificationOutcome::VerifiedInFovea(sig)) = primary_outcome {
+            let mut verbatim = vec![sig.symbol.clone()];
+            for p in &sig.params {
+                if !verbatim.contains(p) {
+                    verbatim.push(p.clone());
+                }
+            }
+            let contract = match (&diag.expected_hint, &diag.actual_hint) {
+                (Some(exp), Some(act)) => {
+                    format!(
+                        "fix boundary/logic in {} so expected={exp} instead of actual={act}",
+                        sig.symbol
+                    )
+                }
+                _ => format!(
+                    "fix logic/boundary defect in {} ({})",
+                    sig.symbol, diag.raw_excerpt
+                ),
+            };
+            self.probe_library.record_trace(diag.kind, probes_used);
+            let ir = ThoughtIR {
+                schema_version: THOUGHT_IR_SCHEMA_VERSION,
+                speech_act: ThoughtSpeechAct::EmitCodeEdit,
+                target_lang: LanguageTag::new(lang.as_str()),
+                listener_id: None,
+                nodes: vec![ThoughtNode::CodeEdit {
+                    lang: lang.as_str().to_string(),
+                    file_path: sig.file_path.clone(),
+                    symbol: sig.symbol.clone(),
+                    op: "fix_boundary_logic".to_string(),
+                    contract: contract.clone(),
+                    local_context: sig.signature_span.clone(),
+                    verbatim_identifiers: verbatim.clone(),
+                }],
+                verbatim_spans: verbatim,
+                affect_tone_hint: AffectToneHint::default(),
+                expected_polarity: None,
+                epoch: self.fovea.epoch,
+            };
+            return CodeBrainBlackboardOutcome {
+                plan: CodeBrainPlan {
+                    thought_ir: ir,
+                    target_file: Some(sig.file_path),
+                    target_symbol: Some(sig.symbol),
+                    op: "fix_boundary_logic".to_string(),
+                    contract,
+                    abstained: false,
+                    probes_used,
+                    probe_trace,
+                    agm_retractions,
+                    max_fovea_slots: self.fovea.max_slots_observed,
+                    used_sleep_schema,
+                },
+                metrics: bb.metrics(),
+            };
+        }
+
+        self.probe_library.record_trace(diag.kind, probes_used);
+        let ir = ThoughtIR {
+            schema_version: THOUGHT_IR_SCHEMA_VERSION,
+            speech_act: ThoughtSpeechAct::Abstain,
+            target_lang: LanguageTag::en(),
+            listener_id: None,
+            nodes: vec![ThoughtNode::EpistemicState {
+                known: false,
+                uncertainty: 0.90,
+                gap: Some("unable to localize failing symbol".to_string()),
+            }],
+            verbatim_spans: Vec::new(),
+            affect_tone_hint: AffectToneHint::default(),
+            expected_polarity: None,
+            epoch: self.fovea.epoch,
+        };
+        CodeBrainBlackboardOutcome {
+            plan: CodeBrainPlan {
+                thought_ir: ir,
+                target_file: None,
+                target_symbol: None,
+                op: "abstain_unlocalized".to_string(),
+                contract: "no grounded target found".to_string(),
+                abstained: true,
+                probes_used,
+                probe_trace,
+                agm_retractions,
+                max_fovea_slots: self.fovea.max_slots_observed,
+                used_sleep_schema,
+            },
+            metrics: bb.metrics(),
+        }
+    }
+}
+
+/// Result of cooperative `CognitiveBlackboard` diagnosis paired with its telemetry metrics.
+#[derive(Debug, Clone)]
+pub struct CodeBrainBlackboardOutcome {
+    pub plan: CodeBrainPlan,
+    pub metrics: BlackboardMetrics,
 }
 
 /// Baseline stateless lexical RAG retriever (no Structural Eye, no fovea, no `SelfModel`,

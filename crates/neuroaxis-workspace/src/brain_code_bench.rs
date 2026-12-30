@@ -775,7 +775,7 @@ pub fn build_m134_brain_code_tasks() -> Vec<BrainCodeTask> {
     ]
 }
 
-fn oracle_for_task(seed: u64, task: &BrainCodeTask) -> Result<OracleRunResult, String> {
+pub(crate) fn oracle_for_task(seed: u64, task: &BrainCodeTask) -> Result<OracleRunResult, String> {
     if task.expected_abstain {
         return Ok(OracleRunResult {
             passed: true,
