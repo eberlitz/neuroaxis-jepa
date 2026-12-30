@@ -1916,8 +1916,11 @@ def main() -> None:
                           + (px_f - safe_gt_x).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
                 if args.align_obs_targets:
                     obs_mass_tt = states[tt]["obs_mass"].float().detach()
-                    active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                    obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
+                    if args.null_sink_bias is not None:
+                        obs_pres_tgt = (obs_mass_tt * 80.0).clamp(0.0, 1.0)
+                    else:
+                        active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                        obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
                     pres_l = ((pp_f - obs_pres_tgt).abs() * unocc_t).sum() / (unocc_t.sum() + 1e-4)
                 else:
                     pres_l = (pp_f - states[tt]["pres"].float().detach()).abs().mean()
@@ -2079,8 +2082,11 @@ def main() -> None:
                     pres_l4 = torch.sigmoid(model.presence_head(pres_in_det)).clamp(1e-5, 1.0 - 1e-5)
                     if args.align_obs_targets:
                         obs_mass_det = obs_mass_t.detach()
-                        active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                        pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
+                        if args.null_sink_bias is not None:
+                            pres_tgt = (obs_mass_det * 80.0).clamp(0.0, 1.0)
+                        else:
+                            active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                            pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     elif args.null_sink_bias is not None:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
                     else:
