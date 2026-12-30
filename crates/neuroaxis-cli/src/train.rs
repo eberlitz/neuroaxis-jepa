@@ -6250,3 +6250,193 @@ pub(crate) fn run_train_realizer_lang_cli(args: &[String]) -> Result<(), String>
     );
     Ok(())
 }
+
+/// `M143-2` (`R-377`): Merge compatible `RealizerLoraPack`s in a shared `KnOTS` joint-SVD basis
+/// with `TIES` sign election and rank-`r` re-factorization. Enforces the specialist code-LoRA
+/// hot-swap guardrail unless `--allow-code-merge` is passed explicitly.
+pub(crate) fn run_train_realizer_merge_cli(args: &[String]) -> Result<(), String> {
+    use neuroaxis_grounding::{KnotsMergeConfig, RealizerLoraConfig, RealizerLoraMeta, RealizerLoraPack};
+
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i] == "--in" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "missing value after --in".to_string())?;
+            inputs.push(PathBuf::from(val));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if inputs.is_empty() {
+        return Err(
+            "usage: neuroaxis-cli train realizer-merge --in <PATH> [--in <PATH> ...] [--weights <CSV>] --out <PATH> [--tag <TAG>] [--rank <R>] [--alpha <A>] [--density <D>] [--allow-code-merge]".into(),
+        );
+    }
+
+    let out_path = PathBuf::from(
+        realizer_flag(args, "--out").ok_or_else(|| "missing --out <PATH>".to_string())?,
+    );
+    let tag = realizer_flag(args, "--tag").unwrap_or("merged");
+    let rank = realizer_flag(args, "--rank")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8);
+    let alpha = realizer_flag(args, "--alpha")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or((rank * 2) as f32);
+    let density = realizer_flag(args, "--density")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.5);
+    let allow_code_merge = args.iter().any(|a| a == "--allow-code-merge");
+
+    let weights: Vec<f64> = if let Some(csv) = realizer_flag(args, "--weights") {
+        let mut ws = Vec::new();
+        for tok in csv.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let w = t
+                .parse::<f64>()
+                .map_err(|e| format!("invalid weight '{t}': {e}"))?;
+            if !w.is_finite() || w <= 0.0 {
+                return Err(format!("weight must be finite and > 0, got {w}"));
+            }
+            ws.push(w);
+        }
+        if ws.len() != inputs.len() {
+            return Err(format!(
+                "--weights count ({}) does not match --in count ({})",
+                ws.len(),
+                inputs.len()
+            ));
+        }
+        ws
+    } else {
+        vec![1.0; inputs.len()]
+    };
+
+    const CODE_TAGS: &[&str] = &[
+        "zig",
+        "rust",
+        "rs",
+        "ts",
+        "typescript",
+        "js",
+        "javascript",
+        "python",
+        "py",
+        "go",
+        "c",
+        "cpp",
+    ];
+
+    let cpu_device = Device::flex();
+    let mut loaded_metas: Vec<RealizerLoraMeta> = Vec::with_capacity(inputs.len());
+    let mut loaded_packs: Vec<RealizerLoraPack> = Vec::with_capacity(inputs.len());
+
+    for path in &inputs {
+        let meta = RealizerLoraMeta::load_for_ckpt(path)
+            .map_err(|e| format!("load meta for {}: {e}", path.display()))?;
+        if inputs.len() > 1 && !allow_code_merge {
+            let lower = meta.lang_tag.trim().to_ascii_lowercase();
+            if CODE_TAGS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "R-377 guardrail: refusing to merge specialist code LoRA '{}' ({}). Keep domain-disjoint code LoRAs hot-swapped per language (pass --allow-code-merge only to override intentionally).",
+                    meta.lang_tag,
+                    path.display()
+                ));
+            }
+        }
+        if let Some(first) = loaded_metas.first() {
+            let a = &first.config;
+            let b = &meta.config;
+            if a.d_model != b.d_model
+                || a.q_dim != b.q_dim
+                || a.kv_dim != b.kv_dim
+                || a.d_ff != b.d_ff
+                || a.n_layers != b.n_layers
+            {
+                return Err(format!(
+                    "shape mismatch between '{}' ({:?}) and '{}' ({:?})",
+                    inputs[0].display(),
+                    a,
+                    path.display(),
+                    b
+                ));
+            }
+        }
+        let pack = RealizerLoraPack::new(&meta.config, &cpu_device)
+            .load_checkpoint(path)
+            .map_err(|e| format!("load LoRA checkpoint {}: {e}", path.display()))?;
+        loaded_metas.push(meta);
+        loaded_packs.push(pack);
+    }
+
+    let merge_inputs: Vec<(&RealizerLoraPack, f64)> = loaded_packs
+        .iter()
+        .zip(weights.iter().copied())
+        .collect();
+    let merge_cfg = KnotsMergeConfig {
+        target_rank: rank,
+        target_alpha: alpha,
+        trim_density: density,
+    };
+    let (merged, report) = RealizerLoraPack::merge_knots_ties(&merge_inputs, &merge_cfg, &cpu_device)
+        .map_err(|e| format!("merge_knots_ties failed: {e}"))?;
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create output dir: {e}"))?;
+        }
+    }
+    merged
+        .save_checkpoint(&out_path)
+        .map_err(|e| format!("save merged LoRA {}: {e}", out_path.display()))?;
+
+    let base_cfg = &loaded_metas[0].config;
+    let out_cfg = RealizerLoraConfig {
+        rank,
+        alpha,
+        d_model: base_cfg.d_model,
+        q_dim: base_cfg.q_dim,
+        kv_dim: base_cfg.kv_dim,
+        d_ff: base_cfg.d_ff,
+        n_layers: base_cfg.n_layers,
+    };
+    let in_desc: Vec<String> = loaded_metas
+        .iter()
+        .zip(weights.iter())
+        .map(|(m, w)| format!("{}:w={w:.3}", m.lang_tag))
+        .collect();
+    let meta = RealizerLoraMeta {
+        version: 1,
+        lang_tag: tag.to_string(),
+        param_count: out_cfg.expected_params(),
+        config: out_cfg,
+        source_note: format!(
+            "M143-2 KnOTS+TIES merge [{}] rank={rank} alpha={alpha:.1} density={density:.3} mean_recon_err={:.3e} max_recon_err={:.3e} min_ret={:.4} mean_ret={:.4}",
+            in_desc.join(","),
+            report.mean_recon_rel_err,
+            report.max_recon_rel_err,
+            report.min_guardrail_retention,
+            report.mean_guardrail_retention
+        ),
+    };
+    meta.save_for_ckpt(&out_path)
+        .map_err(|e| format!("save merged LoRA meta: {e}"))?;
+
+    println!(
+        "Merged {} LoRA pack(s) -> {} (tag='{tag}', rank={rank}, alpha={alpha:.1}, density={density:.3}, matrices={}, mean_recon_rel_err={:.3e}, max_recon_rel_err={:.3e}, mean_guardrail_retention={:.4}, min_guardrail_retention={:.4})",
+        report.num_packs,
+        out_path.display(),
+        report.total_matrices,
+        report.mean_recon_rel_err,
+        report.max_recon_rel_err,
+        report.mean_guardrail_retention,
+        report.min_guardrail_retention
+    );
+    Ok(())
+}

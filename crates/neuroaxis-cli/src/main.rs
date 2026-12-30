@@ -114,6 +114,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "dorsal-3d" => bench::run_train_dorsal_3d_cli(rest),
         "realizer" => train::run_train_realizer_cli(rest),
         "realizer-lang" => train::run_train_realizer_lang_cli(rest),
+        "realizer-merge" => train::run_train_realizer_merge_cli(rest),
         "language" => train::run_train_language(rest),
         "help" | "--help" | "-h" => {
             print_train_usage();
@@ -288,6 +289,7 @@ fn print_train_usage() {
     println!("  fusion-hygiene M119 RMSNorm+alpha, branch dropout & z_shared/z_private adapter (--dropout, --epochs, --batch-size, --lr, --seed, --out)");
     println!("  vision-dual    M120 compact ConvNeXt-Pico + I-JEPA dual-tower with SigLIP loss on permissive vision (--ijepa-epochs, --siglip-epochs, --batch-size, --lr, --reuse-ijepa, --out-dir)");
     println!("  trimodal       M121 synchronized Video+Sound+Text 4-loss pre-training (--arm static|trimodal, --shards-dir, --epochs, --batch-size, --lr, --text-dropout, --out-dir)");
+    println!("  realizer-merge M143-2 KnOTS joint-SVD + TIES merge of RealizerLoraPacks (--in PATH..., --weights CSV, --out PATH, --tag TAG, --rank R, --alpha A, --density D, --allow-code-merge)");
     println!("  language       M65b modular offline language pack (--lang <TAG>, zero .bpk writes)");
 }
 

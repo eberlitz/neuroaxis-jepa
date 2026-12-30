@@ -893,6 +893,689 @@ impl RealizerLoraPack {
     pub fn load_checkpoint(self, path: &Path) -> Result<Self, GroundingError> {
         load_module_checkpoint_cast(self, path).map_err(GroundingError::Store)
     }
+
+    /// `M143-2` (`R-377`): Merge multiple `RealizerLoraPack`s in a shared `KnOTS` joint-SVD basis
+    /// before `TIES` sign election and rank-`target_rank` re-factorization.
+    pub fn merge_knots_ties(
+        packs: &[(&RealizerLoraPack, f64)],
+        cfg: &KnotsMergeConfig,
+        device: &Device,
+    ) -> Result<(RealizerLoraPack, KnotsMergeReport), GroundingError> {
+        if packs.is_empty() {
+            return Err(GroundingError::InvalidConfig(
+                "merge_knots_ties requires at least 1 input pack".into(),
+            ));
+        }
+        if cfg.target_rank == 0 {
+            return Err(GroundingError::InvalidConfig(
+                "merge_knots_ties target_rank must be >= 1".into(),
+            ));
+        }
+        if !cfg.target_alpha.is_finite() || cfg.target_alpha <= 0.0 {
+            return Err(GroundingError::InvalidConfig(format!(
+                "merge_knots_ties target_alpha must be finite and > 0, got {}",
+                cfg.target_alpha
+            )));
+        }
+        if !cfg.trim_density.is_finite() || cfg.trim_density <= 0.0 || cfg.trim_density > 1.0 {
+            return Err(GroundingError::InvalidConfig(format!(
+                "merge_knots_ties trim_density must be in (0.0, 1.0], got {}",
+                cfg.trim_density
+            )));
+        }
+        let n_layers = packs[0].0.layers.len();
+        if n_layers == 0 {
+            return Err(GroundingError::InvalidConfig(
+                "merge_knots_ties input pack has 0 layers".into(),
+            ));
+        }
+        for (idx, &(pack, weight)) in packs.iter().enumerate() {
+            if pack.layers.len() != n_layers {
+                return Err(GroundingError::InvalidConfig(format!(
+                    "pack {idx} layer count {} != {n_layers}",
+                    pack.layers.len()
+                )));
+            }
+            if !weight.is_finite() || weight <= 0.0 {
+                return Err(GroundingError::InvalidConfig(format!(
+                    "pack {idx} weight must be finite and > 0, got {weight}"
+                )));
+            }
+            if !pack.scale.is_finite() || pack.scale < 0.0 {
+                return Err(GroundingError::InvalidConfig(format!(
+                    "pack {idx} scale must be finite and >= 0, got {}",
+                    pack.scale
+                )));
+            }
+        }
+
+        let target_scale = cfg.target_alpha / cfg.target_rank as f32;
+        let mut out_layers = Vec::with_capacity(n_layers);
+        let mut sum_recon = 0.0f64;
+        let mut max_recon = 0.0f64;
+        let mut sum_ret = 0.0f64;
+        let mut min_ret = 1.0f64;
+        let mut total_matrices = 0usize;
+
+        for li in 0..n_layers {
+            let mut merge_proj =
+                |pick: fn(&RealizerLoraLayer) -> &LoraLinearPair| -> Result<LoraLinearPair, GroundingError> {
+                    let sub: Vec<(&LoraLinearPair, f32, f64)> = packs
+                        .iter()
+                        .map(|&(p, w)| (pick(&p.layers[li]), p.scale, w))
+                        .collect();
+                    let (pair, recon_err, ret) = knots_ties_merge_pair(
+                        &sub,
+                        cfg.target_rank,
+                        target_scale,
+                        cfg.trim_density,
+                        device,
+                    )?;
+                    sum_recon += recon_err;
+                    if recon_err > max_recon {
+                        max_recon = recon_err;
+                    }
+                    sum_ret += ret;
+                    if ret < min_ret {
+                        min_ret = ret;
+                    }
+                    total_matrices += 1;
+                    Ok(pair)
+                };
+
+            let q = merge_proj(|l| &l.q)?;
+            let k = merge_proj(|l| &l.k)?;
+            let v = merge_proj(|l| &l.v)?;
+            let o = merge_proj(|l| &l.o)?;
+            let gate = merge_proj(|l| &l.gate)?;
+            let up = merge_proj(|l| &l.up)?;
+            let down = merge_proj(|l| &l.down)?;
+            out_layers.push(RealizerLoraLayer {
+                q,
+                k,
+                v,
+                o,
+                gate,
+                up,
+                down,
+            });
+        }
+
+        let denom = total_matrices.max(1) as f64;
+        Ok((
+            RealizerLoraPack {
+                layers: out_layers,
+                scale: target_scale,
+            },
+            KnotsMergeReport {
+                num_packs: packs.len(),
+                target_rank: cfg.target_rank,
+                mean_recon_rel_err: sum_recon / denom,
+                max_recon_rel_err: max_recon,
+                mean_guardrail_retention: sum_ret / denom,
+                min_guardrail_retention: min_ret,
+                total_matrices,
+            },
+        ))
+    }
+}
+
+/// `M143-2` (`R-377`): Configuration for `KnOTS` joint-SVD shared-basis + `TIES` LoRA merging.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnotsMergeConfig {
+    pub target_rank: usize,
+    pub target_alpha: f32,
+    pub trim_density: f64,
+}
+
+impl Default for KnotsMergeConfig {
+    fn default() -> Self {
+        Self {
+            target_rank: 8,
+            target_alpha: 16.0,
+            trim_density: 0.5,
+        }
+    }
+}
+
+/// Summary metrics reported by [`RealizerLoraPack::merge_knots_ties`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnotsMergeReport {
+    pub num_packs: usize,
+    pub target_rank: usize,
+    pub mean_recon_rel_err: f64,
+    pub max_recon_rel_err: f64,
+    pub mean_guardrail_retention: f64,
+    pub min_guardrail_retention: f64,
+    pub total_matrices: usize,
+}
+
+/// Deterministic symmetric cyclic Jacobi eigensolver (`n <= 64`), returning eigenvalues sorted
+/// descending and corresponding orthonormal eigenvector columns.
+fn cyclic_jacobi_symmetric_eigen_f64(mat: &[f64], n: usize) -> (Vec<f64>, Vec<Vec<f64>>) {
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut a = mat.to_vec();
+    // Symmetrize input defensively.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let avg = 0.5 * (a[i * n + j] + a[j * n + i]);
+            a[i * n + j] = avg;
+            a[j * n + i] = avg;
+        }
+    }
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+
+    let max_sweeps = 64usize;
+    for _ in 0..max_sweeps {
+        let mut max_off = 0.0f64;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq <= 1e-15 {
+                    continue;
+                }
+                let app = a[p * n + p];
+                let aqq = a[q * n + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+
+                a[p * n + p] = app - t * apq;
+                a[q * n + q] = aqq + t * apq;
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for r in 0..n {
+                    if r != p && r != q {
+                        let arp = a[r * n + p];
+                        let arq = a[r * n + q];
+                        let nrp = c * arp - s * arq;
+                        let nrq = s * arp + c * arq;
+                        a[r * n + p] = nrp;
+                        a[p * n + r] = nrp;
+                        a[r * n + q] = nrq;
+                        a[q * n + r] = nrq;
+                    }
+                }
+                for r in 0..n {
+                    let vrp = v[r * n + p];
+                    let vrq = v[r * n + q];
+                    v[r * n + p] = c * vrp - s * vrq;
+                    v[r * n + q] = s * vrp + c * vrq;
+                }
+            }
+        }
+        if max_off <= 1e-14 {
+            break;
+        }
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| a[j * n + j].total_cmp(&a[i * n + i]));
+    let evals: Vec<f64> = order.iter().map(|&i| a[i * n + i]).collect();
+    let cols: Vec<Vec<f64>> = order
+        .iter()
+        .map(|&col| (0..n).map(|row| v[row * n + col]).collect())
+        .collect();
+    (evals, cols)
+}
+
+/// 2-pass Modified Gram-Schmidt thin QR over a list of `d_out`-dimensional columns.
+/// Returns `(q_cols, r_row_major, r0)` where `q_cols` has `r0` orthonormal columns and
+/// `r_row_major` has shape `[r0, cols.len()]`.
+fn thin_qr_mgs_f64(cols: &[Vec<f64>], d_out: usize) -> (Vec<Vec<f64>>, Vec<f64>, usize) {
+    let n_cols = cols.len();
+    let mut max_norm = 0.0f64;
+    for c in cols {
+        let nsq: f64 = c.iter().map(|&x| x * x).sum();
+        let n = nsq.sqrt();
+        if n > max_norm {
+            max_norm = n;
+        }
+    }
+    if max_norm <= 1e-15 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let tol = 1e-12 * max_norm;
+
+    let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(n_cols.min(d_out));
+    let mut r_by_col: Vec<Vec<f64>> = Vec::with_capacity(n_cols);
+
+    for c in cols {
+        let mut v = c.clone();
+        let mut r_col = vec![0.0f64; q_cols.len()];
+        for _ in 0..2 {
+            for (i, q) in q_cols.iter().enumerate() {
+                let mut dot = 0.0f64;
+                for o in 0..d_out {
+                    dot += q[o] * v[o];
+                }
+                r_col[i] += dot;
+                for o in 0..d_out {
+                    v[o] -= dot * q[o];
+                }
+            }
+        }
+        let nsq: f64 = v.iter().map(|&x| x * x).sum();
+        let norm = nsq.sqrt();
+        if norm > tol && q_cols.len() < d_out {
+            let inv = 1.0 / norm;
+            for x in &mut v {
+                *x *= inv;
+            }
+            q_cols.push(v);
+            r_col.push(norm);
+        }
+        r_by_col.push(r_col);
+    }
+
+    let r0 = q_cols.len();
+    let mut r_mat = vec![0.0f64; r0 * n_cols];
+    for (j, rc) in r_by_col.iter().enumerate() {
+        for (i, &val) in rc.iter().enumerate() {
+            r_mat[i * n_cols + j] = val;
+        }
+    }
+    (q_cols, r_mat, r0)
+}
+
+fn read_linear_f64(lin: &Linear) -> Result<(Vec<f64>, [usize; 2]), GroundingError> {
+    let dims = lin.weight.val().dims();
+    let vals = lin
+        .weight
+        .val()
+        .cast(FloatDType::F32)
+        .try_into_data()
+        .map_err(|e| GroundingError::TensorRead(format!("{e:?}")))?
+        .try_to_vec::<f32>()
+        .map_err(|e| GroundingError::TensorRead(format!("{e:?}")))?;
+    Ok((vals.into_iter().map(|v| v as f64).collect(), dims))
+}
+
+fn zero_lora_pair(d_in: usize, d_out: usize, target_rank: usize, device: &Device) -> LoraLinearPair {
+    let a = LinearConfig::new(d_in, target_rank)
+        .with_bias(false)
+        .with_initializer(Initializer::Zeros)
+        .init(device);
+    let b = LinearConfig::new(target_rank, d_out)
+        .with_bias(false)
+        .with_initializer(Initializer::Zeros)
+        .init(device);
+    LoraLinearPair { a, b }
+}
+
+/// Pure-Rust `f64` `KnOTS` joint-SVD + `TIES` sign-election + rank-`target_rank` re-factorization
+/// for one corresponding LoRA projection across `pairs`.
+/// Returns `(merged_pair, recon_rel_err, min_pack_retention)`.
+fn knots_ties_merge_pair(
+    pairs: &[(&LoraLinearPair, f32, f64)],
+    target_rank: usize,
+    target_scale: f32,
+    trim_density: f64,
+    device: &Device,
+) -> Result<(LoraLinearPair, f64, f64), GroundingError> {
+    if pairs.is_empty() {
+        return Err(GroundingError::InvalidConfig(
+            "knots_ties_merge_pair requires at least 1 pair".into(),
+        ));
+    }
+    if target_rank == 0 || !target_scale.is_finite() || target_scale <= 0.0 {
+        return Err(GroundingError::InvalidConfig(
+            "knots_ties_merge_pair requires target_rank >= 1 and target_scale > 0".into(),
+        ));
+    }
+    if !trim_density.is_finite() || trim_density <= 0.0 || trim_density > 1.0 {
+        return Err(GroundingError::InvalidConfig(
+            "knots_ties_merge_pair requires trim_density in (0.0, 1.0]".into(),
+        ));
+    }
+
+    let mut d_in_opt: Option<usize> = None;
+    let mut d_out_opt: Option<usize> = None;
+    let mut a_mats: Vec<(Vec<f64>, usize)> = Vec::with_capacity(pairs.len()); // [r_k, d_in]
+    let mut b_cols: Vec<Vec<f64>> = Vec::new();
+    let mut col_offsets: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+    let mut weights: Vec<f64> = Vec::with_capacity(pairs.len());
+
+    for (idx, &(lp, scale_k, w_k)) in pairs.iter().enumerate() {
+        if !w_k.is_finite() || w_k <= 0.0 {
+            return Err(GroundingError::InvalidConfig(format!(
+                "pair {idx} weight must be finite and > 0, got {w_k}"
+            )));
+        }
+        let (a_raw, a_dims) = read_linear_f64(&lp.a)?;
+        let (b_raw, b_dims) = read_linear_f64(&lp.b)?;
+        let (d_in, r_k) = (a_dims[0], a_dims[1]);
+        let (br_k, d_out) = (b_dims[0], b_dims[1]);
+        if r_k != br_k {
+            return Err(GroundingError::InvalidConfig(format!(
+                "pair {idx} rank mismatch: a={a_dims:?}, b={b_dims:?}"
+            )));
+        }
+        match (d_in_opt, d_out_opt) {
+            (None, None) => {
+                d_in_opt = Some(d_in);
+                d_out_opt = Some(d_out);
+            }
+            (Some(di), Some(do_)) if di == d_in && do_ == d_out => {}
+            (Some(di), Some(do_)) => {
+                return Err(GroundingError::InvalidConfig(format!(
+                    "pair {idx} shape mismatch: ({d_in}, {d_out}) != ({di}, {do_})"
+                )));
+            }
+            _ => unreachable!(),
+        }
+        // Burn a.weight is [d_in, r_k] -> canonical A_k [r_k, d_in].
+        let mut a_k = vec![0.0f64; r_k * d_in];
+        for i in 0..d_in {
+            for r in 0..r_k {
+                a_k[r * d_in + i] = a_raw[i * r_k + r];
+            }
+        }
+        let off = b_cols.len();
+        // Burn b.weight is [r_k, d_out] -> scaled canonical columns of B_k [d_out, r_k].
+        let s_k = scale_k as f64;
+        for r in 0..r_k {
+            let col: Vec<f64> = (0..d_out).map(|o| s_k * b_raw[r * d_out + o]).collect();
+            b_cols.push(col);
+        }
+        a_mats.push((a_k, r_k));
+        col_offsets.push((off, r_k));
+        weights.push(w_k);
+    }
+
+    let d_in = d_in_opt.unwrap_or(0);
+    let d_out = d_out_opt.unwrap_or(0);
+    let r_total = b_cols.len();
+    if d_in == 0 || d_out == 0 || r_total == 0 {
+        return Ok((zero_lora_pair(d_in, d_out, target_rank, device), 0.0, 1.0));
+    }
+
+    let (q_cols, r_mat, r0) = thin_qr_mgs_f64(&b_cols, d_out);
+    if r0 == 0 {
+        return Ok((zero_lora_pair(d_in, d_out, target_rank, device), 0.0, 1.0));
+    }
+
+    // Compute C_k = R_{B,k} @ A_k ([r0, d_in]) and Gram matrix G = sum_k C_k @ C_k^T ([r0, r0]).
+    let mut c_mats: Vec<Vec<f64>> = Vec::with_capacity(pairs.len());
+    let mut gram = vec![0.0f64; r0 * r0];
+    for (k, (a_k, r_k)) in a_mats.iter().enumerate() {
+        let (off, _) = col_offsets[k];
+        let mut c_k = vec![0.0f64; r0 * d_in];
+        for i in 0..r0 {
+            let r_row = &r_mat[i * r_total..i * r_total + r_total];
+            let c_row = &mut c_k[i * d_in..(i + 1) * d_in];
+            for r in 0..*r_k {
+                let coef = r_row[off + r];
+                if coef == 0.0 {
+                    continue;
+                }
+                let a_row = &a_k[r * d_in..(r + 1) * d_in];
+                for j in 0..d_in {
+                    c_row[j] += coef * a_row[j];
+                }
+            }
+        }
+        for i in 0..r0 {
+            let ci = &c_k[i * d_in..(i + 1) * d_in];
+            for l in i..r0 {
+                let cl = &c_k[l * d_in..(l + 1) * d_in];
+                let mut dot = 0.0f64;
+                for j in 0..d_in {
+                    dot += ci[j] * cl[j];
+                }
+                gram[i * r0 + l] += dot;
+                if l != i {
+                    gram[l * r0 + i] += dot;
+                }
+            }
+        }
+        c_mats.push(c_k);
+    }
+
+    let (evals, w_cols) = cyclic_jacobi_symmetric_eigen_f64(&gram, r0);
+    let sigma_max = evals.first().copied().unwrap_or(0.0).max(0.0).sqrt();
+    if sigma_max <= 1e-15 {
+        return Ok((zero_lora_pair(d_in, d_out, target_rank, device), 0.0, 1.0));
+    }
+    let sigma_tol = 1e-12 * sigma_max;
+    let mut sigmas = Vec::new();
+    let mut w_eff: Vec<&Vec<f64>> = Vec::new();
+    for (i, &ev) in evals.iter().enumerate() {
+        if ev > 0.0 {
+            let s = ev.sqrt();
+            if s > sigma_tol {
+                sigmas.push(s);
+                w_eff.push(&w_cols[i]);
+            }
+        }
+    }
+    let r_eff = sigmas.len();
+    if r_eff == 0 {
+        return Ok((zero_lora_pair(d_in, d_out, target_rank, device), 0.0, 1.0));
+    }
+
+    // Shared KnOTS left basis U = Q_B @ W[:, 0..r_eff] ([d_out, r_eff] stored as r_eff columns).
+    let mut u_cols: Vec<Vec<f64>> = Vec::with_capacity(r_eff);
+    for w_col in &w_eff {
+        let mut u = vec![0.0f64; d_out];
+        for (i, q_col) in q_cols.iter().enumerate() {
+            let coef = w_col[i];
+            if coef == 0.0 {
+                continue;
+            }
+            for o in 0..d_out {
+                u[o] += coef * q_col[o];
+            }
+        }
+        u_cols.push(u);
+    }
+
+    // Per-task projections H_k = W_eff^T @ C_k ([r_eff, d_in]) and aligned V_k^T = diag(1/sigma) @ H_k.
+    let m = r_eff * d_in;
+    let mut h_mats: Vec<Vec<f64>> = Vec::with_capacity(pairs.len());
+    let mut vt_mats: Vec<Vec<f64>> = Vec::with_capacity(pairs.len());
+    for c_k in &c_mats {
+        let mut h_k = vec![0.0f64; m];
+        let mut vt_k = vec![0.0f64; m];
+        for p in 0..r_eff {
+            let w_col = w_eff[p];
+            let inv_s = 1.0 / sigmas[p];
+            let h_row = &mut h_k[p * d_in..(p + 1) * d_in];
+            let v_row = &mut vt_k[p * d_in..(p + 1) * d_in];
+            for i in 0..r0 {
+                let coef = w_col[i];
+                if coef == 0.0 {
+                    continue;
+                }
+                let c_row = &c_k[i * d_in..(i + 1) * d_in];
+                for j in 0..d_in {
+                    h_row[j] += coef * c_row[j];
+                }
+            }
+            for j in 0..d_in {
+                v_row[j] = h_row[j] * inv_s;
+            }
+        }
+        h_mats.push(h_k);
+        vt_mats.push(vt_k);
+    }
+
+    // TIES Step 1: Trim each task's aligned V_k^T independently.
+    if trim_density < 1.0 {
+        let keep = ((trim_density * m as f64).ceil() as usize).clamp(1, m);
+        if keep < m {
+            let nth = m - keep;
+            let mut mags = vec![0.0f64; m];
+            for vt_k in &mut vt_mats {
+                for (i, &v) in vt_k.iter().enumerate() {
+                    mags[i] = v.abs();
+                }
+                mags.select_nth_unstable_by(nth, |a, b| a.total_cmp(b));
+                let thr = mags[nth];
+                for v in vt_k.iter_mut() {
+                    if v.abs() < thr || *v == 0.0 {
+                        *v = 0.0;
+                    }
+                }
+            }
+        }
+    }
+
+    // TIES Step 2 & 3: Elect sign & disjoint weighted mean.
+    let mut vt_merged = vec![0.0f64; m];
+    for idx in 0..m {
+        let mut s = 0.0f64;
+        for (k, vt_k) in vt_mats.iter().enumerate() {
+            s += weights[k] * vt_k[idx];
+        }
+        if s == 0.0 {
+            continue;
+        }
+        let sgn = s.signum();
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (k, vt_k) in vt_mats.iter().enumerate() {
+            let val = vt_k[idx];
+            if val != 0.0 && val.signum() == sgn {
+                num += weights[k] * val;
+                den += weights[k];
+            }
+        }
+        if den > 0.0 {
+            vt_merged[idx] = num / den;
+        }
+    }
+
+    // Reconstruct P = diag(sigma) @ V_merged^T ([r_eff, d_in]) and its Gram matrix G_P = P @ P^T.
+    let mut p_mat = vec![0.0f64; m];
+    for p in 0..r_eff {
+        let s = sigmas[p];
+        let src = &vt_merged[p * d_in..(p + 1) * d_in];
+        let dst = &mut p_mat[p * d_in..(p + 1) * d_in];
+        for j in 0..d_in {
+            dst[j] = s * src[j];
+        }
+    }
+    let mut g_p = vec![0.0f64; r_eff * r_eff];
+    let mut p_norm_sq = 0.0f64;
+    for i in 0..r_eff {
+        let pi = &p_mat[i * d_in..(i + 1) * d_in];
+        for l in i..r_eff {
+            let pl = &p_mat[l * d_in..(l + 1) * d_in];
+            let mut dot = 0.0f64;
+            for j in 0..d_in {
+                dot += pi[j] * pl[j];
+            }
+            g_p[i * r_eff + l] = dot;
+            if l != i {
+                g_p[l * r_eff + i] = dot;
+            } else {
+                p_norm_sq += dot;
+            }
+        }
+    }
+
+    let (d_evals, e_cols) = cyclic_jacobi_symmetric_eigen_f64(&g_p, r_eff);
+    let max_keep = target_rank.min(r_eff);
+    let mut kept_s = Vec::new();
+    let mut e_kept: Vec<&Vec<f64>> = Vec::new();
+    let mut approx_norm_sq = 0.0f64;
+    for i in 0..max_keep {
+        let di = d_evals[i];
+        if di > 1e-24 {
+            kept_s.push(di.sqrt());
+            e_kept.push(&e_cols[i]);
+            approx_norm_sq += di;
+        }
+    }
+    let r_out = kept_s.len();
+    if r_out == 0 {
+        return Ok((zero_lora_pair(d_in, d_out, target_rank, device), 0.0, 1.0));
+    }
+
+    let recon_rel_err = ((p_norm_sq - approx_norm_sq).max(0.0).sqrt()) / (p_norm_sq.sqrt() + 1e-12);
+
+    // Minimum normalized energy retained across non-zero input packs inside span(E_kept).
+    let mut min_pack_retention = 1.0f64;
+    let mut saw_nonzero = false;
+    for (k, c_k) in c_mats.iter().enumerate() {
+        let ck_norm_sq: f64 = c_k.iter().map(|&x| x * x).sum();
+        if ck_norm_sq <= 1e-24 {
+            continue;
+        }
+        saw_nonzero = true;
+        let h_k = &h_mats[k];
+        let mut proj_norm_sq = 0.0f64;
+        for e_col in &e_kept {
+            for j in 0..d_in {
+                let mut s = 0.0f64;
+                for p in 0..r_eff {
+                    s += e_col[p] * h_k[p * d_in + j];
+                }
+                proj_norm_sq += s * s;
+            }
+        }
+        let ret = proj_norm_sq.sqrt() / (ck_norm_sq.sqrt() + 1e-12);
+        if ret < min_pack_retention {
+            min_pack_retention = ret;
+        }
+    }
+    if !saw_nonzero {
+        min_pack_retention = 1.0;
+    }
+
+    // Symmetrically factor U_tilde @ diag(kept_s) @ Vt_tilde into target_scale * (B_out @ A_out).
+    let mut a_burn = vec![0.0f32; d_in * target_rank];
+    let mut b_burn = vec![0.0f32; target_rank * d_out];
+    let t_scale = target_scale as f64;
+    for i in 0..r_out {
+        let s_i = kept_s[i];
+        let inv_s_i = 1.0 / s_i;
+        let tau_i = (s_i / t_scale).sqrt();
+        let e_col = e_kept[i];
+
+        // U_tilde[:, i] = U @ e_col -> B_burn[i, o] = tau_i * U_tilde[o, i].
+        for o in 0..d_out {
+            let mut uo = 0.0f64;
+            for p in 0..r_eff {
+                uo += u_cols[p][o] * e_col[p];
+            }
+            b_burn[i * d_out + o] = (tau_i * uo) as f32;
+        }
+        // Vt_tilde[i, j] = (1/s_i) * (e_col^T @ P)[j] -> A_burn[j, i] = tau_i * Vt_tilde[i, j].
+        for j in 0..d_in {
+            let mut vj = 0.0f64;
+            for p in 0..r_eff {
+                vj += e_col[p] * p_mat[p * d_in + j];
+            }
+            a_burn[j * target_rank + i] = (tau_i * inv_s_i * vj) as f32;
+        }
+    }
+
+    let mut out_pair = zero_lora_pair(d_in, d_out, target_rank, device);
+    out_pair.a.weight = Param::from_tensor(Tensor::<2>::from_data(
+        TensorData::new(a_burn, [d_in, target_rank]),
+        device,
+    ));
+    out_pair.b.weight = Param::from_tensor(Tensor::<2>::from_data(
+        TensorData::new(b_burn, [target_rank, d_out]),
+        device,
+    ));
+    Ok((out_pair, recon_rel_err, min_pack_retention))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4356,5 +5039,189 @@ mod tests {
         assert_eq!(prefix_len, tok.encode_ctx_and_ir_prefix(Some("lang=en"), ir).len());
         assert_eq!(pair[prefix_len], REALIZER_OUT_ID);
         assert_eq!(*pair.last().expect("eos"), REALIZER_EOS_ID);
+    }
+
+    fn make_pair_from_ab(
+        a_canon: &[f32], // [r, d_in]
+        b_canon: &[f32], // [d_out, r]
+        d_in: usize,
+        d_out: usize,
+        r: usize,
+        device: &Device,
+    ) -> LoraLinearPair {
+        let mut a_burn = vec![0.0f32; d_in * r];
+        for i in 0..d_in {
+            for k in 0..r {
+                a_burn[i * r + k] = a_canon[k * d_in + i];
+            }
+        }
+        let mut b_burn = vec![0.0f32; r * d_out];
+        for o in 0..d_out {
+            for k in 0..r {
+                b_burn[k * d_out + o] = b_canon[o * r + k];
+            }
+        }
+        let mut lp = zero_lora_pair(d_in, d_out, r, device);
+        lp.a.weight = Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(a_burn, [d_in, r]),
+            device,
+        ));
+        lp.b.weight = Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(b_burn, [r, d_out]),
+            device,
+        ));
+        lp
+    }
+
+    fn make_tiny_pack(rank: usize, alpha: f32, seed: u64, device: &Device) -> RealizerLoraPack {
+        let cfg = ThoughtRealizerConfig {
+            vocab_size: 64,
+            d_model: 16,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 4,
+            d_ff: 24,
+            max_seq_len: 32,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+        };
+        let lcfg = RealizerLoraConfig::for_model(&cfg, rank, alpha);
+        let mut state = seed;
+        let mut next_f = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((state >> 40) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.4
+        };
+        let mut make_rand_pair = |d_in: usize, d_out: usize| {
+            let a: Vec<f32> = (0..rank * d_in).map(|_| next_f()).collect();
+            let b: Vec<f32> = (0..d_out * rank).map(|_| next_f()).collect();
+            make_pair_from_ab(&a, &b, d_in, d_out, rank, device)
+        };
+        let layer = RealizerLoraLayer {
+            q: make_rand_pair(cfg.d_model, cfg.q_dim()),
+            k: make_rand_pair(cfg.d_model, cfg.kv_dim()),
+            v: make_rand_pair(cfg.d_model, cfg.kv_dim()),
+            o: make_rand_pair(cfg.q_dim(), cfg.d_model),
+            gate: make_rand_pair(cfg.d_model, cfg.d_ff),
+            up: make_rand_pair(cfg.d_model, cfg.d_ff),
+            down: make_rand_pair(cfg.d_ff, cfg.d_model),
+        };
+        RealizerLoraPack {
+            layers: vec![layer],
+            scale: lcfg.scale(),
+        }
+    }
+
+    fn max_abs_diff_slice(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn m143_2_knots_ties_single_and_identical_pack_identity() {
+        let device = Device::flex();
+        let pack = make_tiny_pack(4, 8.0, 0x1111_2222_3333_4444, &device);
+        let cfg = KnotsMergeConfig {
+            target_rank: 4,
+            target_alpha: 8.0,
+            trim_density: 1.0,
+        };
+        let (m1, rep1) = RealizerLoraPack::merge_knots_ties(&[(&pack, 1.0)], &cfg, &device)
+            .expect("single merge");
+        assert!(rep1.max_recon_rel_err < 1e-6);
+        assert!(rep1.min_guardrail_retention > 0.999999);
+
+        let (m2, rep2) =
+            RealizerLoraPack::merge_knots_ties(&[(&pack, 1.0), (&pack, 2.0)], &cfg, &device)
+                .expect("identical merge");
+        assert!(rep2.max_recon_rel_err < 1e-6);
+        assert!(rep2.min_guardrail_retention > 0.999999);
+
+        let x_vec: Vec<f32> = (0..16).map(|i| ((i as f32) - 7.5) * 0.1).collect();
+        let x = Tensor::<3>::from_data(TensorData::new(x_vec.clone(), [1, 1, 16]), &device);
+        let ref_y = pack.layers[0].q.delta(x.clone(), pack.scale).to_data().try_to_vec::<f32>().unwrap();
+        let y1 = m1.layers[0].q.delta(x.clone(), m1.scale).to_data().try_to_vec::<f32>().unwrap();
+        let y2 = m2.layers[0].q.delta(x, m2.scale).to_data().try_to_vec::<f32>().unwrap();
+        assert!(max_abs_diff_slice(&ref_y, &y1) < 1e-4, "single diff={}", max_abs_diff_slice(&ref_y, &y1));
+        assert!(max_abs_diff_slice(&ref_y, &y2) < 1e-4, "ident diff={}", max_abs_diff_slice(&ref_y, &y2));
+
+        let q8 = Q8LoraPack::from_burn(&m2).expect("q8 from burn");
+        let mut q8_out = vec![0.0f32; 16];
+        q8.layers[0].q.add_delta(&x_vec, q8.scale, &mut q8_out);
+        assert!(max_abs_diff_slice(&ref_y, &q8_out) < 1e-4, "q8 diff={}", max_abs_diff_slice(&ref_y, &q8_out));
+    }
+
+    #[test]
+    fn m143_2_knots_ties_orthogonal_subspaces_preserves_small_norm_guardrail() {
+        let device = Device::flex();
+        let d_in = 16usize;
+        let d_out = 16usize;
+        let r = 4usize;
+        // Pack 1 (prose): outputs rows 0..4, large norm (~1.0).
+        let mut a1 = vec![0.0f32; r * d_in];
+        let mut b1 = vec![0.0f32; d_out * r];
+        for k in 0..r {
+            a1[k * d_in + k] = 1.0;
+            b1[k * r + k] = 1.0;
+        }
+        // Pack 2 (guardrail): outputs rows 8..12, small norm (~0.05).
+        let mut a2 = vec![0.0f32; r * d_in];
+        let mut b2 = vec![0.0f32; d_out * r];
+        for k in 0..r {
+            a2[k * d_in + (8 + k)] = 0.05;
+            b2[(8 + k) * r + k] = 1.0;
+        }
+        let p1 = make_pair_from_ab(&a1, &b1, d_in, d_out, r, &device);
+        let p2 = make_pair_from_ab(&a2, &b2, d_in, d_out, r, &device);
+
+        let (merged, recon, ret) =
+            knots_ties_merge_pair(&[(&p1, 1.0, 1.0), (&p2, 1.0, 1.0)], 8, 2.0, 1.0, &device)
+                .expect("orthogonal merge");
+        assert!(recon < 1e-6, "recon={recon}");
+        assert!(ret > 0.999, "guardrail retention={ret}");
+
+        let x_vec: Vec<f32> = (0..d_in).map(|i| 0.1 * (i as f32 + 1.0)).collect();
+        let x = Tensor::<3>::from_data(TensorData::new(x_vec.clone(), [1, 1, d_in]), &device);
+        let y1 = p1.delta(x.clone(), 1.0).to_data().try_to_vec::<f32>().unwrap();
+        let y2 = p2.delta(x.clone(), 1.0).to_data().try_to_vec::<f32>().unwrap();
+        let ref_sum: Vec<f32> = y1.iter().zip(&y2).map(|(a, b)| a + b).collect();
+        let ym = merged.delta(x, 2.0).to_data().try_to_vec::<f32>().unwrap();
+        assert!(max_abs_diff_slice(&ref_sum, &ym) < 1e-4, "ortho sum diff={}", max_abs_diff_slice(&ref_sum, &ym));
+
+        let q8_lin = Q8LoraLinear::from_burn(&merged).expect("q8 lin");
+        let mut q8_out = vec![0.0f32; d_out];
+        q8_lin.add_delta(&x_vec, 2.0, &mut q8_out);
+        assert!(max_abs_diff_slice(&ref_sum, &q8_out) < 1e-4, "q8 ortho diff={}", max_abs_diff_slice(&ref_sum, &q8_out));
+    }
+
+    #[test]
+    fn m143_2_knots_ties_rank_compression_and_ties_trim_finite_parity() {
+        let device = Device::flex();
+        let p1 = make_tiny_pack(8, 16.0, 0xAAAA_BBBB_CCCC_DDDD, &device);
+        let p2 = make_tiny_pack(8, 16.0, 0x5555_6666_7777_8888, &device);
+        let cfg = KnotsMergeConfig {
+            target_rank: 8,
+            target_alpha: 16.0,
+            trim_density: 0.5,
+        };
+        let (merged, rep) =
+            RealizerLoraPack::merge_knots_ties(&[(&p1, 1.0), (&p2, 1.0)], &cfg, &device)
+                .expect("compressed ties merge");
+        assert_eq!(rep.num_packs, 2);
+        assert_eq!(rep.target_rank, 8);
+        assert_eq!(rep.total_matrices, 7);
+        assert!(rep.mean_recon_rel_err.is_finite() && rep.mean_recon_rel_err < 1.0);
+        assert!(rep.min_guardrail_retention.is_finite() && rep.min_guardrail_retention > 0.0);
+
+        let x_vec: Vec<f32> = (0..16).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.05).collect();
+        let x = Tensor::<3>::from_data(TensorData::new(x_vec.clone(), [1, 1, 16]), &device);
+        let ym = merged.layers[0].q.delta(x, merged.scale).to_data().try_to_vec::<f32>().unwrap();
+        assert!(ym.iter().all(|v| v.is_finite()));
+        let q8 = Q8LoraPack::from_burn(&merged).expect("q8 compressed");
+        let mut q8_out = vec![0.0f32; 16];
+        q8.layers[0].q.add_delta(&x_vec, q8.scale, &mut q8_out);
+        assert!(max_abs_diff_slice(&ym, &q8_out) < 1e-4, "q8 compressed diff={}", max_abs_diff_slice(&ym, &q8_out));
     }
 }

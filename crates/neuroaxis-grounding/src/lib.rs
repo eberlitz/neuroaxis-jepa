@@ -69,7 +69,8 @@ pub use model::{ConceptualGroundingModel, DefinitionProjector, VisionBackbone};
 pub use plausibility::{PlausibilityConfig, PlausibilityScorer};
 pub use prefix_realizer::{
     LayerKvCache, PrefixRealizerLayer, Q8KvCache, Q8Layer, Q8LoraLayer, Q8LoraLinear, Q8LoraPack,
-    Q8Matrix, REALIZER_BOS_ID, REALIZER_BYTE_BASE_ID, REALIZER_CANONICAL_MAGIC,
+    Q8Matrix, KnotsMergeConfig, KnotsMergeReport, REALIZER_BOS_ID, REALIZER_BYTE_BASE_ID,
+    REALIZER_CANONICAL_MAGIC,
     REALIZER_CTX_CLOSE_ID, REALIZER_CTX_OPEN_ID, REALIZER_DEFAULT_VOCAB_SIZE, REALIZER_EOS_ID,
     REALIZER_IR_CLOSE_ID, REALIZER_IR_OPEN_ID, REALIZER_MERGES_BASE_ID, REALIZER_OUT_ID,
     REALIZER_PAD_ID, RealizerBpeTokenizer, RealizerKvCache, RealizerLoraConfig,
