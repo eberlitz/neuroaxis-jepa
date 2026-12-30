@@ -36,15 +36,8 @@ pub const RRF_WEIGHTS_2VIEW_TEMPORAL: [f32; 2] = [1.0, 0.0];
 #[inline]
 pub fn longmemeval_rrf_weights(has_temporal_pref: bool, has_maxsim_view: bool) -> [f32; 3] {
     if has_temporal_pref {
-        [
-            RRF_WEIGHTS_2VIEW_TEMPORAL[0],
-            RRF_WEIGHTS_2VIEW_TEMPORAL[1],
-            if has_maxsim_view {
-                RRF_WEIGHTS_3VIEW[2]
-            } else {
-                0.0
-            },
-        ]
+        // Neither byte trigrams nor timestamp-blind MaxSim carry temporal-ordering signal.
+        [RRF_WEIGHTS_2VIEW_TEMPORAL[0], RRF_WEIGHTS_2VIEW_TEMPORAL[1], 0.0]
     } else if has_maxsim_view {
         [
             RRF_WEIGHTS_3VIEW[0],
@@ -283,6 +276,8 @@ mod tests {
     fn temporal_gate_disables_trigrams_on_ordering_queries() {
         let temporal = longmemeval_rrf_weights(true, false);
         assert_eq!(temporal, [1.0, 0.0, 0.0]);
+        let temporal_3v = longmemeval_rrf_weights(true, true);
+        assert_eq!(temporal_3v, [1.0, 0.0, 0.0]);
         let non_temporal = longmemeval_rrf_weights(false, false);
         assert!(non_temporal[1] > 0.0 && non_temporal[1] < 1.0);
         let non_temporal_3v = longmemeval_rrf_weights(false, true);

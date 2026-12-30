@@ -113,6 +113,8 @@ pub struct RrfCalibrationStats {
     pub dense_short_r1: f32,
     pub dense_short_r5: f32,
     pub dense_long_r5: f32,
+    pub two_view_short_r5: f32,
+    pub two_view_long_r5: f32,
     pub best_w_dense: f32,
     pub best_w_trigram: f32,
     pub best_w_maxsim: f32,
@@ -1077,7 +1079,18 @@ fn calibrate_rrf_on_oasst1(
     let (dense_short_r1, dense_short_r5) = eval_weights(&short, &[1.0, 0.0, 0.0]);
     let (_, dense_long_r5) = eval_weights(&long, &[1.0, 0.0, 0.0]);
 
-    let grid = [0.10f32, 0.20, 0.30, 0.40, 0.55, 0.75, 1.0];
+    let mut two_view_short_r5 = dense_short_r5;
+    let mut two_view_long_r5 = dense_long_r5;
+    if !short.is_empty() {
+        let (_sr1_2v, sr5_2v) = eval_weights(&short, &[1.0, 1.0, 0.0]);
+        two_view_short_r5 = sr5_2v;
+    }
+    if !long.is_empty() {
+        let (_, lr5_2v) = eval_weights(&long, &[1.0, 0.35, 0.0]);
+        two_view_long_r5 = lr5_2v;
+    }
+    let wt_grid = [0.25f32, 0.35, 0.50, 0.75, 1.0];
+    let wm_grid = [0.0f32, 0.10, 0.20, 0.35];
     let mut best_score = f32::NEG_INFINITY;
     let mut best = RrfCalibrationStats {
         short_queries: short.len(),
@@ -1085,20 +1098,22 @@ fn calibrate_rrf_on_oasst1(
         dense_short_r1,
         dense_short_r5,
         dense_long_r5,
+        two_view_short_r5,
+        two_view_long_r5,
         best_w_dense: 1.0,
-        best_w_trigram: 0.25,
-        best_w_maxsim: 0.25,
+        best_w_trigram: 1.0,
+        best_w_maxsim: 0.0,
         best_short_r1: dense_short_r1,
-        best_short_r5: dense_short_r5,
-        best_long_r5: dense_long_r5,
+        best_short_r5: two_view_short_r5,
+        best_long_r5: two_view_long_r5,
     };
 
-    for &wt in &grid {
-        for &wm in &grid {
+    for &wt in &wt_grid {
+        for &wm in &wm_grid {
             let ws = [1.0f32, wt, wm];
             let (sr1, sr5) = eval_weights(&short, &ws);
             let (_, lr5) = eval_weights(&long, &ws);
-            if lr5 + 1e-6 < dense_long_r5 {
+            if lr5 + 1e-6 < two_view_long_r5 {
                 continue;
             }
             let obj = (sr1 + sr5 + lr5) / 3.0;

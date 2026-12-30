@@ -1,6 +1,6 @@
 # Milestone 142 — Permissive Sensory Scale-Up (`M142-1` Sound Imagination on `HTS-AT-Tiny`, `M142-2` Dorsal-3D `NullSink`/`QK-Norm` & Ventral Backbone Scale-Up, `M142-3` Residual `SenseHead`)
 
-> **Status (`2026-12-30`, Branch `milestone_m142_sensory_scaleup`):** **`M142-1` (`gl16` Sound Imagination on frozen `HTS-AT-Tiny`) is PROMOTED & DONE** (`esc50_single_k1=0.8034`, `k2=0.8571`, `sel=0.8408`, `slots_only=0.8223`, `slots_plus_detail=0.8194`, `eval Composite 100.0/100.0`). `M142-2a` (`90c9500`) completed as an Honest Negative. **`M142-2b` (`19.42M v2` Ventral + Dorsal-3D `2×2` factorial + `p12_g10`/`p12g10_ns40`) is closed as an Honest Diagnostic triggering `M142-2c` `Looped ConvNeXt V2`** (`PLAN_M143` Phase 3C) after `Gemini Carbon (High)` audits (`02e2df9e`). `M142-3` (`SenseHead` `WiC`) is queued. All 9 Step-0 baseline SHA-256 locks remain intact.
+> **Status (`2026-12-30`, Branch `milestone_m142_sensory_scaleup`):** **`M142-1` (`gl16` Sound Imagination on frozen `HTS-AT-Tiny`) is PROMOTED & DONE** (`esc50_single_k1=0.8034`, `k2=0.8571`, `sel=0.8408`, `slots_only=0.8223`, `slots_plus_detail=0.8194`, `eval Composite 100.0/100.0`). `M142-2a` (`90c9500`) completed as an Honest Negative. `M142-2b` (`19.42M v2` Ventral + Dorsal-3D `2×2` factorial + `p12_g10`/`p12g10_ns40`) is closed as an Honest Diagnostic triggering **`M142-2c` `Looped ConvNeXt V2`** (`PLAN_M143` Phase 3C — Stage 2 v2 harvested at `41.06 MiB`, Stage-2 v3 fixes staged, Dorsal-3D `ns625` running on Colab G4). **`M142-3` (`SenseHead` / `WiC`) is CLOSED as a verified Honest Negative** (`D-175`, frozen 3-layer `16,384`-hash `320d` `ContextualTextEncoder` ceiling `~54.4%`; `data/checkpoints/` untouched). All 9 Step-0 baseline SHA-256 locks remain intact.
 
 ## 1. Read-Only Step-0 Baselines & SHA-256 Locks
 
@@ -86,6 +86,24 @@ Trained on the exact `40,362` `.m36d` clips from Pass 12 Ep 2 with **zero extra 
   1. `p12_g10` metric depth drift (`xyz_t8_mean 2.59 -> 3.67`, `focal_t 0.920 -> 1.092`) vs metric `trans_t` shifted `(u_coast, v_coast)` off narrow occluders, firing `unocc_floor = 0.55` mid-occlusion (`perm 59% -> 36%` BU, `Mov=59.8%`).
   2. `p12g10_ns40` `null_sink_bias=4.0` at `tau=20.0` started `4.06` logits underwater (`sink=0.017`), and full-`K+1` `h_patch` crushed `sink -> 0.001` `4.01×–6.83×` harder than `l_sink_band`. Fixed in `dorsal_3d.rs` & `train_dorsal3d_pytorch.py`: self-normalizing `active_mass`-scaled `pres_scale = 25.0 / active_mass.clamp(0.20, 1.0)`, conditional active-slot `h_patch` (zero entropy gradient on `sink_f`), `l_sink_band = [0.20, 0.55]`, `safe_obs_app` coasting, `t=0 prior_pres`, and FG+BG `h_usage`.
   3. **Decision (`M142-2c`):** Stop iterating on `19.42M v2` (baked-in `IMAGENET_STD` vs `RUST_VISION_STD` split-brain + `l_sp_basis` collinearity `s3_std=1.675` + `COCO n=500` / `SugarCrepe` miss) and pivot Colab G4 directly to **`M142-2c` `Looped ConvNeXt V2`** (`PLAN_M143` Phase 3C).
+
+## 2e. Verified `M142-2c` Standalone Scorecard & `M142-3` Honest Negative Closure (`D-175`)
+
+- **`M142-2c` `Looped ConvNeXt V2` (`10,764,594` params / `41.06 MiB` FP32, `d=[2,2,3]×r=[1,2,4]=18` `7×7` GRN+LayerScale blocks + `IJepa 256d`, `rgb_norm=rust`, `lambda_sp_basis=0.0`):**
+  - Staged locally at `/var/home/eberlitz/.cache/neuroaxis_m142_2c/candidate_looped_v2/` (`bpk sha256=a164bd6a...`, `meta sha256=d055fc31...`, Burn↔PyTorch FP32 parity `4.768e-07` across `r3 ∈ {1,2,4}`).
+  - **512-way internal val:** Ep 21 best `R@1=20.12%`, `R@10=61.13%`, `neg2=88.48%` (`+3.71 pp` vs locked `10.77M`), `neg6=58.01%`, `cos=0.3573`; Ep 24 adaptive `r3=2` `R@1=21.29%`, `R@10=60.55%`, `neg2=88.09%`.
+  - **Local Vulkan `bench m120` (standalone, no `VisionBind`, vs locked `10.77M`):**
+    - `COCO n=100`: `R@1=11.00%` (vs `7.00%`), `R@10=39.00%` (vs `43.00%`), `swap_probe=1.0000`.
+    - `COCO n=500`: `R@1=2.60%` (vs `2.40%`), `R@10=13.00%` (vs `14.20%`).
+    - `COCO n=1000`: `R@1=1.40%` (vs `1.80%`), **`R@5=5.40%`** (vs `5.00%`), **`R@10=8.50%`** (vs `8.30%`), `mean_cos=0.1380` (vs `0.1423`).
+    - `SugarCrepe n=1700`: **`swap_mean=56.28% (+2.51 pp`** vs `53.77%`; `swap_obj=59.09%`, `swap_att=54.89%`), `overall=55.18%` (`-0.88 pp` vs `56.06%`, mainly `add_obj -3.05 pp` & `replace_rel -2.84 pp`).
+  - **`Gemini Carbon (High)` Audit (`74c5cb0c`):** Diagnosed Stage-2 trainer issues (`spatial.{fc_hidden,proj}` LR throttled `0.25×`, `hn_w` halving `add_obj`/`replace_rel`, missing `semantic.spatial_fc` Haar branch in `l_sp_sem`, `bs=128` repulsion vs `10.77M` `bs=64`, and `val_neg2`-only checkpoint selection). Stage-2 v3 fixes staged in `scripts/train_vision_dual_pytorch.py` (`sha256=56003e7a...`, Drive `1ud7vqw9VVhvvaPGpsSAGZZ492aczElYp`); `bench.rs::run_video_abstraction_bench_cli` fixed to accept `--vis-ckpt` and pass `(vis_rgb_mean, vis_rgb_std)` into `rgb_u8_to_chw_norm_with`.
+- **`M142-3` (`SenseHead` / `WiC dev`) — CLOSED as Honest Negative (`data/checkpoints/` untouched):**
+  - Step-0 baseline: `WiC dev (n=638) = 54.23%` (`multi_sense=55.24%`, `pred_T=52.19%`).
+  - `M142-3 v1` (`SenseHead` Pre-LN + biased FFN cone collapse, audit `703f0507`): `52.35%`, `thr=0.623`, `LongMemEval -2.94 pp`.
+  - `M142-3 v2` (collapse-proof cross-attn `512d` `rand_cos=0.023`, audit `0392df89`): fixed all non-WiC regressions (`0.0000` delta on `SimLex`/`SugarCrepe`/`LongMemEval`/`LoCoMo`/`Composite 100.0`), but `WiC dev=52.19%` (`-2.04 pp`) due to circular `mined_calib` (`w[s_coll]=0.2597`), asymmetric same-doc negatives, `K<2` polysemous z-score penalty, and `±6` window/tokenizer split-brain.
+  - `M142-3` Option B (zero-training 4-feature `K`-neutral WordNet N/V full-sentence calibrator, strict 1-shot stop rule): `calib_pairs=3277, calib_acc=0.5441, threshold=0.445, overlap=(0,0)`, `weights=[c_m=0.1689, s_proto_centered=-0.0179, cmp.combined=+0.0086, cmp.context_sim=+0.0755]`, `WiC dev=50.94% (-3.29 pp, pred_T=90.0%, multi_sense=48.14%)`. Confirms frozen 3-layer `16,384`-hash `320d` `ContextualTextEncoder` lacks headroom beyond `~54–55%`; all temporary `M142-3` WSD/calibrator code reverted.
+  - **Kept Permanent Fixes:** `text_multiview.rs` (`longmemeval_rrf_weights(true, _) -> [1.0, 0.0, 0.0]`), `sense_head_train.rs` (`calibrate_rrf_on_oasst1` 2-view baseline & `0.0` in `wm_grid`), and `runtime.rs` (`--no-sense-head`).
 
 ## 3. Pre-Registered Sub-Milestone Gates
 

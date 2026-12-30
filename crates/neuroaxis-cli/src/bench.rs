@@ -8085,6 +8085,7 @@ pub(crate) fn run_video_abstraction_bench_cli(args: &[String]) -> Result<(), Str
     let ckpt_opt = parse_optional_path_flag(args, "--ckpt")?;
     let val_dir_opt = parse_optional_path_flag(args, "--val-dir")?;
     let clevrer_dir_opt = parse_optional_path_flag(args, "--clevrer-dir")?;
+    let vis_ckpt_opt = parse_optional_path_flag(args, "--vis-ckpt")?;
     let json_out = parse_optional_path_flag(args, "--json")?;
 
     // Optional real Dorsal-3D extracted trajectories from held-out CLEVRER-val / MuJoCo-val shards.
@@ -8096,17 +8097,23 @@ pub(crate) fn run_video_abstraction_bench_cli(args: &[String]) -> Result<(), Str
             Dorsal3dPhysicsWorldModel, extract_video_scene_from_states,
         };
         use neuroaxis_workspace::m36d_io::{
-            LoadedM36dClip, list_m36d_files, rgb_u8_to_chw_norm,
+            LoadedM36dClip, list_m36d_files, rgb_u8_to_chw_norm_with,
         };
         use neuroaxis_workspace::physics_slots::PhysicsStaticGrids;
         use neuroaxis_workspace::vision_dual_tower::{
-            VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+            VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
         };
         let data_root = default_data_root();
         let dim = DEFAULT_CONCEPT_DIM;
-        let dual_vis_ckpt = data_root
-            .join("checkpoints")
-            .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+        let dual_vis_ckpt = vis_ckpt_opt.clone().unwrap_or_else(|| {
+            data_root
+                .join("checkpoints")
+                .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"))
+        });
+        let (vis_rgb_mean, vis_rgb_std) =
+            VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_vis_ckpt))
+                .map(|m| m.rgb_norm_or_imagenet())
+                .unwrap_or(([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]));
         let (gpu_device, _adapter) = init_gpu_device()?;
         let infer_dev = gpu_device.without_autodiff();
         let grids = PhysicsStaticGrids::new(&infer_dev);
@@ -8135,7 +8142,7 @@ pub(crate) fn run_video_abstraction_bench_cli(args: &[String]) -> Result<(), Str
             let mut states = Vec::with_capacity(clip.frames.len());
             let mut taps = Vec::with_capacity(clip.frames.len());
             for fr in &clip.frames {
-                let chw = rgb_u8_to_chw_norm(&fr.rgb_u8, fr.rgb_hw);
+                let chw = rgb_u8_to_chw_norm_with(&fr.rgb_u8, fr.rgb_hw, vis_rgb_mean, vis_rgb_std);
                 let img = Tensor::<4>::from_data(TensorData::new(chw, [1, 3, 256, 256]), &infer_dev);
                 taps.push(vis_enc.forward_dorsal_pyramid(img));
             }
