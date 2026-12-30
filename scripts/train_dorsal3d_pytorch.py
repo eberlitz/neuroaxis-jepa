@@ -562,19 +562,20 @@ if torch is not None:
             return x + self.pw_proj(h)
 
     class ConvNeXtPicoTower(nn.Module):
-        def __init__(self):
+        def __init__(self, blocks: Tuple[int, int, int] = (2, 3, 4)):
             super().__init__()
+            b1, b2, b3 = int(blocks[0]), int(blocks[1]), int(blocks[2])
             self.stem_conv = nn.Conv2d(3, 64, 4, stride=4)
             self.stem_gn = nn.GroupNorm(vision_groups_for(64), 64)
             self.s1_down = nn.Conv2d(64, 96, 1)
             self.s1_gn = nn.GroupNorm(vision_groups_for(96), 96)
-            self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3) for _ in range(2)])
+            self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3) for _ in range(b1)])
             self.s2_down = nn.Conv2d(96, 192, 2, stride=2)
             self.s2_gn = nn.GroupNorm(vision_groups_for(192), 192)
-            self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3) for _ in range(3)])
+            self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3) for _ in range(b2)])
             self.s3_down = nn.Conv2d(192, PATCH_DIM, 2, stride=2)
             self.s3_gn = nn.GroupNorm(vision_groups_for(PATCH_DIM), PATCH_DIM)
-            self.s3_blocks = nn.ModuleList([ConvNeXtBlock(PATCH_DIM, 3) for _ in range(4)])
+            self.s3_blocks = nn.ModuleList([ConvNeXtBlock(PATCH_DIM, 3) for _ in range(b3)])
             self.se3 = DualSeBlock(PATCH_DIM)
 
         def forward_pyramid(self, images: torch.Tensor):
@@ -663,15 +664,24 @@ if torch is not None:
             return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
 
     class FrozenVisionPyramid(nn.Module):
-        def __init__(self):
+        def __init__(self, arch_cfg: Optional[dict] = None):
             super().__init__()
-            self.semantic = ConvNeXtPicoTower()
-            self.patch_embed = nn.Conv2d(3, IJEPA_D_MODEL, 16, stride=16)
+            ac = arch_cfg or {}
+            c_blocks = tuple(int(x) for x in ac.get("convnext_blocks", [2, 3, 4]))
+            self.ijepa_d_model = int(ac.get("ijepa_d_model", IJEPA_D_MODEL))
+            self.ijepa_n_heads = int(ac.get("ijepa_n_heads", IJEPA_N_HEADS))
+            self.ijepa_n_layers = int(ac.get("ijepa_n_layers", IJEPA_N_LAYERS))
+            self.ijepa_d_ff = int(ac.get("ijepa_d_ff", IJEPA_D_FF))
+            self.semantic = ConvNeXtPicoTower(blocks=c_blocks)
+            self.patch_embed = nn.Conv2d(3, self.ijepa_d_model, 16, stride=16)
             self.blocks = nn.ModuleList(
-                [DualVitBlock(IJEPA_D_MODEL, IJEPA_N_HEADS, IJEPA_D_FF) for _ in range(IJEPA_N_LAYERS)]
+                [
+                    DualVitBlock(self.ijepa_d_model, self.ijepa_n_heads, self.ijepa_d_ff)
+                    for _ in range(self.ijepa_n_layers)
+                ]
             )
-            self.ln_final = nn.LayerNorm(IJEPA_D_MODEL)
-            self.spatial_proj = nn.Linear(IJEPA_D_MODEL, PATCH_DIM)
+            self.ln_final = nn.LayerNorm(self.ijepa_d_model)
+            self.spatial_proj = nn.Linear(self.ijepa_d_model, PATCH_DIM)
             self._rope_cache: Dict[Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
 
         def load_nrub(self, path: str | Path) -> None:
@@ -711,11 +721,11 @@ if torch is not None:
             s1, s2, map_sem = self.semantic.forward_pyramid(images)
             feat = self.patch_embed(images)
             b, _, gh, gw = feat.shape
-            x = feat.view(b, IJEPA_D_MODEL, gh * gw).transpose(1, 2)
+            x = feat.view(b, self.ijepa_d_model, gh * gw).transpose(1, 2)
             key = (gh, gw, str(images.device))
             if key not in self._rope_cache:
                 self._rope_cache[key] = build_2d_rope(
-                    gh, gw, IJEPA_D_MODEL // IJEPA_N_HEADS, images.device
+                    gh, gw, self.ijepa_d_model // self.ijepa_n_heads, images.device
                 )
             cos, sin = self._rope_cache[key]
             for blk in self.blocks:
@@ -1245,8 +1255,15 @@ if torch is not None:
                 d_surf, in_fr = sample_scalar_map_bilinear(d16, u_c, v_c)
                 d_coast = zc.reciprocal()
                 occ_s = torch.sigmoid((d_surf - d_coast) / (d_surf + d_coast + 1e-5) * 10.0 - 0.5) * in_fr
+                if self.slot_encoder.null_sink_bias is not None:
+                    mass_ok = torch.sigmoid((obs_mass - 0.002) * 500.0)
+                    safe_obs_xyz = obs_xyz * mass_ok + coast_xyz * (1.0 - mass_ok)
+                    safe_obs_app = obs_app * mass_ok + prior["slot_app"] * (1.0 - mass_ok)
+                else:
+                    safe_obs_xyz = obs_xyz
+                    safe_obs_app = obs_app
                 slot_l1 = (obs_slots - prior["slots"]).abs().mean(dim=2, keepdim=True)
-                xyz_dist = torch.sqrt(((obs_xyz - coast_xyz) ** 2).sum(dim=2, keepdim=True) + 1e-6)
+                xyz_dist = torch.sqrt(((safe_obs_xyz - coast_xyz) ** 2).sum(dim=2, keepdim=True) + 1e-6)
                 d16_mean = d16.mean(dim=(2, 3), keepdim=True).squeeze(-1).expand(b, NUM_SLOTS, 1)
                 gate_in = torch.cat([obs_slots, prior["slots"], obs_mass, prior["pres"], occ_s, slot_l1, xyz_dist, prior["rad"], d16_mean], dim=2)
                 learned_vis = torch.sigmoid(self.vis_gate_head(gate_in))
@@ -1256,16 +1273,20 @@ if torch is not None:
                 vis = torch.cat([vis_fg[:, :FG_SLOTS], vis_bg[:, FG_SLOTS:]], dim=1)
                 iv = 1.0 - vis
                 slots = obs_slots * vis + prior["slots"] * iv
-                slot_app = obs_app * vis + prior["slot_app"] * iv
-                xyz = obs_xyz * vis + coast_xyz * iv
-                vel = (prior["vel"] * 0.35 + (obs_xyz - prior["xyz"]) * 0.65) * vis + (prior["vel"] * 0.95) * iv
+                slot_app = safe_obs_app * vis + prior["slot_app"] * iv
+                xyz = safe_obs_xyz * vis + coast_xyz * iv
+                vel = (prior["vel"] * 0.35 + (safe_obs_xyz - prior["xyz"]) * 0.65) * vis + (prior["vel"] * 0.95) * iv
                 prior_pres = prior["pres"]
             else:
                 slots, slot_app, xyz = obs_slots, obs_app, obs_xyz
                 vel = torch.zeros_like(obs_xyz)
                 learned_vis = torch.ones_like(obs_mass)
                 occ_s = torch.zeros_like(obs_mass)
-                prior_pres = torch.sigmoid((obs_mass - 0.015) * 150.0)
+                prior_pres = (
+                    torch.sigmoid((obs_mass - 0.004) * 500.0)
+                    if self.slot_encoder.null_sink_bias is not None
+                    else torch.sigmoid((obs_mass - 0.015) * 150.0)
+                )
             rad = F.softplus(self.radius_head(slots)).clamp(0.05, 5.0)
             pres = torch.sigmoid(self.presence_head(torch.cat([slots, obs_mass, learned_vis, occ_s, prior_pres], dim=2)))
             st = {
@@ -1537,7 +1558,18 @@ def main() -> None:
         torch.backends.cudnn.benchmark = True
     print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} rebound={args.rebound_weight} spatial_demean={args.spatial_demean} null_sink_bias={args.null_sink_bias} qk_norm_tau={args.qk_norm_tau} sink_band_weight={args.sink_band_weight}", flush=True)
 
-    vis = FrozenVisionPyramid().to(dev).eval()
+    vis_meta_p = Path(args.vis_ckpt).with_suffix(".meta.json")
+    vis_arch_cfg = None
+    if vis_meta_p.is_file():
+        vis_meta = json.loads(vis_meta_p.read_text())
+        if isinstance(vis_meta.get("arch_cfg"), dict):
+            vis_arch_cfg = vis_meta["arch_cfg"]
+    vis = FrozenVisionPyramid(arch_cfg=vis_arch_cfg).to(dev).eval()
+    print(
+        f"[init] vision arch_cfg: convnext_blocks={list(vis_arch_cfg.get('convnext_blocks', [2,3,4])) if vis_arch_cfg else [2,3,4]} "
+        f"d={vis.ijepa_d_model} h={vis.ijepa_n_heads} L={vis.ijepa_n_layers} ff={vis.ijepa_d_ff}",
+        flush=True,
+    )
     vis.load_nrub(args.vis_ckpt)
     for p in vis.parameters():
         p.requires_grad_(False)
@@ -1771,7 +1803,9 @@ def main() -> None:
                 slot_l = (((ps_f - slot_tgt).abs().mean(dim=2, keepdim=True)
                           + (px_f - states[tt]["obs_xyz"].float().detach()).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
                 if args.align_obs_targets:
-                    obs_pres_tgt = (states[tt]["obs_mass"].float().detach() * 25.0).clamp(0.0, 1.0)
+                    obs_mass_tt = states[tt]["obs_mass"].float().detach()
+                    active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                    obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
                     pres_l = ((pp_f - obs_pres_tgt).abs() * unocc_t).sum() / (unocc_t.sum() + 1e-4)
                 else:
                     pres_l = (pp_f - states[tt]["pres"].float().detach()).abs().mean()
@@ -1782,9 +1816,10 @@ def main() -> None:
                         gt_x = states[tt]["obs_xyz"].float().detach()
                         lin_x = (states[tt - 1]["xyz"].float() + states[tt - 1]["vel"].float()).detach()
                         if args.slot_discovery:
+                            rebound_mass_thr = 0.005 if args.null_sink_bias is not None else 0.02
                             contact_mask = (
                                 (accel_mag > 0.05).float()
-                                * (states[tt]["obs_mass"].float().detach() > 0.02).float()
+                                * (states[tt]["obs_mass"].float().detach() > rebound_mass_thr).float()
                                 * (states[tt]["occ"].float().detach() < 0.4).float()
                                 * fg_slot_mask
                             )
@@ -1851,18 +1886,35 @@ def main() -> None:
                         rec_feat = m_t.transpose(1, 2) @ obs_app_t
                         rec_geom = m_t.transpose(1, 2) @ obs_geom
                     l_feat = (1.0 - F.cosine_similarity(rec_feat, patches_t, dim=-1, eps=1e-6)).mean()
-                    l_geom = (rec_geom - patch_geom).abs().mean()
+                    if sink_t is not None:
+                        fg_patch_w = (1.0 - sink_f).transpose(1, 2).detach()
+                        l_geom = (
+                            (rec_geom - patch_geom).abs().mean(dim=-1, keepdim=True) * fg_patch_w
+                        ).sum() / (fg_patch_w.sum() + 1e-4)
+                    else:
+                        l_geom = (rec_geom - patch_geom).abs().mean()
                     sd_l1 = sd_l1 + (l_feat + 0.60 * l_geom)
 
                     # L2: crisp per-patch assignment + balanced active-slot usage entropy (+ NullSink band).
                     if sink_t is not None:
                         sink_f = sink_t.float()
-                        h_patch = -(m_full_t * m_full_t.clamp_min(1e-6).log()).sum(dim=1).mean() / math.log(float(NUM_SLOTS + 1))
-                        usage = m_t.mean(dim=2)
-                        usage_norm = usage / (usage.sum(dim=1, keepdim=True) + 1e-5)
-                        h_usage = -(usage_norm * usage_norm.clamp_min(1e-6).log()).sum(dim=1).mean() / log_num_slots
+                        m_act = (1.0 - sink_f).clamp_min(1e-5)
+                        a_cond = m_t / m_act
+                        h_patch_map = -(a_cond * a_cond.clamp_min(1e-6).log()).sum(dim=1) / log_num_slots
+                        m_act_w = m_act.squeeze(1).detach()
+                        h_patch = (h_patch_map * m_act_w).sum() / (m_act_w.sum() + 1e-4)
+                        usage_bg = m_t[:, FG_SLOTS:, :].mean(dim=2)
+                        usage_bg_norm = usage_bg / (usage_bg.sum(dim=1, keepdim=True) + 1e-5)
+                        h_usage_bg = -(usage_bg_norm * usage_bg_norm.clamp_min(1e-6).log()).sum(dim=1).mean() / math.log(float(NUM_SLOTS - FG_SLOTS))
+                        usage_fg = m_t[:, :FG_SLOTS, :].mean(dim=2)
+                        fg_sum = usage_fg.sum(dim=1, keepdim=True)
+                        fg_active = (fg_sum.squeeze(1) > 0.005).float()
+                        usage_fg_norm = usage_fg / (fg_sum + 1e-5)
+                        h_usage_fg_b = -(usage_fg_norm * usage_fg_norm.clamp_min(1e-6).log()).sum(dim=1) / math.log(float(FG_SLOTS))
+                        h_usage_fg = (h_usage_fg_b * fg_active).sum() / fg_active.sum().clamp_min(1.0)
+                        h_usage = 0.55 * h_usage_bg + 0.45 * h_usage_fg
                         sink_mass_b = sink_f.mean(dim=(1, 2))
-                        l_sink_band = (F.relu(0.15 - sink_mass_b) + F.relu(sink_mass_b - 0.80)).mean()
+                        l_sink_band = (F.relu(0.20 - sink_mass_b) + F.relu(sink_mass_b - 0.55)).mean()
                         sd_l2 = sd_l2 + (0.70 * h_patch + 0.30 * (1.0 - h_usage) + args.sink_band_weight * l_sink_band)
                         sd_sink = sd_sink + sink_mass_b.mean().detach()
                     else:
@@ -1915,7 +1967,9 @@ def main() -> None:
                     ).float()
                     pres_l4 = torch.sigmoid(model.presence_head(pres_in_det)).clamp(1e-5, 1.0 - 1e-5)
                     if args.align_obs_targets:
-                        pres_tgt = (obs_mass_t.detach() * 25.0).clamp(0.0, 1.0)
+                        obs_mass_det = obs_mass_t.detach()
+                        active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                        pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     else:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.018) * 120.0)
                     unocc_m = (1.0 - st_t["occ"].float().detach())

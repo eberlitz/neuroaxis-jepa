@@ -1286,8 +1286,19 @@ impl Dorsal3dPhysicsWorldModel {
                     / (d_surf_at_coast + d_coast + 1e-5);
                 let occ_s = activation::sigmoid(ord_ratio * 10.0 - 0.5) * in_frustum.clone();
 
+                let (safe_obs_xyz, safe_obs_app) =
+                    if self.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                        let mass_ok = activation::sigmoid((obs_mass.clone() - 0.002) * 500.0);
+                        let inv_ok = mass_ok.clone().neg() + 1.0;
+                        (
+                            obs_xyz.clone() * mass_ok.clone() + coast_xyz.clone() * inv_ok.clone(),
+                            obs_app.clone() * mass_ok + pr.slot_app.clone() * inv_ok,
+                        )
+                    } else {
+                        (obs_xyz.clone(), obs_app.clone())
+                    };
                 let slot_l1 = (obs_slots.clone() - pr.slots.clone()).abs().mean_dim(2);
-                let xyz_diff = obs_xyz.clone() - coast_xyz.clone();
+                let xyz_diff = safe_obs_xyz.clone() - coast_xyz.clone();
                 let xyz_dist = (xyz_diff.clone() * xyz_diff)
                     .sum_dim(2)
                     .add_scalar(1e-6)
@@ -1324,9 +1335,10 @@ impl Dorsal3dPhysicsWorldModel {
                 let inv_vis = vis.clone().neg() + 1.0;
                 let blended_slots =
                     obs_slots.clone() * vis.clone() + pr.slots.clone() * inv_vis.clone();
-                let blended_app = obs_app.clone() * vis.clone() + pr.slot_app.clone() * inv_vis.clone();
-                let blended_xyz = obs_xyz.clone() * vis.clone() + coast_xyz * inv_vis.clone();
-                let obs_vel = obs_xyz.clone() - pr.xyz.clone();
+                let blended_app =
+                    safe_obs_app * vis.clone() + pr.slot_app.clone() * inv_vis.clone();
+                let blended_xyz = safe_obs_xyz.clone() * vis.clone() + coast_xyz * inv_vis.clone();
+                let obs_vel = safe_obs_xyz - pr.xyz.clone();
                 let blended_vel = (pr.vel_xyz.clone() * 0.35 + obs_vel * 0.65) * vis
                     + (pr.vel_xyz.clone() * 0.95) * inv_vis;
                 (
@@ -1344,7 +1356,11 @@ impl Dorsal3dPhysicsWorldModel {
                 let vis = Tensor::<3>::ones([b, PHYSICS_NUM_SLOTS, 1], &dev);
                 let occ = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, 1], &dev);
                 let ifr = Tensor::<3>::ones([b, PHYSICS_NUM_SLOTS, 1], &dev);
-                let pr_p = activation::sigmoid((obs_mass.clone() - 0.015) * 150.0);
+                let pr_p = if self.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                    activation::sigmoid((obs_mass.clone() - 0.004) * 500.0)
+                } else {
+                    activation::sigmoid((obs_mass.clone() - 0.015) * 150.0)
+                };
                 (obs_slots.clone(), obs_app.clone(), obs_xyz.clone(), vel, vis, occ, pr_p, ifr)
             };
 
@@ -2214,7 +2230,9 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
 
                 if sk == 0 {
                     let slot_l1_t = s_w.mean().into_scalar::<f32>();
-                    let obs_pres = (states[tt].0.obs_mass.clone() * 25.0).clamp(0.0, 1.0);
+                    let active_mass = states[tt].0.obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
+                    let obs_pres = (states[tt].0.obs_mass.clone() * (active_mass.recip() * 25.0))
+                        .clamp(0.0, 1.0);
                     let pres_drop_t = ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
                         .mean()
                         .into_scalar::<f32>();
@@ -2793,7 +2811,9 @@ pub fn evaluate_batched_trajectories(
 
             if sk == 0 {
                 slot_l1_b = s_w.mean_dim(1).reshape([b, 1]);
-                let obs_pres = (states[tt].obs_mass.clone() * 25.0).clamp(0.0, 1.0);
+                let active_mass = states[tt].obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
+                let obs_pres = (states[tt].obs_mass.clone() * (active_mass.recip() * 25.0))
+                    .clamp(0.0, 1.0);
                 pres_drop_b = ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
                     .mean_dim(1)
                     .reshape([b, 1]);
@@ -3560,6 +3580,150 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(max_lm <= 1e-6, "landmark desc max_diff={max_lm}");
+    }
+
+    #[test]
+    fn m142_batched_trajectory_eval_parity_with_null_sink() {
+        let dev = Device::flex();
+        let mut model = Dorsal3dPhysicsWorldModel::new(&dev);
+        model.slot_encoder.bind_cfg = DorsalSlotBindConfig {
+            spatial_demean: false,
+            qk_norm_tau: Some(20.0),
+            null_sink_bias: Some(4.0),
+        };
+        let grids = PhysicsStaticGrids::new(&dev);
+        let nf = PHYSICS_WINDOW_FRAMES + 3; // 11 frames -> 3 prediction steps
+
+        let make_clip = |seed: f32| -> (Vec<DorsalPyramidTap>, Vec<Vec<f32>>) {
+            let mut taps = Vec::with_capacity(nf);
+            let mut flats = Vec::with_capacity(nf);
+            for t in 0..nf {
+                let tf = t as f32;
+                let s1_v: Vec<f32> = (0..(96 * 64 * 64))
+                    .map(|i| ((i as f32) * 0.0017 + tf * 0.19 + seed).sin() * 0.3)
+                    .collect();
+                let s2_v: Vec<f32> = (0..(192 * 32 * 32))
+                    .map(|i| ((i as f32) * 0.0023 - tf * 0.11 + seed * 1.3).cos() * 0.3)
+                    .collect();
+                let mut s3_chw = vec![0.0_f32; 320 * 16 * 16];
+                let mut flat_hwc = vec![0.0_f32; 16 * 16 * 320];
+                for ch in 0..320 {
+                    for r in 0..16 {
+                        for c in 0..16 {
+                            let val = ((r as f32) * 0.27 + (c as f32) * 0.17
+                                + (ch as f32) * 0.04 + tf * 0.31 + seed * 2.1)
+                                .sin()
+                                * 0.5;
+                            s3_chw[ch * 256 + r * 16 + c] = val;
+                            flat_hwc[(r * 16 + c) * 320 + ch] = val;
+                        }
+                    }
+                }
+                taps.push(DorsalPyramidTap {
+                    s1_64: Tensor::<4>::from_data(TensorData::new(s1_v, [1, 96, 64, 64]), &dev),
+                    s2_32: Tensor::<4>::from_data(TensorData::new(s2_v, [1, 192, 32, 32]), &dev),
+                    spatial_16: Tensor::<4>::from_data(
+                        TensorData::new(s3_chw, [1, 320, 16, 16]),
+                        &dev,
+                    ),
+                });
+                flats.push(flat_hwc);
+            }
+            (taps, flats)
+        };
+
+        let (taps0, flats0) = make_clip(0.9);
+        let (taps1, flats1) = make_clip(2.7);
+        let (ref0, fs0, fp0, bs0, bp0) = compute_video_voe_3d_with_states_and_poses_from_taps(
+            &model, &taps0, &flats0, true, &dev, &grids,
+        )
+        .expect("ref0");
+        let (ref1, fs1, fp1, bs1, bp1) = compute_video_voe_3d_with_states_and_poses_from_taps(
+            &model, &taps1, &flats1, true, &dev, &grids,
+        )
+        .expect("ref1");
+        let sc0_f = extract_video_scene_from_states_with_poses(0, &fs0, &fp0, 0.85).expect("sc0f");
+        let sc0_b = extract_video_scene_from_states_with_poses(1, &bs0, &bp0, 0.85).expect("sc0b");
+        let sc1_f = extract_video_scene_from_states_with_poses(2, &fs1, &fp1, 0.85).expect("sc1f");
+        let sc1_b = extract_video_scene_from_states_with_poses(3, &bs1, &bp1, 0.85).expect("sc1b");
+        let td0_f = crate::video_concepts::evaluate_video_invariant_violation(&sc0_f);
+        let td0_b = crate::video_concepts::evaluate_video_invariant_violation(&sc0_b);
+        let td1_f = crate::video_concepts::evaluate_video_invariant_violation(&sc1_f);
+        let td1_b = crate::video_concepts::evaluate_video_invariant_violation(&sc1_b);
+
+        let mut taps_by_t = Vec::with_capacity(nf);
+        for t in 0..nf {
+            let r = nf - 1 - t;
+            taps_by_t.push(DorsalPyramidTap {
+                s1_64: Tensor::cat(
+                    vec![
+                        taps0[t].s1_64.clone(),
+                        taps0[r].s1_64.clone(),
+                        taps1[t].s1_64.clone(),
+                        taps1[r].s1_64.clone(),
+                    ],
+                    0,
+                ),
+                s2_32: Tensor::cat(
+                    vec![
+                        taps0[t].s2_32.clone(),
+                        taps0[r].s2_32.clone(),
+                        taps1[t].s2_32.clone(),
+                        taps1[r].s2_32.clone(),
+                    ],
+                    0,
+                ),
+                spatial_16: Tensor::cat(
+                    vec![
+                        taps0[t].spatial_16.clone(),
+                        taps0[r].spatial_16.clone(),
+                        taps1[t].spatial_16.clone(),
+                        taps1[r].spatial_16.clone(),
+                    ],
+                    0,
+                ),
+            });
+        }
+        let batch = evaluate_batched_trajectories(&model, &taps_by_t, true, true, true, &grids)
+            .expect("batched eval");
+
+        let voe0_b = 0.5 * (batch.voe_dir[0] + batch.voe_dir[1]);
+        let voe1_b = 0.5 * (batch.voe_dir[2] + batch.voe_dir[3]);
+        let ctrl0_b = 0.5 * (batch.ctrl_dir[0] + batch.ctrl_dir[1]);
+        let ctrl1_b = 0.5 * (batch.ctrl_dir[2] + batch.ctrl_dir[3]);
+        assert!(
+            (voe0_b - ref0.voe_3d_pred_err).abs() <= 1e-5,
+            "nullsink voe0 mismatch: batch={voe0_b} ref={}",
+            ref0.voe_3d_pred_err
+        );
+        assert!(
+            (voe1_b - ref1.voe_3d_pred_err).abs() <= 1e-5,
+            "nullsink voe1 mismatch: batch={voe1_b} ref={}",
+            ref1.voe_3d_pred_err
+        );
+        assert!(
+            (ctrl0_b - ref0.ctrl_6d_depth_warped_copy_last).abs() <= 1e-5,
+            "nullsink ctrl0 mismatch: batch={ctrl0_b} ref={}",
+            ref0.ctrl_6d_depth_warped_copy_last
+        );
+        assert!(
+            (ctrl1_b - ref1.ctrl_6d_depth_warped_copy_last).abs() <= 1e-5,
+            "nullsink ctrl1 mismatch: batch={ctrl1_b} ref={}",
+            ref1.ctrl_6d_depth_warped_copy_last
+        );
+
+        let b_tds = [
+            crate::video_concepts::evaluate_video_invariant_violation(&batch.scenes[0]),
+            crate::video_concepts::evaluate_video_invariant_violation(&batch.scenes[1]),
+            crate::video_concepts::evaluate_video_invariant_violation(&batch.scenes[2]),
+            crate::video_concepts::evaluate_video_invariant_violation(&batch.scenes[3]),
+        ];
+        for (i, (&got, &want)) in b_tds.iter().zip([td0_f, td0_b, td1_f, td1_b].iter()).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-5,
+                "nullsink td[{i}] mismatch: batch={got} ref={want}"
+            );
+        }
     }
 
     #[test]

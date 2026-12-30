@@ -94,6 +94,7 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "imagination" => train::run_train_imagination(rest),
         "imagination-lora" => train::run_train_imagination_lora(rest),
         "sound-imagination" => train::run_train_sound_imagination(rest),
+        "sound-vocos" => train::run_train_sound_vocos(rest),
         "vision-bind" => train::run_train_vision_bind_cli(rest),
         "robotics" => train::run_train_robotics(rest),
         "text-encoder" => train::run_train_text_encoder(rest),
@@ -272,6 +273,7 @@ fn print_train_usage() {
     println!("  imagination    M66/M92 detached Rectified-Flow ImaginationRenderer (--arm a|b|ref, --ref-dropout, --ref-mismatch, --init-from-arm-b, --out)");
     println!("  imagination-lora M94 <1 MiB motion-regime LoRA expert bank on frozen M92 renderer (--epochs, --lr, --sim-episodes, --push-episodes, --horizon, --out)");
     println!("  sound-imagination M93 detached Rectified-Flow SoundImaginationRenderer on permissive FSD50K (--epochs, --batch-size, --lr, --seed, --max-clips, --out)");
+    println!("  sound-vocos    M142-1 dedicated unclipped FSD50K environmental Vocos (--epochs, --max-clips, --batch-size, --lr, --seed, --out)");
     println!("  vision-bind    M60 additive Foveated + MotionGatedCanvas + SlotAttention");
     println!("  robotics       M51 anchored V-JEPA + tactile + WorkspaceModel co-training");
     println!("  text-encoder   M41/M50 {DEFAULT_CONCEPT_DIM}d Plane-1 ContextualTextEncoder");

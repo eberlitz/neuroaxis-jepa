@@ -212,6 +212,91 @@ pub fn stft_features_16khz(
     (log_mag, cos_p, sin_p, mel, n_frames)
 }
 
+/// Builds the `[VOICE_MEL_BANDS, VOICE_N_BINS]` continuous-edge `50–7900 Hz` triangular mel
+/// filterbank for environmental sound (`M142-1`), matching `neural_encoders::build_mel_filterbank_40`.
+pub fn build_sound_mel_filterbank_40x257() -> Vec<f32> {
+    let mel_lo = hz_to_mel(50.0);
+    let mel_hi = hz_to_mel(7900.0);
+    let mut bin_points = [0.0f32; VOICE_MEL_BANDS + 2];
+    let fft_den = (VOICE_FFT_SIZE as f32) / (VOICE_SAMPLE_RATE as f32);
+    for (m, dst) in bin_points.iter_mut().enumerate() {
+        let frac = m as f32 / (VOICE_MEL_BANDS + 1) as f32;
+        let hz = mel_to_hz(mel_lo + frac * (mel_hi - mel_lo));
+        *dst = (hz * fft_den).clamp(0.0, (VOICE_N_BINS - 1) as f32);
+    }
+    let mut mat = vec![0.0f32; VOICE_MEL_BANDS * VOICE_N_BINS];
+    for m in 1..=VOICE_MEL_BANDS {
+        let left = bin_points[m - 1];
+        let center = bin_points[m];
+        let right = bin_points[m + 1];
+        let row = &mut mat[(m - 1) * VOICE_N_BINS..m * VOICE_N_BINS];
+        for (k, dst) in row.iter_mut().enumerate() {
+            let kf = k as f32;
+            *dst = if kf >= left && kf <= center && center > left {
+                (kf - left) / (center - left)
+            } else if kf > center && kf <= right && right > center {
+                (right - kf) / (right - center)
+            } else {
+                0.0
+            };
+        }
+    }
+    mat
+}
+
+/// Forward STFT for environmental sound (`M142-1`): identical 512-pt Hann STFT / `log_mag` / phase
+/// targets for `istft_16khz`, except `mag_sq` is scaled by `1 / VOICE_FFT_SIZE` (preventing the
+/// `+5.0` hard-clipping bug above `-20.4 dBFS` in `stft_features_16khz`) and uses the continuous
+/// `50–7900 Hz` filterbank matching `waveform_to_log_mel_40x64`.
+pub fn stft_sound_features_16khz(
+    pcm: &[f32],
+    max_frames: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, usize) {
+    let win = periodic_hann_window(VOICE_FFT_SIZE);
+    let mel_fb = build_sound_mel_filterbank_40x257();
+    let n_frames = if pcm.len() <= VOICE_FFT_SIZE {
+        1
+    } else {
+        ((pcm.len() - VOICE_FFT_SIZE) / VOICE_HOP_SIZE + 1).min(max_frames)
+    };
+    let mut log_mag = vec![0.0f32; n_frames * VOICE_N_BINS];
+    let mut cos_p = vec![1.0f32; n_frames * VOICE_N_BINS];
+    let mut sin_p = vec![0.0f32; n_frames * VOICE_N_BINS];
+    let mut mel = vec![0.0f32; n_frames * VOICE_MEL_BANDS];
+
+    let inv_fft = 1.0 / (VOICE_FFT_SIZE as f32);
+    let mut re = vec![0.0f32; VOICE_FFT_SIZE];
+    let mut im = vec![0.0f32; VOICE_FFT_SIZE];
+    let mut mag_sq = vec![0.0f32; VOICE_N_BINS];
+    for t in 0..n_frames {
+        let start = t * VOICE_HOP_SIZE;
+        for i in 0..VOICE_FFT_SIZE {
+            re[i] = pcm.get(start + i).copied().unwrap_or(0.0) * win[i];
+            im[i] = 0.0;
+        }
+        fft_radix2_complex_inplace(&mut re, &mut im, false);
+        for k in 0..VOICE_N_BINS {
+            let m2 = re[k] * re[k] + im[k] * im[k];
+            let m = m2.sqrt();
+            mag_sq[k] = m2 * inv_fft;
+            log_mag[t * VOICE_N_BINS + k] = (m + 1e-5).ln().clamp(-10.0, 5.0);
+            if m > 1e-6 {
+                cos_p[t * VOICE_N_BINS + k] = re[k] / m;
+                sin_p[t * VOICE_N_BINS + k] = im[k] / m;
+            }
+        }
+        for m in 0..VOICE_MEL_BANDS {
+            let row = &mel_fb[m * VOICE_N_BINS..(m + 1) * VOICE_N_BINS];
+            let mut e = 0.0f32;
+            for k in 0..VOICE_N_BINS {
+                e += row[k] * mag_sq[k];
+            }
+            mel[t * VOICE_MEL_BANDS + m] = (e + 1e-6).ln().clamp(-14.0, 5.0);
+        }
+    }
+    (log_mag, cos_p, sin_p, mel, n_frames)
+}
+
 /// Exact inverse STFT (`Vocos` `R-140` waveform synthesis): reconstructs `16 kHz` mono PCM from
 /// `[t_frames, 257]` `(log_mag, cos_p, sin_p)` via conjugate-symmetric radix-2 IFFT + Hann OLA.
 pub fn istft_16khz(log_mag: &[f32], cos_p: &[f32], sin_p: &[f32], t_frames: usize) -> Vec<f32> {
@@ -260,6 +345,198 @@ pub fn istft_16khz(log_mag: &[f32], cos_p: &[f32], sin_p: &[f32], t_frames: usiz
         }
     }
     out
+}
+
+fn istft_complex_16khz(c_re: &[f32], c_im: &[f32], t_frames: usize, win: &[f32]) -> Vec<f32> {
+    if t_frames == 0 {
+        return Vec::new();
+    }
+    let out_len = (t_frames - 1) * VOICE_HOP_SIZE + VOICE_FFT_SIZE;
+    let mut out = vec![0.0f32; out_len];
+    let mut win_sq = vec![0.0f32; out_len];
+    let mut re = vec![0.0f32; VOICE_FFT_SIZE];
+    let mut im = vec![0.0f32; VOICE_FFT_SIZE];
+    for t in 0..t_frames {
+        let base = t * VOICE_N_BINS;
+        re[..VOICE_N_BINS].copy_from_slice(&c_re[base..(base + VOICE_N_BINS)]);
+        im[..VOICE_N_BINS].copy_from_slice(&c_im[base..(base + VOICE_N_BINS)]);
+        for k in 1..(VOICE_FFT_SIZE / 2) {
+            re[VOICE_FFT_SIZE - k] = re[k];
+            im[VOICE_FFT_SIZE - k] = -im[k];
+        }
+        im[0] = 0.0;
+        im[VOICE_FFT_SIZE / 2] = 0.0;
+
+        fft_radix2_complex_inplace(&mut re, &mut im, true);
+        let start = t * VOICE_HOP_SIZE;
+        for i in 0..VOICE_FFT_SIZE {
+            let w = win[i];
+            out[start + i] += re[i] * w;
+            win_sq[start + i] += w * w;
+        }
+    }
+    for i in 0..out_len {
+        if win_sq[i] > 1e-4 {
+            out[i] /= win_sq[i];
+        }
+        if !out[i].is_finite() {
+            out[i] = 0.0;
+        }
+    }
+    out
+}
+
+/// Fast Griffin-Lim iterative phase reconstruction (`Perraudin et al., 2013`, momentum `0.99`)
+/// eliminating Hann OLA phase cancellation on broadband environmental audio (`M142-1`).
+pub fn fast_griffin_lim_16khz(
+    mag: &[f32],
+    init_phase: Option<(&[f32], &[f32])>,
+    t_frames: usize,
+    n_iters: usize,
+    seed: u64,
+) -> Vec<f32> {
+    if t_frames == 0 {
+        return Vec::new();
+    }
+    let n_tf = t_frames * VOICE_N_BINS;
+    let win = periodic_hann_window(VOICE_FFT_SIZE);
+    let mut prev_re = vec![0.0f32; n_tf];
+    let mut prev_im = vec![0.0f32; n_tf];
+    let mut rng = seed ^ 0x674C_16F0_0001;
+    for i in 0..n_tf {
+        let m = mag.get(i).copied().unwrap_or(0.0).max(0.0);
+        if let Some((cp, sp)) = init_phase {
+            let c = cp.get(i).copied().unwrap_or(1.0);
+            let s = sp.get(i).copied().unwrap_or(0.0);
+            let norm = (c * c + s * s).sqrt().max(1e-6);
+            prev_re[i] = m * (c / norm);
+            prev_im[i] = m * (s / norm);
+        } else {
+            let u = ((splitmix64_next(&mut rng) >> 40) as f32) / ((1u32 << 24) as f32);
+            let ang = 2.0 * PI * u;
+            prev_re[i] = m * ang.cos();
+            prev_im[i] = m * ang.sin();
+        }
+    }
+    let mut y_re = prev_re.clone();
+    let mut y_im = prev_im.clone();
+    let mut re = vec![0.0f32; VOICE_FFT_SIZE];
+    let mut im = vec![0.0f32; VOICE_FFT_SIZE];
+    let alpha = 0.99f32;
+
+    for _ in 0..n_iters {
+        let pcm = istft_complex_16khz(&y_re, &y_im, t_frames, &win);
+        for t in 0..t_frames {
+            let start = t * VOICE_HOP_SIZE;
+            for i in 0..VOICE_FFT_SIZE {
+                re[i] = pcm.get(start + i).copied().unwrap_or(0.0) * win[i];
+                im[i] = 0.0;
+            }
+            fft_radix2_complex_inplace(&mut re, &mut im, false);
+            let base = t * VOICE_N_BINS;
+            for k in 0..VOICE_N_BINS {
+                let idx = base + k;
+                let m = mag.get(idx).copied().unwrap_or(0.0).max(0.0);
+                let zr = re[k];
+                let zi = im[k];
+                let zmag = (zr * zr + zi * zi).sqrt();
+                let (c_re, c_im) = if zmag > 1e-8 {
+                    let s = m / zmag;
+                    (zr * s, zi * s)
+                } else {
+                    (m, 0.0)
+                };
+                y_re[idx] = c_re + alpha * (c_re - prev_re[idx]);
+                y_im[idx] = c_im + alpha * (c_im - prev_im[idx]);
+                prev_re[idx] = c_re;
+                prev_im[idx] = c_im;
+            }
+        }
+    }
+    istft_complex_16khz(&prev_re, &prev_im, t_frames, &win)
+}
+
+/// Multiplicative Richardson-Lucy inversion from `[t_frames, 40]` unclipped `50–7900 Hz`
+/// environmental log-mel power back to linear `[t_frames, 257]` STFT magnitudes (`M142-1`).
+pub fn mel_to_mag_richardson_lucy_16khz(
+    mel_tf: &[f32],
+    t_frames: usize,
+    n_iters: usize,
+) -> Vec<f32> {
+    if t_frames == 0 {
+        return Vec::new();
+    }
+    let fb = build_sound_mel_filterbank_40x257();
+    let mut rows: Vec<Vec<(usize, f32)>> = Vec::with_capacity(VOICE_MEL_BANDS);
+    let mut col_sum = vec![0.0f32; VOICE_N_BINS];
+    for m in 0..VOICE_MEL_BANDS {
+        let mut nz = Vec::new();
+        for k in 0..VOICE_N_BINS {
+            let w = fb[m * VOICE_N_BINS + k];
+            if w > 0.0 {
+                nz.push((k, w));
+                col_sum[k] += w;
+            }
+        }
+        rows.push(nz);
+    }
+
+    let mut mag = vec![0.0f32; t_frames * VOICE_N_BINS];
+    let mut mel_pow = [0.0f32; VOICE_MEL_BANDS];
+    let mut p = [0.0f32; VOICE_N_BINS];
+    let mut num = [0.0f32; VOICE_N_BINS];
+    let fft_scale = VOICE_FFT_SIZE as f32;
+
+    for t in 0..t_frames {
+        let m_base = t * VOICE_MEL_BANDS;
+        for (m, dst) in mel_pow.iter_mut().enumerate().take(VOICE_MEL_BANDS) {
+            let v = mel_tf.get(m_base + m).copied().unwrap_or(-14.0);
+            *dst = v.clamp(-14.0, 5.0).exp().max(1e-7);
+        }
+        p.fill(0.0);
+        for (m, nz) in rows.iter().enumerate() {
+            let mp = mel_pow[m];
+            for &(k, w) in nz {
+                p[k] += w * mp;
+            }
+        }
+        for k in 0..VOICE_N_BINS {
+            if col_sum[k] > 1e-6 {
+                p[k] /= col_sum[k];
+            } else {
+                p[k] = 0.0;
+            }
+        }
+        for _ in 0..n_iters {
+            num.fill(0.0);
+            for (m, nz) in rows.iter().enumerate() {
+                let mut est = 0.0f32;
+                for &(k, w) in nz {
+                    est += w * p[k];
+                }
+                let ratio = mel_pow[m] / (est + 1e-8);
+                for &(k, w) in nz {
+                    num[k] += w * ratio;
+                }
+            }
+            for k in 0..VOICE_N_BINS {
+                if col_sum[k] > 1e-6 {
+                    p[k] *= num[k] / col_sum[k];
+                }
+            }
+        }
+        let out_base = t * VOICE_N_BINS;
+        for k in 0..VOICE_N_BINS {
+            mag[out_base + k] = (p[k] * fft_scale).max(0.0).sqrt();
+        }
+    }
+    mag
+}
+
+/// Zero-neural-vocoder environmental mel-to-PCM synthesis via Richardson-Lucy + 16-iter Fast Griffin-Lim (`M142-1`).
+pub fn vocode_sound_mel_gl16(mel_tf: &[f32], t_frames: usize, seed: u64) -> Vec<f32> {
+    let mag = mel_to_mag_richardson_lucy_16khz(mel_tf, t_frames, 12);
+    fast_griffin_lim_16khz(&mag, None, t_frames, 16, seed)
 }
 
 /// Computes Mel-Cepstral Distortion proxy (`MCD` in dB ↓) and STFT Spectral Convergence (`SC` ↓)
