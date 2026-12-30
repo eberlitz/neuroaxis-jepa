@@ -271,8 +271,9 @@ pub use eval::{
     build_comparative_leaderboard, format_comparative_leaderboard, run_cognitive_eval, spearman_rho,
 };
 pub use frame_learner::{
-    FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner, TARGET_CATEGORIES,
-    extract_frame_features,
+    BASE_TARGET_COUNT, FrameTrainReport, LanguageFrameModel, SyntacticFrameLearner,
+    TARGET_CATEGORIES, apply_superordinate_concreteness_veto, extract_frame_features,
+    has_perceptual_hyponym_descendants,
 };
 pub use generator::{generate_conceptual_response, generate_conceptual_response_with_grammar};
 pub use grammar_rules::{

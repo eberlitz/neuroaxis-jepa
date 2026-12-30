@@ -5,10 +5,13 @@
 //! directly by masking known tokens inside natural utterances and predicting their ontological
 //! [`SemanticCategory`] from universal POS/category context features.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use neuroaxis_core::{CategoryId, LanguageTag, PartOfSpeech, SemanticCategory};
+use neuroaxis_core::{
+    CategoryId, ConceptId, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory,
+    SemanticRelationKind,
+};
 use neuroaxis_memory::{AssociativeMemory, ContrastFrameSample, FrameSample};
 use serde::{Deserialize, Serialize};
 
@@ -27,12 +30,16 @@ pub fn is_abstract_noun_surface(surface: &str) -> bool {
     default_abstract_rules().is_abstract_nominal_surface(None, surface)
 }
 
-/// The 4 inductive target categories learned by [`SyntacticFrameLearner`].
-pub const TARGET_CATEGORIES: [SemanticCategory; 4] = [
+/// Number of base inductive categories learned by [`SyntacticFrameLearner`] (`M148-1`).
+pub const BASE_TARGET_COUNT: usize = 5;
+
+/// The 5 inductive target categories learned by [`SyntacticFrameLearner`] (`M148-1`, `R-385`).
+pub const TARGET_CATEGORIES: [SemanticCategory; BASE_TARGET_COUNT] = [
     SemanticCategory::Location,
     SemanticCategory::PhysicalObject,
     SemanticCategory::Action,
     SemanticCategory::Property,
+    SemanticCategory::Abstract,
 ];
 
 fn category_to_target_idx(cat: SemanticCategory) -> Option<usize> {
@@ -222,6 +229,88 @@ pub fn extract_frame_features(
         push_feat(&mut feats, "clause:pos_end".to_string(), 0.7);
     }
 
+    // 4b. Context-only distributional abstract vs physical-affordance contrast (`M148-1`, `R-385`,
+    // zero hardcoded word lists, zero AffectModule reads).
+    let prev1_abs_verb = idx.checked_sub(1).is_some_and(|j| {
+        !is_unknown[j]
+            && resolved_pos[j] == PartOfSpeech::Verb
+            && resolved_cat[j] == SemanticCategory::Abstract
+            && !is_copula_verb_surface(&tokens[j])
+    });
+    let next1_abs_verb = (idx + 1 < n)
+        && !is_unknown[idx + 1]
+        && resolved_pos[idx + 1] == PartOfSpeech::Verb
+        && resolved_cat[idx + 1] == SemanticCategory::Abstract
+        && !is_copula_verb_surface(&tokens[idx + 1]);
+    let prev1_abs_noun = idx.checked_sub(1).is_some_and(|j| {
+        !is_unknown[j]
+            && resolved_pos[j] == PartOfSpeech::Noun
+            && resolved_cat[j] == SemanticCategory::Abstract
+    });
+    let next1_abs_noun = (idx + 1 < n)
+        && !is_unknown[idx + 1]
+        && resolved_pos[idx + 1] == PartOfSpeech::Noun
+        && resolved_cat[idx + 1] == SemanticCategory::Abstract;
+    let clause_has_abs_verb = (0..n).any(|j| {
+        j != idx
+            && !is_unknown[j]
+            && resolved_pos[j] == PartOfSpeech::Verb
+            && resolved_cat[j] == SemanticCategory::Abstract
+            && !is_copula_verb_surface(&tokens[j])
+    });
+    let clause_has_abs_noun = (0..n).any(|j| {
+        j != idx
+            && !is_unknown[j]
+            && resolved_pos[j] == PartOfSpeech::Noun
+            && resolved_cat[j] == SemanticCategory::Abstract
+    });
+    let clause_has_spatial_prep = (0..n).any(|j| {
+        j != idx && !is_unknown[j] && resolved_pos[j] == PartOfSpeech::SpatialPreposition
+    });
+    let clause_has_motion_verb = (0..n).any(|j| {
+        j != idx && !is_unknown[j] && resolved_pos[j] == PartOfSpeech::MotionVerb
+    });
+    let clause_has_physical_obj = (0..n).any(|j| {
+        j != idx
+            && !is_unknown[j]
+            && resolved_pos[j] == PartOfSpeech::Noun
+            && resolved_cat[j] == SemanticCategory::PhysicalObject
+    });
+    if prev1_abs_verb {
+        push_feat(&mut feats, "prev1_abstract_verb".to_string(), 1.3);
+    }
+    if next1_abs_verb {
+        push_feat(&mut feats, "next1_abstract_verb".to_string(), 1.3);
+    }
+    if prev1_abs_noun {
+        push_feat(&mut feats, "prev1_abstract_noun".to_string(), 1.0);
+    }
+    if next1_abs_noun {
+        push_feat(&mut feats, "next1_abstract_noun".to_string(), 1.0);
+    }
+    if clause_has_abs_verb {
+        push_feat(&mut feats, "clause_has_abstract_verb".to_string(), 1.1);
+    }
+    if clause_has_abs_noun {
+        push_feat(&mut feats, "clause_has_abstract_noun".to_string(), 0.9);
+    }
+    if clause_has_spatial_prep {
+        push_feat(&mut feats, "clause_has_spatial_prep".to_string(), 0.9);
+    }
+    if clause_has_motion_verb {
+        push_feat(&mut feats, "clause_has_motion_verb".to_string(), 0.9);
+    }
+    if clause_has_physical_obj {
+        push_feat(&mut feats, "clause_has_physical_object".to_string(), 0.8);
+    }
+    if (clause_has_abs_verb || clause_has_abs_noun)
+        && !clause_has_spatial_prep
+        && !clause_has_motion_verb
+        && !clause_has_physical_obj
+    {
+        push_feat(&mut feats, "abstract_context_ratio_high".to_string(), 1.4);
+    }
+
     push_feat(&mut feats, format!("l1_pv:{l1_pos}_{has_prior_verb}"), 1.1);
     push_feat(&mut feats, format!("l1c_pv:{l1_pos}:{l1_cat}_{has_prior_verb}"), 1.1);
     push_feat(&mut feats, format!("l1_rv:{l1_pos}_{has_right_verb}"), 1.0);
@@ -271,7 +360,7 @@ pub struct FrameTrainReport {
     pub examples: usize,
     pub epochs: usize,
     pub train_accuracy: f32,
-    pub class_counts: [usize; 4],
+    pub class_counts: [usize; BASE_TARGET_COUNT],
 }
 
 /// Per-language online multinomial logistic classifier over structural frame features.
@@ -291,9 +380,9 @@ impl Default for LanguageFrameModel {
     fn default() -> Self {
         Self {
             weights: HashMap::new(),
-            bias: vec![0.0; 4],
+            bias: vec![0.0; BASE_TARGET_COUNT],
             observations: 0,
-            class_counts: vec![0; 4],
+            class_counts: vec![0; BASE_TARGET_COUNT],
             replay_samples: Vec::new(),
         }
     }
@@ -302,7 +391,7 @@ impl Default for LanguageFrameModel {
 impl LanguageFrameModel {
     /// Ensures weight vectors, biases, and class counters can hold at least `num_classes` classes.
     pub fn ensure_classes(&mut self, num_classes: usize) {
-        let target = num_classes.max(4);
+        let target = num_classes.max(BASE_TARGET_COUNT);
         if self.bias.len() < target {
             self.bias.resize(target, 0.0);
         }
@@ -317,7 +406,7 @@ impl LanguageFrameModel {
     }
 
     fn score_logits(&self, features: &[(String, f32)], num_classes: usize) -> Vec<f32> {
-        let k = num_classes.max(4).max(self.bias.len());
+        let k = num_classes.max(BASE_TARGET_COUNT).max(self.bias.len());
         let mut logits = vec![0.0f32; k];
         for (dst, &b) in logits.iter_mut().zip(self.bias.iter()) {
             *dst = b;
@@ -341,11 +430,15 @@ impl LanguageFrameModel {
         l2: f32,
         freeze_base_classes: bool,
     ) {
-        let k = num_classes.max(target_idx + 1).max(4);
+        let k = num_classes.max(target_idx + 1).max(BASE_TARGET_COUNT);
         self.ensure_classes(k);
         let logits = self.score_logits(features, k);
         let probs = softmax_n(&logits);
-        let start_col = if freeze_base_classes && k > 4 { 4 } else { 0 };
+        let start_col = if freeze_base_classes && k > BASE_TARGET_COUNT {
+            BASE_TARGET_COUNT
+        } else {
+            0
+        };
 
         for c in start_col..k {
             let target = if c == target_idx { 1.0f32 } else { 0.0f32 };
@@ -371,7 +464,7 @@ impl LanguageFrameModel {
     }
 
     fn record_replay_sample(&mut self, class_idx: usize, features: Vec<(String, f32)>) {
-        if class_idx >= 4 || features.is_empty() {
+        if class_idx >= BASE_TARGET_COUNT || features.is_empty() {
             return;
         }
         let per_class_count = self
@@ -384,6 +477,26 @@ impl LanguageFrameModel {
         }
     }
 
+    fn upgrade_from_4_base(&mut self, emergent_count: usize) {
+        if self.bias.len() == 4 + emergent_count {
+            self.bias.insert(4, 0.0);
+            if self.class_counts.len() == 4 + emergent_count {
+                self.class_counts.insert(4, 0);
+            }
+            for vec in self.weights.values_mut() {
+                if vec.len() == 4 + emergent_count {
+                    vec.insert(4, 0.0);
+                }
+            }
+            for (c_idx, _) in &mut self.replay_samples {
+                if *c_idx >= 4 {
+                    *c_idx += 1;
+                }
+            }
+        }
+        self.ensure_classes(BASE_TARGET_COUNT + emergent_count);
+    }
+
     fn is_ready(&self) -> bool {
         self.observations >= 12
             && self.class_counts.len() >= 4
@@ -392,27 +505,35 @@ impl LanguageFrameModel {
 }
 
 /// Applies Menon et al. (ICLR 2021, `arXiv:2007.07314`, `R-047`) post-hoc prior logit adjustment
-/// $\ell'_c = \ell_c - (\log \pi_c - \overline{\log \pi})$ on the 4 core ontological categories
-/// whenever an online-trained model exhibits strong long-tail class imbalance (`observations >= 500`
-/// and `max_count >= 3 * min_count`), leaving balanced offline checkpoints and emergent classes untouched.
+/// $\ell'_c = \ell_c - (\log \pi_c - \overline{\log \pi})$ across active base categories in
+/// `0..BASE_TARGET_COUNT` whenever an online-trained model exhibits strong long-tail imbalance.
 fn apply_menon_logit_adjustment(logits: &mut [f32], model: &LanguageFrameModel) {
     if model.observations < 500 || model.class_counts.len() < 4 || logits.len() < 4 {
         return;
     }
-    let counts = &model.class_counts[..4];
-    let min_cnt = counts.iter().copied().min().unwrap_or(0).max(1);
-    let max_cnt = counts.iter().copied().max().unwrap_or(0);
+    let upper = BASE_TARGET_COUNT.min(model.class_counts.len()).min(logits.len());
+    let active: Vec<(usize, usize)> = (0..upper)
+        .filter_map(|c| {
+            let cnt = model.class_counts[c];
+            (cnt > 0).then_some((c, cnt))
+        })
+        .collect();
+    if active.len() < 4 {
+        return;
+    }
+    let min_cnt = active.iter().map(|&(_, c)| c).min().unwrap_or(1).max(1);
+    let max_cnt = active.iter().map(|&(_, c)| c).max().unwrap_or(1);
     if max_cnt < min_cnt.saturating_mul(3) {
         return;
     }
-    let total = counts.iter().copied().sum::<usize>().max(1) as f32;
-    let mut log_pi = [0.0f32; 4];
-    for (c, &cnt) in counts.iter().enumerate() {
-        log_pi[c] = (cnt.max(1) as f32 / total).ln();
-    }
-    let mean_lp = log_pi.iter().sum::<f32>() / 4.0;
-    for c in 0..4 {
-        let delta = (log_pi[c] - mean_lp).clamp(-2.2, 2.2);
+    let total = active.iter().map(|&(_, c)| c).sum::<usize>().max(1) as f32;
+    let log_pi: Vec<(usize, f32)> = active
+        .iter()
+        .map(|&(c, cnt)| (c, (cnt as f32 / total).ln()))
+        .collect();
+    let mean_lp = log_pi.iter().map(|&(_, lp)| lp).sum::<f32>() / active.len() as f32;
+    for (c, lp) in log_pi {
+        let delta = (lp - mean_lp).clamp(-2.2, 2.2);
         logits[c] -= delta;
     }
 }
@@ -605,19 +726,28 @@ impl SyntacticFrameLearner {
         is_abstract_noun_surface(surface)
     }
 
-    /// Total number of output classes (`4` core ontological categories + materialized emergent categories).
+    /// Total number of output classes (`5` core ontological categories + materialized emergent categories).
     pub fn num_classes(&self) -> usize {
-        4 + self.emergent_classes.len()
+        BASE_TARGET_COUNT + self.emergent_classes.len()
+    }
+
+    /// Upgrades any legacy 4-base-class models in place to the 5-target layout (`M148-1`).
+    pub fn upgrade_legacy_4_class_models(&mut self) {
+        let emergent_count = self.emergent_classes.len();
+        for model in self.models.values_mut() {
+            model.upgrade_from_4_base(emergent_count);
+        }
     }
 
     /// Registers an emergent category ID (if not already present) and expands all language
-    /// models to accommodate `4 + K` classes. Returns its target class index.
+    /// models to accommodate `5 + K` classes. Returns its target class index.
     pub fn register_emergent_class(&mut self, cat_id: CategoryId) -> usize {
+        self.upgrade_legacy_4_class_models();
         let idx = if let Some(pos) = self.emergent_classes.iter().position(|&c| c == cat_id) {
-            4 + pos
+            BASE_TARGET_COUNT + pos
         } else {
             self.emergent_classes.push(cat_id);
-            4 + self.emergent_classes.len() - 1
+            BASE_TARGET_COUNT + self.emergent_classes.len() - 1
         };
         let total_classes = self.num_classes();
         for model in self.models.values_mut() {
@@ -783,7 +913,7 @@ impl SyntacticFrameLearner {
     ) -> FrameTrainReport {
         self.induce_abstract_morphology_from_memory(lang, memory);
         let mut examples: Vec<(Vec<(String, f32)>, usize)> = Vec::new();
-        let mut counts = [0usize; 4];
+        let mut counts = [0usize; BASE_TARGET_COUNT];
 
         for sentence in sentences {
             let resolved = SyntacticRelationalSpecialist::resolve_tokens_bidirectional(
@@ -813,6 +943,7 @@ impl SyntacticFrameLearner {
 
         let num_classes = self.num_classes();
         let model = self.models.entry(lang.as_str().to_string()).or_default();
+        model.upgrade_from_4_base(self.emergent_classes.len());
         model.ensure_classes(num_classes);
         if examples.is_empty() || epochs == 0 {
             return FrameTrainReport {
@@ -825,8 +956,8 @@ impl SyntacticFrameLearner {
         }
 
         let max_cnt = counts.iter().copied().max().unwrap_or(1).max(1) as f32;
-        let mut class_weights = [1.0f32; 4];
-        for c in 0..4 {
+        let mut class_weights = [1.0f32; BASE_TARGET_COUNT];
+        for c in 0..BASE_TARGET_COUNT {
             if counts[c] > 0 {
                 class_weights[c] = (max_cnt / (counts[c] as f32)).sqrt().clamp(0.75, 2.5);
             }
@@ -878,7 +1009,7 @@ impl SyntacticFrameLearner {
         let mut correct = 0usize;
         for (feats, tgt) in &examples {
             let logits = model.score_logits(feats, num_classes);
-            let pred = (0..4)
+            let pred = (0..BASE_TARGET_COUNT)
                 .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
                 .unwrap_or(0);
             if pred == *tgt {
@@ -986,8 +1117,8 @@ impl SyntacticFrameLearner {
         let det_noun_slot = (prev_det || prev_det_anchor) && !next_is_noun && !next_is_unknown;
 
         // Emergent category learned in sleep takes precedence when confident.
-        if best_idx >= 4 {
-            let ec_id = *self.emergent_classes.get(best_idx - 4)?;
+        if best_idx >= BASE_TARGET_COUNT {
+            let ec_id = *self.emergent_classes.get(best_idx - BASE_TARGET_COUNT)?;
             if best_prob < 0.40 || margin < 0.08 {
                 return None;
             }
@@ -1143,12 +1274,92 @@ impl SyntacticFrameLearner {
         std::fs::write(path, body).map_err(|e| WorkspaceError::Store(e.to_string()))
     }
 
-    /// Loads previously saved language frame weights from JSON.
+    /// Loads previously saved language frame weights from JSON, upgrading legacy 4-class layouts.
     pub fn load_json(path: &Path) -> Result<Self, WorkspaceError> {
         let body =
             std::fs::read_to_string(path).map_err(|e| WorkspaceError::Store(e.to_string()))?;
-        serde_json::from_str(&body).map_err(|e| WorkspaceError::Store(e.to_string()))
+        let mut learner: Self =
+            serde_json::from_str(&body).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        learner.upgrade_legacy_4_class_models();
+        Ok(learner)
     }
+}
+
+/// `M148-1` (`R-385`, Bolognesi et al., 2020): Returns `true` when any `Hyponym` descendant of
+/// `cid` (up to `max_depth` hops, checking both outgoing `Hyponym` and incoming `Hypernym` edges)
+/// holds a non-text perceptual prototype (vision, audio, tactile, etc.).
+pub fn has_perceptual_hyponym_descendants(
+    memory: &AssociativeMemory,
+    cid: ConceptId,
+    max_depth: usize,
+) -> bool {
+    if max_depth == 0 {
+        return false;
+    }
+    let root = memory.canonical_id(cid);
+    let mut visited: HashSet<ConceptId> = HashSet::new();
+    visited.insert(root);
+    let mut queue: VecDeque<(ConceptId, usize)> = VecDeque::new();
+    queue.push_back((root, 0));
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        if depth >= max_depth {
+            continue;
+        }
+        // Outgoing Hyponym edges (cur -> child)
+        for (rel, target, _) in memory.relations_for(cur) {
+            if rel != SemanticRelationKind::Hyponym {
+                continue;
+            }
+            let child = memory.canonical_id(target);
+            if visited.insert(child) {
+                if concept_has_perceptual_prototype(memory, child) {
+                    return true;
+                }
+                queue.push_back((child, depth + 1));
+            }
+        }
+        // Incoming Hypernym edges (child -> cur)
+        for rel in memory.incoming_relations_for(cur) {
+            if rel.relation != SemanticRelationKind::Hypernym {
+                continue;
+            }
+            let child = memory.canonical_id(rel.subject);
+            if visited.insert(child) {
+                if concept_has_perceptual_prototype(memory, child) {
+                    return true;
+                }
+                queue.push_back((child, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+fn concept_has_perceptual_prototype(memory: &AssociativeMemory, cid: ConceptId) -> bool {
+    let text_mod = ModalityId::text();
+    memory
+        .concept_modalities(cid)
+        .into_iter()
+        .any(|m| m != text_mod)
+}
+
+/// `M148-1` (`R-385`): Concrete-superordinate veto preventing concepts whose `Hyponym`
+/// descendants carry perceptual prototypes (*vehicle*, *animal*, *tool*, *furniture*, *weapon*)
+/// from being classified as `SemanticCategory::Abstract`.
+pub fn apply_superordinate_concreteness_veto(
+    memory: &AssociativeMemory,
+    cid: ConceptId,
+    pred: &mut InductionPrediction,
+) -> bool {
+    if pred.category == SemanticCategory::Abstract
+        && has_perceptual_hyponym_descendants(memory, cid, 3)
+    {
+        pred.category = SemanticCategory::PhysicalObject;
+        pred.pos = PartOfSpeech::Noun;
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1312,13 +1523,15 @@ mod tests {
             serde_json::from_str(legacy_json).expect("legacy 4-class JSON must deserialize");
         let en = LanguageTag::en();
         assert!(learner.is_ready(&en));
-        assert_eq!(learner.num_classes(), 4);
+        learner.upgrade_legacy_4_class_models();
+        assert_eq!(learner.num_classes(), 5);
+        assert_eq!(learner.model_for(&en).unwrap().bias[4], 0.0);
 
         let cid = CategoryId(1);
         let new_idx = learner.register_emergent_class(cid);
-        assert_eq!(new_idx, 4);
-        assert_eq!(learner.num_classes(), 5);
-        assert_eq!(learner.model_for(&en).unwrap().bias.len(), 5);
+        assert_eq!(new_idx, 5);
+        assert_eq!(learner.num_classes(), 6);
+        assert_eq!(learner.model_for(&en).unwrap().bias.len(), 6);
     }
 
     #[test]
@@ -1649,5 +1862,269 @@ mod tests {
             !rep.unified_concepts.is_empty() && mem.canonical_id(l3_abs) == mem.canonical_id(en_abs),
             "expected zero-dictionary 2nd-order alignment to unify ekvitato -> fairness"
         );
+    }
+
+    #[test]
+    fn m148_1_context_only_short_suffixless_abstract_induction_en_pt_es_de() {
+        let unit_vec = |seed: usize, dim: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = ((seed as f32 * 0.73 + i as f32 * 1.17).sin()) + 0.05;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for slot in &mut v {
+                *slot /= norm;
+            }
+            v
+        };
+        let langs = [
+            (
+                "en",
+                "believes",
+                "justice",
+                "walks",
+                "park",
+                "dog",
+                "red",
+                ["trust", "truth", "law", "grief"],
+                "stone",
+            ),
+            (
+                "pt",
+                "acredita",
+                "justica",
+                "anda",
+                "parque",
+                "cao",
+                "vermelho",
+                ["paz", "dor", "lei", "fe"],
+                "pedra",
+            ),
+            (
+                "es",
+                "cree",
+                "justicia",
+                "camina",
+                "parque",
+                "perro",
+                "rojo",
+                ["paz", "fe", "ley", "bien"],
+                "piedra",
+            ),
+            (
+                "de",
+                "glaubt",
+                "Gerechtigkeit",
+                "geht",
+                "Park",
+                "Hund",
+                "rot",
+                ["Sinn", "Recht", "Mut", "Leid"],
+                "Stein",
+            ),
+        ];
+
+        let mut total_abs = 0usize;
+        let mut hit_abs = 0usize;
+        for (lc, abs_v, abs_n, mot_v, loc_n, phys_n, adj_w, unseen_abs, unseen_phys) in langs {
+            let mut mem = AssociativeMemory::new(32);
+            let lang = LanguageTag::new(lc);
+            let mut add = |w: &str, cat: SemanticCategory, pos: PartOfSpeech, seed: usize| {
+                let cid = mem
+                    .insert_concept_with_synset(
+                        cat,
+                        pos,
+                        None,
+                        None,
+                        unit_vec(seed, 32),
+                        None,
+                        1,
+                    )
+                    .expect("insert");
+                mem.bind_lexeme_hebbian(w, lang.clone(), cid, 0.99);
+            };
+            add(abs_v, SemanticCategory::Abstract, PartOfSpeech::Verb, 1);
+            add(abs_n, SemanticCategory::Abstract, PartOfSpeech::Noun, 2);
+            add(mot_v, SemanticCategory::Action, PartOfSpeech::MotionVerb, 3);
+            add(loc_n, SemanticCategory::Location, PartOfSpeech::Noun, 4);
+            add(phys_n, SemanticCategory::PhysicalObject, PartOfSpeech::Noun, 5);
+            add(adj_w, SemanticCategory::Property, PartOfSpeech::Adjective, 6);
+            add("in", SemanticCategory::Abstract, PartOfSpeech::SpatialPreposition, 7);
+            add("the", SemanticCategory::Abstract, PartOfSpeech::Determiner, 8);
+
+            let sentences = vec![
+                format!("{phys_n} {mot_v} in the {loc_n}"),
+                format!("the {adj_w} {phys_n} {mot_v} in {loc_n}"),
+                format!("{abs_v} {abs_n} {abs_v}"),
+                format!("{abs_n} {abs_v} {abs_n}"),
+                format!("the {adj_w} {phys_n} {mot_v}"),
+                format!("{phys_n} {mot_v} in {loc_n}"),
+            ];
+            let mut learner = SyntacticFrameLearner::new();
+            let rep = learner.train_from_corpus(&lang, &mem, &sentences, 40);
+            assert!(rep.class_counts[4] > 0, "expected Abstract training counts for {lc}");
+
+            // Evaluate unseen short / suffixless abstract nouns purely via context (zero suffix rules).
+            for w in unseen_abs {
+                let toks = vec![abs_v.to_string(), w.to_string(), abs_v.to_string()];
+                let pos = vec![PartOfSpeech::Verb, PartOfSpeech::Unknown, PartOfSpeech::Verb];
+                let cat = vec![
+                    SemanticCategory::Abstract,
+                    SemanticCategory::Unknown,
+                    SemanticCategory::Abstract,
+                ];
+                let unk = vec![false, true, false];
+                total_abs += 1;
+                if let Some(pred) = learner.predict_unknown(&lang, &toks, &pos, &cat, &unk, 1, None) {
+                    if pred.category == SemanticCategory::Abstract {
+                        hit_abs += 1;
+                    }
+                }
+            }
+            // Contrast check: unseen concrete word in spatial/motion frame must stay non-Abstract.
+            let c_toks = vec![
+                "the".to_string(),
+                unseen_phys.to_string(),
+                mot_v.to_string(),
+                "in".to_string(),
+                loc_n.to_string(),
+            ];
+            let c_pos = vec![
+                PartOfSpeech::Determiner,
+                PartOfSpeech::Unknown,
+                PartOfSpeech::MotionVerb,
+                PartOfSpeech::SpatialPreposition,
+                PartOfSpeech::Noun,
+            ];
+            let c_cat = vec![
+                SemanticCategory::Abstract,
+                SemanticCategory::Unknown,
+                SemanticCategory::Action,
+                SemanticCategory::Abstract,
+                SemanticCategory::Location,
+            ];
+            let c_unk = vec![false, true, false, false, false];
+            let cp = learner.predict_unknown(&lang, &c_toks, &c_pos, &c_cat, &c_unk, 1, None);
+            assert!(
+                cp.as_ref().is_none_or(|p| p.category != SemanticCategory::Abstract),
+                "concrete trap induced as Abstract for {lc}: {cp:?}"
+            );
+        }
+        let acc = hit_abs as f32 / total_abs.max(1) as f32;
+        assert!(acc >= 0.85, "abstract context-only induction {hit_abs}/{total_abs} ({:.1}%) < 85%", acc * 100.0);
+    }
+
+    #[test]
+    fn m148_1_hyponym_concreteness_superordinate_veto_blocks_concrete_superordinates() {
+        use neuroaxis_memory::RelationSource;
+        let unit_vec = |seed: usize, dim: usize| -> Vec<f32> {
+            let mut v = vec![0.0f32; dim];
+            for (i, slot) in v.iter_mut().enumerate() {
+                *slot = ((seed as f32 * 0.91 + i as f32 * 1.31).sin()) + 0.05;
+            }
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+            for slot in &mut v {
+                *slot /= norm;
+            }
+            v
+        };
+        let mut mem = AssociativeMemory::new(32);
+        let en = LanguageTag::en();
+        let make_concept = |m: &mut AssociativeMemory, label: &str, seed: usize, with_vis: bool| -> ConceptId {
+            let cid = m
+                .insert_concept_with_synset(
+                    SemanticCategory::Unknown,
+                    PartOfSpeech::Noun,
+                    None,
+                    None,
+                    unit_vec(seed, 32),
+                    None,
+                    1,
+                )
+                .expect("insert");
+            m.bind_lexeme_hebbian(label, en.clone(), cid, 0.99);
+            if with_vis {
+                m.set_modality_prototype(cid, ModalityId::vision(), unit_vec(seed + 50, 32))
+                    .expect("set_modality_prototype");
+            }
+            cid
+        };
+
+        let mut concrete_traps = Vec::new();
+        for (i, (sup, child)) in [
+            ("vehicle", "car"),
+            ("animal", "dog"),
+            ("tool", "hammer"),
+            ("furniture", "chair"),
+            ("weapon", "sword"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s_id = make_concept(&mut mem, sup, 10 + i * 2, false);
+            let c_id = make_concept(&mut mem, child, 11 + i * 2, true);
+            mem.learn_relation_with_source(
+                s_id,
+                SemanticRelationKind::Hyponym,
+                c_id,
+                1.0,
+                1,
+                RelationSource::HumanDirect,
+            );
+            concrete_traps.push(s_id);
+        }
+
+        let mut true_abstracts = Vec::new();
+        for (i, (sup, child)) in [
+            ("virtue", "trust"),
+            ("justice", "fairness"),
+            ("logic", "proof"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s_id = make_concept(&mut mem, sup, 40 + i * 2, false);
+            let c_id = make_concept(&mut mem, child, 41 + i * 2, false);
+            mem.learn_relation_with_source(
+                c_id,
+                SemanticRelationKind::Hypernym,
+                s_id,
+                1.0,
+                1,
+                RelationSource::HumanDirect,
+            );
+            true_abstracts.push(s_id);
+        }
+
+        let dummy_scores = [
+            (SemanticCategory::Location, 0.05),
+            (SemanticCategory::PhysicalObject, 0.15),
+            (SemanticCategory::Action, 0.05),
+            (SemanticCategory::Property, 0.05),
+        ];
+        for cid in concrete_traps {
+            let mut pred = InductionPrediction {
+                surface: "sup".to_string(),
+                category: SemanticCategory::Abstract,
+                emergent_category: None,
+                pos: PartOfSpeech::Noun,
+                confidence: 0.9,
+                scores: dummy_scores,
+            };
+            assert!(apply_superordinate_concreteness_veto(&mem, cid, &mut pred));
+            assert_eq!(pred.category, SemanticCategory::PhysicalObject);
+        }
+        for cid in true_abstracts {
+            let mut pred = InductionPrediction {
+                surface: "abs".to_string(),
+                category: SemanticCategory::Abstract,
+                emergent_category: None,
+                pos: PartOfSpeech::Noun,
+                confidence: 0.9,
+                scores: dummy_scores,
+            };
+            assert!(!apply_superordinate_concreteness_veto(&mem, cid, &mut pred));
+            assert_eq!(pred.category, SemanticCategory::Abstract);
+        }
     }
 }

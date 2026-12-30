@@ -8965,7 +8965,10 @@ mod tests {
             }
         }
         let cat_id = mat_cat_id.expect("expected sleep to materialize Emergent(direction)");
-        assert_eq!(engine.frame_learner().num_classes(), 5);
+        assert_eq!(
+            engine.frame_learner().num_classes(),
+            crate::frame_learner::BASE_TARGET_COUNT + 1
+        );
 
         for cid in [towards_id, northward_id, ahead_id] {
             let node = engine.memory().concept(cid).unwrap();
@@ -9027,7 +9030,10 @@ mod tests {
         assert_eq!(reloaded_mem.emergent_categories().len(), 1);
         assert_eq!(reloaded_mem.emergent_categories()[0].name, "direction");
         assert!(!reloaded_mem.relations().is_empty());
-        assert_eq!(reloaded_fl.num_classes(), 5);
+        assert_eq!(
+            reloaded_fl.num_classes(),
+            crate::frame_learner::BASE_TARGET_COUNT + 1
+        );
     }
 
     #[test]

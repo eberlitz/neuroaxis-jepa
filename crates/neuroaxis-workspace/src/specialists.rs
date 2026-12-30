@@ -1605,7 +1605,7 @@ impl SyntacticRelationalSpecialist {
                     {
                         continue;
                     }
-                    if let Some(pred) = l.predict_unknown(
+                    if let Some(mut pred) = l.predict_unknown(
                         lang,
                         &resolved.tokens,
                         &resolved.resolved_pos,
@@ -1614,6 +1614,11 @@ impl SyntacticRelationalSpecialist {
                         i,
                         visual_cat_scores,
                     ) {
+                        crate::frame_learner::apply_superordinate_concreteness_veto(
+                            memory,
+                            cid,
+                            &mut pred,
+                        );
                         if pred.confidence >= 0.72
                             && pred.category != SemanticCategory::Unknown
                             && pred.emergent_category.is_none()
