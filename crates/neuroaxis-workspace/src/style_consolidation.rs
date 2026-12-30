@@ -21,11 +21,11 @@ use std::time::Instant;
 
 use burn::optim::GradientsParams;
 use burn::prelude::*;
-use burn::tensor::{FloatDType, Int, TensorData};
+use burn::tensor::{FloatDType, Int, TensorData, activation};
 use neuroaxis_grounding::{
     init_fp32_master_adamw, sparse_cross_entropy_nll, RealizerBpeTokenizer, RealizerLoraConfig,
     RealizerLoraMeta, RealizerLoraPack, ThoughtRealizerMeta, ThoughtRealizerPrefixLM,
-    REALIZER_PAD_ID,
+    REALIZER_OUT_ID, REALIZER_PAD_ID,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1212,6 +1212,542 @@ pub fn style_adapters_dir_for_session(session_dir: &Path) -> PathBuf {
     session_dir.join(STYLE_ADAPTERS_DIRNAME)
 }
 
+// ---------------------------------------------------------------------------
+// M143-4 (R-378): Likelihood-Locked `Antidoom` FTPO Sleep LoRA Guardrail
+// ---------------------------------------------------------------------------
+
+/// Configuration for pinpoint token-level likelihood-locked FTPO (`M143-4`, `R-378`, `arXiv:2410.08847`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FtpoTrainConfig {
+    pub rank: usize,
+    pub alpha: f32,
+    pub beta: f32,
+    /// Mandatory positive-anchor NLL lock preventing token-DPO likelihood displacement (`R-378`).
+    pub nll_anchor_alpha: f32,
+    pub kl_weight: f32,
+    /// Maximum allowed embedding cosine similarity between `y+` and `y-` (`CHES` filter).
+    pub ches_max_cos: f32,
+    pub epochs: usize,
+    pub lr: f64,
+    pub min_anchor_replay_ratio: f32,
+    pub max_anchor_ppl_ratio: f32,
+    pub max_adapter_bytes: usize,
+    pub use_cpu_flex: bool,
+    pub inject_ppl_regression_once: bool,
+}
+
+impl Default for FtpoTrainConfig {
+    fn default() -> Self {
+        Self {
+            rank: 8,
+            alpha: 16.0,
+            beta: 0.2,
+            nll_anchor_alpha: 0.5,
+            kl_weight: 0.05,
+            ches_max_cos: 0.85,
+            epochs: 3,
+            lr: 1e-4,
+            min_anchor_replay_ratio: MIN_ANCHOR_REPLAY_RATIO,
+            max_anchor_ppl_ratio: DEFAULT_MAX_ANCHOR_PPL_RATIO,
+            max_adapter_bytes: MAX_STYLE_ADAPTER_BYTES,
+            use_cpu_flex: true,
+            inject_ppl_regression_once: false,
+        }
+    }
+}
+
+/// Summary report emitted by [`train_ftpo_guardrail_lora`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FtpoTrainReport {
+    pub input_examples: usize,
+    pub kept_examples: usize,
+    pub filtered_high_ches: usize,
+    pub filtered_invalid: usize,
+    pub anchor_replay_count: usize,
+    pub anchor_replay_ratio: f32,
+    pub pre_anchor_ppl: f32,
+    pub post_anchor_ppl: f32,
+    pub anchor_ppl_ratio: f32,
+    pub pre_fail_pos_margin: f32,
+    pub post_fail_pos_margin: f32,
+    pub mean_pos_logp_delta: f32,
+    pub adapter_bytes: usize,
+    pub committed: bool,
+    pub rolled_back: bool,
+    pub rollback_reason: Option<String>,
+    pub elapsed_ms: f32,
+}
+
+/// Cosine similarity between two token embedding rows from the frozen trunk (`CHES` proxy).
+pub fn ches_token_cosine(emb_table: &[f32], d_model: usize, tok_a: u16, tok_b: u16) -> f32 {
+    let a0 = tok_a as usize * d_model;
+    let b0 = tok_b as usize * d_model;
+    if d_model == 0 || a0 + d_model > emb_table.len() || b0 + d_model > emb_table.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for i in 0..d_model {
+        let va = emb_table[a0 + i] as f64;
+        let vb = emb_table[b0 + i] as f64;
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    let den = (na * nb).sqrt();
+    if den <= 1e-12 {
+        0.0
+    } else {
+        (dot / den) as f32
+    }
+}
+
+fn stable_softplus_1d(x: Tensor<1>) -> Tensor<1> {
+    // softplus(x) = relu(x) + ln(1 + exp(-|x|)) — overflow-safe across all Burn backends.
+    let rx = activation::relu(x.clone());
+    let neg_abs = x.abs().neg();
+    rx + neg_abs.exp().log1p()
+}
+
+fn build_ftpo_input_seq(
+    ex: &crate::thought_realizer::FtpoFailureExample,
+    vocab_size: usize,
+) -> Option<(Vec<i32>, usize, u16, u16)> {
+    if ex.prefix_ids.is_empty() || ex.fail_pos > ex.output_ids.len() {
+        return None;
+    }
+    let &y_pos = ex.preferred_token_ids.first()?;
+    let y_neg = ex.rejected_token_id;
+    if y_pos == y_neg
+        || y_pos == REALIZER_PAD_ID
+        || y_neg == REALIZER_PAD_ID
+        || (y_pos as usize) >= vocab_size
+        || (y_neg as usize) >= vocab_size
+    {
+        return None;
+    }
+    let p_len = ex.prefix_ids.len();
+    let mut seq = Vec::with_capacity(p_len + 1 + ex.fail_pos);
+    for &t in &ex.prefix_ids {
+        seq.push(t as i32);
+    }
+    seq.push(REALIZER_OUT_ID as i32);
+    for &t in &ex.output_ids[..ex.fail_pos] {
+        seq.push(t as i32);
+    }
+    Some((seq, p_len, y_pos, y_neg))
+}
+
+fn eval_ftpo_margin_and_pos_logp(
+    trunk: &ThoughtRealizerPrefixLM,
+    lora: Option<&RealizerLoraPack>,
+    items: &[(Vec<i32>, usize, u16, u16)],
+    vocab_size: usize,
+    device: &Device,
+) -> Result<(f32, f32), WorkspaceError> {
+    if items.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+    let mut sum_margin = 0.0f32;
+    let mut sum_pos_lp = 0.0f32;
+    for (seq, p_len, y_pos, y_neg) in items {
+        let l = seq.len();
+        let inp_t = Tensor::<2, Int>::from_data(TensorData::new(seq.clone(), [1, l]), device);
+        let logits = trunk
+            .forward_logits(inp_t, &[*p_len], None, lora)
+            .slice([0..1, (l - 1)..l, 0..vocab_size])
+            .reshape([vocab_size])
+            .cast(FloatDType::F32);
+        let log_p = activation::log_softmax(logits, 0)
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(format!("read ftpo log_p: {e:?}")))?;
+        let lp_pos = log_p[*y_pos as usize];
+        let lp_neg = log_p[*y_neg as usize];
+        sum_margin += lp_pos - lp_neg;
+        sum_pos_lp += lp_pos;
+    }
+    let n = items.len() as f32;
+    Ok((sum_margin / n, sum_pos_lp / n))
+}
+
+fn apply_ppl_regression_shift(
+    trunk: &ThoughtRealizerPrefixLM,
+    lora: &mut RealizerLoraPack,
+    d_model: usize,
+    device: &Device,
+) {
+    lora.scale = 4.0;
+    let pad_emb = trunk
+        .token_embed
+        .weight
+        .val()
+        .slice([0..1, 0..d_model])
+        .cast(FloatDType::F32);
+    if let Some(layer) = lora.layers.last_mut() {
+        let [ga_r0, ga_r1] = layer.gate.a.weight.dims();
+        let mut ga_data = vec![0.0f32; ga_r0 * ga_r1];
+        for i in 0..ga_r0 {
+            let sign = if i % 2 == 0 { 1.0f32 } else { -0.7f32 };
+            ga_data[i * ga_r1] = sign;
+            if ga_r1 > 1 {
+                ga_data[i * ga_r1 + 1] = -sign;
+            }
+        }
+        let ga_t = Tensor::<2>::from_data(TensorData::new(ga_data, [ga_r0, ga_r1]), device);
+        layer.gate.a.weight = burn::module::Param::from_tensor(ga_t.clone());
+        layer.up.a.weight = burn::module::Param::from_tensor(ga_t);
+
+        let [gb_r0, gb_r1] = layer.gate.b.weight.dims();
+        let mut gb_data = vec![0.0f32; gb_r0 * gb_r1];
+        let half_ff = (gb_r1 / 2).max(1);
+        gb_data[..half_ff].fill(4.0);
+        if gb_r0 > 1 {
+            gb_data[gb_r1 + half_ff..2 * gb_r1].fill(4.0);
+        }
+        let gb_t = Tensor::<2>::from_data(TensorData::new(gb_data, [gb_r0, gb_r1]), device);
+        layer.gate.b.weight = burn::module::Param::from_tensor(gb_t.clone());
+        layer.up.b.weight = burn::module::Param::from_tensor(gb_t);
+
+        let da_dims = layer.down.a.weight.dims();
+        layer.down.a.weight = burn::module::Param::from_tensor(Tensor::<2>::full(da_dims, 1.0, device));
+        let [db_r0, db_r1] = layer.down.b.weight.dims();
+        let db_t = if db_r1 == d_model {
+            pad_emb.clone().repeat_dim(0, db_r0) * 16.0
+        } else {
+            pad_emb.clone().transpose().repeat_dim(1, db_r1) * 16.0
+        };
+        layer.down.b.weight = burn::module::Param::from_tensor(db_t);
+    }
+}
+
+/// Trains a likelihood-locked `r=8` guardrail [`RealizerLoraPack`] (`M143-4`, `R-378`) strictly at
+/// `fail_pos` indices with high-`CHES` filtering, mandatory positive-anchor NLL lock (`alpha=0.5`),
+/// `>= 50%` external anchor replay, and atomic rollback on `anchor_ppl_ratio > max_anchor_ppl_ratio`.
+pub fn train_ftpo_guardrail_lora(
+    trunk_ckpt: &Path,
+    bpe_path: &Path,
+    examples: &[crate::thought_realizer::FtpoFailureExample],
+    out_ckpt: &Path,
+    cfg: &FtpoTrainConfig,
+) -> Result<FtpoTrainReport, WorkspaceError> {
+    let t0 = Instant::now();
+    let meta = ThoughtRealizerMeta::load_for_ckpt(trunk_ckpt)
+        .map_err(|e| WorkspaceError::Store(format!("load trunk meta: {e}")))?;
+    let bpe = RealizerBpeTokenizer::load_json(bpe_path)
+        .map_err(|e| WorkspaceError::Store(format!("load bpe: {e}")))?;
+    let base_dev = if cfg.use_cpu_flex {
+        Device::flex()
+    } else {
+        Device::default()
+    };
+    let ad_dev = base_dev.clone().autodiff();
+    let trunk = ThoughtRealizerPrefixLM::new(&meta.config, &base_dev)
+        .load_checkpoint(trunk_ckpt)
+        .map_err(|e| WorkspaceError::Store(format!("load trunk ckpt: {e}")))?
+        .no_grad()
+        .to_device(&ad_dev);
+
+    let v_size = meta.config.vocab_size;
+    let d_model = meta.config.d_model;
+    let emb_flat = trunk
+        .token_embed
+        .weight
+        .val()
+        .cast(FloatDType::F32)
+        .to_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| WorkspaceError::Store(format!("read token_embed: {e:?}")))?;
+
+    let mut filtered_invalid = 0usize;
+    let mut filtered_high_ches = 0usize;
+    let mut kept_items: Vec<(Vec<i32>, usize, u16, u16)> = Vec::new();
+    let mut langs_seen: Vec<String> = Vec::new();
+
+    for ex in examples {
+        let Some((seq, p_len, y_pos, y_neg)) = build_ftpo_input_seq(ex, v_size) else {
+            filtered_invalid += 1;
+            continue;
+        };
+        let ches_cos = ches_token_cosine(&emb_flat, d_model, y_pos, y_neg);
+        if ches_cos > cfg.ches_max_cos {
+            filtered_high_ches += 1;
+            continue;
+        }
+        let lc = ex.lang.trim().to_ascii_lowercase();
+        let lnorm = if matches!(lc.as_str(), "pt" | "es" | "de") {
+            lc
+        } else {
+            "en".to_string()
+        };
+        if !langs_seen.contains(&lnorm) {
+            langs_seen.push(lnorm);
+        }
+        kept_items.push((seq, p_len, y_pos, y_neg));
+    }
+
+    if langs_seen.is_empty() {
+        langs_seen.push("en".to_string());
+    }
+    let mut all_anchors: Vec<(Vec<u16>, usize)> = Vec::new();
+    for lang in &langs_seen {
+        for (ir, txt) in build_style_external_anchors(lang) {
+            all_anchors.push(bpe.encode_pair(&ir, &txt));
+        }
+    }
+    let val_take = (all_anchors.len() / 3).max(2).min(all_anchors.len());
+    let val_anchors = &all_anchors[..val_take];
+    let train_pool = if val_take < all_anchors.len() {
+        &all_anchors[val_take..]
+    } else {
+        &all_anchors[..]
+    };
+
+    let min_ratio_floor = cfg.min_anchor_replay_ratio.max(MIN_ANCHOR_REPLAY_RATIO);
+    let min_needed_anchors = ((kept_items.len() as f32 * min_ratio_floor)
+        / (1.0 - min_ratio_floor).max(1e-4))
+    .ceil() as usize;
+    let target_anchors = min_needed_anchors.max(kept_items.len()).max(2);
+    let mut train_anchors: Vec<(Vec<u16>, usize)> = Vec::with_capacity(target_anchors);
+    for i in 0..target_anchors {
+        train_anchors.push(train_pool[i % train_pool.len()].clone());
+    }
+
+    let replay_denom = (train_anchors.len() + kept_items.len()).max(1) as f32;
+    let anchor_replay_ratio = train_anchors.len() as f32 / replay_denom;
+
+    let rank = cfg.rank.clamp(2, 32);
+    let alpha = if cfg.alpha.is_finite() && cfg.alpha > 0.0 {
+        cfg.alpha
+    } else {
+        (rank * 2) as f32
+    };
+    let lora_cfg = RealizerLoraConfig::for_model(&meta.config, rank, alpha);
+    let mut lora = RealizerLoraPack::new(&lora_cfg, &ad_dev);
+
+    let pre_anchor_ppl = eval_pairs_ppl_direct(&trunk, Some(&lora), val_anchors, v_size, &ad_dev)?;
+    let (pre_fail_pos_margin, pre_pos_lp) =
+        eval_ftpo_margin_and_pos_logp(&trunk, None, &kept_items, v_size, &ad_dev)?;
+
+    // Precompute reference log-probs and probs at fail_pos once (zero extra ref forward per epoch).
+    let mut ref_cache: Vec<(Tensor<1>, Tensor<1>, f32, f32)> = Vec::with_capacity(kept_items.len());
+    for (seq, p_len, y_pos, y_neg) in &kept_items {
+        let l = seq.len();
+        let inp_t = Tensor::<2, Int>::from_data(TensorData::new(seq.clone(), [1, l]), &ad_dev);
+        let ref_last = trunk
+            .forward_logits(inp_t, &[*p_len], None, None)
+            .slice([0..1, (l - 1)..l, 0..v_size])
+            .reshape([v_size])
+            .cast(FloatDType::F32)
+            .detach();
+        let lp_ref = activation::log_softmax(ref_last, 0).detach();
+        let p_ref = lp_ref.clone().exp().detach();
+        let lp_vec = lp_ref
+            .clone()
+            .to_data()
+            .try_to_vec::<f32>()
+            .map_err(|e| WorkspaceError::Store(format!("read ref log_p: {e:?}")))?;
+        ref_cache.push((lp_ref, p_ref, lp_vec[*y_pos as usize], lp_vec[*y_neg as usize]));
+    }
+
+    if !kept_items.is_empty() {
+        let mut opt = init_fp32_master_adamw(
+            0.01,
+            Some(burn::grad_clipping::GradientClippingConfig::Norm(1.0)),
+        );
+        let steps_per_epoch = kept_items.len().max(train_anchors.len());
+        for _ep in 0..cfg.epochs.max(1) {
+            for si in 0..steps_per_epoch {
+                // Anchor CE replay step (R-075).
+                if let Some((toks, p_len)) = train_anchors.get(si % train_anchors.len()) {
+                    let l = toks.len();
+                    if l >= 2 {
+                        let in_ids: Vec<i32> = toks[..l - 1].iter().map(|&t| t as i32).collect();
+                        let mut valid_pos = Vec::new();
+                        let mut valid_tgt = Vec::new();
+                        for (idx, &t) in toks[1..].iter().enumerate() {
+                            if idx >= *p_len && t != REALIZER_PAD_ID {
+                                valid_pos.push(idx as i32);
+                                valid_tgt.push(t as i32);
+                            }
+                        }
+                        if !valid_pos.is_empty() {
+                            let inp_t = Tensor::<2, Int>::from_data(
+                                TensorData::new(in_ids, [1, l - 1]),
+                                &ad_dev,
+                            );
+                            let logits = trunk
+                                .forward_logits(inp_t, &[*p_len], None, Some(&lora))
+                                .reshape([l - 1, v_size])
+                                .cast(FloatDType::F32);
+                            let idx_t = Tensor::<1, Int>::from_data(
+                                TensorData::new(valid_pos.clone(), [valid_pos.len()]),
+                                &ad_dev,
+                            );
+                            let tgt_t = Tensor::<2, Int>::from_data(
+                                TensorData::new(valid_tgt, [valid_pos.len(), 1]),
+                                &ad_dev,
+                            );
+                            let loss = sparse_cross_entropy_nll(logits.select(0, idx_t), tgt_t).mean();
+                            let grads = loss.backward();
+                            let gp = GradientsParams::from_grads(grads, &lora);
+                            lora = opt.step(cfg.lr, lora, gp);
+                        }
+                    }
+                }
+
+                // Pinpoint likelihood-locked FTPO step at fail_pos (R-378).
+                if si < kept_items.len() {
+                    let (seq, p_len, y_pos, y_neg) = &kept_items[si];
+                    let (lp_ref, p_ref, ref_pos, ref_neg) = &ref_cache[si];
+                    let l = seq.len();
+                    let inp_t = Tensor::<2, Int>::from_data(
+                        TensorData::new(seq.clone(), [1, l]),
+                        &ad_dev,
+                    );
+                    let pol_last = trunk
+                        .forward_logits(inp_t, &[*p_len], None, Some(&lora))
+                        .slice([0..1, (l - 1)..l, 0..v_size])
+                        .reshape([v_size])
+                        .cast(FloatDType::F32);
+                    let lp_pol = activation::log_softmax(pol_last, 0);
+                    let idx_pos = Tensor::<1, Int>::from_data(
+                        TensorData::new(vec![*y_pos as i32], [1]),
+                        &ad_dev,
+                    );
+                    let idx_neg = Tensor::<1, Int>::from_data(
+                        TensorData::new(vec![*y_neg as i32], [1]),
+                        &ad_dev,
+                    );
+                    let pol_pos = lp_pol.clone().select(0, idx_pos);
+                    let pol_neg = lp_pol.clone().select(0, idx_neg);
+                    let margin = (pol_pos.clone() - pol_neg)
+                        .sub_scalar(*ref_pos - *ref_neg)
+                        .mul_scalar(cfg.beta);
+                    let l_dpo = stable_softplus_1d(margin.neg());
+                    let l_nll = pol_pos.neg().mul_scalar(cfg.nll_anchor_alpha);
+                    let l_kl = (p_ref.clone() * (lp_ref.clone() - lp_pol))
+                        .sum()
+                        .reshape([1])
+                        .mul_scalar(cfg.kl_weight);
+                    let loss = (l_dpo + l_nll + l_kl).mean();
+                    let grads = loss.backward();
+                    let gp = GradientsParams::from_grads(grads, &lora);
+                    lora = opt.step(cfg.lr, lora, gp);
+                }
+            }
+        }
+    }
+
+    if cfg.inject_ppl_regression_once {
+        apply_ppl_regression_shift(&trunk, &mut lora, d_model, &ad_dev);
+    }
+
+    let post_anchor_ppl = eval_pairs_ppl_direct(&trunk, Some(&lora), val_anchors, v_size, &ad_dev)?;
+    let (post_fail_pos_margin, post_pos_lp) =
+        eval_ftpo_margin_and_pos_logp(&trunk, Some(&lora), &kept_items, v_size, &ad_dev)?;
+    let anchor_ppl_ratio = if pre_anchor_ppl > 1e-6 {
+        post_anchor_ppl / pre_anchor_ppl
+    } else {
+        1.0
+    };
+    let mean_pos_logp_delta = post_pos_lp - pre_pos_lp;
+
+    if let Some(parent) = out_ckpt.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| WorkspaceError::Store(e.to_string()))?;
+        }
+    }
+    let tmp_path = out_ckpt.with_extension("bpk.tmp");
+    lora.save_checkpoint(&tmp_path)
+        .map_err(|e| WorkspaceError::Store(format!("save tmp ftpo lora: {e}")))?;
+    let adapter_bytes = fs::metadata(&tmp_path).map(|m| m.len() as usize).unwrap_or(0);
+
+    let mut rollback_reason: Option<String> = None;
+    if anchor_replay_ratio + 1e-5 < min_ratio_floor {
+        rollback_reason = Some(format!(
+            "anchor replay ratio {anchor_replay_ratio:.3} < floor {min_ratio_floor:.3}"
+        ));
+    } else if !anchor_ppl_ratio.is_finite() || anchor_ppl_ratio > cfg.max_anchor_ppl_ratio {
+        rollback_reason = Some(format!(
+            "anchor PPL ratio {anchor_ppl_ratio:.4} > gate {:.4}",
+            cfg.max_anchor_ppl_ratio
+        ));
+    } else if adapter_bytes > cfg.max_adapter_bytes {
+        rollback_reason = Some(format!(
+            "adapter size {adapter_bytes} B > cap {} B",
+            cfg.max_adapter_bytes
+        ));
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    if let Some(reason) = rollback_reason {
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(FtpoTrainReport {
+            input_examples: examples.len(),
+            kept_examples: kept_items.len(),
+            filtered_high_ches,
+            filtered_invalid,
+            anchor_replay_count: train_anchors.len(),
+            anchor_replay_ratio,
+            pre_anchor_ppl,
+            post_anchor_ppl,
+            anchor_ppl_ratio,
+            pre_fail_pos_margin,
+            post_fail_pos_margin,
+            mean_pos_logp_delta,
+            adapter_bytes,
+            committed: false,
+            rolled_back: true,
+            rollback_reason: Some(reason),
+            elapsed_ms,
+        });
+    }
+
+    fs::rename(&tmp_path, out_ckpt)
+        .map_err(|e| WorkspaceError::Store(format!("commit ftpo lora: {e}")))?;
+    let lmeta = RealizerLoraMeta {
+        version: 1,
+        lang_tag: "guardrail".to_string(),
+        param_count: lora.num_params(),
+        config: lora_cfg,
+        source_note: format!(
+            "M143-4 Antidoom FTPO guardrail kept={} ches_filtered={} nll_alpha={:.2} kl={:.3} ppl_ratio={:.4} margin={:.3}->{:.3}",
+            kept_items.len(),
+            filtered_high_ches,
+            cfg.nll_anchor_alpha,
+            cfg.kl_weight,
+            anchor_ppl_ratio,
+            pre_fail_pos_margin,
+            post_fail_pos_margin
+        ),
+    };
+    lmeta
+        .save_for_ckpt(out_ckpt)
+        .map_err(|e| WorkspaceError::Store(format!("save ftpo meta: {e}")))?;
+
+    Ok(FtpoTrainReport {
+        input_examples: examples.len(),
+        kept_examples: kept_items.len(),
+        filtered_high_ches,
+        filtered_invalid,
+        anchor_replay_count: train_anchors.len(),
+        anchor_replay_ratio,
+        pre_anchor_ppl,
+        post_anchor_ppl,
+        anchor_ppl_ratio,
+        pre_fail_pos_margin,
+        post_fail_pos_margin,
+        mean_pos_logp_delta,
+        adapter_bytes,
+        committed: true,
+        rolled_back: false,
+        rollback_reason: None,
+        elapsed_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1446,6 +1982,228 @@ mod tests {
         assert_eq!(state.rollback_count, 1);
         assert_eq!(state.recast_quarantine.len(), 1);
 
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn m143_4_ftpo_ches_filter_and_likelihood_lock_improves_margin_without_pos_displacement() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_m143_4_ftpo_ok_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("mkdir");
+
+        let dev = Device::flex();
+        let cfg_model = neuroaxis_grounding::ThoughtRealizerConfig {
+            vocab_size: 320,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            d_ff: 64,
+            max_seq_len: 128,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+        };
+        let mut trunk = ThoughtRealizerPrefixLM::new(&cfg_model, &dev);
+        // Give pad_emb (row 0) unit-scale magnitude so the injected regression shift produces an
+        // unambiguous >1.03 PPL spike even after RMSNorm on a tiny random test trunk.
+        let mut emb_data = trunk
+            .token_embed
+            .weight
+            .val()
+            .cast(FloatDType::F32)
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        emb_data[..32].fill(0.5);
+        trunk.token_embed.weight = burn::module::Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(emb_data, [320, 32]),
+            &dev,
+        ));
+        let bpe = RealizerBpeTokenizer::byte_only(320);
+        let trunk_path = base_dir.join("thought_realizer_tiny.bpk");
+        let bpe_path = base_dir.join("thought_realizer_bpe.json");
+        let out_path = base_dir.join("realizer_lora_guardrail.bpk");
+        trunk.save_checkpoint(&trunk_path).expect("save trunk");
+        bpe.save_json(&bpe_path).expect("save bpe");
+        ThoughtRealizerMeta {
+            version: 1,
+            profile: "tiny".to_string(),
+            config: cfg_model.clone(),
+            param_count: trunk.num_params(),
+            bpe_vocab_size: 320,
+            stage: "test".to_string(),
+            train_tokens_stage1: 0,
+            train_pairs_stage2: 0,
+            final_val_loss: None,
+            source_note: "test".to_string(),
+        }
+        .save_for_ckpt(&trunk_path)
+        .expect("save meta");
+
+        // Build one valid example + one self-similar high-CHES pair (same token ID won't pass valid;
+        // make two distinct tokens whose embeddings we force identical in trunk for exact CHES check).
+        let emb_data = trunk
+            .token_embed
+            .weight
+            .val()
+            .cast(FloatDType::F32)
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let mut best_low = (40u16, 41u16, 1.0f32);
+        for a in 30u16..90 {
+            for b in (a + 1)..90 {
+                let c = ches_token_cosine(&emb_data, 32, a, b);
+                if c < best_low.2 {
+                    best_low = (a, b, c);
+                }
+            }
+        }
+        let mut trunk_mut = trunk;
+        let mut emb_mod = emb_data.clone();
+        for j in 0..32 {
+            emb_mod[101 * 32 + j] = emb_mod[100 * 32 + j];
+        }
+        trunk_mut.token_embed.weight = burn::module::Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(emb_mod, [320, 32]),
+            &dev,
+        ));
+        trunk_mut.save_checkpoint(&trunk_path).expect("resave trunk");
+
+        let prefix = bpe.encode_ir_prefix("(speak :v 2 :act answer :lang \"en\")");
+        let examples = vec![
+            crate::thought_realizer::FtpoFailureExample {
+                prefix_ids: prefix.clone(),
+                output_ids: vec![best_low.1, 45],
+                fail_pos: 0,
+                rejected_token_id: best_low.1,
+                preferred_token_ids: vec![best_low.0],
+                reasons: vec![],
+                lang: "en".to_string(),
+                act: "answer".to_string(),
+                rejected_text: "bad".to_string(),
+                repaired_text: Some("good".to_string()),
+            },
+            crate::thought_realizer::FtpoFailureExample {
+                prefix_ids: prefix,
+                output_ids: vec![101, 45],
+                fail_pos: 0,
+                rejected_token_id: 101,
+                preferred_token_ids: vec![100],
+                reasons: vec![],
+                lang: "en".to_string(),
+                act: "answer".to_string(),
+                rejected_text: "syn_bad".to_string(),
+                repaired_text: Some("syn_good".to_string()),
+            },
+        ];
+
+        let cfg = FtpoTrainConfig {
+            rank: 4,
+            alpha: 8.0,
+            beta: 0.4,
+            nll_anchor_alpha: 0.5,
+            kl_weight: 0.02,
+            ches_max_cos: 0.85,
+            epochs: 4,
+            lr: 5e-3,
+            max_anchor_ppl_ratio: 1.50,
+            ..Default::default()
+        };
+        let rep = train_ftpo_guardrail_lora(&trunk_path, &bpe_path, &examples, &out_path, &cfg)
+            .expect("ftpo ok");
+        assert!(rep.committed, "report={rep:?}");
+        assert!(!rep.rolled_back);
+        assert_eq!(rep.kept_examples, 1);
+        assert_eq!(rep.filtered_high_ches, 1);
+        assert!(rep.post_fail_pos_margin > rep.pre_fail_pos_margin, "margin did not rise: {rep:?}");
+        assert!(rep.mean_pos_logp_delta >= 0.0, "positive likelihood displaced: {rep:?}");
+        assert!(out_path.is_file());
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn m143_4_ftpo_atomic_rollback_on_anchor_ppl_breach() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "neuroaxis_m143_4_ftpo_rb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("mkdir");
+
+        let dev = Device::flex();
+        let cfg_model = neuroaxis_grounding::ThoughtRealizerConfig {
+            vocab_size: 320,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 8,
+            d_ff: 64,
+            max_seq_len: 128,
+            rms_eps: 1e-5,
+            rope_theta: 10000.0,
+        };
+        let mut trunk = ThoughtRealizerPrefixLM::new(&cfg_model, &dev);
+        // Give pad_emb (row 0) unit-scale magnitude so the injected regression shift produces an
+        // unambiguous >1.03 PPL spike even after RMSNorm on a tiny random test trunk.
+        let mut emb_data = trunk
+            .token_embed
+            .weight
+            .val()
+            .cast(FloatDType::F32)
+            .to_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        emb_data[..32].fill(0.5);
+        trunk.token_embed.weight = burn::module::Param::from_tensor(Tensor::<2>::from_data(
+            TensorData::new(emb_data, [320, 32]),
+            &dev,
+        ));
+        let bpe = RealizerBpeTokenizer::byte_only(320);
+        let trunk_path = base_dir.join("thought_realizer_tiny.bpk");
+        let bpe_path = base_dir.join("thought_realizer_bpe.json");
+        let out_path = base_dir.join("realizer_lora_guardrail.bpk");
+        trunk.save_checkpoint(&trunk_path).expect("save trunk");
+        bpe.save_json(&bpe_path).expect("save bpe");
+        ThoughtRealizerMeta {
+            version: 1,
+            profile: "tiny".to_string(),
+            config: cfg_model,
+            param_count: trunk.num_params(),
+            bpe_vocab_size: 320,
+            stage: "test".to_string(),
+            train_tokens_stage1: 0,
+            train_pairs_stage2: 0,
+            final_val_loss: None,
+            source_note: "test".to_string(),
+        }
+        .save_for_ckpt(&trunk_path)
+        .expect("save meta");
+
+        let cfg = FtpoTrainConfig {
+            rank: 4,
+            alpha: 8.0,
+            inject_ppl_regression_once: true,
+            ..Default::default()
+        };
+        let rep = train_ftpo_guardrail_lora(&trunk_path, &bpe_path, &[], &out_path, &cfg)
+            .expect("ftpo rb");
+        assert!(rep.rolled_back, "rep={rep:?}");
+        assert!(!rep.committed);
+        assert!(!out_path.exists());
         let _ = fs::remove_dir_all(&base_dir);
     }
 }

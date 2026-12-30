@@ -115,6 +115,9 @@ pub mod web_cockpit;
 pub mod wernicke;
 pub mod world_model;
 
+pub use style_consolidation::{
+    FtpoTrainConfig, FtpoTrainReport, ches_token_cosine, train_ftpo_guardrail_lora,
+};
 pub use thought_realizer::{
     FaithfulnessReport, LocalBrocaConfig, LocalBrocaEndpoint, LocalBrocaRealizer,
     RealizedUtterance, ThoughtIrDebugRealizer, ThoughtIrDecoderStats, ThoughtIrRealizer,

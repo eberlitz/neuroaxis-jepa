@@ -6440,3 +6440,117 @@ pub(crate) fn run_train_realizer_merge_cli(args: &[String]) -> Result<(), String
     );
     Ok(())
 }
+
+/// `M143-4` (`R-378`): Train a likelihood-locked `Antidoom` FTPO guardrail LoRA from quarantined
+/// `FtpoFailureExample` JSONL records produced by `MouthCycleMonitor` / `bench dialogue-stress`.
+pub(crate) fn run_train_realizer_ftpo_cli(args: &[String]) -> Result<(), String> {
+    let ftpo_path = PathBuf::from(
+        realizer_flag(args, "--ftpo-jsonl")
+            .ok_or_else(|| "missing --ftpo-jsonl <PATH>".to_string())?,
+    );
+    let out_ckpt = PathBuf::from(
+        realizer_flag(args, "--out").ok_or_else(|| "missing --out <PATH>".to_string())?,
+    );
+    let trunk_ckpt = realizer_flag(args, "--trunk-ckpt")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/checkpoints/thought_realizer_136m_m138.bpk"));
+    let bpe_path = realizer_flag(args, "--bpe")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/checkpoints/thought_realizer_bpe.json"));
+
+    let raw = fs::read_to_string(&ftpo_path)
+        .map_err(|e| format!("read {}: {e}", ftpo_path.display()))?;
+    let mut examples: Vec<neuroaxis_workspace::FtpoFailureExample> = Vec::new();
+    for (ln, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let ex: neuroaxis_workspace::FtpoFailureExample = serde_json::from_str(t)
+            .map_err(|e| format!("parse {}:{} failed: {e}", ftpo_path.display(), ln + 1))?;
+        examples.push(ex);
+    }
+
+    let rank = realizer_flag(args, "--rank")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8);
+    let alpha = realizer_flag(args, "--alpha")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or((rank * 2) as f32);
+    let beta = realizer_flag(args, "--beta")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.2);
+    let nll_anchor_alpha = realizer_flag(args, "--nll-alpha")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.5);
+    let kl_weight = realizer_flag(args, "--kl-weight")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.05);
+    let ches_max_cos = realizer_flag(args, "--ches-max")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(0.85);
+    let epochs = realizer_flag(args, "--epochs")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3);
+    let lr = realizer_flag(args, "--lr")
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(1e-4);
+    let max_anchor_ppl_ratio = realizer_flag(args, "--max-anchor-ppl-ratio")
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(1.03);
+    let use_cpu_flex = !args.iter().any(|a| a == "--gpu");
+
+    let cfg = neuroaxis_workspace::FtpoTrainConfig {
+        rank,
+        alpha,
+        beta,
+        nll_anchor_alpha,
+        kl_weight,
+        ches_max_cos,
+        epochs,
+        lr,
+        max_anchor_ppl_ratio,
+        use_cpu_flex,
+        ..Default::default()
+    };
+
+    let rep = neuroaxis_workspace::train_ftpo_guardrail_lora(
+        &trunk_ckpt,
+        &bpe_path,
+        &examples,
+        &out_ckpt,
+        &cfg,
+    )
+    .map_err(|e| format!("train realizer-ftpo failed: {e}"))?;
+
+    println!(
+        "=== M143-4 Antidoom FTPO Report (committed={} rolled_back={}) ===",
+        rep.committed, rep.rolled_back
+    );
+    println!(
+        "  examples: input={} kept={} ches_filtered={} invalid={} anchors={} (ratio={:.3})",
+        rep.input_examples,
+        rep.kept_examples,
+        rep.filtered_high_ches,
+        rep.filtered_invalid,
+        rep.anchor_replay_count,
+        rep.anchor_replay_ratio
+    );
+    println!(
+        "  anchor_ppl: pre={:.4} post={:.4} ratio={:.4} (gate<={:.4})",
+        rep.pre_anchor_ppl, rep.post_anchor_ppl, rep.anchor_ppl_ratio, cfg.max_anchor_ppl_ratio
+    );
+    println!(
+        "  fail_pos_margin: pre={:.4} post={:.4} | mean_pos_logp_delta={:+.4} | bytes={} elapsed={:.0}ms",
+        rep.pre_fail_pos_margin,
+        rep.post_fail_pos_margin,
+        rep.mean_pos_logp_delta,
+        rep.adapter_bytes,
+        rep.elapsed_ms
+    );
+    if let Some(reason) = rep.rollback_reason {
+        return Err(format!("FTPO guardrail ROLLED BACK atomically: {reason}"));
+    }
+    println!("Saved guardrail LoRA -> {}", out_ckpt.display());
+    Ok(())
+}

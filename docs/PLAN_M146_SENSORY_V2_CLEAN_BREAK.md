@@ -41,7 +41,7 @@
   - `grounding_512d`
   - `FusionHygiene` (nonlinear cross-modal MLP per `R-376`, no linear cross-modal Procrustes)
   - `VisionBind`
-  - `Dorsal-3D` *(with optional `R-379` CWM 1-slot counterfactual masking probes & dynamic `24×24` / `384px` `DorsalPyramidTap` if needed after `M142-2d`)*
+  - `Dorsal-3D` *(with optional `R-379` CWM 1-slot counterfactual masking probes, `R-387` continuous physical-time RoPE $\theta_k \Delta\tau$ + Plücker 3D ray embeddings with learned `missing_calib` token fallback [keeping passive-video collapse regularizers per Table 12 counterpoint], & dynamic `24×24` / `384px` `DorsalPyramidTap` if needed after `M142-2d`)*
   - `Wernicke`, `DiscourseDirector`, `JEPA-2 Core v3`, `OutputRouter`, `Plausibility`
   - Clean re-hydration of `data/sessions/live`
 - **Untouched Assets:** `ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` remain **100% untouched**.
