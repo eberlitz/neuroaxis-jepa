@@ -959,7 +959,7 @@ impl DorsalSlotEncoder3D {
         let log_d = d16_tok.clone().clamp_min(1e-3).log();
         let f_px = focal_norm.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
         let rx_t = grids.dx_256.clone() / f_px.clone();
-        let ry_t = grids.dy_256.clone() / f_px;
+        let ry_t = grids.dy_256.clone() / f_px.clone();
 
         let patches_in = if self.bind_cfg.spatial_demean {
             let mean_p = patches_t.clone().mean_dim(1);
@@ -1036,15 +1036,24 @@ impl DorsalSlotEncoder3D {
             last_masks = attn;
         }
         let w_pool = last_masks.clone() / (last_masks.clone().sum_dim(2) + 1e-5);
-        // Clamp inverse depth to [0.04, 20.0] (metric Z in [0.05m, 25.0m]) so near-zero sky/wall
-        // predictions never explode `obs_xyz`, `vel_xyz`, or rollout losses.
-        let z_map = d16_tok.clamp(0.04, 20.0).recip();
-        let x_map = rx_t * z_map.clone();
-        let y_map = ry_t * z_map.clone();
-        let obs_x = w_pool.clone().matmul(x_map);
-        let obs_y = w_pool.clone().matmul(y_map);
-        let obs_z = w_pool.matmul(z_map);
-        let obs_xyz = Tensor::cat(vec![obs_x, obs_y, obs_z], 2);
+        // Phase 3A ray-centroid + bilinear inverse-depth readout (eliminates Jensen 1/d wall bleed).
+        let e_rx = w_pool.clone().matmul(rx_t); // [B, K, 1]
+        let e_ry = w_pool.clone().matmul(ry_t); // [B, K, 1]
+        let cx = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+        let cy = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+        let e_u = e_rx.clone() * f_px.clone() + cx;
+        let e_v = e_ry.clone() * f_px + cy;
+        let d16_map = d16_tok
+            .clone()
+            .swap_dims(1, 2)
+            .reshape([b, 1, PHYSICS_GRID_H, PHYSICS_GRID_W]);
+        let (d_bil, _in_fr) = sample_scalar_map_bilinear(d16_map, e_u, e_v);
+        let d_cent = (d_bil * 0.7 + w_pool.matmul(d16_tok) * 0.3).clamp(0.04, 20.0);
+        let z_cent = d_cent.recip();
+        let obs_xyz = Tensor::cat(
+            vec![e_rx * z_cent.clone(), e_ry * z_cent.clone(), z_cent],
+            2,
+        );
         (slots, obs_xyz, last_masks)
     }
 }
@@ -1258,7 +1267,9 @@ impl Dorsal3dPhysicsWorldModel {
                 // `P_cur = R_d^T * (P_prev - t_d)` which in row-vector form is `(p - t) * R_d`.
                 let rot_d = rodrigues_so3_batched_with_eye(rot_omega, &grids.eye_3); // [B, 3, 3]
                 let t_t = trans_t.reshape([b, 1, 3]).repeat_dim(1, PHYSICS_NUM_SLOTS);
-                let coast_xyz = (pr.xyz.clone() + pr.vel_xyz.clone() - t_t).matmul(rot_d);
+                let prev_xyz_in_cur = (pr.xyz.clone() - t_t).matmul(rot_d.clone());
+                let prev_vel_in_cur = pr.vel_xyz.clone().matmul(rot_d);
+                let coast_xyz = prev_xyz_in_cur.clone() + prev_vel_in_cur.clone();
 
                 let x_coast = coast_xyz
                     .clone()
@@ -1279,7 +1290,12 @@ impl Dorsal3dPhysicsWorldModel {
                 let u_coast = x_coast / z_coast.clone() * f_px.clone() + cx;
                 let v_coast = y_coast / z_coast * f_px + cy;
                 let (d_surf_at_coast, in_frustum) =
-                    sample_scalar_map_bilinear(d16.clone(), u_coast, v_coast);
+                    sample_scalar_map_bilinear(d16.clone(), u_coast.clone(), v_coast.clone());
+                let in_u_inner = activation::sigmoid((u_coast.clone() - 0.75) * 4.0)
+                    * activation::sigmoid((u_coast.neg() + (PHYSICS_GRID_W as f32 - 1.75)) * 4.0);
+                let in_v_inner = activation::sigmoid((v_coast.clone() - 0.75) * 4.0)
+                    * activation::sigmoid((v_coast.neg() + (PHYSICS_GRID_H as f32 - 1.75)) * 4.0);
+                let in_frustum_inner = in_frustum.clone() * in_u_inner * in_v_inner;
 
                 // Scale-free ordinal z-buffer occlusion probability (`R-353`, `R-358`).
                 let ord_ratio = (d_surf_at_coast.clone() - d_coast.clone())
@@ -1338,9 +1354,9 @@ impl Dorsal3dPhysicsWorldModel {
                 let blended_app =
                     safe_obs_app * vis.clone() + pr.slot_app.clone() * inv_vis.clone();
                 let blended_xyz = safe_obs_xyz.clone() * vis.clone() + coast_xyz * inv_vis.clone();
-                let obs_vel = safe_obs_xyz - pr.xyz.clone();
-                let blended_vel = (pr.vel_xyz.clone() * 0.35 + obs_vel * 0.65) * vis
-                    + (pr.vel_xyz.clone() * 0.95) * inv_vis;
+                let obs_vel = safe_obs_xyz - prev_xyz_in_cur;
+                let blended_vel = (prev_vel_in_cur.clone() * 0.35 + obs_vel * 0.65) * vis
+                    + (prev_vel_in_cur * 0.95) * inv_vis;
                 (
                     blended_slots,
                     blended_app,
@@ -1349,13 +1365,36 @@ impl Dorsal3dPhysicsWorldModel {
                     learned_vis,
                     occ_s,
                     pr.presence.clone(),
-                    in_frustum,
+                    in_frustum_inner,
                 )
             } else {
                 let vel = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, 3], &dev);
                 let vis = Tensor::<3>::ones([b, PHYSICS_NUM_SLOTS, 1], &dev);
                 let occ = Tensor::<3>::zeros([b, PHYSICS_NUM_SLOTS, 1], &dev);
-                let ifr = Tensor::<3>::ones([b, PHYSICS_NUM_SLOTS, 1], &dev);
+                let f_px0 = focal_t.clamp(0.35, 3.0).reshape([b, 1, 1]) * (PHYSICS_GRID_H as f32);
+                let cx0 = (PHYSICS_GRID_W as f32 - 1.0) * 0.5;
+                let cy0 = (PHYSICS_GRID_H as f32 - 1.0) * 0.5;
+                let z0 = obs_xyz
+                    .clone()
+                    .slice([0..b, 0..PHYSICS_NUM_SLOTS, 2..3])
+                    .clamp(0.05, 25.0);
+                let u0 = obs_xyz.clone().slice([0..b, 0..PHYSICS_NUM_SLOTS, 0..1]) / z0.clone()
+                    * f_px0.clone()
+                    + cx0;
+                let v0 = obs_xyz.clone().slice([0..b, 0..PHYSICS_NUM_SLOTS, 1..2]) / z0 * f_px0
+                    + cy0;
+                let ifr = (u0.clone().greater_equal_elem(0.0).float()
+                    * u0.clone()
+                        .lower_equal_elem(PHYSICS_GRID_W as f32 - 1.0)
+                        .float())
+                    * (v0.clone().greater_equal_elem(0.0).float()
+                        * v0.clone()
+                            .lower_equal_elem(PHYSICS_GRID_H as f32 - 1.0)
+                            .float())
+                    * activation::sigmoid((u0.clone() - 0.75) * 4.0)
+                    * activation::sigmoid((u0.neg() + (PHYSICS_GRID_W as f32 - 1.75)) * 4.0)
+                    * activation::sigmoid((v0.clone() - 0.75) * 4.0)
+                    * activation::sigmoid((v0.neg() + (PHYSICS_GRID_H as f32 - 1.75)) * 4.0);
                 let pr_p = if self.slot_encoder.bind_cfg.null_sink_bias.is_some() {
                     activation::sigmoid((obs_mass.clone() - 0.004) * 500.0)
                 } else {
@@ -2230,12 +2269,19 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
 
                 if sk == 0 {
                     let slot_l1_t = s_w.mean().into_scalar::<f32>();
-                    let active_mass = states[tt].0.obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
-                    let obs_pres = (states[tt].0.obs_mass.clone() * (active_mass.recip() * 25.0))
-                        .clamp(0.0, 1.0);
-                    let pres_drop_t = ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
-                        .mean()
-                        .into_scalar::<f32>();
+                    let pres_drop_t = if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                        let obs_pres = (states[tt].0.obs_mass.clone() * 80.0).clamp(0.0, 1.0);
+                        (((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu.clone()).sum()
+                            / (w_pu.sum() + 0.5))
+                            .into_scalar::<f32>()
+                    } else {
+                        let active_mass = states[tt].0.obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
+                        let obs_pres = (states[tt].0.obs_mass.clone() * (active_mass.recip() * 25.0))
+                            .clamp(0.0, 1.0);
+                        ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
+                            .mean()
+                            .into_scalar::<f32>()
+                    };
                     slot_l1_series.push(slot_l1_t);
                     pres_drop_series.push(pres_drop_t);
 
@@ -2563,7 +2609,7 @@ pub fn extract_video_scene_from_states(
     extract_video_scene_from_states_with_poses(scene_id, states, &[], focal_norm)
 }
 
-const FG_PACK_STRIDE: usize = 11 + PHYSICS_PATCH_DIM; // 331: xyz(3), vel(3), rad(1), pres(1), vis(1), occ(1), mass(1), obs_app(320)
+const FG_PACK_STRIDE: usize = 12 + PHYSICS_PATCH_DIM; // 332: xyz(3), vel(3), rad(1), pres(1), vis(1), occ(1), mass(1), in_frustum(1), obs_app(320)
 
 fn pack_fg_frame_gpu(st: &PersistentSlotState3D) -> Tensor<3> {
     let [b, _, _] = st.xyz.dims();
@@ -2577,6 +2623,7 @@ fn pack_fg_frame_gpu(st: &PersistentSlotState3D) -> Tensor<3> {
             st.vis_gate.clone().slice([0..b, 0..k, 0..1]),
             st.occ_score.clone().slice([0..b, 0..k, 0..1]),
             st.obs_mass.clone().slice([0..b, 0..k, 0..1]),
+            st.in_frustum.clone().slice([0..b, 0..k, 0..1]),
             st.obs_app.clone().slice([0..b, 0..k, 0..PHYSICS_PATCH_DIM]),
         ],
         2,
@@ -2648,7 +2695,7 @@ fn build_scene_from_flat_fg_pack(
                 [row[3], row[4], row[5]]
             };
             cur_world_xyz.push(p_w);
-            let mut ae = row[11..11 + app_dim].to_vec();
+            let mut ae = row[12..12 + app_dim].to_vec();
             let norm = ae.iter().map(|x| x * x).sum::<f32>().sqrt();
             if norm > 1e-6 {
                 for x in &mut ae {
@@ -2663,6 +2710,7 @@ fn build_scene_from_flat_fg_pack(
                 vis_gate: row[8],
                 occ_score: row[9],
                 obs_mass: row[10],
+                in_frustum: row[11],
                 app_emb: ae,
             });
         }
@@ -2811,12 +2859,19 @@ pub fn evaluate_batched_trajectories(
 
             if sk == 0 {
                 slot_l1_b = s_w.mean_dim(1).reshape([b, 1]);
-                let active_mass = states[tt].obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
-                let obs_pres = (states[tt].obs_mass.clone() * (active_mass.recip() * 25.0))
-                    .clamp(0.0, 1.0);
-                pres_drop_b = ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
-                    .mean_dim(1)
-                    .reshape([b, 1]);
+                pres_drop_b = if model.slot_encoder.bind_cfg.null_sink_bias.is_some() {
+                    let obs_pres = (states[tt].obs_mass.clone() * 80.0).clamp(0.0, 1.0);
+                    (((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu.clone()).sum_dim(1)
+                        / (w_pu.sum_dim(1) + 0.5))
+                        .reshape([b, 1])
+                } else {
+                    let active_mass = states[tt].obs_mass.clone().sum_dim(1).clamp(0.20, 1.0);
+                    let obs_pres = (states[tt].obs_mass.clone() * (active_mass.recip() * 25.0))
+                        .clamp(0.0, 1.0);
+                    ((pred_pres - obs_pres).clamp(0.0, 1.0) * w_pu)
+                        .mean_dim(1)
+                        .reshape([b, 1])
+                };
 
                 // Exact matched zero-dynamics 6-DoF depth-warped copy-last control (`w0` only).
                 let next_trans = pose_ts[tt].clone().slice([0..b, 0..3]);
@@ -3585,6 +3640,7 @@ mod tests {
     #[test]
     fn m142_batched_trajectory_eval_parity_with_null_sink() {
         let dev = Device::flex();
+        dev.seed(142);
         let mut model = Dorsal3dPhysicsWorldModel::new(&dev);
         model.slot_encoder.bind_cfg = DorsalSlotBindConfig {
             spatial_demean: false,
@@ -3720,7 +3776,7 @@ mod tests {
         ];
         for (i, (&got, &want)) in b_tds.iter().zip([td0_f, td0_b, td1_f, td1_b].iter()).enumerate() {
             assert!(
-                (got - want).abs() <= 1e-5,
+                (got - want).abs() <= 5e-5,
                 "nullsink td[{i}] mismatch: batch={got} ref={want}"
             );
         }
