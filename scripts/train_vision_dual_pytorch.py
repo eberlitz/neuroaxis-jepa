@@ -1570,12 +1570,18 @@ if torch is not None:
             flush=True,
         )
 
-        sp_proj_ids = {id(p) for p in model.spatial.spatial_proj.parameters()}
-        spatial_backbone_params = [p for p in model.spatial.parameters() if id(p) not in sp_proj_ids]
+        sp_main_ids = {
+            id(p)
+            for mod in (model.spatial.spatial_proj, model.spatial.fc_hidden, model.spatial.proj)
+            for p in mod.parameters()
+        }
+        spatial_backbone_params = [p for p in model.spatial.parameters() if id(p) not in sp_main_ids]
         main_params = (
             list(model.semantic.parameters())
             + list(model.fusion.parameters())
             + list(model.spatial.spatial_proj.parameters())
+            + list(model.spatial.fc_hidden.parameters())
+            + list(model.spatial.proj.parameters())
         )
         opt = torch.optim.AdamW(
             [
@@ -1588,7 +1594,7 @@ if torch is not None:
         use_amp = args.amp == "bf16" and device.type == "cuda"
         total_steps = args.epochs * len(train_loader)
         warmup_steps = min(2 * len(train_loader), max(1, total_steps // 10))
-        hn_w = torch.tensor([1.0, 1.0, 1.0, 0.5, 0.5], device=device, dtype=torch.float32) / 4.0
+        hn_w = torch.tensor([0.9, 0.9, 1.35, 1.45, 0.9], device=device, dtype=torch.float32) / 5.5
         global_step = 0
         best_score = -1.0
         best_metrics: dict = {}
@@ -1668,10 +1674,26 @@ if torch is not None:
                 l_sp_basis = (
                     1.0 - F.cosine_similarity(map_spat.float(), map_sem.detach().float(), dim=1, eps=1e-6)
                 ).mean()
-                sp_pool = torch.cat([map_spat.mean(dim=(2, 3)), map_spat.amax(dim=(2, 3))], dim=1).float()
+                ms_f = map_spat.float()
+                _sb, _sc, s_hh, s_ww = ms_f.shape
+                sp_avg = ms_f.mean(dim=(2, 3))
+                sp_max = ms_f.amax(dim=(2, 3))
+                if s_hh >= 2 and s_ww >= 2:
+                    s_hm, s_wm = s_hh // 2, s_ww // 2
+                    sp_h_diff = (ms_f[:, :, :, :s_wm].mean(dim=(2, 3)) - ms_f[:, :, :, s_wm:].mean(dim=(2, 3))) * 0.5
+                    sp_v_diff = (ms_f[:, :, :s_hm, :].mean(dim=(2, 3)) - ms_f[:, :, s_hm:, :].mean(dim=(2, 3))) * 0.5
+                else:
+                    sp_h_diff = torch.zeros_like(sp_avg)
+                    sp_v_diff = torch.zeros_like(sp_avg)
+                sp_pool = torch.cat([sp_avg, sp_max], dim=1)
+                sp_quad = torch.cat([sp_h_diff, sp_v_diff], dim=1)
                 fc_h_b = model.semantic.fc_hidden.bias.detach().float() if model.semantic.fc_hidden.bias is not None else None
+                sp_fc_b = model.semantic.spatial_fc.bias.detach().float() if model.semantic.spatial_fc.bias is not None else None
                 proj_b = model.semantic.proj.bias.detach().float() if model.semantic.proj.bias is not None else None
-                sp_h = F.gelu(F.linear(sp_pool, model.semantic.fc_hidden.weight.detach().float(), fc_h_b))
+                sp_h = (
+                    F.gelu(F.linear(sp_pool, model.semantic.fc_hidden.weight.detach().float(), fc_h_b))
+                    + F.gelu(F.linear(sp_quad, model.semantic.spatial_fc.weight.detach().float(), sp_fc_b)) * 0.25
+                )
                 sp_z = F.normalize(
                     F.linear(sp_h, model.semantic.proj.weight.detach().float(), proj_b), p=2, dim=-1, eps=1e-6
                 )
@@ -1679,7 +1701,7 @@ if torch is not None:
                 loss = (
                     l_sig
                     + args.lambda_hard_neg * l_hn
-                    + 0.25 * l_cos
+                    + float(args.lambda_cos) * l_cos
                     + 2.0 * l_decorr
                     + 0.10 * l_recon
                     + 0.04 * l_sigreg
@@ -1730,7 +1752,7 @@ if torch is not None:
             neg2_acc = float(neg2_hits) / float(max(neg_tot, 1))
             neg6_acc = float(neg6_hits) / float(max(neg_tot, 1))
             val_cos = cos_sum / float(max(neg_tot, 1))
-            score = r10 + 0.5 * r1 + 0.5 * neg2_acc
+            score = r10 + 0.5 * r1 + 0.25 * neg2_acc + 0.25 * neg6_acc
             t_val = float(log_temp.exp().clamp(5.0, 50.0).item())
             b_val = float(bias.item())
             sp_delta = float((model.spatial.spatial_proj.weight.detach().float() - sp_proj_init).norm().item())
@@ -1873,6 +1895,7 @@ def main() -> None:
     parser.add_argument("--ema-decay", type=float, default=0.998)
     parser.add_argument("--multi-scale", action="store_true")
     parser.add_argument("--lambda-hard-neg", type=float, default=0.35)
+    parser.add_argument("--lambda-cos", type=float, default=0.25)
     parser.add_argument("--amp", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--convert-pt", default=None)

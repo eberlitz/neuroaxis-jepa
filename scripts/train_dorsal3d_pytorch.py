@@ -1592,6 +1592,7 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--rebound-weight", type=float, default=0.0, help="0.0 = pure bottom-up photorealistic prediction")
     ap.add_argument("--cf-weight", type=float, default=0.35, help="Gentle foreground counterfactual margin weight")
+    ap.add_argument("--metric-depth-weight", type=float, default=0.35, help="Weight on metric-only log_l1 depth scale anchor inside l_depth")
     ap.add_argument("--slot-discovery", action="store_true", help="Enable pure self-supervised 3D slot-discovery losses (L1-L5)")
     ap.add_argument("--spatial-demean", action="store_true", help="Subtract per-frame spatial mean from patches entering DorsalSlotEncoder3D")
     ap.add_argument("--null-sink-bias", type=float, default=None, help="Constant R-216 NullSink logit bias appended before slot softmax (e.g. 2.5)")
@@ -1617,7 +1618,7 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.benchmark = True
-    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} rebound={args.rebound_weight} spatial_demean={args.spatial_demean} null_sink_bias={args.null_sink_bias} qk_norm_tau={args.qk_norm_tau} sink_band_weight={args.sink_band_weight}", flush=True)
+    print(f"[init] device={dev} amp={args.amp} bs={args.batch_size} epochs={args.epochs} lr={args.lr} warmup={args.warmup_steps} cf={args.cf_weight} metric_depth_weight={args.metric_depth_weight} rebound={args.rebound_weight} spatial_demean={args.spatial_demean} null_sink_bias={args.null_sink_bias} qk_norm_tau={args.qk_norm_tau} sink_band_weight={args.sink_band_weight}", flush=True)
 
     vis_meta_p = Path(args.vis_ckpt).with_suffix(".meta.json")
     vis_arch_cfg = None
@@ -1804,7 +1805,7 @@ def main() -> None:
                     l_ssi = ssi_depth_loss(depths64_f[td], gt_d[:, td].clamp_min(1e-3), dm)
                     mm = metric_m_base * dm
                     log_l1 = ((depths64_f[td].clamp_min(1e-3).log() - gt_d[:, td].clamp_min(1e-3).log()).abs() * mm).sum() / (mm.sum() + 1e-4)
-                    ld = ld + (l_ssi + 0.35 * log_l1)
+                    ld = ld + (l_ssi + args.metric_depth_weight * log_l1)
                 l_depth = ld / 4.0
                 loss = loss + 1.5 * l_depth
                 l_depth_val = float(l_depth.detach().cpu())
