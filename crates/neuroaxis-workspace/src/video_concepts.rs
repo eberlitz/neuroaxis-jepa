@@ -996,9 +996,14 @@ pub fn evaluate_video_invariant_violation(scene: &VideoTrajectoryScene) -> f32 {
         for t in 1..nf {
             let prev = &tr.frames[t - 1];
             let cur = &tr.frames[t];
-            let fr_pair = cur.in_frustum.clamp(0.0, 1.0) * prev.in_frustum.clamp(0.0, 1.0);
-            let unocc_pair = (1.0 - cur.occ_score.max(prev.occ_score)) * fr_pair;
-            dm_series.push((cur.obs_mass - prev.obs_mass).abs() * unocc_pair);
+            let dm_raw = cur.obs_mass - prev.obs_mass;
+            let fr_dm = if dm_raw < 0.0 {
+                cur.in_frustum.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let unocc_pair = (1.0 - cur.occ_score.max(prev.occ_score)) * fr_dm;
+            dm_series.push(dm_raw.abs() * unocc_pair);
 
             let unocc_cur = (1.0 - cur.occ_score) * cur.in_frustum.clamp(0.0, 1.0);
             let pred_xyz = [

@@ -2315,7 +2315,17 @@ pub fn compute_video_voe_3d_with_states_and_poses_from_taps(
 
                 if sk + 1 < 3 && tt + 1 < nf {
                     let last_xyz = xw_h[w - 1].clone().reshape([1, PHYSICS_NUM_SLOTS, 3]);
-                    let pvel = pred_xyz.clone() - last_xyz;
+                    let t_tt = next_pose_t
+                        .clone()
+                        .slice([0..1, 0..3])
+                        .reshape([1, 1, 3])
+                        .repeat_dim(1, PHYSICS_NUM_SLOTS);
+                    let r_tt = rodrigues_so3_batched_with_eye(
+                        next_pose_t.clone().slice([0..1, 3..6]),
+                        &grids.eye_3,
+                    );
+                    let last_xyz_in_tt = (last_xyz - t_tt).matmul(r_tt);
+                    let pvel = pred_xyz.clone() - last_xyz_in_tt;
                     sw_h.remove(0);
                     sw_h.push(pred_slots.reshape([1, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]));
                     xw_h.remove(0);
@@ -2896,7 +2906,17 @@ pub fn evaluate_batched_trajectories(
 
             if sk + 1 < 3 && tt + 1 < nf {
                 let last_xyz = xw_h[w - 1].clone().reshape([b, PHYSICS_NUM_SLOTS, 3]);
-                let pvel = pred_xyz.clone() - last_xyz;
+                let t_tt = pose_ts[tt]
+                    .clone()
+                    .slice([0..b, 0..3])
+                    .reshape([b, 1, 3])
+                    .repeat_dim(1, PHYSICS_NUM_SLOTS);
+                let r_tt = rodrigues_so3_batched_with_eye(
+                    pose_ts[tt].clone().slice([0..b, 3..6]),
+                    &grids.eye_3,
+                );
+                let last_xyz_in_tt = (last_xyz - t_tt).matmul(r_tt);
+                let pvel = pred_xyz.clone() - last_xyz_in_tt;
                 sw_h.remove(0);
                 sw_h.push(pred_slots.reshape([b, 1, PHYSICS_NUM_SLOTS, PHYSICS_SLOT_DIM]));
                 xw_h.remove(0);
