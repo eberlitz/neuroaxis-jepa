@@ -527,6 +527,7 @@ class M36dDataset(Dataset):
         seq_len: int = SEQ_LEN,
         photoreal_only: bool = False,
         photoreal_ratio: Optional[float] = None,
+        pose_only: bool = False,
         allow_roll_aug: bool = True,
         roll_prob: float = 0.5,
         bar_aug_prob: float = 0.0,
@@ -535,6 +536,8 @@ class M36dDataset(Dataset):
         rgb_std: Tuple[float, float, float] = (0.229, 0.224, 0.225),
     ):
         all_files = sorted(str(p) for p in Path(root).rglob("*.m36d"))
+        if pose_only:
+            all_files = [f for f in all_files if not Path(f).name.startswith("clevrer_")]
         keep_prefixes = ("movi_", "clevrer_", "tartanair_", "pointodyssey_")
         self.photoreal_files = [f for f in all_files if Path(f).name.startswith(keep_prefixes)]
         self.primitive_files = [f for f in all_files if not Path(f).name.startswith(keep_prefixes)]
@@ -2005,6 +2008,7 @@ def main() -> None:
     ap.add_argument("--bidir-pres-drop", action="store_true", help="Record symmetric bidirectional pres_drop in exported .meta.json")
     ap.add_argument("--depth-looped-v2", type=int, default=0, help="Looped ConvNeXtV2Block passes in DorsalDepthHead (0=legacy dilated)")
     ap.add_argument("--pose-two-pass", action="store_true", help="Enable 2-pass coarse-to-fine 3D-warped residual pose head")
+    ap.add_argument("--pose-refine-only", action="store_true", help="Freeze 100% of base trunk and train only pose_head.refine on pose-labeled clips")
     ap.add_argument("--multi-stride-pose", action="store_true", help="Add dt=2/dt=3 pose + dt=2 reprojection supervision")
     ap.add_argument("--photoreal-ratio", type=float, default=None, help="Mix ratio of photoreal clips (e.g. 0.85 = 85% photoreal / 15% primitive)")
     ap.add_argument("--bar-aug-prob", type=float, default=0.0, help="Static-camera 3D-consistent thin vertical bar occluder aug probability")
@@ -2116,6 +2120,7 @@ def main() -> None:
         SEQ_LEN,
         photoreal_only=args.photoreal_only,
         photoreal_ratio=args.photoreal_ratio,
+        pose_only=args.pose_refine_only,
         allow_roll_aug=not args.no_roll_aug,
         roll_prob=args.roll_prob,
         bar_aug_prob=args.bar_aug_prob,
@@ -2129,45 +2134,74 @@ def main() -> None:
         dl_kwargs["prefetch_factor"] = 4
     dl = DataLoader(ds, **dl_kwargs)
     new_arch_decay, new_arch_nowd, geom_params, slot_nowd_params, slot_params, pres_params, main_params = [], [], [], [], [], [], []
-    for pname, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if pname.startswith(("depth_head.s3_loop_v2.", "pose_head.refine.")):
-            if param.ndim > 1:
-                new_arch_decay.append(param)
+    trainable_params = []
+    if args.pose_refine_only:
+        if model.pose_head.refine is None:
+            raise RuntimeError("--pose-refine-only requires --pose-two-pass")
+        nn.init.normal_(model.pose_head.refine.fc_out.weight, mean=0.0, std=1e-3)
+        nn.init.zeros_(model.pose_head.refine.fc_out.bias)
+        for pname, param in model.named_parameters():
+            is_rf = pname.startswith("pose_head.refine.")
+            param.requires_grad = is_rf
+            if is_rf:
+                trainable_params.append(param)
+                if param.ndim > 1:
+                    new_arch_decay.append(param)
+                else:
+                    new_arch_nowd.append(param)
+        opt_groups = []
+        if new_arch_decay:
+            opt_groups.append({"params": new_arch_decay, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-4})
+        if new_arch_nowd:
+            opt_groups.append({"params": new_arch_nowd, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 0.0})
+        opt = torch.optim.AdamW(opt_groups)
+        n_train = sum(p.numel() for p in trainable_params)
+        print(
+            f"[opt] pose_refine_only=True trainable_params={n_train} "
+            f"new_arch_decay={len(new_arch_decay)} (wd=1e-4) "
+            f"new_arch_nowd={len(new_arch_nowd)} (wd=0.0) lr={args.lr}",
+            flush=True,
+        )
+    else:
+        for pname, param in model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if pname.startswith(("depth_head.s3_loop_v2.", "pose_head.refine.")):
+                if param.ndim > 1:
+                    new_arch_decay.append(param)
+                else:
+                    new_arch_nowd.append(param)
+            elif pname.startswith(("depth_head.", "pose_head.")):
+                geom_params.append(param)
+            elif pname.startswith(("slot_encoder.carry_proj.", "vis_gate_head.")):
+                slot_nowd_params.append(param)
+            elif pname.startswith("slot_encoder."):
+                slot_params.append(param)
+            elif pname.startswith(("presence_head.", "pres_pred_head.")):
+                pres_params.append(param)
             else:
-                new_arch_nowd.append(param)
-        elif pname.startswith(("depth_head.", "pose_head.")):
-            geom_params.append(param)
-        elif pname.startswith(("slot_encoder.carry_proj.", "vis_gate_head.")):
-            slot_nowd_params.append(param)
-        elif pname.startswith("slot_encoder."):
-            slot_params.append(param)
-        elif pname.startswith(("presence_head.", "pres_pred_head.")):
-            pres_params.append(param)
-        else:
-            main_params.append(param)
-    opt_groups = [
-        {"params": geom_params, "lr": args.lr * geom_lr_scale, "lr_scale": geom_lr_scale, "weight_decay": 1e-2},
-        {"params": slot_nowd_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 0.0},
-        {"params": slot_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 1e-2},
-        {"params": pres_params, "lr": args.lr * pres_lr_scale, "lr_scale": pres_lr_scale, "weight_decay": 1e-2},
-        {"params": main_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2},
-    ]
-    if new_arch_nowd:
-        opt_groups.insert(0, {"params": new_arch_nowd, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 0.0})
-    if new_arch_decay:
-        opt_groups.insert(0, {"params": new_arch_decay, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 1e-2})
-    opt = torch.optim.AdamW(opt_groups)
-    print(
-        f"[opt] new_arch_decay={len(new_arch_decay)} new_arch_nowd={len(new_arch_nowd)} (lr_scale={args.new_arch_lr_scale}) "
-        f"geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) "
-        f"slot_nowd_tensors={len(slot_nowd_params)} (lr_scale={slot_lr_scale}, wd=0.0) "
-        f"slot_tensors={len(slot_params)} (lr_scale={slot_lr_scale}) "
-        f"pres_tensors={len(pres_params)} (lr_scale={pres_lr_scale}) "
-        f"main_tensors={len(main_params)} (lr_scale=1.0)",
-        flush=True,
-    )
+                main_params.append(param)
+        opt_groups = [
+            {"params": geom_params, "lr": args.lr * geom_lr_scale, "lr_scale": geom_lr_scale, "weight_decay": 1e-2},
+            {"params": slot_nowd_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 0.0},
+            {"params": slot_params, "lr": args.lr * slot_lr_scale, "lr_scale": slot_lr_scale, "weight_decay": 1e-2},
+            {"params": pres_params, "lr": args.lr * pres_lr_scale, "lr_scale": pres_lr_scale, "weight_decay": 1e-2},
+            {"params": main_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2},
+        ]
+        if new_arch_nowd:
+            opt_groups.insert(0, {"params": new_arch_nowd, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 0.0})
+        if new_arch_decay:
+            opt_groups.insert(0, {"params": new_arch_decay, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 1e-2})
+        opt = torch.optim.AdamW(opt_groups)
+        print(
+            f"[opt] new_arch_decay={len(new_arch_decay)} new_arch_nowd={len(new_arch_nowd)} (lr_scale={args.new_arch_lr_scale}) "
+            f"geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) "
+            f"slot_nowd_tensors={len(slot_nowd_params)} (lr_scale={slot_lr_scale}, wd=0.0) "
+            f"slot_tensors={len(slot_params)} (lr_scale={slot_lr_scale}) "
+            f"pres_tensors={len(pres_params)} (lr_scale={pres_lr_scale}) "
+            f"main_tensors={len(main_params)} (lr_scale=1.0)",
+            flush=True,
+        )
     total_steps = args.max_steps if args.max_steps > 0 else args.epochs * len(dl)
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.amp]
     use_amp = args.amp != "fp32" and dev.type == "cuda"
@@ -2229,6 +2263,131 @@ def main() -> None:
 
             opt.zero_grad(set_to_none=True)
             use_hr = random.random() >= 0.2
+            if args.pose_refine_only:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    depths64_rf, d16s_rf = [], []
+                    prev_h_rf = None
+                    for i in range(t_len):
+                        d64_i, _s64_i, d16_i, _s16_i, prev_h_rf = model.depth_head(
+                            taps[i][0], taps[i][1], taps[i][2], prev_h_rf
+                        )
+                        depths64_rf.append(d64_i)
+                        d16s_rf.append(d16_i)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    p0_rf = torch.zeros(b, POSE_DIM, device=dev, dtype=s3.dtype)
+                    p0_rf[:, 6] = 0.85
+                    poses_rf = [p0_rf]
+                    for i in range(1, t_len):
+                        pf_i, _ = model.pose_head.forward_with_coarse(
+                            taps[i - 1], taps[i], d16s_rf[i], depths64_rf[i],
+                            use_highres=use_hr, detach_p1_compose=True,
+                        )
+                        poses_rf.append(pf_i)
+                    p_rev_87_rf, _ = model.pose_head.forward_with_coarse(
+                        taps[8], taps[7], d16s_rf[7], depths64_rf[7],
+                        use_highres=use_hr, detach_p1_compose=True,
+                    )
+                    ms_dt2_rf = [
+                        model.pose_head.forward_with_coarse(
+                            taps[tt - 2], taps[tt], d16s_rf[tt], depths64_rf[tt],
+                            use_highres=use_hr, detach_p1_compose=True,
+                        )[0]
+                        for tt in DT2_TARGETS
+                    ]
+                    ms_dt3_rf = [
+                        model.pose_head.forward_with_coarse(
+                            taps[tt - 3], taps[tt], d16s_rf[tt], depths64_rf[tt],
+                            use_highres=use_hr, detach_p1_compose=True,
+                        )[0]
+                        for tt in DT3_TARGETS
+                    ]
+                gpm = batch["has_pose"].to(dev, non_blocking=True).float().view(b, 1)
+                gpm_s = gpm.sum() + 1e-4
+                rel_pose_all = batch["rel_pose"].to(dev, non_blocking=True).float()
+                rel_valid_all = batch["rel_pose_valid"].to(dev, non_blocking=True).float()
+                gp_rev = batch["rel_pose_rev87"].to(dev, non_blocking=True).float()
+                rp2_all = batch["rel_pose_dt2"].to(dev, non_blocking=True).float()
+                rv2_all = batch["rel_pose_dt2_valid"].to(dev, non_blocking=True).float()
+                rp3_all = batch["rel_pose_dt3"].to(dev, non_blocking=True).float()
+                rv3_all = batch["rel_pose_dt3_valid"].to(dev, non_blocking=True).float()
+                poses_rf_f = [p.float() for p in poses_rf]
+                p_rev_87_rf_f = p_rev_87_rf.float()
+                d16_rf_f = [d.float() for d in d16s_rf]
+
+                def _pose_smooth_w(pred_p, gt_p, vm):
+                    diff = F.smooth_l1_loss(pred_p, gt_p, beta=0.01, reduction="none")
+                    et = (diff[:, 0:3].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    er = (diff[:, 3:6].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    ef = (diff[:, 6:7].mean(1, keepdim=True) * vm).sum() / gpm_s
+                    return et * 2.5 + er * 4.0 + ef
+
+                l_dt1 = torch.zeros((), device=dev)
+                for i in range(1, t_len):
+                    l_dt1 = l_dt1 + _pose_smooth_w(poses_rf_f[i], rel_pose_all[:, i - 1], rel_valid_all[:, i - 1] * gpm)
+                l_dt1 = l_dt1 / float(t_len - 1)
+                l_rev = _pose_smooth_w(p_rev_87_rf_f, gp_rev, gpm)
+                l_dt2 = sum(
+                    _pose_smooth_w(pf2.float(), rp2_all[:, ti], rv2_all[:, ti] * gpm)
+                    for ti, pf2 in enumerate(ms_dt2_rf)
+                ) / float(max(len(ms_dt2_rf), 1))
+                l_dt3 = sum(
+                    _pose_smooth_w(pf3.float(), rp3_all[:, ti], rv3_all[:, ti] * gpm)
+                    for ti, pf3 in enumerate(ms_dt3_rf)
+                ) / float(max(len(ms_dt3_rf), 1))
+                r_fwd = rodrigues_so3(poses_rf_f[8][:, 3:6])
+                r_rev = rodrigues_so3(p_rev_87_rf_f[:, 3:6])
+                t_fwd = poses_rf_f[8][:, 0:3]
+                t_rev = p_rev_87_rf_f[:, 0:3].unsqueeze(-1)
+                eye3 = torch.eye(3, device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1, -1)
+                l_cyc = (r_fwd @ r_rev - eye3).abs().mean() + ((r_fwd @ t_rev).squeeze(-1) + t_fwd).abs().mean()
+                l_rep1 = torch.zeros((), device=dev)
+                for t_mid in (7, 8, 9):
+                    l_rep1 = l_rep1 + monodepth2_scsfm_reproj_loss(
+                        taps[t_mid - 1][2], taps[t_mid][2], taps[t_mid + 1][2],
+                        d16_rf_f[t_mid], d16_rf_f[t_mid - 1], d16_rf_f[t_mid + 1],
+                        poses_rf_f[t_mid], poses_rf_f[t_mid + 1],
+                    )
+                l_rep1 = l_rep1 / 3.0
+                l_rep2 = (
+                    monodepth2_scsfm_reproj_loss(
+                        taps[4][2], taps[6][2], taps[8][2],
+                        d16_rf_f[6], d16_rf_f[4], d16_rf_f[8],
+                        ms_dt2_rf[1].float(), ms_dt2_rf[2].float(),
+                    )
+                    + monodepth2_scsfm_reproj_loss(
+                        taps[7][2], taps[9][2], taps[11][2],
+                        d16_rf_f[9], d16_rf_f[7], d16_rf_f[11],
+                        ms_dt2_rf[3].float(), ms_dt2_rf[4].float(),
+                    )
+                ) / 2.0
+                l_reproj = l_rep1 + 0.5 * l_rep2
+                loss = 1.0 * l_dt1 + 2.0 * l_dt2 + 2.0 * l_dt3 + 0.35 * l_rev + 0.15 * l_cyc + 0.25 * l_reproj
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                opt.step()
+                global_step += 1
+
+                lv = float(loss.detach().cpu())
+                if math.isfinite(lv):
+                    ema = lv if ema is None else 0.9 * ema + 0.1 * lv
+                if step == 0 or (step + 1) % 25 == 0:
+                    w_rf = model.pose_head.refine.fc_out.weight.detach().float()
+                    rf_rot_l2 = float(w_rf[0:6, :].norm().cpu())
+                    rf_df_l2 = float(w_rf[6:7, :].norm().cpu())
+                    print(
+                        f"[ep {ep+1}/{args.epochs} step {step+1}/{len(dl)} gs={global_step}] "
+                        f"loss={lv:.4f} ema={ema:.4f} dt1={float(l_dt1.detach()):.4f} "
+                        f"dt2={float(l_dt2.detach()):.4f} dt3={float(l_dt3.detach()):.4f} "
+                        f"rev={float(l_rev.detach()):.4f} reproj={float(l_reproj.detach()):.4f} "
+                        f"rf_rot_l2={rf_rot_l2:.4f} rf_df_l2={rf_df_l2:.4f} "
+                        f"lr={lr_cur:.2e} t={time.time()-t0:.1f}s",
+                        flush=True,
+                    )
+                    if global_step >= 50 and ema is not None and ema < best_ema:
+                        best_ema = ema
+                        model.save_nrub(tpl_ck, args.out_ckpt)
+                        mirror_file(Path(args.out_ckpt))
+                continue
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 states, poses, coarse_poses, depths64 = [], [], [], []
                 for i in range(t_len):
