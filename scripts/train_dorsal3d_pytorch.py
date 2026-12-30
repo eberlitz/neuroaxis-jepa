@@ -1109,7 +1109,15 @@ if torch is not None:
             p_fin, _ = self.forward_with_coarse(prev_tap, cur_tap, tgt_d16, tgt_d64, use_highres=use_highres)
             return p_fin
 
-        def forward_with_coarse(self, prev_tap, cur_tap, tgt_d16=None, tgt_d64=None, use_highres: bool = True):
+        def forward_with_coarse(
+            self,
+            prev_tap,
+            cur_tap,
+            tgt_d16=None,
+            tgt_d64=None,
+            use_highres: bool = True,
+            detach_p1_compose: bool = False,
+        ):
             s1_p, s2_p, f_p = prev_tap
             s1_c, s2_c, f_c = cur_tap
             b, _, h, w = f_c.shape
@@ -1158,10 +1166,15 @@ if torch is not None:
             dt = torch.tanh(raw2[:, 0:3]) * 0.75
             domega = torch.tanh(raw2[:, 3:6]) * 0.4
             df = torch.tanh(raw2[:, 6:7]) * 0.25
-            r1 = rodrigues_so3(p1[:, 3:6])
-            t2 = ((r1 @ dt.unsqueeze(-1)).squeeze(-1) + p1[:, 0:3]).clamp(-1.5, 1.5)
-            omega2 = (p1[:, 3:6] + domega).clamp(-0.8, 0.8)
-            f2 = (p1[:, 6:7] + df).clamp(0.5, 2.0)
+            if detach_p1_compose:
+                t2 = ((r1_d @ dt.unsqueeze(-1)).squeeze(-1) + t1_d).clamp(-1.5, 1.5)
+                omega2 = (p1_d[:, 3:6] + domega).clamp(-0.8, 0.8)
+                f2 = (f1_d + df).clamp(0.5, 2.0)
+            else:
+                r1 = rodrigues_so3(p1[:, 3:6])
+                t2 = ((r1 @ dt.unsqueeze(-1)).squeeze(-1) + p1[:, 0:3]).clamp(-1.5, 1.5)
+                omega2 = (p1[:, 3:6] + domega).clamp(-0.8, 0.8)
+                f2 = (p1[:, 6:7] + df).clamp(0.5, 2.0)
             p2 = torch.cat([t2, omega2, f2], dim=1)
             return p2, p1
 
@@ -2000,6 +2013,8 @@ def main() -> None:
     ap.add_argument("--align-obs-targets", action="store_true", help="Supervise slot_l/pres_l/L4 directly toward unblended obs_slots/obs_pres matching dorsal_3d.rs")
     ap.add_argument("--uncollapse-slots", action="store_true", help="One-shot symmetry break for collapsed Slot Attention weights")
     ap.add_argument("--geom-lr-scale", type=float, default=None, help="LR multiplier for depth_head/pose_head (default 0.3 with --slot-discovery else 1.0)")
+    ap.add_argument("--new-arch-lr-scale", type=float, default=0.50, help="LR multiplier for newly added arch heads (s3_loop_v2, pose_head.refine)")
+    ap.add_argument("--ms-pose-weight", type=float, default=0.35, help="Loss weight on multi-stride dt=2/dt=3 pose supervision")
     ap.add_argument("--slot-lr-scale", type=float, default=None, help="LR multiplier for slot_encoder/vis_gate_head (default 0.20 with --slot-discovery else 1.0)")
     ap.add_argument("--pres-lr-scale", type=float, default=1.0, help="LR multiplier for presence_head/pres_pred_head (default 1.0)")
     ap.add_argument("--warmup-steps", type=int, default=100, help="Linear LR warmup steps (0.1*lr -> lr)")
@@ -2113,12 +2128,15 @@ def main() -> None:
     if args.workers > 0:
         dl_kwargs["prefetch_factor"] = 4
     dl = DataLoader(ds, **dl_kwargs)
-    new_arch_params, geom_params, slot_nowd_params, slot_params, pres_params, main_params = [], [], [], [], [], []
+    new_arch_decay, new_arch_nowd, geom_params, slot_nowd_params, slot_params, pres_params, main_params = [], [], [], [], [], [], []
     for pname, param in model.named_parameters():
         if not param.requires_grad:
             continue
         if pname.startswith(("depth_head.s3_loop_v2.", "pose_head.refine.")):
-            new_arch_params.append(param)
+            if param.ndim > 1:
+                new_arch_decay.append(param)
+            else:
+                new_arch_nowd.append(param)
         elif pname.startswith(("depth_head.", "pose_head.")):
             geom_params.append(param)
         elif pname.startswith(("slot_encoder.carry_proj.", "vis_gate_head.")):
@@ -2136,11 +2154,13 @@ def main() -> None:
         {"params": pres_params, "lr": args.lr * pres_lr_scale, "lr_scale": pres_lr_scale, "weight_decay": 1e-2},
         {"params": main_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2},
     ]
-    if new_arch_params:
-        opt_groups.insert(0, {"params": new_arch_params, "lr": args.lr, "lr_scale": 1.0, "weight_decay": 1e-2})
+    if new_arch_nowd:
+        opt_groups.insert(0, {"params": new_arch_nowd, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 0.0})
+    if new_arch_decay:
+        opt_groups.insert(0, {"params": new_arch_decay, "lr": args.lr * args.new_arch_lr_scale, "lr_scale": args.new_arch_lr_scale, "weight_decay": 1e-2})
     opt = torch.optim.AdamW(opt_groups)
     print(
-        f"[opt] new_arch_tensors={len(new_arch_params)} (lr_scale=1.0) "
+        f"[opt] new_arch_decay={len(new_arch_decay)} new_arch_nowd={len(new_arch_nowd)} (lr_scale={args.new_arch_lr_scale}) "
         f"geom_tensors={len(geom_params)} (lr_scale={geom_lr_scale}) "
         f"slot_nowd_tensors={len(slot_nowd_params)} (lr_scale={slot_lr_scale}, wd=0.0) "
         f"slot_tensors={len(slot_params)} (lr_scale={slot_lr_scale}) "
@@ -2223,9 +2243,9 @@ def main() -> None:
                 ms_dt2, ms_dt3 = [], []
                 if args.multi_stride_pose:
                     for tt in DT2_TARGETS:
-                        ms_dt2.append(model.pose_head.forward_with_coarse(taps[tt - 2], taps[tt], states[tt]["d16"], depths64[tt], use_highres=use_hr))
+                        ms_dt2.append(model.pose_head.forward_with_coarse(taps[tt - 2], taps[tt], states[tt]["d16"], depths64[tt], use_highres=use_hr, detach_p1_compose=args.pose_two_pass))
                     for tt in DT3_TARGETS:
-                        ms_dt3.append(model.pose_head.forward_with_coarse(taps[tt - 3], taps[tt], states[tt]["d16"], depths64[tt], use_highres=use_hr))
+                        ms_dt3.append(model.pose_head.forward_with_coarse(taps[tt - 3], taps[tt], states[tt]["d16"], depths64[tt], use_highres=use_hr, detach_p1_compose=args.pose_two_pass))
 
             # Compute geometric & rollout losses in FP32 for numerical stability.
             poses_f = [p.float() for p in poses]
@@ -2315,20 +2335,16 @@ def main() -> None:
                     rv3_all = batch["rel_pose_dt3_valid"].to(dev, non_blocking=True).float()
                     ms_sum = torch.zeros((), device=dev)
                     ms_cnt = 0
-                    for ti, (pf2, pc2) in enumerate(ms_dt2):
+                    for ti, (pf2, _pc2) in enumerate(ms_dt2):
                         vm2 = rv2_all[:, ti] * gpm
                         ms_sum = ms_sum + _pose_err_w(pf2.float(), rp2_all[:, ti], vm2)
-                        if args.pose_two_pass:
-                            ms_sum = ms_sum + 0.35 * _pose_err_w(pc2.float(), rp2_all[:, ti], vm2)
                         ms_cnt += 1
-                    for ti, (pf3, pc3) in enumerate(ms_dt3):
+                    for ti, (pf3, _pc3) in enumerate(ms_dt3):
                         vm3 = rv3_all[:, ti] * gpm
                         ms_sum = ms_sum + _pose_err_w(pf3.float(), rp3_all[:, ti], vm3)
-                        if args.pose_two_pass:
-                            ms_sum = ms_sum + 0.35 * _pose_err_w(pc3.float(), rp3_all[:, ti], vm3)
                         ms_cnt += 1
                     if ms_cnt > 0:
-                        l_ms = 0.65 * (ms_sum / float(ms_cnt))
+                        l_ms = args.ms_pose_weight * (ms_sum / float(ms_cnt))
                 r_fwd = rodrigues_so3(poses_f[8][:, 3:6])
                 r_rev = rodrigues_so3(p_rev_87_f[:, 3:6])
                 t_fwd = poses_f[8][:, 0:3]
@@ -2379,12 +2395,10 @@ def main() -> None:
                           + (px_f - safe_gt_x).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
                 if args.align_obs_targets:
                     obs_mass_tt = states[tt]["obs_mass"].float().detach()
-                    if args.null_sink_bias is not None:
-                        obs_pres_tgt = (obs_mass_tt * 80.0).clamp(0.0, 1.0)
-                    else:
-                        active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                        obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
-                    pres_l = ((pp_f - obs_pres_tgt).abs() * unocc_t).sum() / (unocc_t.sum() + 1e-4)
+                    active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                    obs_pres_tgt = (obs_mass_tt * (25.0 / active_mass_tt)).clamp(0.0, 1.0)
+                    unocc_hard = (states[tt]["occ"].float().detach() < 0.42).float()
+                    pres_l = ((pp_f - obs_pres_tgt).abs() * unocc_hard).sum() / (unocc_hard.sum() + 1e-4)
                 else:
                     pres_l = (pp_f - states[tt]["pres"].float().detach()).abs().mean()
                 sw_k = 1.0 if sk == 0 else 0.65
@@ -2557,16 +2571,13 @@ def main() -> None:
                     pres_l4 = torch.sigmoid(model.presence_head(pres_in_det)).clamp(1e-5, 1.0 - 1e-5)
                     if args.align_obs_targets:
                         obs_mass_det = obs_mass_t.detach()
-                        if args.null_sink_bias is not None:
-                            pres_tgt = (obs_mass_det * 80.0).clamp(0.0, 1.0)
-                        else:
-                            active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
-                            pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
+                        active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
+                        pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
                     elif args.null_sink_bias is not None:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
                     else:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.018) * 120.0)
-                    unocc_m = (1.0 - st_t["occ"].float().detach())
+                    unocc_m = (st_t["occ"].float().detach() < 0.42).float()
                     bce_pres = -(pres_tgt * pres_l4.log() + (1.0 - pres_tgt) * (1.0 - pres_l4).log())
                     l_pres = (bce_pres * unocc_m).sum() / (unocc_m.sum() + 1e-4)
                     sd_l4 = sd_l4 + (l_rad + l_pres)
