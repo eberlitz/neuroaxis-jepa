@@ -1528,38 +1528,54 @@ impl NeuroaxisDaemon {
                         shared_visual_imagination = Some(Arc::new(Mutex::new(dec)));
                     }
                 }
-                let sound_imag_path = dir.join("sound_imagination_512d.bpk");
+                let dim_imag = engine.workspace_config().dim.max(1);
+                let sound_imag_path = dir.join(format!("sound_imagination_{dim_imag}d.bpk"));
+                let sound_meta =
+                    crate::sound_imagination::SoundImaginationMeta::load_for_ckpt(&sound_imag_path);
+                let is_gl16 = sound_meta
+                    .as_ref()
+                    .is_some_and(crate::sound_imagination::SoundImaginationMeta::is_sound_gl16);
                 let vocos_path = dir.join("voice_vocos_16k.bpk");
-                if sound_imag_path.is_file() && vocos_path.is_file() {
+                if sound_imag_path.is_file() && (is_gl16 || vocos_path.is_file()) {
                     let infer_dev = engine_device.clone().without_autodiff();
                     let s_cfg = crate::sound_imagination::SoundImaginationConfig::default();
-                    let v_cfg = crate::neural_voice::VoiceVocosConfig::default();
-                    if let (Ok(s_ren), Ok(vocos)) = (
-                        crate::sound_imagination::SoundImaginationRenderer::new(&s_cfg, &infer_dev)
-                            .load_checkpoint(&sound_imag_path),
+                    let vocos_opt = if is_gl16 {
+                        None
+                    } else {
+                        let v_cfg = crate::neural_voice::VoiceVocosConfig::default();
                         crate::neural_voice::VoiceVocosModel::new(&v_cfg, &infer_dev)
-                            .load_checkpoint(&vocos_path),
-                    ) {
-                        let mut dec =
-                            crate::sound_imagination::SoundImaginationRoutedDecoder::new(
-                                "sound_imagination_m93",
-                                s_ren,
-                                vocos,
-                                infer_dev.clone(),
-                            );
-                        if let Ok((aud_enc, _aud_ckpt)) =
-                            crate::multimodal_monitor::AudioMonitorEncoder::load_preferred(
-                                dir,
-                                engine.workspace_config().dim.max(1),
-                                &infer_dev,
+                            .load_checkpoint(&vocos_path)
+                            .ok()
+                    };
+                    if is_gl16 || vocos_opt.is_some() {
+                        if let Ok(s_ren) =
+                            crate::sound_imagination::SoundImaginationRenderer::new(
+                                &s_cfg, &infer_dev,
                             )
+                            .load_checkpoint(&sound_imag_path)
                         {
-                            dec = dec.with_self_monitor(
-                                aud_enc,
-                                crate::multimodal_monitor::MultimodalSelfMonitor::default(),
-                            );
+                            let mut dec =
+                                crate::sound_imagination::SoundImaginationRoutedDecoder::new(
+                                    "sound_imagination_m93",
+                                    s_ren,
+                                    vocos_opt,
+                                    infer_dev.clone(),
+                                )
+                                .with_meta(sound_meta);
+                            if let Ok((aud_enc, _aud_ckpt)) =
+                                crate::multimodal_monitor::AudioMonitorEncoder::load_preferred(
+                                    dir,
+                                    dim_imag,
+                                    &infer_dev,
+                                )
+                            {
+                                dec = dec.with_self_monitor(
+                                    aud_enc,
+                                    crate::multimodal_monitor::MultimodalSelfMonitor::default(),
+                                );
+                            }
+                            shared_sound_imagination = Some(Arc::new(Mutex::new(dec)));
                         }
-                        shared_sound_imagination = Some(Arc::new(Mutex::new(dec)));
                     }
                 }
             }

@@ -1014,7 +1014,9 @@ pub fn evaluate_video_invariant_violation(scene: &VideoTrajectoryScene) -> f32 {
                 da_series.push(da_t);
             }
         }
-        worst_vis = worst_vis.max(norm_peak(&dm_series, 0.015));
+        let mean_mass = tr.frames.iter().map(|f| f.obs_mass).sum::<f32>() / nf as f32;
+        let dm_eps = (mean_mass * 0.25).clamp(0.003, 0.015);
+        worst_vis = worst_vis.max(norm_peak(&dm_series, dm_eps));
         let coast = calc_occluded_coasting_continuity(tr).min(4.0) * 0.25;
         worst_jerk = worst_jerk.max(norm_peak(&j_series, 0.02)).max(coast);
         worst_app = worst_app.max(norm_peak(&da_series, 0.02));

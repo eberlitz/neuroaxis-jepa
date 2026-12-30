@@ -4832,36 +4832,74 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::neural_voice::VOICE_MEL_BANDS;
     use neuroaxis_workspace::perceptual::read_wav_mono;
     use neuroaxis_workspace::{
-        Esc50Dataset, NeuralAudioEncoder, SOUND_IMAG_CHUNK_PCM_SAMPLES,
+        AudioMonitorEncoder, Esc50Dataset, SOUND_IMAG_CHUNK_PCM_SAMPLES,
         SOUND_IMAG_DEFAULT_STEPS, SOUND_IMAG_MEL_FRAMES, SOUND_IMAG_OVERLAP_PCM_SAMPLES,
-        SeamMetrics, SoundImaginationConfig, SoundImaginationRenderer,
-        VoiceVocosConfig, VoiceVocosModel, compute_seam_metrics, pcm_16k_to_detail_patch,
-        pcm_16k_to_vocos_mel, select_active_pcm_window,
-        slots_from_summary, vocode_mel_to_pcm, waveform_to_log_mel_40x64,
+        SeamMetrics, SoundImaginationConfig, SoundImaginationMeta, SoundImaginationRenderer,
+        VoiceVocosConfig, VoiceVocosModel, compute_seam_metrics, istft_16khz,
+        pcm_16k_to_detail_patch, pcm_16k_to_sound_vocos_mel, pcm_16k_to_vocos_mel,
+        select_active_pcm_window, slots_from_summary, stft_sound_features_16khz,
+        vocode_mel_to_pcm, vocode_mel_to_pcm_gl16, vocode_sound_mel_gl16,
+        waveform_to_log_mel_40x64, z_normalize_vec,
     };
 
     let baseline_mode = args.iter().any(|a| a == "--baseline");
     let ckpt_opt = parse_optional_path_flag(args, "--ckpt")?;
+    let encoder_flag = parse_string_flag(args, "--encoder")?;
     let vocos_path = parse_optional_path_flag(args, "--vocos")?
         .unwrap_or_else(|| PathBuf::from("data/checkpoints/voice_vocos_16k.bpk"));
+    let sound_meta_opt = ckpt_opt.as_deref().and_then(SoundImaginationMeta::load_for_ckpt);
+    let sound_mel_flag = args.iter().any(|a| a == "--sound-mel");
+    let use_sound_mel = sound_mel_flag
+        || sound_meta_opt.as_ref().is_some_and(SoundImaginationMeta::is_sound_gl16)
+        || fs::read_to_string(vocos_path.with_extension("meta.json"))
+            .ok()
+            .is_some_and(|raw| raw.contains("sound_scaled_50_7900"));
+    let mel_mode_label = if use_sound_mel {
+        "sound_scaled_50_7900"
+    } else {
+        "speech_legacy"
+    };
     let steps = parse_usize_flag(args, "--steps", SOUND_IMAG_DEFAULT_STEPS)?;
     let cfg_scale = parse_f32_flag(args, "--cfg-scale", 1.5)?;
     let max_eval = parse_usize_flag(args, "--max-eval", 400)?;
     let json_out = parse_optional_path_flag(args, "--json")?;
 
-    let audio_ckpt = PathBuf::from("data/checkpoints/audio_encoder_512d.bpk");
+    let ckpt_dir = PathBuf::from("data/checkpoints");
     let esc_eval_dir = PathBuf::from("data/eval/esc50");
-    if !audio_ckpt.is_file() {
-        return Err(format!("missing frozen audio encoder '{}'", audio_ckpt.display()));
-    }
     if !esc_eval_dir.is_dir() {
         return Err("missing data/eval/esc50".to_string());
     }
 
     let device = Device::default().without_autodiff();
-    let audio_enc = NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &device)
-        .load_checkpoint(&audio_ckpt)
-        .map_err(|e| format!("load audio encoder: {e}"))?;
+    let wants_env = match encoder_flag.as_deref() {
+        Some("env") => Some(true),
+        Some("speech") => Some(false),
+        Some(other) => {
+            return Err(format!("invalid --encoder '{other}': expected 'env' or 'speech'"));
+        }
+        None => ckpt_opt.as_ref().and_then(|p| {
+            let raw = fs::read_to_string(p.with_extension("meta.json")).ok()?;
+            let lc = raw.to_ascii_lowercase();
+            Some(lc.contains("audio_env_encoder") || lc.contains("env_hts_at"))
+        }),
+    };
+    let (audio_enc, audio_ckpt) = match wants_env {
+        Some(true) => AudioMonitorEncoder::load_env_preferred(&ckpt_dir, DEFAULT_CONCEPT_DIM, &device),
+        Some(false) => {
+            let p = ckpt_dir.join("audio_encoder_512d.bpk");
+            neuroaxis_workspace::NeuralAudioEncoder::new(DEFAULT_CONCEPT_DIM, &device)
+                .load_checkpoint(&p)
+                .map(|e| (AudioMonitorEncoder::from(e), p))
+                .map_err(|e| neuroaxis_workspace::WorkspaceError::Store(e.to_string()))
+        }
+        None => AudioMonitorEncoder::load_preferred(&ckpt_dir, DEFAULT_CONCEPT_DIM, &device),
+    }
+    .map_err(|e| format!("load audio encoder: {e}"))?;
+    println!(
+        "  audio_encoder={} ({}) | mel_mode={mel_mode_label}",
+        audio_enc.label(),
+        audio_ckpt.display()
+    );
     let vocos_main = VoiceVocosModel::new(&VoiceVocosConfig::default(), &device)
         .load_checkpoint(&vocos_path)
         .map_err(|e| format!("load vocos '{}': {e}", vocos_path.display()))?;
@@ -4927,7 +4965,11 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("read eval '{}': {e}", rec.audio_path.display()))?;
         let pcm16 = resample_to_target_sr(&raw, sr, AUDIO_TARGET_SR, 5.5);
         let (_, win) = select_active_pcm_window(&pcm16, SOUND_IMAG_CHUNK_PCM_SAMPLES);
-        let mel_gt = pcm_16k_to_vocos_mel(&win, SOUND_IMAG_MEL_FRAMES);
+        let mel_gt = if use_sound_mel {
+            pcm_16k_to_sound_vocos_mel(&win, SOUND_IMAG_MEL_FRAMES)
+        } else {
+            pcm_16k_to_vocos_mel(&win, SOUND_IMAG_MEL_FRAMES)
+        };
         let detail = pcm_16k_to_detail_patch(&win);
         let enc_mel = waveform_to_log_mel_40x64(&win, AUDIO_TARGET_SR);
         eval_mels_40x64.extend_from_slice(&enc_mel);
@@ -5147,6 +5189,101 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
     if let Some(ec) = oracle_expressive_cos {
         println!("  oracle_vocos (voice_expressive_vocos_16k.bpk): cycle_cos={ec:.4}");
     }
+    if baseline_mode && (use_sound_mel || audio_enc.is_env_htsat()) {
+        let score_pcm_arm = |pcms: &[Vec<f32>]| -> Result<f32, String> {
+            let mut enc_in = Vec::with_capacity(pcms.len() * enc_stride);
+            for pcm_hat in pcms {
+                enc_in.extend_from_slice(&waveform_to_log_mel_40x64(pcm_hat, AUDIO_TARGET_SR));
+            }
+            let mut cos_sum = 0.0f32;
+            for start in (0..eval_items.len()).step_by(64) {
+                let end = (start + 64).min(eval_items.len());
+                let emb = audio_enc
+                    .encode_mel_batch(
+                        &enc_in[start * enc_stride..end * enc_stride],
+                        end - start,
+                        &device,
+                    )
+                    .map_err(|e| format!("encode oracle arm: {e}"))?;
+                for (local_i, item) in eval_items[start..end].iter().enumerate() {
+                    let off = local_i * DEFAULT_CONCEPT_DIM;
+                    cos_sum += cosine_similarity(&emb[off..off + DEFAULT_CONCEPT_DIM], &item.z_gt);
+                }
+            }
+            Ok(cos_sum / eval_items.len().max(1) as f32)
+        };
+        let n_f = eval_items.len().max(1) as f64;
+        // 1) GT STFT -> iSTFT
+        let t0 = Instant::now();
+        let gt_stft_pcms: Vec<Vec<f32>> = eval_items
+            .iter()
+            .map(|it| {
+                let (lm, cp, sp, _, nf) =
+                    stft_sound_features_16khz(&it.pcm_gt, SOUND_IMAG_MEL_FRAMES);
+                istft_16khz(&lm, &cp, &sp, nf)
+            })
+            .collect();
+        let ms_gt_stft = t0.elapsed().as_secs_f64() * 1000.0 / n_f;
+        let cos_gt_stft = score_pcm_arm(&gt_stft_pcms)?;
+        // 2) vocos_main raw single-pass (clamping mel input to -10.0 to match -10.0-trained sound_vocos_16k.bpk)
+        let t1 = Instant::now();
+        let mut raw_pcms = Vec::with_capacity(eval_items.len());
+        for it in &eval_items {
+            let mel_in: Vec<f32> = if use_sound_mel {
+                it.mel_gt.iter().map(|v| v.clamp(-10.0, 5.0)).collect()
+            } else {
+                it.mel_gt.clone()
+            };
+            raw_pcms.push(
+                vocode_mel_to_pcm(&vocos_main, &mel_in, SOUND_IMAG_MEL_FRAMES, &device)
+                    .map_err(|e| format!("oracle_vocos_raw: {e}"))?,
+            );
+        }
+        let ms_raw = t1.elapsed().as_secs_f64() * 1000.0 / n_f;
+        let cos_raw = score_pcm_arm(&raw_pcms)?;
+        // 3) vocos_main log_mag + 16-iter Fast Griffin-Lim
+        let t2 = Instant::now();
+        let mut vgl_pcms = Vec::with_capacity(eval_items.len());
+        for (i, it) in eval_items.iter().enumerate() {
+            let mel_in: Vec<f32> = if use_sound_mel {
+                it.mel_gt.iter().map(|v| v.clamp(-10.0, 5.0)).collect()
+            } else {
+                it.mel_gt.clone()
+            };
+            vgl_pcms.push(
+                vocode_mel_to_pcm_gl16(
+                    &vocos_main,
+                    &mel_in,
+                    SOUND_IMAG_MEL_FRAMES,
+                    0x93F0 + i as u64,
+                    &device,
+                )
+                .map_err(|e| format!("oracle_vocos_gl16: {e}"))?,
+            );
+        }
+        let ms_vgl = t2.elapsed().as_secs_f64() * 1000.0 / n_f;
+        let cos_vgl = score_pcm_arm(&vgl_pcms)?;
+        // 4) unclipped [-14.0, 5.0] 40-band mel -> Richardson-Lucy + 16-iter Fast Griffin-Lim
+        let t3 = Instant::now();
+        let uncl_pcms: Vec<Vec<f32>> = eval_items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let mel_u = pcm_16k_to_sound_vocos_mel(&it.pcm_gt, SOUND_IMAG_MEL_FRAMES);
+                vocode_sound_mel_gl16(&mel_u, SOUND_IMAG_MEL_FRAMES, 0x94F0 + i as u64)
+            })
+            .collect();
+        let ms_uncl = t3.elapsed().as_secs_f64() * 1000.0 / n_f;
+        let cos_uncl = score_pcm_arm(&uncl_pcms)?;
+        println!(
+            "  --- M142-1 4-Way Environmental Oracle (n={}) ---",
+            eval_items.len()
+        );
+        println!("  oracle_gt_stft       : cycle_cos={cos_gt_stft:.4}  ms/chunk={ms_gt_stft:.2}");
+        println!("  oracle_vocos_raw     : cycle_cos={cos_raw:.4}  ms/chunk={ms_raw:.2}");
+        println!("  oracle_vocos_gl16    : cycle_cos={cos_vgl:.4}  ms/chunk={ms_vgl:.2}");
+        println!("  oracle_mel_uncl_gl16 : cycle_cos={cos_uncl:.4}  ms/chunk={ms_uncl:.2}");
+    }
     println!(
         "  seam_naive_splice    : click_ratio={naive_click_ratio:.3}  mel_flux_ratio={naive_flux_ratio:.3}"
     );
@@ -5155,6 +5292,7 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
         "eval_n": eval_items.len(),
         "eval_fold_ingested": 0,
         "vocos": vocos_path.display().to_string(),
+        "mel_mode": mel_mode_label,
         "trivial_noise_cycle_cos": trivial_noise_cos,
         "trivial_mean_cycle_cos": trivial_mean_cos,
         "trivial_mean_mel_l1": trivial_mean_l1,
@@ -5170,6 +5308,7 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
         let model = SoundImaginationRenderer::new(&SoundImaginationConfig::default(), &device)
             .load_checkpoint(&ckpt_path)
             .map_err(|e| format!("load sound imagination '{}': {e}", ckpt_path.display()))?;
+        let gl16_meta = sound_meta_opt.as_ref().filter(|m| m.is_sound_gl16());
 
         let eval_model_arm = |use_detail: bool, label: &str| -> Result<(f32, f32, f64), String> {
             let t0 = Instant::now();
@@ -5177,26 +5316,52 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
             let mut enc_in = Vec::with_capacity(eval_items.len() * enc_stride);
             for (idx, it) in eval_items.iter().enumerate() {
                 let slots = slots_from_summary(&it.z_gt, 16);
+                let det_norm = (use_detail && gl16_meta.is_some_and(|m| m.normalize_detail))
+                    .then(|| z_normalize_vec(&it.detail));
                 let det = if use_detail {
-                    Some(it.detail.as_slice())
+                    Some(det_norm.as_deref().unwrap_or(it.detail.as_slice()))
                 } else {
                     None
                 };
-                let mel = model
-                    .sample_mel(
-                        &slots,
-                        det,
-                        None,
-                        SOUND_IMAG_MEL_FRAMES,
-                        steps,
-                        cfg_scale,
-                        0x9300 + idx as u64,
-                        &device,
-                    )
-                    .map_err(|e| format!("sample {label}: {e}"))?;
+                let chunk_seed = 0x9300 + idx as u64;
+                let (mel, pcm) = if let Some(m) = gl16_meta {
+                    let mel = model
+                        .sample_mel_with_norm(
+                            &slots,
+                            det,
+                            None,
+                            SOUND_IMAG_MEL_FRAMES,
+                            steps,
+                            cfg_scale,
+                            chunk_seed,
+                            m.mel_norm_mean,
+                            m.mel_norm_std,
+                            -14.0,
+                            5.0,
+                            1.0,
+                            &device,
+                        )
+                        .map_err(|e| format!("sample {label}: {e}"))?;
+                    let pcm = vocode_sound_mel_gl16(&mel, SOUND_IMAG_MEL_FRAMES, chunk_seed);
+                    (mel, pcm)
+                } else {
+                    let mel = model
+                        .sample_mel(
+                            &slots,
+                            det,
+                            None,
+                            SOUND_IMAG_MEL_FRAMES,
+                            steps,
+                            cfg_scale,
+                            chunk_seed,
+                            &device,
+                        )
+                        .map_err(|e| format!("sample {label}: {e}"))?;
+                    let pcm = vocode_mel_to_pcm(&vocos_main, &mel, SOUND_IMAG_MEL_FRAMES, &device)
+                        .map_err(|e| format!("vocode {label}: {e}"))?;
+                    (mel, pcm)
+                };
                 l1_sum += mean_l1(&mel, &it.mel_gt);
-                let pcm = vocode_mel_to_pcm(&vocos_main, &mel, SOUND_IMAG_MEL_FRAMES, &device)
-                    .map_err(|e| format!("vocode {label}: {e}"))?;
                 enc_in.extend_from_slice(&waveform_to_log_mel_40x64(&pcm, AUDIO_TARGET_SR));
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -5226,21 +5391,40 @@ pub(crate) fn run_m93_bench_cli(args: &[String]) -> Result<(), String> {
             let b = &eval_items[(s + 1) % eval_items.len()];
             let c = &eval_items[(s + 7) % eval_items.len()];
             let _ = a.pcm_full.len();
-            let seq = model
-                .render_sequence_overlap_add(
-                    &[
-                        slots_from_summary(&a.z_gt, 16),
-                        slots_from_summary(&b.z_gt, 16),
-                        slots_from_summary(&c.z_gt, 16),
-                    ],
-                    &[None, None, None],
-                    &vocos_main,
-                    steps,
-                    cfg_scale,
-                    0x5E40 + s as u64,
-                    &device,
-                )
-                .map_err(|e| format!("render seq {s}: {e}"))?;
+            let seq = if let Some(m) = gl16_meta {
+                model
+                    .render_sequence_overlap_add_gl16(
+                        &[
+                            slots_from_summary(&a.z_gt, 16),
+                            slots_from_summary(&b.z_gt, 16),
+                            slots_from_summary(&c.z_gt, 16),
+                        ],
+                        &[None, None, None],
+                        steps,
+                        cfg_scale,
+                        0x5E40 + s as u64,
+                        m.mel_norm_mean,
+                        m.mel_norm_std,
+                        &device,
+                    )
+                    .map_err(|e| format!("render seq gl16 {s}: {e}"))?
+            } else {
+                model
+                    .render_sequence_overlap_add(
+                        &[
+                            slots_from_summary(&a.z_gt, 16),
+                            slots_from_summary(&b.z_gt, 16),
+                            slots_from_summary(&c.z_gt, 16),
+                        ],
+                        &[None, None, None],
+                        &vocos_main,
+                        steps,
+                        cfg_scale,
+                        0x5E40 + s as u64,
+                        &device,
+                    )
+                    .map_err(|e| format!("render seq {s}: {e}"))?
+            };
             let sm = compute_seam_metrics(
                 &seq.pcm,
                 &seq.boundary_pcm_indices,
@@ -6608,9 +6792,11 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
 
     let data_root = default_data_root();
     let dim = DEFAULT_CONCEPT_DIM;
-    let dual_vis_ckpt = data_root
-        .join("checkpoints")
-        .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
+    let dual_vis_ckpt = parse_optional_path_flag(args, "--vis-ckpt")?.unwrap_or_else(|| {
+        data_root
+            .join("checkpoints")
+            .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"))
+    });
     let vis_before = fs::read(&dual_vis_ckpt)
         .map_err(|e| format!("missing frozen '{}': {e}", dual_vis_ckpt.display()))?;
 
@@ -8384,6 +8570,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
     let vis_fast_cos = parse_f32_flag(args, "--vis-fast-cos", 0.70)?;
     let aud_fast_cos = parse_f32_flag(args, "--aud-fast-cos", 0.80)?;
     let json_out = parse_optional_path_flag(args, "--json")?;
+    let sound_imagination_dir = parse_optional_path_flag(args, "--sound-imagination-dir")?;
 
     let data_root = default_data_root();
     let ckpt_dir = data_root.join("checkpoints");
@@ -8397,27 +8584,58 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
         &infer_dev,
     )
     .map_err(|e| format!("load vision encoder: {e}"))?;
-    let (aud_enc, aud_ckpt) = neuroaxis_workspace::AudioMonitorEncoder::load_preferred(
-        &ckpt_dir,
-        DEFAULT_CONCEPT_DIM,
-        &infer_dev,
-    )
+    let (sound_ckpt, staged_requests_env) = if let Some(ref sdir) = sound_imagination_dir {
+        let meta_p = sdir.join("sound_imagination_512d.meta.json");
+        let req_env = fs::read_to_string(&meta_p)
+            .map(|raw| {
+                let lc = raw.to_ascii_lowercase();
+                lc.contains("audio_env_encoder") || lc.contains("env_hts_at")
+            })
+            .unwrap_or(false);
+        (sdir.join("sound_imagination_512d.bpk"), Some(req_env))
+    } else {
+        (ckpt_dir.join("sound_imagination_512d.bpk"), None)
+    };
+    let (aud_enc, aud_ckpt) = match staged_requests_env {
+        Some(true) => neuroaxis_workspace::AudioMonitorEncoder::load_env_preferred(
+            &ckpt_dir,
+            DEFAULT_CONCEPT_DIM,
+            &infer_dev,
+        ),
+        _ => neuroaxis_workspace::AudioMonitorEncoder::load_preferred(
+            &ckpt_dir,
+            DEFAULT_CONCEPT_DIM,
+            &infer_dev,
+        ),
+    }
     .map_err(|e| format!("load audio encoder: {e}"))?;
     println!(
-        "  monitors: visual={} ({}), audio={} ({})",
+        "  monitors: visual={} ({}), audio={} ({}), sound_imag={}",
         vis_enc.label(),
         vis_ckpt.display(),
         aud_enc.label(),
-        aud_ckpt.display()
+        aud_ckpt.display(),
+        sound_ckpt.display()
     );
-    let frozen_paths = [
+    let s_meta = neuroaxis_workspace::SoundImaginationMeta::load_for_ckpt(&sound_ckpt);
+    let s_cfg_scale = parse_f32_flag(
+        args,
+        "--sound-cfg-scale",
+        s_meta.as_ref().map(|m| m.default_cfg_scale).unwrap_or(1.5),
+    )?;
+    let s_gl16 = s_meta.as_ref().filter(|m| m.is_sound_gl16()).cloned();
+    let arm_c_ref_ckpt = ckpt_dir.join("imagination_arm_c_ref_512d.bpk");
+    let vocos_ckpt = ckpt_dir.join("voice_vocos_16k.bpk");
+    let mut frozen_paths = vec![
         vis_ckpt,
         aud_ckpt,
         ckpt_dir.join("imagination_arm_b_512d.bpk"),
-        ckpt_dir.join("imagination_arm_c_ref_512d.bpk"),
-        ckpt_dir.join("sound_imagination_512d.bpk"),
-        ckpt_dir.join("voice_vocos_16k.bpk"),
+        arm_c_ref_ckpt.clone(),
+        sound_ckpt.clone(),
     ];
+    if s_gl16.is_none() {
+        frozen_paths.push(vocos_ckpt.clone());
+    }
     let mut before_hashes = Vec::with_capacity(frozen_paths.len());
     for p in &frozen_paths {
         if !p.is_file() {
@@ -8429,14 +8647,61 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
     }
 
     let ref_ren = RefGuidedImaginationRenderer::new(DEFAULT_CONCEPT_DIM, &infer_dev)
-        .load_checkpoint(&frozen_paths[3])
+        .load_checkpoint(&arm_c_ref_ckpt)
         .map_err(|e| format!("load imagination_arm_c_ref: {e}"))?;
     let s_ren = SoundImaginationRenderer::new(&SoundImaginationConfig::default(), &infer_dev)
-        .load_checkpoint(&frozen_paths[4])
+        .load_checkpoint(&sound_ckpt)
         .map_err(|e| format!("load sound_imagination: {e}"))?;
-    let vocos = VoiceVocosModel::new(&VoiceVocosConfig::default(), &infer_dev)
-        .load_checkpoint(&frozen_paths[5])
-        .map_err(|e| format!("load voice_vocos: {e}"))?;
+    let vocos = if s_gl16.is_none() {
+        Some(
+            VoiceVocosModel::new(&VoiceVocosConfig::default(), &infer_dev)
+                .load_checkpoint(&vocos_ckpt)
+                .map_err(|e| format!("load voice_vocos: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let render_audio_m113 = |slots: &[f32], seed: u64| -> Option<Vec<f32>> {
+        if let Some(ref m) = s_gl16 {
+            let mel = s_ren
+                .sample_mel_with_norm(
+                    slots,
+                    None,
+                    None,
+                    SOUND_IMAG_MEL_FRAMES,
+                    SOUND_IMAG_DEFAULT_STEPS,
+                    s_cfg_scale,
+                    seed,
+                    m.mel_norm_mean,
+                    m.mel_norm_std,
+                    -14.0,
+                    5.0,
+                    1.0,
+                    &infer_dev,
+                )
+                .ok()?;
+            Some(neuroaxis_workspace::vocode_sound_mel_gl16(
+                &mel,
+                SOUND_IMAG_MEL_FRAMES,
+                seed,
+            ))
+        } else {
+            let vocos = vocos.as_ref()?;
+            let mel = s_ren
+                .sample_mel(
+                    slots,
+                    None,
+                    None,
+                    SOUND_IMAG_MEL_FRAMES,
+                    SOUND_IMAG_DEFAULT_STEPS,
+                    s_cfg_scale,
+                    seed,
+                    &infer_dev,
+                )
+                .ok()?;
+            vocode_mel_to_pcm(vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+        }
+    };
 
     const IMG_MEAN: [f32; 3] = [0.481, 0.458, 0.408];
     const IMG_STD: [f32; 3] = [0.268, 0.261, 0.276];
@@ -8764,19 +9029,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
             let slots = slots_from_summary(z, s_ren.num_slots());
             let t0 = Instant::now();
             let dec = base_mon.monitor_audio(z, 213_000 + i as u64, &aud_enc, &infer_dev, |seed| {
-                let mel = s_ren
-                    .sample_mel(
-                        &slots,
-                        None,
-                        None,
-                        SOUND_IMAG_MEL_FRAMES,
-                        SOUND_IMAG_DEFAULT_STEPS,
-                        2.0,
-                        seed,
-                        &infer_dev,
-                    )
-                    .ok()?;
-                vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+                render_audio_m113(&slots, seed)
             });
             k1_ms += t0.elapsed().as_secs_f64() * 1000.0;
             k1_health_rej += dec.scores.iter().filter(|s| !s.signal_quality_ok).count();
@@ -8831,19 +9084,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
                 let slots = slots_from_summary(z, s_ren.num_slots());
                 let t0 = Instant::now();
                 let dec = mon.monitor_audio(z, 213_000 + i as u64, &aud_enc, &infer_dev, |seed| {
-                    let mel = s_ren
-                        .sample_mel(
-                            &slots,
-                            None,
-                            None,
-                            SOUND_IMAG_MEL_FRAMES,
-                            SOUND_IMAG_DEFAULT_STEPS,
-                            2.0,
-                            seed,
-                            &infer_dev,
-                        )
-                        .ok()?;
-                    vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+                    render_audio_m113(&slots, seed)
                 });
                 ms_total += t0.elapsed().as_secs_f64() * 1000.0;
                 cands_total += dec.candidates_evaluated;
@@ -9012,19 +9253,7 @@ pub(crate) fn run_m113_bench_cli(args: &[String]) -> Result<(), String> {
                     SketchModality::Audio => {
                         let slots = slots_from_summary(&z_ambig, s_ren.num_slots());
                         mon.monitor_audio(&z_ambig, 413_000 + i as u64, &aud_enc, &infer_dev, |seed| {
-                            let mel = s_ren
-                                .sample_mel(
-                                    &slots,
-                                    None,
-                                    None,
-                                    SOUND_IMAG_MEL_FRAMES,
-                                    SOUND_IMAG_DEFAULT_STEPS,
-                                    2.0,
-                                    seed,
-                                    &infer_dev,
-                                )
-                                .ok()?;
-                            vocode_mel_to_pcm(&vocos, &mel, SOUND_IMAG_MEL_FRAMES, &infer_dev).ok()
+                            render_audio_m113(&slots, seed)
                         })
                     }
                 },

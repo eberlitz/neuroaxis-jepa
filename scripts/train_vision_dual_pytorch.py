@@ -17,6 +17,7 @@ Stages:
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import math
@@ -61,6 +62,37 @@ PHOTOREAL_PREFIXES = ("movi_", "clevrer_", "tartanair_", "pointodyssey_")
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+# Exact match to Rust `neural_encoders.rs:50-51` (`VISION_MEAN`, `VISION_STD`) & `perceptual.rs:797-830`.
+RUST_VISION_MEAN = (0.481, 0.458, 0.408)
+RUST_VISION_STD = (0.268, 0.261, 0.276)
+RUST_LETTERBOX_PAD_RGB = (124, 116, 104)
+
+
+def letterbox_pil_rgb_hw(
+    im: Image.Image,
+    dst_h: int,
+    dst_w: int,
+    pad_rgb: Tuple[int, int, int] = RUST_LETTERBOX_PAD_RGB,
+) -> Image.Image:
+    """Exact PIL mirror of Rust `perceptual.rs::resize_letterbox_area_rgb` for `(H, W)`."""
+    sw, sh = max(im.width, 1), max(im.height, 1)
+    scale = min(dst_w / float(sw), dst_h / float(sh))
+    cw = max(1, min(dst_w, int(round(sw * scale))))
+    ch = max(1, min(dst_h, int(round(sh * scale))))
+    interp = Image.Resampling.BILINEAR if (cw > sw or ch > sh) else Image.Resampling.BOX
+    resized = im.resize((cw, ch), interp)
+    if cw == dst_w and ch == dst_h:
+        return resized
+    canvas = Image.new("RGB", (dst_w, dst_h), pad_rgb)
+    canvas.paste(resized, ((dst_w - cw) // 2, (dst_h - ch) // 2))
+    return canvas
+
+
+def letterbox_pil_rgb(
+    im: Image.Image, dst: int, pad_rgb: Tuple[int, int, int] = RUST_LETTERBOX_PAD_RGB
+) -> Image.Image:
+    """Square convenience wrapper for `letterbox_pil_rgb_hw`."""
+    return letterbox_pil_rgb_hw(im, dst, dst, pad_rgb=pad_rgb)
 
 ARCH_CONFIGS: Dict[str, dict] = {
     "legacy": {
@@ -384,8 +416,8 @@ if torch is not None:
         return torch.cat([x0 * c - x1 * s, x0 * s + x1 * c], dim=-1)
 
     def rms_normalize(x: torch.Tensor, eps: float = DEFAULT_RMS_EPS) -> torch.Tensor:
-        rms = torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + eps)
-        return x / rms
+        xf = x.float()
+        return (xf * torch.rsqrt(torch.mean(xf * xf, dim=-1, keepdim=True) + eps)).to(dtype=x.dtype)
 
     def load_linear(mod: nn.Linear, ckpt: NrubCheckpoint, prefix: str) -> None:
         mod.weight.data.copy_(torch.from_numpy(ckpt.get_numpy(f"{prefix}.weight").T))
@@ -423,35 +455,47 @@ if torch is not None:
             delta = (torch.tanh(self.fc2(F.gelu(self.fc1(s)))) * 0.20).unsqueeze(-1).unsqueeze(-1)
             return x + x * delta
 
+    def drop_path_fn(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
+        if drop_prob <= 0.0 or not training:
+            return x
+        keep = 1.0 - drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        rand = keep + torch.rand(shape, dtype=x.dtype, device=x.device)
+        mask = rand.floor_()
+        return x.div(keep) * mask
+
     class ConvNeXtBlock(nn.Module):
-        def __init__(self, channels: int, expand: int = 3):
+        def __init__(self, channels: int, expand: int = 3, drop_path: float = 0.0):
             super().__init__()
             mid = channels * expand
             self.dw_conv = nn.Conv2d(channels, channels, 5, padding=2, groups=channels)
             self.gn = nn.GroupNorm(vision_groups_for(channels), channels)
             self.pw_expand = nn.Conv2d(channels, mid, 1)
             self.pw_proj = nn.Conv2d(mid, channels, 1)
+            self.drop_path = drop_path
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.gn(self.dw_conv(x))
             h = F.gelu(self.pw_expand(h))
-            return x + self.pw_proj(h)
+            return x + drop_path_fn(self.pw_proj(h), self.drop_path, self.training)
 
     class ConvNeXtPicoTower(nn.Module):
-        def __init__(self, blocks: List[int], dim: int = HUB_DIM):
+        def __init__(self, blocks: List[int], dim: int = HUB_DIM, drop_path: float = 0.0):
             super().__init__()
             b1, b2, b3 = int(blocks[0]), int(blocks[1]), int(blocks[2])
             self.stem_conv = nn.Conv2d(3, 64, 4, stride=4)
             self.stem_gn = nn.GroupNorm(vision_groups_for(64), 64)
             self.s1_down = nn.Conv2d(64, 96, 1)
             self.s1_gn = nn.GroupNorm(vision_groups_for(96), 96)
-            self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3) for _ in range(b1)])
+            self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3, drop_path=drop_path) for _ in range(b1)])
             self.s2_down = nn.Conv2d(96, 192, 2, stride=2)
             self.s2_gn = nn.GroupNorm(vision_groups_for(192), 192)
-            self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3) for _ in range(b2)])
+            self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3, drop_path=drop_path) for _ in range(b2)])
             self.s3_down = nn.Conv2d(192, SPATIAL_CHANNELS, 2, stride=2)
             self.s3_gn = nn.GroupNorm(vision_groups_for(SPATIAL_CHANNELS), SPATIAL_CHANNELS)
-            self.s3_blocks = nn.ModuleList([ConvNeXtBlock(SPATIAL_CHANNELS, 3) for _ in range(b3)])
+            self.s3_blocks = nn.ModuleList(
+                [ConvNeXtBlock(SPATIAL_CHANNELS, 3, drop_path=drop_path) for _ in range(b3)]
+            )
             self.se3 = DualSeBlock(SPATIAL_CHANNELS)
             self.fc_hidden = nn.Linear(SPATIAL_CHANNELS * 2, dim)
             self.spatial_fc = nn.Linear(SPATIAL_CHANNELS * 2, dim, bias=False)
@@ -490,7 +534,7 @@ if torch is not None:
             return self.proj(hidden), feat
 
     class DualVitBlock(nn.Module):
-        def __init__(self, d_model: int, n_heads: int, d_ff: int):
+        def __init__(self, d_model: int, n_heads: int, d_ff: int, drop_path: float = 0.0):
             super().__init__()
             self.n_heads = n_heads
             self.head_dim = d_model // n_heads
@@ -501,6 +545,7 @@ if torch is not None:
             self.ln2 = nn.LayerNorm(d_model)
             self.fc1 = nn.Linear(d_model, d_ff)
             self.fc2 = nn.Linear(d_ff, d_model)
+            self.drop_path = drop_path
 
         def forward(
             self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, use_sdpa: bool = True
@@ -520,11 +565,11 @@ if torch is not None:
                 attn = F.softmax((q @ k.transpose(-2, -1)) * self.scale, dim=-1)
                 ctx = attn @ v
             ctx = ctx.transpose(1, 2).reshape(b, seq, d)
-            x = x + self.out_proj(ctx)
-            return x + self.fc2(F.gelu(self.fc1(self.ln2(x))))
+            x = x + drop_path_fn(self.out_proj(ctx), self.drop_path, self.training)
+            return x + drop_path_fn(self.fc2(F.gelu(self.fc1(self.ln2(x)))), self.drop_path, self.training)
 
     class IJepaSpatialTower(nn.Module):
-        def __init__(self, cfg: dict, dim: int = HUB_DIM):
+        def __init__(self, cfg: dict, dim: int = HUB_DIM, drop_path: float = 0.0):
             super().__init__()
             d_model = int(cfg["ijepa_d_model"])
             n_heads = int(cfg["ijepa_n_heads"])
@@ -536,7 +581,7 @@ if torch is not None:
             self.dim = dim
             self.patch_embed = nn.Conv2d(3, d_model, 16, stride=16)
             self.blocks = nn.ModuleList(
-                [DualVitBlock(d_model, n_heads, d_ff) for _ in range(n_layers)]
+                [DualVitBlock(d_model, n_heads, d_ff, drop_path=drop_path) for _ in range(n_layers)]
             )
             self.ln_final = nn.LayerNorm(d_model)
             self.spatial_proj = nn.Linear(d_model, SPATIAL_CHANNELS)
@@ -681,12 +726,12 @@ if torch is not None:
             return z_shared, z_shared_raw, z_private, private_recon
 
     class VisionDualTowerEncoder(nn.Module):
-        def __init__(self, cfg: dict, dim: int = HUB_DIM):
+        def __init__(self, cfg: dict, dim: int = HUB_DIM, drop_path: float = 0.0):
             super().__init__()
             self.cfg = cfg
             self.dim = dim
-            self.semantic = ConvNeXtPicoTower(cfg["convnext_blocks"], dim)
-            self.spatial = IJepaSpatialTower(cfg, dim)
+            self.semantic = ConvNeXtPicoTower(cfg["convnext_blocks"], dim, drop_path=drop_path)
+            self.spatial = IJepaSpatialTower(cfg, dim, drop_path=drop_path)
             self.fusion = DualTowerFusionHead(cfg["ijepa_d_model"], dim, PRIVATE_DIM)
 
         def forward_all(
@@ -695,6 +740,7 @@ if torch is not None:
             mask_sem: Optional[torch.Tensor] = None,
             mask_spat: Optional[torch.Tensor] = None,
             use_sdpa: bool = True,
+            return_maps: bool = False,
         ):
             z_sem, map_sem = self.semantic(images)
             z_spat, map_spat, tokens = self.spatial.forward_all(images, use_sdpa=use_sdpa)
@@ -703,12 +749,31 @@ if torch is not None:
                 z_sem, z_spat, mask_sem, mask_spat
             )
             spatial_map = map_sem + map_spat * 0.25
+            if return_maps:
+                return (
+                    z_shared,
+                    z_shared_raw,
+                    z_private,
+                    private_recon,
+                    spatial_target,
+                    spatial_map,
+                    map_sem,
+                    map_spat,
+                )
             return z_shared, z_shared_raw, z_private, private_recon, spatial_target, spatial_map
 
     def export_model_to_nrub(
         model: VisionDualTowerEncoder, template_bpk: Path, out_bpk: Path
     ) -> None:
         ck = NrubCheckpoint(template_bpk)
+        written: set = set()
+        orig_set_numpy = ck.set_numpy
+
+        def tracked_set(name: str, arr: np.ndarray) -> None:
+            orig_set_numpy(name, arr)
+            written.add(name)
+
+        ck.set_numpy = tracked_set  # type: ignore[method-assign]
         s = model.semantic
         save_conv2d(s.stem_conv, ck, "semantic.stem_conv")
         save_norm(s.stem_gn, ck, "semantic.stem_gn")
@@ -752,6 +817,11 @@ if torch is not None:
         save_linear(fu.shared_fc2, ck, "fusion.shared_fc2")
         save_linear(fu.private_enc, ck, "fusion.private_enc")
         save_linear(fu.private_recon, ck, "fusion.private_recon")
+        expected = set(ck.tensors.keys())
+        if written != expected:
+            missing = sorted(expected - written)
+            extra = sorted(written - expected)
+            raise RuntimeError(f"NRUB export key mismatch: missing={missing} extra={extra}")
         ck.save(out_bpk)
 
     # -----------------------------------------------------------------------
@@ -830,6 +900,38 @@ if torch is not None:
                     continue
             return torch.zeros(3, self.img_size, self.img_size, dtype=torch.float32)
 
+    class MultiScaleBatchSampler:
+        """Epoch-shuffled drop_last batch sampler assigning a single `(H, W)` per batch."""
+
+        def __init__(
+            self,
+            n_items: int,
+            batch_size: int,
+            scales: List[Tuple[int, int]],
+            seed: int = 42,
+        ):
+            self.n_items = n_items
+            self.batch_size = batch_size
+            self.scales = scales
+            self.seed = seed
+            self.epoch = 0
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epoch = epoch
+
+        def __len__(self) -> int:
+            return self.n_items // self.batch_size
+
+        def __iter__(self):
+            rng = random.Random(self.seed + self.epoch * 1_000_003)
+            order = list(range(self.n_items))
+            rng.shuffle(order)
+            n_batches = self.n_items // self.batch_size
+            for b_idx in range(n_batches):
+                hw = self.scales[(self.epoch * 7 + b_idx) % len(self.scales)]
+                base = b_idx * self.batch_size
+                yield [(order[base + k], hw) for k in range(self.batch_size)]
+
     class SigLipTargetDataset(Dataset):
         def __init__(
             self,
@@ -848,54 +950,64 @@ if torch is not None:
             self.is_val = is_val
             self.img_size = img_size
             if is_val:
-                self.transform = transforms.Compose(
+                self.val_post = transforms.Compose(
                     [
-                        transforms.Resize((img_size, img_size), interpolation=transforms.InterpolationMode.BILINEAR),
                         transforms.ToTensor(),
-                        transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+                        transforms.Normalize(RUST_VISION_MEAN, RUST_VISION_STD),
                     ]
                 )
             else:
-                self.transform = transforms.Compose(
+                self.train_post = transforms.Compose(
                     [
-                        transforms.RandomResizedCrop(
-                            img_size,
-                            scale=(0.65, 1.0),
-                            interpolation=transforms.InterpolationMode.BILINEAR,
-                        ),
                         transforms.RandomHorizontalFlip(0.5),
                         transforms.ColorJitter(brightness=0.15, contrast=0.15, saturation=0.15, hue=0.03),
                         transforms.ToTensor(),
-                        transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+                        transforms.Normalize(RUST_VISION_MEAN, RUST_VISION_STD),
                     ]
                 )
 
         def __len__(self) -> int:
             return len(self.rows)
 
-        def __getitem__(self, idx: int):
+        def __getitem__(self, item):
+            if isinstance(item, tuple):
+                idx, (dst_h, dst_w) = item
+            else:
+                idx = int(item)
+                dst_h, dst_w = self.img_size, self.img_size
             r = self.rows[idx]
             p = self.base_dir / r["image"]
-            try:
-                with Image.open(p) as im:
-                    img = self.transform(im.convert("RGB"))
-            except Exception:
-                img = torch.zeros(3, self.img_size, self.img_size, dtype=torch.float32)
+            with Image.open(p) as im:
+                rgb = im.convert("RGB")
+                lb = letterbox_pil_rgb_hw(rgb, dst_h, dst_w)
+                if self.is_val:
+                    img = self.val_post(lb)
+                else:
+                    img = self.train_post(lb)
+                    # 50% spatial cutout matching Rust `augment_vision_batch_hw`.
+                    if random.random() < 0.5:
+                        ch_h = random.randint(max(4, dst_h // 8), max(5, dst_h // 4))
+                        ch_w = random.randint(max(4, dst_w // 8), max(5, dst_w // 4))
+                        y0 = random.randint(0, max(0, dst_h - ch_h))
+                        x0 = random.randint(0, max(0, dst_w - ch_w))
+                        img[:, y0 : y0 + ch_h, x0 : x0 + ch_w] = 0.0
             po, pc = int(r["pos_offset"]), max(1, int(r["pos_count"]))
             no, nc = int(r["neg_offset"]), int(r["neg_count"])
             pick = 0 if self.is_val else random.randrange(pc)
             pos_vec = np.array(self.pos_mem[po + pick], dtype=np.float32)
-            if nc >= 5:
+            if nc >= pc and (nc % pc) == 0:
                 neg_per_pos = nc // pc
                 nb = no + pick * neg_per_pos
-                neg_vecs = np.array(self.neg_mem[nb : nb + min(5, neg_per_pos)], dtype=np.float32)
+                raw_n = np.array(self.neg_mem[nb : nb + min(5, neg_per_pos)], dtype=np.float32)
             elif nc > 0:
-                raw_n = np.array(self.neg_mem[no : no + nc], dtype=np.float32)
-                if raw_n.shape[0] < 5:
-                    pad = np.repeat(raw_n[-1:], 5 - raw_n.shape[0], axis=0)
-                    neg_vecs = np.concatenate([raw_n, pad], axis=0)
-                else:
-                    neg_vecs = raw_n[:5]
+                raw_n = np.array(self.neg_mem[no : no + min(5, nc)], dtype=np.float32)
+            else:
+                raw_n = np.zeros((0, HUB_DIM), dtype=np.float32)
+            if raw_n.shape[0] == 5:
+                neg_vecs = raw_n
+            elif raw_n.shape[0] > 0:
+                pad = np.repeat(raw_n[-1:], 5 - raw_n.shape[0], axis=0)
+                neg_vecs = np.concatenate([raw_n, pad], axis=0)
             else:
                 neg_vecs = np.zeros((5, HUB_DIM), dtype=np.float32)
             return img, torch.from_numpy(pos_vec), torch.from_numpy(neg_vecs)
@@ -922,6 +1034,50 @@ if torch is not None:
         b = zv.shape[0]
         labels = torch.eye(b, device=zv.device) * 2.0 - 1.0
         return F.softplus(-labels * logits).sum(dim=1).mean()
+
+    def epps_pulley_sigreg_pt(h_raw: torch.Tensor, num_slices: int = 16) -> torch.Tensor:
+        """Exact PyTorch mirror of Rust `world_model.rs::compute_sigreg_loss` (Epps-Pulley CF)."""
+        m, d = h_raw.shape
+        slices = max(int(num_slices), 4)
+        if m < 2 or d == 0:
+            return h_raw.new_zeros(())
+        h = h_raw.float()
+        sub_dim = d if d <= 16 else max(d // 2, 16)
+        coords = torch.randperm(d, device=h.device)[:sub_dim]
+        proj = h.new_zeros((d, slices))
+        vecs = torch.randn((sub_dim, slices), device=h.device, dtype=torch.float32)
+        vecs = F.normalize(vecs, p=2, dim=0, eps=1e-6)
+        proj.index_copy_(0, coords, vecs)
+        u = h @ proj  # [m, slices]
+        knots = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5)
+        acc = h.new_zeros(())
+        for t in knots:
+            scaled = u * t
+            re = torch.cos(scaled).mean(dim=0)
+            im = torch.sin(scaled).mean(dim=0)
+            target_phi = math.exp(-0.5 * t * t)
+            knot_loss = ((re - target_phi).pow(2) + im.pow(2)).mean() * target_phi
+            acc = acc + knot_loss
+        return acc / float(len(knots))
+
+    def correlated_sigreg_loss_pt(
+        z_a_raw: torch.Tensor,
+        z_b_raw: torch.Tensor,
+        target_rho: float = 0.72,
+        num_slices: int = 16,
+    ) -> torch.Tensor:
+        """Exact PyTorch mirror of Rust `world_model.rs::compute_correlated_sigreg_loss`."""
+        rho = max(-0.95, min(0.95, float(target_rho)))
+        s_plus = 1.0 / math.sqrt(max(2.0 * (1.0 + rho), 1e-4))
+        s_minus = 1.0 / math.sqrt(max(2.0 * (1.0 - rho), 1e-4))
+        a = z_a_raw.float()
+        b = z_b_raw.float()
+        u_plus = (a + b) * s_plus
+        u_minus = (a - b) * s_minus
+        return 0.5 * (
+            epps_pulley_sigreg_pt(u_plus, num_slices=num_slices)
+            + epps_pulley_sigreg_pt(u_minus, num_slices=num_slices)
+        )
 
     def cross_decorr_loss(z_shared: torch.Tensor, z_private: torch.Tensor) -> torch.Tensor:
         b, d = z_shared.shape
@@ -1168,49 +1324,93 @@ if torch is not None:
         mirror_dir = Path(args.mirror_dir) if args.mirror_dir else None
 
         tdir = Path(args.targets_dir)
+        base_img_dir = Path(args.vision_manifest).parent
         idx_rows = json.loads((tdir / "siglip_targets_index.json").read_text(encoding="utf-8"))
-        all_idx = list(range(len(idx_rows)))
+        all_idx = [i for i, r in enumerate(idx_rows) if (base_img_dir / r["image"]).is_file()]
+        missing_n = len(idx_rows) - len(all_idx)
+        print(
+            f"SigLIP target manifest check: kept={len(all_idx)} missing={missing_n} total={len(idx_rows)}",
+            flush=True,
+        )
+        if not all_idx or missing_n > int(0.05 * max(len(idx_rows), 1)):
+            raise RuntimeError(
+                f"SigLIP target image check failed: kept={len(all_idx)} missing={missing_n} (base={base_img_dir})"
+            )
         rng = random.Random(args.seed ^ 0x9999_1200)
         rng.shuffle(all_idx)
-        val_n = min(max(len(all_idx) // 20, 64), 512)
+        val_n = min(max(len(all_idx) // 20, 16), 512, max(len(all_idx) // 2, 1))
         val_idx = all_idx[:val_n]
         train_idx = all_idx[val_n:]
 
         train_ds = SigLipTargetDataset(args.vision_manifest, args.targets_dir, train_idx, img_size=256, is_val=False)
         val_ds = SigLipTargetDataset(args.vision_manifest, args.targets_dir, val_idx, img_size=256, is_val=True)
-        train_loader = DataLoader(
-            train_ds,
-            batch_size=args.batch_size,
-            shuffle=True,
-            num_workers=args.workers,
-            pin_memory=True,
-            prefetch_factor=4 if args.workers > 0 else None,
-            persistent_workers=args.workers > 0,
-            drop_last=True,
-        )
+        batch_sampler: Optional[MultiScaleBatchSampler] = None
+        if args.multi_scale:
+            scales = [(256, 256), (256, 256), (256, 256), (128, 128), (224, 384)]
+            batch_sampler = MultiScaleBatchSampler(len(train_ds), args.batch_size, scales, seed=args.seed)
+            train_loader = DataLoader(
+                train_ds,
+                batch_sampler=batch_sampler,
+                num_workers=args.workers,
+                pin_memory=True,
+                prefetch_factor=4 if args.workers > 0 else None,
+                persistent_workers=args.workers > 0,
+            )
+        else:
+            train_loader = DataLoader(
+                train_ds,
+                batch_size=args.batch_size,
+                shuffle=True,
+                num_workers=args.workers,
+                pin_memory=True,
+                prefetch_factor=4 if args.workers > 0 else None,
+                persistent_workers=args.workers > 0,
+                drop_last=True,
+            )
         val_loader = DataLoader(
-            val_ds, batch_size=min(args.batch_size, 256), shuffle=False, num_workers=4, pin_memory=True
+            val_ds,
+            batch_size=min(args.batch_size, 256),
+            shuffle=False,
+            num_workers=min(args.workers, 4),
+            pin_memory=True,
         )
 
-        model = VisionDualTowerEncoder(cfg, HUB_DIM).to(device)
+        model = VisionDualTowerEncoder(cfg, HUB_DIM, drop_path=args.drop_path).to(device)
+        s1_epochs = args.ijepa_epochs_meta
         if args.stage1_pt and Path(args.stage1_pt).is_file():
             s1 = torch.load(args.stage1_pt, map_location=device, weights_only=False)
             sd = s1.get("ema_spatial_state_dict") or s1["spatial_state_dict"]
             model.spatial.load_state_dict(sd)
-            print(f"Loaded Stage-1 EMA spatial weights from {args.stage1_pt} (ep={s1.get('epoch')})")
+            s1_epochs = int(s1.get("epoch", args.ijepa_epochs_meta))
+            print(f"Loaded Stage-1 EMA spatial weights from {args.stage1_pt} (ep={s1_epochs})")
+
+        sp_proj_init = model.spatial.spatial_proj.weight.detach().float().clone()
+        ema_model = copy.deepcopy(model).eval()
+        for p in ema_model.parameters():
+            p.requires_grad_(False)
 
         log_temp = nn.Parameter(torch.tensor([math.log(10.0)], device=device))
         bias = nn.Parameter(torch.tensor([-10.0], device=device))
         n_params = sum(p.numel() for p in model.parameters())
         print(
-            f"=== M142-2b Stage 2 SigLIP | arch={args.arch} params={n_params:,} ({n_params*4/1024**2:.2f} MiB) "
-            f"| train={len(train_ds)} val={len(val_ds)} | bs={args.batch_size} | epochs={args.epochs} ==="
+            f"=== M142-2b Stage 2 SigLIP v2 | arch={args.arch} params={n_params:,} ({n_params*4/1024**2:.2f} MiB) "
+            f"| train={len(train_ds)} val={len(val_ds)} | bs={args.batch_size} | epochs={args.epochs} "
+            f"| lr={args.lr:.2e} wd={args.weight_decay} dp={args.drop_path} ema={args.ema_decay} "
+            f"ms={args.multi_scale} lhn={args.lambda_hard_neg} ===",
+            flush=True,
         )
 
+        sp_proj_ids = {id(p) for p in model.spatial.spatial_proj.parameters()}
+        spatial_backbone_params = [p for p in model.spatial.parameters() if id(p) not in sp_proj_ids]
+        main_params = (
+            list(model.semantic.parameters())
+            + list(model.fusion.parameters())
+            + list(model.spatial.spatial_proj.parameters())
+        )
         opt = torch.optim.AdamW(
             [
-                {"params": list(model.semantic.parameters()) + list(model.fusion.parameters()), "lr": args.lr, "weight_decay": 0.03},
-                {"params": list(model.spatial.parameters()), "lr": args.lr * 0.25, "weight_decay": 0.03},
+                {"params": main_params, "lr": args.lr, "weight_decay": args.weight_decay},
+                {"params": spatial_backbone_params, "lr": args.lr * 0.25, "weight_decay": args.weight_decay},
                 {"params": [log_temp, bias], "lr": args.lr * 2.0, "weight_decay": 0.0},
             ],
             betas=(0.9, 0.95),
@@ -1218,12 +1418,15 @@ if torch is not None:
         use_amp = args.amp == "bf16" and device.type == "cuda"
         total_steps = args.epochs * len(train_loader)
         warmup_steps = min(2 * len(train_loader), max(1, total_steps // 10))
+        hn_w = torch.tensor([1.0, 1.0, 1.0, 0.5, 0.5], device=device, dtype=torch.float32) / 4.0
         global_step = 0
         best_score = -1.0
         best_metrics: dict = {}
 
         for ep in range(1, args.epochs + 1):
             t_ep = time.time()
+            if batch_sampler is not None:
+                batch_sampler.set_epoch(ep - 1)
             model.train()
             ema_loss = None
             for step_in_ep, (imgs, pos_z, neg_z) in enumerate(train_loader):
@@ -1254,71 +1457,126 @@ if torch is not None:
 
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    z_shared, _z_raw, z_priv, priv_recon, spat_tgt, _smap = model.forward_all(
-                        imgs, mask_sem=m_sem, mask_spat=m_spat, use_sdpa=True
+                    (
+                        z_shared,
+                        z_shared_raw,
+                        z_priv,
+                        priv_recon,
+                        spat_tgt,
+                        _smap,
+                        map_sem,
+                        map_spat,
+                    ) = model.forward_all(
+                        imgs, mask_sem=m_sem, mask_spat=m_spat, use_sdpa=True, return_maps=True
                     )
                 temp = log_temp.exp().clamp(5.0, 50.0)
                 l_sig = siglip_loss(z_shared, pos_z, temp, bias)
-                # 5-way NegCLIP hard-negative margin/softmax per image
-                sim_pos = (z_shared * pos_z).sum(dim=-1, keepdim=True) * temp
-                sim_neg = torch.einsum("bd,bkd->bk", z_shared, neg_z) * temp
-                hn_logits = torch.cat([sim_pos, sim_neg], dim=1)
-                hn_tgt = torch.zeros(b, dtype=torch.long, device=device)
-                l_hn = F.cross_entropy(hn_logits, hn_tgt)
+                # Fixed-scale 10.0 saturating pairwise softplus margin (matches Rust `vision_dual_tower.rs:2123-2128`),
+                # downweighting template-synthetic add_obj/add_att (indices 3, 4).
+                sim_pos = (z_shared * pos_z).sum(dim=-1, keepdim=True)
+                sim_neg = torch.einsum("bd,bkd->bk", z_shared, neg_z)
+                l_hn = (F.softplus(-10.0 * (sim_pos - sim_neg - 0.04)) * hn_w).sum(dim=1).mean()
+                l_cos = (1.0 - sim_pos.squeeze(1)).mean()
                 l_decorr = cross_decorr_loss(z_shared, z_priv)
                 l_recon = F.mse_loss(priv_recon.float(), spat_tgt.float())
-                l_vc, _ = var_cov_loss(z_shared)
-                loss = l_sig + args.lambda_hard_neg * l_hn + 0.05 * l_decorr + 0.25 * l_recon + 0.05 * l_vc
+                l_sigreg = correlated_sigreg_loss_pt(
+                    z_shared_raw, pos_z * math.sqrt(float(HUB_DIM)), target_rho=0.72, num_slices=16
+                )
+                # Train `spatial.spatial_proj` into `map_sem`'s 320d channel basis & semantic hub.
+                l_sp_basis = (
+                    1.0 - F.cosine_similarity(map_spat.float(), map_sem.detach().float(), dim=1, eps=1e-6)
+                ).mean()
+                sp_pool = torch.cat([map_spat.mean(dim=(2, 3)), map_spat.amax(dim=(2, 3))], dim=1).float()
+                fc_h_b = model.semantic.fc_hidden.bias.detach().float() if model.semantic.fc_hidden.bias is not None else None
+                proj_b = model.semantic.proj.bias.detach().float() if model.semantic.proj.bias is not None else None
+                sp_h = F.gelu(F.linear(sp_pool, model.semantic.fc_hidden.weight.detach().float(), fc_h_b))
+                sp_z = F.normalize(
+                    F.linear(sp_h, model.semantic.proj.weight.detach().float(), proj_b), p=2, dim=-1, eps=1e-6
+                )
+                l_sp_sem = (1.0 - (sp_z * pos_z).sum(dim=-1)).mean()
+                loss = (
+                    l_sig
+                    + args.lambda_hard_neg * l_hn
+                    + 0.25 * l_cos
+                    + 2.0 * l_decorr
+                    + 0.10 * l_recon
+                    + 0.04 * l_sigreg
+                    + 0.05 * l_sp_basis
+                    + 0.10 * l_sp_sem
+                )
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        f"Non-finite loss at ep={ep} step={global_step}: "
+                        f"sig={l_sig.item()} hn={l_hn.item()} sr={l_sigreg.item()} sp={l_sp_sem.item()}"
+                    )
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(list(model.parameters()) + [log_temp, bias], 1.0)
                 opt.step()
+                # EMA update (ramp decay gently during early steps).
+                ema_d = min(float(args.ema_decay), float(global_step + 1) / float(global_step + 10))
+                with torch.no_grad():
+                    for p_ema, p_cur in zip(ema_model.parameters(), model.parameters()):
+                        p_ema.mul_(ema_d).add_(p_cur, alpha=1.0 - ema_d)
                 lv = float(loss.item())
                 ema_loss = lv if ema_loss is None else 0.95 * ema_loss + 0.05 * lv
                 global_step += 1
 
-            # Validation: R@1, R@10, NegCLIP accuracy
-            model.eval()
-            zv_l, zp_l, neg_hits, neg_tot = [], [], 0, 0
+            # Validation on EMA weights: R@1, R@10, 2-way neg (Rust parity), 6-way neg, val_cos
+            ema_model.eval()
+            zv_l, zp_l, neg2_hits, neg6_hits, neg_tot, cos_sum = [], [], 0, 0, 0, 0.0
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 for imgs, pos_z, neg_z in val_loader:
                     imgs = imgs.to(device, non_blocking=True)
                     pos_z = F.normalize(pos_z.to(device, non_blocking=True).float(), p=2, dim=-1, eps=1e-6)
                     neg_z = F.normalize(neg_z.to(device, non_blocking=True).float(), p=2, dim=-1, eps=1e-6)
-                    z_shared, *_ = model.forward_all(imgs, use_sdpa=True)
-                    zv_l.append(z_shared.float().cpu())
+                    z_shared, *_ = ema_model.forward_all(imgs, use_sdpa=True)
+                    zf = z_shared.float()
+                    zv_l.append(zf.cpu())
                     zp_l.append(pos_z.cpu())
-                    sp = (z_shared.float() * pos_z).sum(dim=-1, keepdim=True)
-                    sn = torch.einsum("bd,bkd->bk", z_shared.float(), neg_z)
-                    neg_hits += int((sp > sn.max(dim=1, keepdim=True).values).sum().item())
+                    sp = (zf * pos_z).sum(dim=-1, keepdim=True)
+                    sn = torch.einsum("bd,bkd->bk", zf, neg_z)
+                    cos_sum += float(sp.sum().item())
+                    neg2_hits += int((sp > sn[:, 0:1]).sum().item())
+                    neg6_hits += int((sp > sn.max(dim=1, keepdim=True).values).sum().item())
                     neg_tot += imgs.shape[0]
             zv_all = torch.cat(zv_l, dim=0)
             zp_all = torch.cat(zp_l, dim=0)
             sim = zv_all @ zp_all.T
-            n_val = sim.shape[0]
-            ranks = (sim > sim.diag().unsqueeze(1)).sum(dim=1)
+            ranks = (sim > (sim.diag().unsqueeze(1) + 1e-6)).sum(dim=1)
             r1 = float((ranks < 1).float().mean().item())
             r10 = float((ranks < 10).float().mean().item())
-            neg_acc = float(neg_hits) / float(max(neg_tot, 1))
-            score = r10 + 0.5 * r1 + 0.5 * neg_acc
+            neg2_acc = float(neg2_hits) / float(max(neg_tot, 1))
+            neg6_acc = float(neg6_hits) / float(max(neg_tot, 1))
+            val_cos = cos_sum / float(max(neg_tot, 1))
+            score = r10 + 0.5 * r1 + 0.5 * neg2_acc
             t_val = float(log_temp.exp().clamp(5.0, 50.0).item())
             b_val = float(bias.item())
+            sp_delta = float((model.spatial.spatial_proj.weight.detach().float() - sp_proj_init).norm().item())
+            vram_gb = (
+                torch.cuda.max_memory_allocated() / (1024 ** 3) if device.type == "cuda" else 0.0
+            )
             print(
                 f"Ep {ep:02d}/{args.epochs:02d} | ema={ema_loss or 0.0:.4f} | "
-                f"val R@1={r1*100:.2f}% R@10={r10*100:.2f}% neg={neg_acc*100:.2f}% | "
-                f"T={t_val:.2f} b={b_val:.2f} alphas={[round(a,3) for a in model.fusion.alpha_gains()]} "
-                f"| {time.time()-t_ep:.1f}s",
+                f"val R@1={r1*100:.2f}% R@10={r10*100:.2f}% neg2={neg2_acc*100:.2f}% neg6={neg6_acc*100:.2f}% cos={val_cos:.4f} | "
+                f"T={t_val:.2f} b={b_val:.2f} alphas={[round(a,3) for a in ema_model.fusion.alpha_gains()]} "
+                f"sp_d={sp_delta:.4f} | vram={vram_gb:.1f}GiB | {time.time()-t_ep:.1f}s",
                 flush=True,
             )
             if score > best_score and args.max_steps == 0:
                 best_score = score
                 best_metrics = {
                     "epoch": ep,
+                    "ijepa_epochs": s1_epochs,
+                    "siglip_epochs": args.epochs,
+                    "seed": args.seed,
                     "val_r1": r1,
                     "val_r10": r10,
-                    "val_negclip_acc": neg_acc,
+                    "val_negclip_acc": neg2_acc,
+                    "val_negclip_6way": neg6_acc,
+                    "val_cos": val_cos,
                     "siglip_temp": t_val,
                     "siglip_bias": b_val,
-                    "alpha_gains": model.fusion.alpha_gains(),
+                    "alpha_gains": ema_model.fusion.alpha_gains(),
                     "param_count": n_params,
                     "fp32_mib": n_params * 4.0 / (1024 ** 2),
                 }
@@ -1327,7 +1585,7 @@ if torch is not None:
                     {
                         "arch": args.arch,
                         "arch_cfg": arch_cfg_to_meta(cfg),
-                        "model_state_dict": model.state_dict(),
+                        "model_state_dict": ema_model.state_dict(),
                         "metrics": best_metrics,
                     },
                     best_p,
@@ -1350,7 +1608,7 @@ if torch is not None:
                 "fp32_mib": best_metrics["fp32_mib"],
                 "corpus": "permissive",
                 "synthetic_distillable_captions": True,
-                "ijepa_epochs": args.ijepa_epochs_meta,
+                "ijepa_epochs": best_metrics.get("ijepa_epochs", s1_epochs),
                 "siglip_epochs": args.epochs,
                 "seed": args.seed,
                 "alpha_gains": best_metrics["alpha_gains"],
@@ -1359,10 +1617,16 @@ if torch is not None:
                 "best_val_r1": best_metrics["val_r1"],
                 "best_val_r10": best_metrics["val_r10"],
                 "best_val_negclip_acc": best_metrics["val_negclip_acc"],
+                "best_val_negclip_6way": best_metrics["val_negclip_6way"],
+                "best_val_cos": best_metrics["val_cos"],
                 "default_input_size": [256, 256],
                 "arch_cfg": arch_cfg_to_meta(cfg),
             }
-            out_bpk.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            meta_p = out_bpk.with_suffix(".meta.json")
+            meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            if mirror_dir is not None:
+                atomic_copy(out_bpk, mirror_dir / out_bpk.name)
+                atomic_copy(meta_p, mirror_dir / meta_p.name)
             print(f"Exported NRUB v1: {out_bpk} + .meta.json", flush=True)
 
 
@@ -1385,7 +1649,11 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--workers", type=int, default=16)
     parser.add_argument("--lr", type=float, default=8e-4)
-    parser.add_argument("--lambda-hard-neg", type=float, default=0.5)
+    parser.add_argument("--weight-decay", type=float, default=0.04)
+    parser.add_argument("--drop-path", type=float, default=0.10)
+    parser.add_argument("--ema-decay", type=float, default=0.998)
+    parser.add_argument("--multi-scale", action="store_true")
+    parser.add_argument("--lambda-hard-neg", type=float, default=0.35)
     parser.add_argument("--amp", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--convert-pt", default=None)
@@ -1395,11 +1663,11 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.stage == "export" or args.verify_export_only:
-        cfg = ARCH_CONFIGS[args.arch]
-        model = VisionDualTowerEncoder(cfg, HUB_DIM).eval()
-        n_params = sum(p.numel() for p in model.parameters())
-        print(f"arch={args.arch} params={n_params:,} fp32_mib={n_params*4/1024**2:.2f}")
         if args.verify_export_only:
+            cfg = ARCH_CONFIGS[args.arch]
+            model = VisionDualTowerEncoder(cfg, HUB_DIM).eval()
+            n_params = sum(p.numel() for p in model.parameters())
+            print(f"arch={args.arch} params={n_params:,} fp32_mib={n_params*4/1024**2:.2f}")
             with torch.no_grad():
                 x = torch.zeros(1, 3, 256, 256)
                 z_sdpa, *_ = model.forward_all(x, use_sdpa=True)
@@ -1410,9 +1678,33 @@ def main() -> None:
         if not (args.convert_pt and args.template_bpk and args.out_bpk):
             raise SystemExit("--stage export requires --convert-pt, --template-bpk, --out-bpk")
         pt = torch.load(args.convert_pt, map_location="cpu", weights_only=False)
+        cfg = arch_cfg_from_meta(pt) if "arch_cfg" in pt else ARCH_CONFIGS[args.arch]
+        model = VisionDualTowerEncoder(cfg, HUB_DIM).eval()
         model.load_state_dict(pt["model_state_dict"])
-        export_model_to_nrub(model, Path(args.template_bpk), Path(args.out_bpk))
-        print(f"Exported {args.out_bpk}")
+        n_params = sum(p.numel() for p in model.parameters())
+        out_bpk = Path(args.out_bpk)
+        export_model_to_nrub(model, Path(args.template_bpk), out_bpk)
+        m = pt.get("metrics") or {}
+        meta = {
+            "dim": HUB_DIM,
+            "param_count": int(m.get("param_count", n_params)),
+            "fp32_mib": float(m.get("fp32_mib", n_params * 4.0 / (1024 ** 2))),
+            "corpus": "permissive",
+            "synthetic_distillable_captions": True,
+            "ijepa_epochs": int(m.get("ijepa_epochs", args.ijepa_epochs_meta)),
+            "siglip_epochs": int(m.get("siglip_epochs", args.epochs)),
+            "seed": int(m.get("seed", args.seed)),
+            "alpha_gains": m.get("alpha_gains", model.fusion.alpha_gains()),
+            "siglip_temp": float(m.get("siglip_temp", 10.0)),
+            "siglip_bias": float(m.get("siglip_bias", -10.0)),
+            "best_val_r1": float(m.get("val_r1", 0.0)),
+            "best_val_r10": float(m.get("val_r10", 0.0)),
+            "best_val_negclip_acc": float(m.get("val_negclip_acc", 0.0)),
+            "default_input_size": [256, 256],
+            "arch_cfg": arch_cfg_to_meta(cfg),
+        }
+        out_bpk.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        print(f"Exported {out_bpk} + .meta.json (params={n_params:,})")
         return
 
     if args.stage == "ijepa":

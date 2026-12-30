@@ -1,6 +1,6 @@
 # Milestone 142 — Permissive Sensory Scale-Up (`M142-1` Sound Imagination on `HTS-AT-Tiny`, `M142-2` Dorsal-3D `NullSink`/`QK-Norm` & Ventral Backbone Scale-Up, `M142-3` Residual `SenseHead`)
 
-> **Status (`2026-12-29`, Branch `milestone_m142_sensory_scaleup`):** `M142-2a` completed as an **Honest Negative / Mixed Ablation** (new all-time highs on `internal_val n=500` and `m139_voe_dev`, but `permanence=71% < 75%` and blind `IntPhys 2 Main fps=3` `46.7%` `lam=0.15` / `48.7%` BU vs Pass 12 `51.8%`/`51.3%`). Pass 12 Ep 2 remains the staged reference; the 2D vision sunset remains locked; **`M142-2b` Option A (`~19.49M` `VisionDualTower`)** is definitively triggered and approved. All 9 Step-0 baseline SHA-256 locks remain intact.
+> **Status (`2026-12-30`, Branch `milestone_m142_sensory_scaleup`):** **`M142-1` (`gl16` Sound Imagination on frozen `HTS-AT-Tiny`) is PROMOTED & DONE** (`esc50_single_k1=0.8034`, `k2=0.8571`, `sel=0.8408`, `slots_only=0.8223`, `slots_plus_detail=0.8194`, `eval Composite 100.0/100.0`). `M142-2a` (`90c9500`) completed as an Honest Negative. **`M142-2b` (`19.42M v2` Ventral + Dorsal-3D `2×2` factorial + `p12_g10`/`p12g10_ns40`) is closed as an Honest Diagnostic triggering `M142-2c` `Looped ConvNeXt V2`** (`PLAN_M143` Phase 3C) after `Gemini Carbon (High)` audits (`02e2df9e`). `M142-3` (`SenseHead` `WiC`) is queued. All 9 Step-0 baseline SHA-256 locks remain intact.
 
 ## 1. Read-Only Step-0 Baselines & SHA-256 Locks
 
@@ -53,6 +53,39 @@ Trained on the exact `40,362` `.m36d` clips from Pass 12 Ep 2 with **zero extra 
   1. Fixed-camera BU (`56.0%`) and in-domain 3D (`cf_voe=96.2%`, `m139_voe_dev=86.25%`) improved, while Moving-camera UE5 (`45.0%`) and `permanence` (`71%` dev, `43.5%` UE5) regressed: on the frozen `10.77M` `16×16` Ventral stem, moving foliage/parallax yields weak foreground patch norms that fall below `NullSink` `cos_thr=0.50` and get absorbed into background.
   2. Retain the clean, zero-overhead `DorsalSlotBindConfig` runtime and PyTorch trainer code (defaulting off for Pass 12 compatibility), preserve Pass 12 Ep 2 and all 2D physics baselines untouched, and launch **`M142-2b` Option A** (`ConvNeXt [3,3,5]` + `IJepa d=384, h=6, L=7, ff=1536`, `~19.49M` params / `~74.3 MiB` FP32; recalibrate `null_sink_bias` softer when retraining Dorsal-3D afterward).
   3. **Colab G4 `M142-2b` Staging Verified:** `permissive_vision` (`54,543` rows: `pd12m 23,991`, `openimages 20,905`, `docci 9,647`; `100/100` random PIL opens OK; native W p10/p50/p90 `256/341/386`, H `256/256/357`), `stage1_vision_2drope_ckpts.tar` (`96.77 MiB`), `trimodal_shards_m121_v3.tar` (`1562.97 MiB`).
+
+## 2c. Verified `M142-1` Scorecard (`gl16` Sound Imagination on Frozen `HTS-AT-Tiny` — PROMOTED)
+
+- **Checkpoint:** `data/checkpoints/sound_imagination_512d.bpk` (`sha256=163afe682617f1b129cb5490869baff733a7238a7bd45c85e255713fef9a328f`, pre-`M142-1` backup at `data/checkpoints/backups/sound_imagination_512d_pre_m142_1.bpk` `sha256=e3ea16c0...`) + `sound_imagination_512d.meta.json` (`audio_encoder=audio_env_encoder_512d.bpk`, `audio_encoder_label=env_hts_at`, `mel_mode=sound_scaled_50_7900`, `vocoder=gl16`, `default_cfg_scale=1.5`, `mel_norm_mean=-7.5`, `mel_norm_std=3.5`, `normalize_detail=true`, `16,000` stratified permissive FSD50K chunks, `shared_esc50_ids=0`, `best_epoch=70`, `best_val_loss=0.3006`, `1,528.3s`).
+- **4-Way 64-Clip ESC-50 Fold-5 Oracle:** `gt_stft=1.0000`, `vocos_raw=0.7480`, `vocos_gl16=0.9186`, **`mel_uncl_gl16=0.9812` (`37.65 ms/chunk`, zero neural vocoder weights)**.
+- **Promoted `bench m93 --ckpt data/checkpoints/sound_imagination_512d.bpk --cfg-scale 1.5 --max-eval 64`:**
+  - `trivial_noise=0.1186`, `trivial_mean=0.0487 (mel_l1=8.1501)`, `oracle_vocos (voice_vocos_16k.bpk)=0.5944`
+  - **`slots_only=0.8223 (mel_l1=2.2957, 119.2 ms/chunk)`**
+  - **`slots_plus_detail=0.8194 (mel_l1=1.9678, 118.1 ms/chunk)`** *(fixed dead `effective_cfg = 1.0` override in `sound_imagination.rs`)*
+  - `seam_overlap_add`: `mean_click_ratio=0.476, max_click_ratio=1.271, mel_flux_ratio=0.986` (vs naive splice `0.823 / 2.994`).
+- **Promoted `bench m113` (zero overrides, auto-selected `audio=env_hts_at`, `/tmp/m142_1_promoted_m113.json`):**
+  - `esc50_single_k1`: **`0.8034`** (**PASS `>= 0.80`**, `+0.4479` vs collapsed `M140-2` `0.3555`; `acc=0.8624`, `h_rej=0`, `127.8ms`)
+  - `esc50_monitor_k2`: **`0.8571`** (`acc=0.8910`, `low_a=0.0%`, `caught=100.0%`, `rej=9.4%`, `h_rej=0`, `253.0ms`)
+  - `esc50_monitor_selective`: **`0.8408`** (`acc=0.8731`, `low_a=0.0%`, `caught=100.0%`, `k=1.33`, `169.5ms`)
+  - `recall[Audio] (n=16)`: **`raw_t1=68.8%, raw_t4=100.0%, sketch_t1=43.8%, sketch_t4=93.8%, acc=12/16, rej=4, mut=0, rollout_decodes=0`** — beats Step-0 `speech_bcresnet` on all 4 Top-1/Top-4 accuracy metrics (`56.3%/93.8%/25.0%/87.5%`). *Transparent `Gemini Carbon (High)` isotropy note (`e84d0ec6`):* isotropic `HTS-AT-Tiny` (`trivial_mean=0.0487` vs `speech_bcresnet` `0.6785` cone) caps any single-mode oracle waveform on a `55/45` orthogonal chimera at `cos=0.7740`, explaining `acc=12/16` at `0.70` (just as isotropic `VisionDualTower` gets `0/16` at `0.55` on `recall[Visual]`). `frozen_hashes_unchanged=true`.
+
+## 2d. Verified `M142-2b` (`19.42M v2`) Scorecard & Pivot Trigger to `M142-2c` (`Looped ConvNeXt V2`)
+
+- **Ventral `19.42M v2` (`candidate_19m_v2`, `74.08 MiB`, `c09c92be...`):** `val R@10=63.09%`, `val neg2=86.52%`, `COCO n=100 R@10=45.0%`, **but** fails promotion vs `10.77M` on `COCO n=500 R@10` (`13.60%` vs `14.20%`) and `SugarCrepe n=804` (`54.60%` vs `56.09%`).
+- **Dorsal-3D Runs on `19.42M v2` (no blind `IntPhys 2 Main` run; `Pass 12 Ep 2` ref: `depth=0.8732, pose=0.327°/0.0203, revisit=100%, cf=93.0%, voe_dev BU=84.5% / lam=0.15=85.8%`):**
+
+| Arm | Key Settings | `internal_val` (`n=500`) | `m139_voe_dev` BU (`lam=0.00`) | `m139_voe_dev` (`lam=0.15`) |
+|---|---|---|---|---|
+| `dorsal_19m_p12ctrl ep2/ep3` | no sink, `g=0.15`, 3 ep | `ep3`: `0.8179 / 0.548° / 92.8% / 93.4%` | `ep2 75.8%` / `ep3 76.8%` | `ep2 77.5%` / `ep3 75.8%` (`perm=59`) |
+| `dorsal_19m_ns6 ep3` (pre-fix) | `NullSink 6.0`, `tau=20`, `g=0.15` | `0.8179 / 0.552° / 94.8% / 95.6%` | `81.2%` | `82.0%` (`perm=61`) |
+| **`dorsal_19m_ns6 ep3` (post-fix)** | + `pres_scale=100` & `dm_eps` fix | *(same ckpt)* | **`82.8%`** (`perm=60, Fix=87.5, Mov=78.8`) | **`84.0%`** (`96/91/65/84; Fix=86.8, Mov=81.8, Roll=83.3; td_only:perm=57%`) |
+| `dorsal_19m_p12_g10 ep2/ep3` | no sink, `g=1.0`, ep 4..6 | `ep3`: **`0.8579 / 0.326° / 98.6% / 92.8%`** | `ep2 71.5%` / `ep3 69.8%` (`perm=36`) | `ep2 77.0%` / `ep3 73.5%` (`perm=45, td_only:perm=72%`) |
+| `dorsal_19m_p12g10_ns40` | `NullSink 4.0`, `tau=20`, `g=0.5`, ep 7..9 | *finished G4 (`ema=2.1201, 1177.5s, 2379efce...`)* | `sink` collapsed to `0.001` (not promoted) | *skipped extra `19.42M v2` evals per Carbon High audit* |
+
+- **Root Causes Verified by `Gemini Carbon (High)` Audit (`02e2df9e`) & Code Fixes Landed:**
+  1. `p12_g10` metric depth drift (`xyz_t8_mean 2.59 -> 3.67`, `focal_t 0.920 -> 1.092`) vs metric `trans_t` shifted `(u_coast, v_coast)` off narrow occluders, firing `unocc_floor = 0.55` mid-occlusion (`perm 59% -> 36%` BU, `Mov=59.8%`).
+  2. `p12g10_ns40` `null_sink_bias=4.0` at `tau=20.0` started `4.06` logits underwater (`sink=0.017`), and full-`K+1` `h_patch` crushed `sink -> 0.001` `4.01×–6.83×` harder than `l_sink_band`. Fixed in `dorsal_3d.rs` & `train_dorsal3d_pytorch.py`: self-normalizing `active_mass`-scaled `pres_scale = 25.0 / active_mass.clamp(0.20, 1.0)`, conditional active-slot `h_patch` (zero entropy gradient on `sink_f`), `l_sink_band = [0.20, 0.55]`, `safe_obs_app` coasting, `t=0 prior_pres`, and FG+BG `h_usage`.
+  3. **Decision (`M142-2c`):** Stop iterating on `19.42M v2` (baked-in `IMAGENET_STD` vs `RUST_VISION_STD` split-brain + `l_sp_basis` collinearity `s3_std=1.675` + `COCO n=500` / `SugarCrepe` miss) and pivot Colab G4 directly to **`M142-2c` `Looped ConvNeXt V2`** (`PLAN_M143` Phase 3C).
 
 ## 3. Pre-Registered Sub-Milestone Gates
 
