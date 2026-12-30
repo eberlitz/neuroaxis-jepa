@@ -6121,7 +6121,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     };
     use neuroaxis_workspace::m36d_io::{
         M36D_FLAG_HAS_DEPTH_GT, M36D_FLAG_HAS_POSE_GT, M36D_FLAG_SYNTH_DISTILLABLE_DEPTH,
-        LoadedM36dClip, list_m36d_files, relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm,
+        LoadedM36dClip, list_m36d_files, relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm_with,
         rotate_relative_pose_inplane,
     };
     use neuroaxis_workspace::physics_slots::{
@@ -6129,6 +6129,7 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
     };
     use neuroaxis_workspace::vision_dual_tower::{
         DorsalPyramidTap, VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+        VisionDualTowerMeta,
     };
 
     let shards_dir = parse_optional_path_flag(args, "--shards-dir")?
@@ -6177,6 +6178,10 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
         .join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
     let vis_before = fs::read(&dual_vis_ckpt)
         .map_err(|e| format!("missing frozen '{}': {e}", dual_vis_ckpt.display()))?;
+    let (vis_rgb_mean, vis_rgb_std) =
+        VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_vis_ckpt))
+            .map(|m| m.rgb_norm_or_imagenet())
+            .unwrap_or(([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]));
 
     let (base_dev, adapter_desc) = init_gpu_device()?;
     let dtype_label = "f32";
@@ -6307,9 +6312,9 @@ pub(crate) fn run_train_dorsal_3d_cli(args: &[String]) -> Result<(), String> {
                             fr.rgb_hw,
                             roll_rad,
                         );
-                        all_chw.extend_from_slice(&rgb_u8_to_chw_norm(&rot_u8, fr.rgb_hw));
+                        all_chw.extend_from_slice(&rgb_u8_to_chw_norm_with(&rot_u8, fr.rgb_hw, vis_rgb_mean, vis_rgb_std));
                     } else {
-                        all_chw.extend_from_slice(&rgb_u8_to_chw_norm(&fr.rgb_u8, fr.rgb_hw));
+                        all_chw.extend_from_slice(&rgb_u8_to_chw_norm_with(&fr.rgb_u8, fr.rgb_hw, vis_rgb_mean, vis_rgb_std));
                     }
                     if (clip.meta.flags & M36D_FLAG_HAS_DEPTH_GT) != 0 && matches!(t, 4 | 6 | 8 | 10) {
                         if let Some(ref d) = fr.inv_depth {
@@ -6759,12 +6764,13 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
     };
     use neuroaxis_workspace::m36d_io::{
         M36D_FLAG_HAS_DEPTH_GT, M36D_FLAG_HAS_POSE_GT, LoadedM36dClip, list_m36d_files,
-        relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm, rotate_rgb_u8_bilinear,
+        relative_pose_t2s_from_c2w, rgb_u8_to_chw_norm_with, rotate_rgb_u8_bilinear,
         rotation_vec_error_deg,
     };
     use neuroaxis_workspace::physics_slots::PhysicsStaticGrids;
     use neuroaxis_workspace::vision_dual_tower::{
         DorsalPyramidTap, VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder,
+        VisionDualTowerMeta,
     };
 
     let val_only = args.iter().any(|a| a == "--val-only");
@@ -6799,6 +6805,10 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
     });
     let vis_before = fs::read(&dual_vis_ckpt)
         .map_err(|e| format!("missing frozen '{}': {e}", dual_vis_ckpt.display()))?;
+    let (vis_rgb_mean, vis_rgb_std) =
+        VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_vis_ckpt))
+            .map(|m| m.rgb_norm_or_imagenet())
+            .unwrap_or(([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]));
 
     let (gpu_device, adapter_desc) = init_gpu_device()?;
     print_hardware_report(&adapter_desc);
@@ -6885,7 +6895,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
         }
         let chws: Vec<Vec<f32>> = clip.frames[..SEQ_LEN]
             .iter()
-            .map(|f| rgb_u8_to_chw_norm(&f.rgb_u8, f.rgb_hw))
+            .map(|f| rgb_u8_to_chw_norm_with(&f.rgb_u8, f.rgb_hw, vis_rgb_mean, vis_rgb_std))
             .collect();
         let mut flat_in = Vec::with_capacity(SEQ_LEN * 3 * 256 * 256);
         for chw in &chws {
@@ -7108,7 +7118,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                             let chws: Vec<Vec<f32>> = clip
                                 .frames
                                 .iter()
-                                .map(|f| rgb_u8_to_chw_norm(&f.rgb_u8, f.rgb_hw))
+                                .map(|f| rgb_u8_to_chw_norm_with(&f.rgb_u8, f.rgb_hw, vis_rgb_mean, vis_rgb_std))
                                 .collect();
                             let roll_chws = if ci < 40 {
                                 let deg = if ci % 2 == 0 { 30.0_f32 } else { 45.0_f32 };
@@ -7119,7 +7129,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                                         .iter()
                                         .map(|f| {
                                             let rot = rotate_rgb_u8_bilinear(&f.rgb_u8, f.rgb_hw, rad);
-                                            rgb_u8_to_chw_norm(&rot, f.rgb_hw)
+                                            rgb_u8_to_chw_norm_with(&rot, f.rgb_hw, vis_rgb_mean, vis_rgb_std)
                                         })
                                         .collect(),
                                 )
@@ -7560,7 +7570,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                                     Some(
                                         clip.frames
                                             .iter()
-                                            .map(|f| rgb_u8_to_chw_norm(&f.rgb_u8, f.rgb_hw))
+                                            .map(|f| rgb_u8_to_chw_norm_with(&f.rgb_u8, f.rgb_hw, vis_rgb_mean, vis_rgb_std))
                                             .collect(),
                                     )
                                 };
@@ -7856,7 +7866,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                         }
                         let orig_chws: Vec<Vec<f32>> = frames
                             .iter()
-                            .map(|fr| rgb_u8_to_chw_norm(&fr.rgb, fr.width as usize))
+                            .map(|fr| rgb_u8_to_chw_norm_with(&fr.rgb, fr.width as usize, vis_rgb_mean, vis_rgb_std))
                             .collect();
                         let roll_chws = if check_roll {
                             Some(
@@ -7865,7 +7875,7 @@ pub(crate) fn run_dorsal_3d_bench_cli(args: &[String]) -> Result<(), String> {
                                     .map(|fr| {
                                         let hw = fr.width as usize;
                                         let rot = rotate_rgb_u8_bilinear(&fr.rgb, hw, roll_rad);
-                                        rgb_u8_to_chw_norm(&rot, hw)
+                                        rgb_u8_to_chw_norm_with(&rot, hw, vis_rgb_mean, vis_rgb_std)
                                     })
                                     .collect(),
                             )

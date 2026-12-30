@@ -112,10 +112,29 @@ ARCH_CONFIGS: Dict[str, dict] = {
         "ijepa_n_layers": 7,
         "ijepa_d_ff": 1536,
         "convnext_blocks": [3, 3, 5],
+        "convnext_repeats": [1, 1, 1],
+        "convnext_kernel": 5,
+        "convnext_expand": 3,
+        "convnext_v2": False,
         "pred_d_model": 256,
         "pred_n_heads": 4,
         "pred_n_layers": 4,
         "pred_d_ff": 1024,
+    },
+    "looped_v2": {
+        "ijepa_d_model": 256,
+        "ijepa_n_heads": 4,
+        "ijepa_n_layers": 6,
+        "ijepa_d_ff": 1024,
+        "convnext_blocks": [2, 2, 3],
+        "convnext_repeats": [1, 2, 4],
+        "convnext_kernel": 7,
+        "convnext_expand": 4,
+        "convnext_v2": True,
+        "pred_d_model": 192,
+        "pred_n_heads": 4,
+        "pred_n_layers": 2,
+        "pred_d_ff": 512,
     },
 }
 
@@ -127,17 +146,32 @@ def arch_cfg_to_meta(cfg: dict) -> dict:
         "ijepa_n_layers": int(cfg["ijepa_n_layers"]),
         "ijepa_d_ff": int(cfg["ijepa_d_ff"]),
         "convnext_blocks": [int(x) for x in cfg["convnext_blocks"]],
+        "convnext_repeats": [int(x) for x in cfg.get("convnext_repeats", [1, 1, 1])],
+        "convnext_kernel": int(cfg.get("convnext_kernel", 5)),
+        "convnext_expand": int(cfg.get("convnext_expand", 3)),
+        "convnext_v2": bool(cfg.get("convnext_v2", False)),
     }
 
 
 def arch_cfg_from_meta(meta: dict) -> dict:
     ac = meta.get("arch_cfg") or {}
-    d_model = int(ac.get("ijepa_d_model", 256))
-    if d_model == 384:
+    if bool(ac.get("convnext_v2", False)):
+        base = dict(ARCH_CONFIGS["looped_v2"])
+    elif int(ac.get("ijepa_d_model", 256)) == 384:
         base = dict(ARCH_CONFIGS["19m"])
     else:
         base = dict(ARCH_CONFIGS["legacy"])
-    for k in ("ijepa_d_model", "ijepa_n_heads", "ijepa_n_layers", "ijepa_d_ff", "convnext_blocks"):
+    for k in (
+        "ijepa_d_model",
+        "ijepa_n_heads",
+        "ijepa_n_layers",
+        "ijepa_d_ff",
+        "convnext_blocks",
+        "convnext_repeats",
+        "convnext_kernel",
+        "convnext_expand",
+        "convnext_v2",
+    ):
         if k in ac:
             base[k] = ac[k]
     return base
@@ -439,6 +473,10 @@ if torch is not None:
         if mod.bias is not None and f"{prefix}.bias" in ckpt.tensors:
             ckpt.set_numpy(f"{prefix}.bias", mod.bias.detach().float().cpu().numpy())
 
+    def load_norm(mod: nn.Module, ckpt: NrubCheckpoint, prefix: str) -> None:
+        mod.weight.data.copy_(torch.from_numpy(ckpt.get_numpy(f"{prefix}.gamma")))
+        mod.bias.data.copy_(torch.from_numpy(ckpt.get_numpy(f"{prefix}.beta")))
+
     def save_norm(mod: nn.Module, ckpt: NrubCheckpoint, prefix: str) -> None:
         ckpt.set_numpy(f"{prefix}.gamma", mod.weight.detach().float().cpu().numpy())
         ckpt.set_numpy(f"{prefix}.beta", mod.bias.detach().float().cpu().numpy())
@@ -465,59 +503,111 @@ if torch is not None:
         return x.div(keep) * mask
 
     class ConvNeXtBlock(nn.Module):
-        def __init__(self, channels: int, expand: int = 3, drop_path: float = 0.0):
+        def __init__(
+            self,
+            channels: int,
+            kernel_size: int = 5,
+            expand: int = 3,
+            use_v2: bool = False,
+            drop_path: float = 0.0,
+        ):
             super().__init__()
             mid = channels * expand
-            self.dw_conv = nn.Conv2d(channels, channels, 5, padding=2, groups=channels)
+            pad = kernel_size // 2
+            self.use_v2 = bool(use_v2)
+            self.dw_conv = nn.Conv2d(channels, channels, kernel_size, padding=pad, groups=channels)
             self.gn = nn.GroupNorm(vision_groups_for(channels), channels)
             self.pw_expand = nn.Conv2d(channels, mid, 1)
             self.pw_proj = nn.Conv2d(mid, channels, 1)
+            if self.use_v2:
+                self.grn_gamma = nn.Parameter(torch.zeros(1, mid, 1, 1))
+                self.grn_beta = nn.Parameter(torch.zeros(1, mid, 1, 1))
+                self.layer_scale = nn.Parameter(torch.full((1, channels, 1, 1), 0.1))
             self.drop_path = drop_path
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = self.gn(self.dw_conv(x))
             h = F.gelu(self.pw_expand(h))
-            return x + drop_path_fn(self.pw_proj(h), self.drop_path, self.training)
+            if self.use_v2:
+                hf = h.float()
+                gx = (hf * hf).sum(dim=(2, 3), keepdim=True).clamp_min(1e-12).sqrt()
+                nx = gx / (gx.mean(dim=1, keepdim=True) + 1e-6)
+                g_out = self.grn_gamma.float() * (hf * nx) + self.grn_beta.float() + hf
+                proj = self.pw_proj(g_out.to(dtype=h.dtype)) * self.layer_scale.to(dtype=h.dtype)
+            else:
+                proj = self.pw_proj(h)
+            return x + drop_path_fn(proj, self.drop_path, self.training)
 
     class ConvNeXtPicoTower(nn.Module):
-        def __init__(self, blocks: List[int], dim: int = HUB_DIM, drop_path: float = 0.0):
+        def __init__(
+            self,
+            blocks: List[int],
+            dim: int = HUB_DIM,
+            drop_path: float = 0.0,
+            repeats: Optional[List[int]] = None,
+            kernel_size: int = 5,
+            expand: int = 3,
+            use_v2: bool = False,
+        ):
             super().__init__()
             b1, b2, b3 = int(blocks[0]), int(blocks[1]), int(blocks[2])
+            rep = repeats or [1, 1, 1]
+            self.repeats = [max(int(rep[0]), 1), max(int(rep[1]), 1), max(int(rep[2]), 1)]
             self.stem_conv = nn.Conv2d(3, 64, 4, stride=4)
             self.stem_gn = nn.GroupNorm(vision_groups_for(64), 64)
             self.s1_down = nn.Conv2d(64, 96, 1)
             self.s1_gn = nn.GroupNorm(vision_groups_for(96), 96)
-            self.s1_blocks = nn.ModuleList([ConvNeXtBlock(96, 3, drop_path=drop_path) for _ in range(b1)])
+            self.s1_blocks = nn.ModuleList(
+                [ConvNeXtBlock(96, kernel_size, expand, use_v2, drop_path=drop_path) for _ in range(b1)]
+            )
             self.s2_down = nn.Conv2d(96, 192, 2, stride=2)
             self.s2_gn = nn.GroupNorm(vision_groups_for(192), 192)
-            self.s2_blocks = nn.ModuleList([ConvNeXtBlock(192, 3, drop_path=drop_path) for _ in range(b2)])
+            self.s2_blocks = nn.ModuleList(
+                [ConvNeXtBlock(192, kernel_size, expand, use_v2, drop_path=drop_path) for _ in range(b2)]
+            )
             self.s3_down = nn.Conv2d(192, SPATIAL_CHANNELS, 2, stride=2)
             self.s3_gn = nn.GroupNorm(vision_groups_for(SPATIAL_CHANNELS), SPATIAL_CHANNELS)
             self.s3_blocks = nn.ModuleList(
-                [ConvNeXtBlock(SPATIAL_CHANNELS, 3, drop_path=drop_path) for _ in range(b3)]
+                [
+                    ConvNeXtBlock(SPATIAL_CHANNELS, kernel_size, expand, use_v2, drop_path=drop_path)
+                    for _ in range(b3)
+                ]
             )
             self.se3 = DualSeBlock(SPATIAL_CHANNELS)
             self.fc_hidden = nn.Linear(SPATIAL_CHANNELS * 2, dim)
             self.spatial_fc = nn.Linear(SPATIAL_CHANNELS * 2, dim, bias=False)
             self.proj = nn.Linear(dim, dim)
 
-        def forward_pyramid(self, images: torch.Tensor):
+        def forward_pyramid_with_passes(
+            self, images: torch.Tensor, r2: Optional[int] = None, r3: Optional[int] = None
+        ):
+            p1 = self.repeats[0]
+            p2 = self.repeats[1] if r2 is None else max(int(r2), 1)
+            p3 = self.repeats[2] if r3 is None else max(int(r3), 1)
             x = F.gelu(self.stem_gn(self.stem_conv(images)))
             x = self.s1_gn(self.s1_down(x))
-            for blk in self.s1_blocks:
-                x = blk(x)
+            for _ in range(p1):
+                for blk in self.s1_blocks:
+                    x = blk(x)
             s1 = x
             x = self.s2_gn(self.s2_down(x))
-            for blk in self.s2_blocks:
-                x = blk(x)
+            for _ in range(p2):
+                for blk in self.s2_blocks:
+                    x = blk(x)
             s2 = x
             x = self.s3_gn(self.s3_down(x))
-            for blk in self.s3_blocks:
-                x = blk(x)
+            for _ in range(p3):
+                for blk in self.s3_blocks:
+                    x = blk(x)
             return s1, s2, self.se3(x)
 
-        def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-            _s1, _s2, feat = self.forward_pyramid(images)
+        def forward_pyramid(self, images: torch.Tensor):
+            return self.forward_pyramid_with_passes(images, self.repeats[1], self.repeats[2])
+
+        def forward_with_passes(
+            self, images: torch.Tensor, r2: Optional[int] = None, r3: Optional[int] = None
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            _s1, _s2, feat = self.forward_pyramid_with_passes(images, r2, r3)
             _b, c, hh, ww = feat.shape
             avg = feat.mean(dim=(2, 3))
             mx = feat.amax(dim=(2, 3))
@@ -532,6 +622,9 @@ if torch is not None:
             spatial = torch.cat([horiz, vert], dim=1)
             hidden = F.gelu(self.fc_hidden(pooled)) + F.gelu(self.spatial_fc(spatial)) * 0.25
             return self.proj(hidden), feat
+
+        def forward(self, images: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            return self.forward_with_passes(images, self.repeats[1], self.repeats[2])
 
     class DualVitBlock(nn.Module):
         def __init__(self, d_model: int, n_heads: int, d_ff: int, drop_path: float = 0.0):
@@ -730,7 +823,15 @@ if torch is not None:
             super().__init__()
             self.cfg = cfg
             self.dim = dim
-            self.semantic = ConvNeXtPicoTower(cfg["convnext_blocks"], dim, drop_path=drop_path)
+            self.semantic = ConvNeXtPicoTower(
+                cfg["convnext_blocks"],
+                dim,
+                drop_path=drop_path,
+                repeats=cfg.get("convnext_repeats", [1, 1, 1]),
+                kernel_size=int(cfg.get("convnext_kernel", 5)),
+                expand=int(cfg.get("convnext_expand", 3)),
+                use_v2=bool(cfg.get("convnext_v2", False)),
+            )
             self.spatial = IJepaSpatialTower(cfg, dim, drop_path=drop_path)
             self.fusion = DualTowerFusionHead(cfg["ijepa_d_model"], dim, PRIVATE_DIM)
 
@@ -741,8 +842,10 @@ if torch is not None:
             mask_spat: Optional[torch.Tensor] = None,
             use_sdpa: bool = True,
             return_maps: bool = False,
+            r2: Optional[int] = None,
+            r3: Optional[int] = None,
         ):
-            z_sem, map_sem = self.semantic(images)
+            z_sem, map_sem = self.semantic.forward_with_passes(images, r2=r2, r3=r3)
             z_spat, map_spat, tokens = self.spatial.forward_all(images, use_sdpa=use_sdpa)
             spatial_target = tokens.mean(dim=1).detach()
             z_shared, z_shared_raw, z_private, private_recon = self.fusion.forward_with_masks(
@@ -790,6 +893,10 @@ if torch is not None:
                 save_norm(blk.gn, ck, f"{p}.gn")
                 save_conv2d(blk.pw_expand, ck, f"{p}.pw_expand")
                 save_conv2d(blk.pw_proj, ck, f"{p}.pw_proj")
+                if blk.use_v2:
+                    ck.set_numpy(f"{p}.v2.grn_gamma", blk.grn_gamma.detach().float().cpu().numpy())
+                    ck.set_numpy(f"{p}.v2.grn_beta", blk.grn_beta.detach().float().cpu().numpy())
+                    ck.set_numpy(f"{p}.v2.layer_scale", blk.layer_scale.detach().float().cpu().numpy())
         save_linear(s.se3.fc1, ck, "semantic.se3.fc1")
         save_linear(s.se3.fc2, ck, "semantic.se3.fc2")
         save_linear(s.fc_hidden, ck, "semantic.fc_hidden")
@@ -824,6 +931,54 @@ if torch is not None:
             raise RuntimeError(f"NRUB export key mismatch: missing={missing} extra={extra}")
         ck.save(out_bpk)
 
+    def load_model_from_nrub(model: VisionDualTowerEncoder, bpk_path: Path) -> None:
+        ck = NrubCheckpoint(bpk_path)
+        s = model.semantic
+        load_conv2d(s.stem_conv, ck, "semantic.stem_conv")
+        load_norm(s.stem_gn, ck, "semantic.stem_gn")
+        for tag, down, gn, blks in (
+            ("s1", s.s1_down, s.s1_gn, s.s1_blocks),
+            ("s2", s.s2_down, s.s2_gn, s.s2_blocks),
+            ("s3", s.s3_down, s.s3_gn, s.s3_blocks),
+        ):
+            load_conv2d(down, ck, f"semantic.{tag}_down")
+            load_norm(gn, ck, f"semantic.{tag}_gn")
+            for i, blk in enumerate(blks):
+                p = f"semantic.{tag}_blocks.{i}"
+                load_conv2d(blk.dw_conv, ck, f"{p}.dw_conv")
+                load_norm(blk.gn, ck, f"{p}.gn")
+                load_conv2d(blk.pw_expand, ck, f"{p}.pw_expand")
+                load_conv2d(blk.pw_proj, ck, f"{p}.pw_proj")
+                if blk.use_v2:
+                    blk.grn_gamma.data.copy_(torch.from_numpy(ck.get_numpy(f"{p}.v2.grn_gamma")))
+                    blk.grn_beta.data.copy_(torch.from_numpy(ck.get_numpy(f"{p}.v2.grn_beta")))
+                    blk.layer_scale.data.copy_(torch.from_numpy(ck.get_numpy(f"{p}.v2.layer_scale")))
+        load_linear(s.se3.fc1, ck, "semantic.se3.fc1")
+        load_linear(s.se3.fc2, ck, "semantic.se3.fc2")
+        load_linear(s.fc_hidden, ck, "semantic.fc_hidden")
+        load_linear(s.spatial_fc, ck, "semantic.spatial_fc")
+        load_linear(s.proj, ck, "semantic.proj")
+        sp = model.spatial
+        load_conv2d(sp.patch_embed, ck, "spatial.patch_embed")
+        for i, blk in enumerate(sp.blocks):
+            p = f"spatial.blocks.{i}"
+            load_norm(blk.ln1, ck, f"{p}.ln1")
+            load_linear(blk.qkv, ck, f"{p}.qkv")
+            load_linear(blk.out_proj, ck, f"{p}.out_proj")
+            load_norm(blk.ln2, ck, f"{p}.ln2")
+            load_linear(blk.fc1, ck, f"{p}.fc1")
+            load_linear(blk.fc2, ck, f"{p}.fc2")
+        load_norm(sp.ln_final, ck, "spatial.ln_final")
+        load_linear(sp.spatial_proj, ck, "spatial.spatial_proj")
+        load_linear(sp.fc_hidden, ck, "spatial.fc_hidden")
+        load_linear(sp.proj, ck, "spatial.proj")
+        fu = model.fusion
+        fu.alpha_raw.data.copy_(torch.from_numpy(ck.get_numpy("fusion.alpha_raw")))
+        load_linear(fu.shared_fc1, ck, "fusion.shared_fc1")
+        load_linear(fu.shared_fc2, ck, "fusion.shared_fc2")
+        load_linear(fu.private_enc, ck, "fusion.private_enc")
+        load_linear(fu.private_recon, ck, "fusion.private_recon")
+
     # -----------------------------------------------------------------------
     # Datasets
     # -----------------------------------------------------------------------
@@ -835,6 +990,8 @@ if torch is not None:
             max_m36d_clips: int,
             img_size: int = 256,
             seed: int = 42,
+            norm_mean: Tuple[float, float, float] = IMAGENET_MEAN,
+            norm_std: Tuple[float, float, float] = IMAGENET_STD,
         ):
             self.items: List[Tuple[str, str]] = []
             if vision_manifest:
@@ -874,7 +1031,7 @@ if torch is not None:
                     transforms.RandomHorizontalFlip(0.5),
                     transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.05),
                     transforms.ToTensor(),
-                    transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+                    transforms.Normalize(norm_mean, norm_std),
                 ]
             )
             self.img_size = img_size
@@ -1107,13 +1264,26 @@ if torch is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
         mirror_dir = Path(args.mirror_dir) if args.mirror_dir else None
 
+        rgb_norm = (
+            ("rust" if cfg.get("convnext_v2", False) else "imagenet")
+            if args.rgb_norm == "auto"
+            else args.rgb_norm
+        )
+        norm_mean, norm_std = (
+            (RUST_VISION_MEAN, RUST_VISION_STD)
+            if rgb_norm == "rust"
+            else (IMAGENET_MEAN, IMAGENET_STD)
+        )
         ds = IJepaMixedDataset(
             args.vision_manifest,
             args.m36d_dir,
             args.max_m36d_clips,
             img_size=256,
             seed=args.seed,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
         )
+        print(f"Stage 1 rgb_norm={rgb_norm} mean={norm_mean} std={norm_std}", flush=True)
         loader = DataLoader(
             ds,
             batch_size=args.batch_size,
@@ -1456,6 +1626,12 @@ if torch is not None:
                 m_spat[drop_spat] = 0.0
 
                 opt.zero_grad(set_to_none=True)
+                r2_step = int(cfg.get("convnext_repeats", [1, 1, 1])[1])
+                r3_max = int(cfg.get("convnext_repeats", [1, 1, 1])[2])
+                if r3_max > 1:
+                    r3_step = random.choices([2, 3, 4], weights=[0.15, 0.20, 0.65], k=1)[0]
+                else:
+                    r3_step = 1
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                     (
                         z_shared,
@@ -1467,7 +1643,13 @@ if torch is not None:
                         map_sem,
                         map_spat,
                     ) = model.forward_all(
-                        imgs, mask_sem=m_sem, mask_spat=m_spat, use_sdpa=True, return_maps=True
+                        imgs,
+                        mask_sem=m_sem,
+                        mask_spat=m_spat,
+                        use_sdpa=True,
+                        return_maps=True,
+                        r2=r2_step,
+                        r3=r3_step,
                     )
                 temp = log_temp.exp().clamp(5.0, 50.0)
                 l_sig = siglip_loss(z_shared, pos_z, temp, bias)
@@ -1501,8 +1683,8 @@ if torch is not None:
                     + 2.0 * l_decorr
                     + 0.10 * l_recon
                     + 0.04 * l_sigreg
-                    + 0.05 * l_sp_basis
-                    + 0.10 * l_sp_sem
+                    + float(args.lambda_sp_basis) * l_sp_basis
+                    + float(args.lambda_sp_sem) * l_sp_sem
                 )
                 if not torch.isfinite(loss):
                     raise RuntimeError(
@@ -1562,6 +1744,37 @@ if torch is not None:
                 f"sp_d={sp_delta:.4f} | vram={vram_gb:.1f}GiB | {time.time()-t_ep:.1f}s",
                 flush=True,
             )
+            if int(cfg.get("convnext_repeats", [1, 1, 1])[2]) > 1 and (
+                ep == args.epochs or (score > best_score and args.max_steps == 0)
+            ):
+                zv2_l, zp2_l, neg2_h2, tot2, cos2_sum = [], [], 0, 0, 0.0
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    for imgs, pos_z, neg_z in val_loader:
+                        imgs = imgs.to(device, non_blocking=True)
+                        pos_z = F.normalize(pos_z.to(device, non_blocking=True).float(), p=2, dim=-1, eps=1e-6)
+                        neg_z = F.normalize(neg_z.to(device, non_blocking=True).float(), p=2, dim=-1, eps=1e-6)
+                        zs2, *_ = ema_model.forward_all(
+                            imgs, use_sdpa=True, r2=int(cfg["convnext_repeats"][1]), r3=2
+                        )
+                        zf2 = zs2.float()
+                        zv2_l.append(zf2.cpu())
+                        zp2_l.append(pos_z.cpu())
+                        sp2 = (zf2 * pos_z).sum(dim=-1, keepdim=True)
+                        sn2 = torch.einsum("bd,bkd->bk", zf2, neg_z)
+                        cos2_sum += float(sp2.sum().item())
+                        neg2_h2 += int((sp2 > sn2[:, 0:1]).sum().item())
+                        tot2 += imgs.shape[0]
+                zv2_a = torch.cat(zv2_l, dim=0)
+                zp2_a = torch.cat(zp2_l, dim=0)
+                sim2 = zv2_a @ zp2_a.T
+                rk2 = (sim2 > (sim2.diag().unsqueeze(1) + 1e-6)).sum(dim=1)
+                print(
+                    f"  [adaptive r3=2] R@1={float((rk2<1).float().mean())*100:.2f}% "
+                    f"R@10={float((rk2<10).float().mean())*100:.2f}% "
+                    f"neg2={float(neg2_h2)/float(max(tot2,1))*100:.2f}% "
+                    f"cos={cos2_sum/float(max(tot2,1)):.4f}",
+                    flush=True,
+                )
             if score > best_score and args.max_steps == 0:
                 best_score = score
                 best_metrics = {
@@ -1621,6 +1834,8 @@ if torch is not None:
                 "best_val_cos": best_metrics["val_cos"],
                 "default_input_size": [256, 256],
                 "arch_cfg": arch_cfg_to_meta(cfg),
+                "rgb_mean": list(RUST_VISION_MEAN),
+                "rgb_std": list(RUST_VISION_STD),
             }
             meta_p = out_bpk.with_suffix(".meta.json")
             meta_p.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -1633,7 +1848,11 @@ if torch is not None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--stage", choices=("ijepa", "siglip", "export"), default="ijepa")
-    parser.add_argument("--arch", choices=("legacy", "19m"), default="19m")
+    parser.add_argument("--arch", choices=("legacy", "19m", "looped_v2"), default="19m")
+    parser.add_argument("--rgb-norm", choices=("auto", "rust", "imagenet"), default="auto")
+    parser.add_argument("--lambda-sp-basis", type=float, default=0.0)
+    parser.add_argument("--lambda-sp-sem", type=float, default=0.04)
+    parser.add_argument("--parity-bpk", default=None)
     parser.add_argument("--vision-manifest", default=None)
     parser.add_argument("--m36d-dir", default=None)
     parser.add_argument("--max-m36d-clips", type=int, default=20000)
@@ -1661,6 +1880,37 @@ def main() -> None:
     parser.add_argument("--out-bpk", default=None)
     parser.add_argument("--verify-export-only", action="store_true")
     args = parser.parse_args()
+
+    if args.parity_bpk:
+        cfg = ARCH_CONFIGS[args.arch]
+        model = VisionDualTowerEncoder(cfg, HUB_DIM).eval()
+        load_model_from_nrub(model, Path(args.parity_bpk))
+        img_np = np.zeros((1, 3, 256, 256), dtype=np.float32)
+        for c in range(3):
+            for y in range(256):
+                for x in range(256):
+                    img_np[0, c, y, x] = math.sin(y * 0.07 + x * 0.05 + c * 1.1) * 0.5
+        img_t = torch.from_numpy(img_np)
+        runs = []
+        r2_def = int(cfg.get("convnext_repeats", [1, 1, 1])[1])
+        with torch.no_grad():
+            for r3 in (1, 2, 4):
+                zs, *_ = model.forward_all(img_t, use_sdpa=False, r2=r2_def, r3=r3)
+                s1, s2, map_sem = model.semantic.forward_pyramid_with_passes(img_t, r2=r2_def, r3=r3)
+                _, map_spat, _ = model.spatial.forward_all(img_t, use_sdpa=False)
+                s3 = map_sem + map_spat * 0.25
+                zv = zs[0].float().numpy()
+                runs.append({
+                    "r3": r3,
+                    "z_shared_0_4": [float(zv[0]), float(zv[1]), float(zv[2]), float(zv[3])],
+                    "z_mean": float(zv.mean()),
+                    "s1_mean": float(s1.mean()),
+                    "s2_mean": float(s2.mean()),
+                    "s3_mean": float(s3.mean()),
+                    "s3_0_0_0": float(s3[0, 0, 0, 0]),
+                })
+        print("[template_parity]", json.dumps({"runs": runs}), flush=True)
+        return
 
     if args.stage == "export" or args.verify_export_only:
         if args.verify_export_only:

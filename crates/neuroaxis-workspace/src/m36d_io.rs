@@ -215,20 +215,22 @@ pub fn list_m36d_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Converts raw `rgb_u8` (`H×W×3` interleaved) to ImageNet-normalized CHW `f32` matching
-/// [`crate::neural_encoders::rgb_frame_to_chw_sized`] and `VisionDualTowerEncoder`.
-pub fn rgb_u8_to_chw_norm(rgb: &[u8], hw: usize) -> Vec<f32> {
-    const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-    const STD: [f32; 3] = [0.229, 0.224, 0.225];
+/// Converts raw `rgb_u8` (`H×W×3` interleaved) to CHW `f32` normalized by caller `(mean, std)`.
+pub fn rgb_u8_to_chw_norm_with(
+    rgb: &[u8],
+    hw: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> Vec<f32> {
     let inv = 1.0_f32 / 255.0;
     let mut lut_r = [0.0_f32; 256];
     let mut lut_g = [0.0_f32; 256];
     let mut lut_b = [0.0_f32; 256];
     for v in 0..256usize {
         let vf = v as f32 * inv;
-        lut_r[v] = (vf - MEAN[0]) / STD[0];
-        lut_g[v] = (vf - MEAN[1]) / STD[1];
-        lut_b[v] = (vf - MEAN[2]) / STD[2];
+        lut_r[v] = (vf - mean[0]) / std[0];
+        lut_g[v] = (vf - mean[1]) / std[1];
+        lut_b[v] = (vf - mean[2]) / std[2];
     }
     let plane = hw * hw;
     let mut out = vec![0.0_f32; 3 * plane];
@@ -240,6 +242,11 @@ pub fn rgb_u8_to_chw_norm(rgb: &[u8], hw: usize) -> Vec<f32> {
         b_dst[i] = lut_b[px[2] as usize];
     }
     out
+}
+
+/// Converts raw `rgb_u8` (`H×W×3` interleaved) to ImageNet-normalized CHW `f32`.
+pub fn rgb_u8_to_chw_norm(rgb: &[u8], hw: usize) -> Vec<f32> {
+    rgb_u8_to_chw_norm_with(rgb, hw, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 }
 
 /// Bilinearly rotates an interleaved `H×W×3` RGB frame by `angle_rad` around center,

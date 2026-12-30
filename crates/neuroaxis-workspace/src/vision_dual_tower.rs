@@ -225,33 +225,83 @@ impl DualSeBlock {
     }
 }
 
-/// Depthwise-separable ConvNeXt block (`5×5` depthwise + `GroupNorm` + `1×1` `3c` expand + GELU + `1×1` project).
+/// Learnable `ConvNeXt V2` (`GRN` + `LayerScale`) extras (`M142-2c`).
+#[derive(Module, Debug)]
+struct ConvNeXtV2Extras {
+    grn_gamma: Param<Tensor<4>>,
+    grn_beta: Param<Tensor<4>>,
+    layer_scale: Param<Tensor<4>>,
+}
+
+impl ConvNeXtV2Extras {
+    fn new(channels: usize, mid: usize, device: &Device) -> Self {
+        Self {
+            grn_gamma: Param::from_tensor(Tensor::<4>::zeros([1, mid, 1, 1], device)),
+            grn_beta: Param::from_tensor(Tensor::<4>::zeros([1, mid, 1, 1], device)),
+            layer_scale: Param::from_tensor(Tensor::<4>::full([1, channels, 1, 1], 0.1, device)),
+        }
+    }
+}
+
+/// Depthwise-separable ConvNeXt block (`5×5` v1 default, or `7×7` + FP32 `GRN` + `LayerScale` v2).
 #[derive(Module, Debug)]
 struct ConvNeXtBlock {
     dw_conv: Conv2d,
     gn: GroupNorm,
     pw_expand: Conv2d,
     pw_proj: Conv2d,
+    v2: Option<ConvNeXtV2Extras>,
 }
 
 impl ConvNeXtBlock {
-    fn new(channels: usize, expand_ratio: usize, device: &Device) -> Self {
+    fn new_with_opts(
+        channels: usize,
+        kernel_size: usize,
+        expand_ratio: usize,
+        use_v2: bool,
+        device: &Device,
+    ) -> Self {
         let mid = channels * expand_ratio;
+        let pad = kernel_size / 2;
         Self {
-            dw_conv: Conv2dConfig::new([channels, channels], [5, 5])
+            dw_conv: Conv2dConfig::new([channels, channels], [kernel_size, kernel_size])
                 .with_groups(channels)
-                .with_padding(PaddingConfig2d::Explicit(2, 2, 2, 2))
+                .with_padding(PaddingConfig2d::Explicit(pad, pad, pad, pad))
                 .init(device),
             gn: GroupNormConfig::new(groups_for(channels), channels).init(device),
             pw_expand: Conv2dConfig::new([channels, mid], [1, 1]).init(device),
             pw_proj: Conv2dConfig::new([mid, channels], [1, 1]).init(device),
+            v2: if use_v2 {
+                Some(ConvNeXtV2Extras::new(channels, mid, device))
+            } else {
+                None
+            },
         }
+    }
+
+    #[allow(dead_code)]
+    fn new(channels: usize, expand_ratio: usize, device: &Device) -> Self {
+        Self::new_with_opts(channels, 5, expand_ratio, false, device)
     }
 
     fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let h = self.gn.forward(self.dw_conv.forward(x.clone()));
         let h = activation::gelu(self.pw_expand.forward(h));
-        let h = self.pw_proj.forward(h);
+        let h = if let Some(ref v2) = self.v2 {
+            let hf = h.clone().cast(DType::F32);
+            let gx = (hf.clone() * hf.clone())
+                .sum_dim(3)
+                .sum_dim(2)
+                .clamp_min(1e-12)
+                .sqrt();
+            let nx = gx.clone() / gx.mean_dim(1).add_scalar(1e-6);
+            let g_out = v2.grn_gamma.val().cast(DType::F32) * (hf.clone() * nx)
+                + v2.grn_beta.val().cast(DType::F32)
+                + hf;
+            self.pw_proj.forward(g_out.cast(x.dtype())) * v2.layer_scale.val().cast(x.dtype())
+        } else {
+            self.pw_proj.forward(h)
+        };
         x + h
     }
 }
@@ -259,6 +309,8 @@ impl ConvNeXtBlock {
 /// Tower 1: Compact `ConvNeXt-Pico` semantic tower (`~5.8M` params) with SE + Haar spatial pyramid.
 #[derive(Module, Debug)]
 pub struct ConvNeXtPicoTower {
+    #[module(skip)]
+    repeats: [usize; 3],
     stem_conv: Conv2d,
     stem_gn: GroupNorm,
     s1_down: Conv2d,
@@ -277,7 +329,7 @@ pub struct ConvNeXtPicoTower {
     dim: usize,
 }
 
-/// Metadata-driven architecture configuration for [`VisionDualTowerEncoder`] (`M142-2b`).
+/// Metadata-driven architecture configuration for [`VisionDualTowerEncoder`] (`M142-2b` / `M142-2c`).
 ///
 /// Defaults match the `M120` `10.77M` checkpoint (`41.07 MiB` FP32) bit-for-bit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +344,14 @@ pub struct VisionDualTowerConfig {
     pub ijepa_d_ff: usize,
     #[serde(default = "default_convnext_blocks")]
     pub convnext_blocks: [usize; 3],
+    #[serde(default = "default_convnext_repeats")]
+    pub convnext_repeats: [usize; 3],
+    #[serde(default = "default_convnext_kernel")]
+    pub convnext_kernel: usize,
+    #[serde(default = "default_convnext_expand")]
+    pub convnext_expand: usize,
+    #[serde(default)]
+    pub convnext_v2: bool,
 }
 
 fn default_ijepa_d_model() -> usize {
@@ -309,6 +369,15 @@ fn default_ijepa_d_ff() -> usize {
 fn default_convnext_blocks() -> [usize; 3] {
     [2, 3, 4]
 }
+fn default_convnext_repeats() -> [usize; 3] {
+    [1, 1, 1]
+}
+fn default_convnext_kernel() -> usize {
+    5
+}
+fn default_convnext_expand() -> usize {
+    3
+}
 
 impl Default for VisionDualTowerConfig {
     fn default() -> Self {
@@ -318,6 +387,10 @@ impl Default for VisionDualTowerConfig {
             ijepa_n_layers: IJEPA_N_LAYERS,
             ijepa_d_ff: IJEPA_D_FF,
             convnext_blocks: [2, 3, 4],
+            convnext_repeats: [1, 1, 1],
+            convnext_kernel: 5,
+            convnext_expand: 3,
+            convnext_v2: false,
         }
     }
 }
@@ -331,17 +404,46 @@ impl VisionDualTowerConfig {
             ijepa_n_layers: 7,
             ijepa_d_ff: 1536,
             convnext_blocks: [3, 3, 5],
+            convnext_repeats: [1, 1, 1],
+            convnext_kernel: 5,
+            convnext_expand: 3,
+            convnext_v2: false,
+        }
+    }
+
+    /// `M142-2c` `Looped ConvNeXt V2` Arm A (`~10.78M` params, `d=[2,2,3] x r=[1,2,4] = 18`
+    /// effective `7×7` blocks + FP32 `GRN` + `LayerScale`).
+    pub fn m142_looped_v2() -> Self {
+        Self {
+            ijepa_d_model: 256,
+            ijepa_n_heads: 4,
+            ijepa_n_layers: 6,
+            ijepa_d_ff: 1024,
+            convnext_blocks: [2, 2, 3],
+            convnext_repeats: [1, 2, 4],
+            convnext_kernel: 7,
+            convnext_expand: 4,
+            convnext_v2: true,
         }
     }
 }
 
 impl ConvNeXtPicoTower {
-    pub fn new_with_blocks(dim: usize, blocks: [usize; 3], device: &Device) -> Self {
+    pub fn new_with_opts(
+        dim: usize,
+        blocks: [usize; 3],
+        repeats: [usize; 3],
+        kernel_size: usize,
+        expand_ratio: usize,
+        use_v2: bool,
+        device: &Device,
+    ) -> Self {
         let c0 = 64usize;
         let c1 = 96usize;
         let c2 = 192usize;
         let c3 = DUAL_TOWER_SPATIAL_CHANNELS; // 320
         Self {
+            repeats: [repeats[0].max(1), repeats[1].max(1), repeats[2].max(1)],
             stem_conv: Conv2dConfig::new([3, c0], [4, 4])
                 .with_stride([4, 4])
                 .init(device),
@@ -349,21 +451,21 @@ impl ConvNeXtPicoTower {
             s1_down: Conv2dConfig::new([c0, c1], [1, 1]).init(device),
             s1_gn: GroupNormConfig::new(groups_for(c1), c1).init(device),
             s1_blocks: (0..blocks[0])
-                .map(|_| ConvNeXtBlock::new(c1, 3, device))
+                .map(|_| ConvNeXtBlock::new_with_opts(c1, kernel_size, expand_ratio, use_v2, device))
                 .collect(),
             s2_down: Conv2dConfig::new([c1, c2], [2, 2])
                 .with_stride([2, 2])
                 .init(device),
             s2_gn: GroupNormConfig::new(groups_for(c2), c2).init(device),
             s2_blocks: (0..blocks[1])
-                .map(|_| ConvNeXtBlock::new(c2, 3, device))
+                .map(|_| ConvNeXtBlock::new_with_opts(c2, kernel_size, expand_ratio, use_v2, device))
                 .collect(),
             s3_down: Conv2dConfig::new([c2, c3], [2, 2])
                 .with_stride([2, 2])
                 .init(device),
             s3_gn: GroupNormConfig::new(groups_for(c3), c3).init(device),
             s3_blocks: (0..blocks[2])
-                .map(|_| ConvNeXtBlock::new(c3, 3, device))
+                .map(|_| ConvNeXtBlock::new_with_opts(c3, kernel_size, expand_ratio, use_v2, device))
                 .collect(),
             se3: DualSeBlock::new(c3, device),
             fc_hidden: LinearConfig::new(c3 * 2, dim).init(device),
@@ -373,48 +475,64 @@ impl ConvNeXtPicoTower {
         }
     }
 
+    pub fn new_with_blocks(dim: usize, blocks: [usize; 3], device: &Device) -> Self {
+        Self::new_with_opts(dim, blocks, [1, 1, 1], 5, 3, false, device)
+    }
+
     pub fn new(dim: usize, device: &Device) -> Self {
         Self::new_with_blocks(dim, [2, 3, 4], device)
     }
 
-    /// Read-only multi-scale pyramid forward tap (`M136-2`): returns `(s1 [B, 96, H/4, W/4], s2 [B, 192, H/8, W/8], feat_s3 [B, 320, H/16, W/16])`.
-    /// Zero weight or checkpoint layout mutation.
-    pub fn forward_pyramid(&self, images: Tensor<4>) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+    /// Adaptive-pass multi-scale pyramid tap (`M136-2` / `M142-2c`): loops stage 2 `r2` times
+    /// and stage 3 `r3` times (`r1 = self.repeats[0]`).
+    pub fn forward_pyramid_with_passes(
+        &self,
+        images: Tensor<4>,
+        r2: usize,
+        r3: usize,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        let r1 = self.repeats[0].max(1);
+        let r2 = r2.max(1);
+        let r3 = r3.max(1);
         let mut x = activation::gelu(self.stem_gn.forward(self.stem_conv.forward(images)));
         x = self.s1_gn.forward(self.s1_down.forward(x));
-        for blk in &self.s1_blocks {
-            x = blk.forward(x);
+        for _ in 0..r1 {
+            for blk in &self.s1_blocks {
+                x = blk.forward(x);
+            }
         }
         let s1 = x.clone();
         x = self.s2_gn.forward(self.s2_down.forward(x));
-        for blk in &self.s2_blocks {
-            x = blk.forward(x);
+        for _ in 0..r2 {
+            for blk in &self.s2_blocks {
+                x = blk.forward(x);
+            }
         }
         let s2 = x.clone();
         x = self.s3_gn.forward(self.s3_down.forward(x));
-        for blk in &self.s3_blocks {
-            x = blk.forward(x);
+        for _ in 0..r3 {
+            for blk in &self.s3_blocks {
+                x = blk.forward(x);
+            }
         }
         let feat = self.se3.forward(x);
         (s1, s2, feat)
     }
 
-    /// Returns `(z_sem [B, dim], spatial_map [B, 320, 8, 8])`.
-    pub fn forward(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
-        let mut x = activation::gelu(self.stem_gn.forward(self.stem_conv.forward(images)));
-        x = self.s1_gn.forward(self.s1_down.forward(x));
-        for blk in &self.s1_blocks {
-            x = blk.forward(x);
-        }
-        x = self.s2_gn.forward(self.s2_down.forward(x));
-        for blk in &self.s2_blocks {
-            x = blk.forward(x);
-        }
-        x = self.s3_gn.forward(self.s3_down.forward(x));
-        for blk in &self.s3_blocks {
-            x = blk.forward(x);
-        }
-        let feat = self.se3.forward(x); // [B, 320, 8, 8]
+    /// Read-only multi-scale pyramid forward tap (`M136-2`): returns `(s1 [B, 96, H/4, W/4], s2 [B, 192, H/8, W/8], feat_s3 [B, 320, H/16, W/16])`.
+    /// Zero weight or checkpoint layout mutation.
+    pub fn forward_pyramid(&self, images: Tensor<4>) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
+        self.forward_pyramid_with_passes(images, self.repeats[1], self.repeats[2])
+    }
+
+    /// Adaptive-pass forward returning `(z_sem [B, dim], spatial_map [B, 320, H/16, W/16])`.
+    pub fn forward_with_passes(
+        &self,
+        images: Tensor<4>,
+        r2: usize,
+        r3: usize,
+    ) -> (Tensor<2>, Tensor<4>) {
+        let (_s1, _s2, feat) = self.forward_pyramid_with_passes(images, r2, r3);
         let [b, c, hh, ww] = feat.dims();
         let avg = feat.clone().mean_dims(&[2, 3]).reshape([b, c]);
         let max = feat
@@ -456,6 +574,11 @@ impl ConvNeXtPicoTower {
             + activation::gelu(self.spatial_fc.forward(spatial)).mul_scalar(0.25);
         let z_sem = self.proj.forward(hidden);
         (z_sem, feat)
+    }
+
+    /// Returns `(z_sem [B, dim], spatial_map [B, 320, H/16, W/16])`.
+    pub fn forward(&self, images: Tensor<4>) -> (Tensor<2>, Tensor<4>) {
+        self.forward_with_passes(images, self.repeats[1], self.repeats[2])
     }
 }
 
@@ -858,7 +981,15 @@ impl VisionDualTowerEncoder {
     pub fn new_with_config(dim: usize, cfg: VisionDualTowerConfig, device: &Device) -> Self {
         Self {
             arch_cfg: cfg,
-            semantic: ConvNeXtPicoTower::new_with_blocks(dim, cfg.convnext_blocks, device),
+            semantic: ConvNeXtPicoTower::new_with_opts(
+                dim,
+                cfg.convnext_blocks,
+                cfg.convnext_repeats,
+                cfg.convnext_kernel,
+                cfg.convnext_expand,
+                cfg.convnext_v2,
+                device,
+            ),
             spatial: IJepaSpatialTower::new_with_dims(
                 dim,
                 cfg.ijepa_d_model,
@@ -921,11 +1052,27 @@ impl VisionDualTowerEncoder {
         (out.z_shared, out.spatial_map)
     }
 
-    /// Read-only multi-scale Dorsal pyramid tap (`M136-2`) for `DepthHead`, `Pose6DHead`, and
-    /// `SlotPhysicsWorldModel` v3 over frozen `vision_dual_tower_512d.bpk` (`0` `.bpk` mutation).
-    /// At `256x256` input: `s1_64 [B, 96, 64, 64]`, `s2_32 [B, 192, 32, 32]`, `spatial_16 [B, 320, 16, 16]`.
-    pub fn forward_dorsal_pyramid(&self, images: Tensor<4>) -> DorsalPyramidTap {
-        let (s1_64, s2_32, map_sem) = self.semantic.forward_pyramid(images.clone());
+    /// Adaptive-pass forward returning `(z_shared, spatial_map)` (`M142-2c`).
+    pub fn forward_with_passes(&self, images: Tensor<4>, r2: usize, r3: usize) -> DualTowerForward {
+        let (z_sem, map_sem) = self.semantic.forward_with_passes(images.clone(), r2, r3);
+        let (z_spat, map_spat, tokens) = self.spatial.forward_all(images);
+        let [b, _, d] = tokens.dims();
+        let spatial_target = tokens.mean_dim(1).reshape([b, d]).detach();
+        let mut out = self
+            .fusion
+            .forward_with_masks(z_sem, z_spat, None, None, spatial_target);
+        out.spatial_map = map_sem + map_spat.mul_scalar(0.25);
+        out
+    }
+
+    /// Adaptive-pass Dorsal pyramid tap (`M142-2c`).
+    pub fn forward_dorsal_pyramid_with_passes(
+        &self,
+        images: Tensor<4>,
+        r2: usize,
+        r3: usize,
+    ) -> DorsalPyramidTap {
+        let (s1_64, s2_32, map_sem) = self.semantic.forward_pyramid_with_passes(images.clone(), r2, r3);
         let (_z_spat, map_spat, _tokens) = self.spatial.forward_all(images);
         let spatial_16 = map_sem + map_spat.mul_scalar(0.25);
         DorsalPyramidTap {
@@ -933,6 +1080,17 @@ impl VisionDualTowerEncoder {
             s2_32,
             spatial_16,
         }
+    }
+
+    /// Read-only multi-scale Dorsal pyramid tap (`M136-2`) for `DepthHead`, `Pose6DHead`, and
+    /// `SlotPhysicsWorldModel` v3 over frozen `vision_dual_tower_512d.bpk` (`0` `.bpk` mutation).
+    /// At `256x256` input: `s1_64 [B, 96, 64, 64]`, `s2_32 [B, 192, 32, 32]`, `spatial_16 [B, 320, 16, 16]`.
+    pub fn forward_dorsal_pyramid(&self, images: Tensor<4>) -> DorsalPyramidTap {
+        self.forward_dorsal_pyramid_with_passes(
+            images,
+            self.arch_cfg.convnext_repeats[1],
+            self.arch_cfg.convnext_repeats[2],
+        )
     }
 
     /// Returns `(spatial_tok [B, hh*ww, 320], grid_h, grid_w)` directly on GPU for arbitrary
@@ -1257,11 +1415,24 @@ pub struct VisionDualTowerMeta {
     pub default_input_size: [usize; 2],
     #[serde(default)]
     pub arch_cfg: VisionDualTowerConfig,
+    #[serde(default)]
+    pub rgb_mean: Option<[f32; 3]>,
+    #[serde(default)]
+    pub rgb_std: Option<[f32; 3]>,
 }
 
 impl VisionDualTowerMeta {
     pub fn meta_path_for(ckpt_path: &Path) -> std::path::PathBuf {
         ckpt_path.with_extension("meta.json")
+    }
+
+    /// Returns metadata RGB `(mean, std)` when declared, defaulting to ImageNet constants
+    /// so legacy `10.77M` Pass-12 checkpoints retain bit-exact normalization.
+    pub fn rgb_norm_or_imagenet(&self) -> ([f32; 3], [f32; 3]) {
+        match (self.rgb_mean, self.rgb_std) {
+            (Some(m), Some(s)) => (m, s),
+            _ => ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), WorkspaceError> {
@@ -2490,6 +2661,8 @@ mod tests {
             best_val_negclip_acc: 0.0,
             default_input_size: [256, 256],
             arch_cfg: cfg,
+            rgb_mean: None,
+            rgb_std: None,
         };
         meta.save(&meta_p).expect("save 19m meta");
 
@@ -2519,5 +2692,114 @@ mod tests {
         let parsed: VisionDualTowerMeta =
             serde_json::from_str(legacy_json).expect("legacy meta deserialize");
         assert_eq!(parsed.arch_cfg, VisionDualTowerConfig::default());
+        assert_eq!(parsed.rgb_mean, None);
+    }
+
+    #[test]
+    fn m142_2c_looped_convnext_v2_param_budget_passes_and_meta_roundtrip() {
+        let dev = cpu_device();
+        let cfg = VisionDualTowerConfig::m142_looped_v2();
+        let enc = VisionDualTowerEncoder::new_with_config(512, cfg, &dev);
+        let params = enc.param_count();
+        let fp32_mib = (params as f32 * 4.0) / (1024.0 * 1024.0);
+        assert!(
+            (10_000_000..=15_000_000).contains(&params) && fp32_mib <= 60.0,
+            "looped_v2 footprint out of budget: {params} params ({fp32_mib:.2} MiB)"
+        );
+
+        let mut img_v = vec![0.0_f32; 3 * 256 * 256];
+        for c in 0..3usize {
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    img_v[c * 65_536 + y * 256 + x] =
+                        ((y as f32) * 0.07 + (x as f32) * 0.05 + (c as f32) * 1.1).sin() * 0.5;
+                }
+            }
+        }
+        let img = Tensor::<4>::from_data(TensorData::new(img_v, [1, 3, 256, 256]), &dev);
+        let mut s3_vecs = Vec::new();
+        for r3 in [1usize, 2, 4] {
+            let pyr = enc.forward_dorsal_pyramid_with_passes(img.clone(), 2, r3);
+            assert_eq!(pyr.s1_64.dims(), [1, 96, 64, 64]);
+            assert_eq!(pyr.s2_32.dims(), [1, 192, 32, 32]);
+            assert_eq!(pyr.spatial_16.dims(), [1, 320, 16, 16]);
+            let v = pyr
+                .spatial_16
+                .try_into_data()
+                .unwrap()
+                .convert::<f32>()
+                .try_to_vec::<f32>()
+                .unwrap();
+            assert!(v.iter().all(|x| x.is_finite()));
+            s3_vecs.push(v);
+        }
+        let max_diff_slice = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+        };
+        assert!(max_diff_slice(&s3_vecs[0], &s3_vecs[1]) > 1e-5, "r3=1 vs r3=2 identical");
+        assert!(max_diff_slice(&s3_vecs[1], &s3_vecs[2]) > 1e-5, "r3=2 vs r3=4 identical");
+
+        let z_ref = enc
+            .forward(img.clone())
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(z_ref.iter().all(|v| v.is_finite()));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "m142_2c_looped_v2_{}_{}.bpk",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let meta_p = VisionDualTowerMeta::meta_path_for(&tmp);
+        enc.save_checkpoint(&tmp).expect("save looped_v2 ckpt");
+        let meta = VisionDualTowerMeta {
+            dim: 512,
+            param_count: params,
+            fp32_mib,
+            corpus: "test".to_string(),
+            synthetic_distillable_captions: true,
+            ijepa_epochs: 0,
+            siglip_epochs: 0,
+            seed: 42,
+            alpha_gains: enc.fusion.alpha_gains().unwrap(),
+            siglip_temp: 10.0,
+            siglip_bias: -10.0,
+            best_val_r1: 0.0,
+            best_val_r10: 0.0,
+            best_val_negclip_acc: 0.0,
+            default_input_size: [256, 256],
+            arch_cfg: cfg,
+            rgb_mean: Some([0.481, 0.458, 0.408]),
+            rgb_std: Some([0.268, 0.261, 0.276]),
+        };
+        meta.save(&meta_p).expect("save looped_v2 meta");
+
+        let reloaded = VisionDualTowerEncoder::new(512, &dev)
+            .load_checkpoint(&tmp)
+            .expect("auto-rebuild reload looped_v2 ckpt");
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&meta_p);
+        assert_eq!(reloaded.arch_cfg, cfg);
+        let z_got = reloaded
+            .forward(img)
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(max_diff_slice(&z_ref, &z_got) <= 1e-5, "looped_v2 roundtrip mismatch");
+
+        let legacy_json = r#"{"dim":512,"param_count":10765618,"fp32_mib":41.07,"corpus":"permissive","synthetic_distillable_captions":true,"ijepa_epochs":10,"siglip_epochs":24,"seed":42,"alpha_gains":[1.0,0.5],"siglip_temp":10.0,"siglip_bias":-10.0,"best_val_r1":0.1,"best_val_r10":0.5,"best_val_negclip_acc":0.8}"#;
+        let parsed: VisionDualTowerMeta =
+            serde_json::from_str(legacy_json).expect("legacy meta deserialize");
+        assert!(!parsed.arch_cfg.convnext_v2);
+        assert_eq!(parsed.arch_cfg.convnext_repeats, [1, 1, 1]);
+        assert_eq!(parsed.rgb_mean, None);
     }
 }
