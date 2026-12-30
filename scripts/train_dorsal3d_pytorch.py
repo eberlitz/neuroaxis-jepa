@@ -764,7 +764,17 @@ if torch is not None:
             load_linear(self.spatial_proj, ck, "spatial.spatial_proj")
 
         @torch.no_grad()
-        def forward_dorsal_pyramid(self, images: torch.Tensor):
+        def forward_dorsal_pyramid(self, images: torch.Tensor, max_chunk: int = 384):
+            if images.shape[0] > max_chunk:
+                s1s, s2s, s3s = [], [], []
+                for start in range(0, images.shape[0], max_chunk):
+                    c1, c2, c3 = self.forward_dorsal_pyramid(
+                        images[start : start + max_chunk], max_chunk=max_chunk
+                    )
+                    s1s.append(c1)
+                    s2s.append(c2)
+                    s3s.append(c3)
+                return torch.cat(s1s, dim=0), torch.cat(s2s, dim=0), torch.cat(s3s, dim=0)
             s1, s2, map_sem = self.semantic.forward_pyramid(images)
             feat = self.patch_embed(images)
             b, _, gh, gw = feat.shape
