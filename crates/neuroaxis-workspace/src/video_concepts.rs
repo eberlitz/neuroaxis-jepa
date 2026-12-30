@@ -60,6 +60,10 @@ fn scene_handle(id: u64) -> ConceptValue {
     }
 }
 
+fn default_in_frustum() -> f32 {
+    1.0
+}
+
 /// Per-frame persistent object-file state extracted from Dorsal-3D (`PersistentSlotState3D`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlotTrackFrame3D {
@@ -70,6 +74,8 @@ pub struct SlotTrackFrame3D {
     pub vis_gate: f32,
     pub occ_score: f32,
     pub obs_mass: f32,
+    #[serde(default = "default_in_frustum")]
+    pub in_frustum: f32,
     /// Compact normalized appearance embedding (`<= 32d`, detached from autodiff).
     pub app_emb: Vec<f32>,
 }
@@ -990,10 +996,11 @@ pub fn evaluate_video_invariant_violation(scene: &VideoTrajectoryScene) -> f32 {
         for t in 1..nf {
             let prev = &tr.frames[t - 1];
             let cur = &tr.frames[t];
-            let unocc_pair = 1.0 - cur.occ_score.max(prev.occ_score);
+            let fr_pair = cur.in_frustum.clamp(0.0, 1.0) * prev.in_frustum.clamp(0.0, 1.0);
+            let unocc_pair = (1.0 - cur.occ_score.max(prev.occ_score)) * fr_pair;
             dm_series.push((cur.obs_mass - prev.obs_mass).abs() * unocc_pair);
 
-            let unocc_cur = 1.0 - cur.occ_score;
+            let unocc_cur = (1.0 - cur.occ_score) * cur.in_frustum.clamp(0.0, 1.0);
             let pred_xyz = [
                 prev.xyz[0] + prev.vel_xyz[0],
                 prev.xyz[1] + prev.vel_xyz[1],
@@ -1180,6 +1187,7 @@ pub fn sample_procedural_3d_scene(seed: u64, n_objects: usize, nf: usize) -> Vid
                 vis_gate: 1.0 - occ,
                 occ_score: occ,
                 obs_mass: 0.06,
+                in_frustum: 1.0,
                 app_emb: app[i].clone(),
             });
         }
@@ -1813,6 +1821,7 @@ pub fn run_video_noise_rejection_probe(n_traces: usize, seed: u64) -> usize {
                 vis_gate: 1.0,
                 occ_score: 0.0,
                 obs_mass: 0.05,
+                in_frustum: 1.0,
                 app_emb: vec![0.0; 16],
             });
         }

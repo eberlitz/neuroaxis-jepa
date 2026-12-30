@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use burn::nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig};
@@ -41,10 +42,12 @@ use crate::jepa_geom::fit_ridge_probe_r2;
 use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, l2_normalize_rows};
 use crate::neural_encoders::{
     CocoValDataset, NeuralVisionEncoder, PermissiveVisionDataset, VISION_INPUT_SIZE,
-    rgb_frame_to_chw, rgb_u8_hwc_to_chw, synthesize_negclip_caption,
+    rgb_frame_to_chw, synthesize_negclip_caption,
 };
 use crate::perceptual::RgbImageFrame;
-use crate::vision_dual_tower::{VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder};
+use crate::vision_dual_tower::{
+    VISION_DUAL_TOWER_CKPT_BASENAME, VisionDualTowerEncoder, VisionDualTowerMeta,
+};
 
 /// Checkpoint basename for the additive M60 `VisionBindModule` (`vision_bind_512d.bpk`).
 pub const VISION_BIND_CKPT_BASENAME: &str = "vision_bind";
@@ -1881,7 +1884,12 @@ fn encode_captions_with_ctx(
 type VecPairBatch = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
 enum VisionSpatialBackbone {
-    DualTower(Box<VisionDualTowerEncoder>),
+    DualTower {
+        enc: Box<VisionDualTowerEncoder>,
+        input_hw: (usize, usize),
+        rgb_mean: [f32; 3],
+        rgb_std: [f32; 3],
+    },
     Legacy(Box<NeuralVisionEncoder>),
 }
 
@@ -1893,11 +1901,28 @@ impl VisionSpatialBackbone {
     ) -> Result<Self, WorkspaceError> {
         let dual_path = ckpt_dir.join(format!("{VISION_DUAL_TOWER_CKPT_BASENAME}_{dim}d.bpk"));
         if dual_path.is_file() {
+            let meta = VisionDualTowerMeta::load(&VisionDualTowerMeta::meta_path_for(&dual_path));
+            let input_hw = meta
+                .as_ref()
+                .map(|m| {
+                    (
+                        m.default_input_size[0].max(16),
+                        m.default_input_size[1].max(16),
+                    )
+                })
+                .unwrap_or((256, 256));
+            let rgb_mean = meta.as_ref().and_then(|m| m.rgb_mean).unwrap_or(VISION_MEAN);
+            let rgb_std = meta.as_ref().and_then(|m| m.rgb_std).unwrap_or(VISION_STD);
             let enc = VisionDualTowerEncoder::new(dim, infer_dev)
                 .load_checkpoint(&dual_path)?
                 .valid()
                 .to_device(infer_dev);
-            return Ok(Self::DualTower(Box::new(enc)));
+            return Ok(Self::DualTower {
+                enc: Box::new(enc),
+                input_hw,
+                rgb_mean,
+                rgb_std,
+            });
         }
         let legacy_path = ckpt_dir.join(format!("vision_encoder_{dim}d.bpk"));
         let enc = NeuralVisionEncoder::new(dim, infer_dev)
@@ -1909,20 +1934,64 @@ impl VisionSpatialBackbone {
 
     fn label(&self) -> &'static str {
         match self {
-            Self::DualTower(_) => "VisionDualTowerEncoder (M120)",
+            Self::DualTower { .. } => "VisionDualTowerEncoder (M120)",
             Self::Legacy(_) => "NeuralVisionEncoder (legacy)",
         }
     }
 
-    fn encode_chw_batch_with_spatial(
+    fn input_hw(&self) -> (usize, usize) {
+        match self {
+            Self::DualTower { input_hw, .. } => *input_hw,
+            Self::Legacy(_) => (VISION_INPUT_SIZE, VISION_INPUT_SIZE),
+        }
+    }
+
+    fn grid_hw(&self) -> (usize, usize) {
+        match self {
+            Self::DualTower { input_hw, .. } => ((input_hw.0 / 16).max(1), (input_hw.1 / 16).max(1)),
+            Self::Legacy(_) => (CANVAS_GRID, CANVAS_GRID),
+        }
+    }
+
+    fn frame_to_chw(&self, frame: &RgbImageFrame) -> Vec<f32> {
+        match self {
+            Self::DualTower {
+                input_hw: (h, w),
+                rgb_mean,
+                rgb_std,
+                ..
+            } => {
+                let (hwc, _) = crate::perceptual::resize_letterbox_area_rgb(frame, *w, *h);
+                let area = (*w).max(1) * (*h).max(1);
+                let mut chw = vec![0.0f32; 3 * area];
+                for idx in 0..area {
+                    let base = idx * 3;
+                    chw[idx] = (hwc[base] - rgb_mean[0]) / rgb_std[0];
+                    chw[area + idx] = (hwc[base + 1] - rgb_mean[1]) / rgb_std[1];
+                    chw[2 * area + idx] = (hwc[base + 2] - rgb_mean[2]) / rgb_std[2];
+                }
+                chw
+            }
+            Self::Legacy(_) => rgb_frame_to_chw(frame),
+        }
+    }
+
+    fn encode_chw_batch_with_spatial_native(
         &self,
         flat_chw: &[f32],
         batch_n: usize,
         infer_dev: &Device,
-    ) -> Result<(Vec<f32>, Vec<f32>), WorkspaceError> {
+    ) -> Result<(Vec<f32>, Vec<f32>, usize, usize), WorkspaceError> {
         match self {
-            Self::DualTower(enc) => enc.encode_chw_batch_with_spatial(flat_chw, batch_n, infer_dev),
-            Self::Legacy(enc) => enc.encode_chw_batch_with_spatial(flat_chw, batch_n, infer_dev),
+            Self::DualTower {
+                enc,
+                input_hw: (h, w),
+                ..
+            } => enc.encode_chw_hw_batch_with_spatial(flat_chw, batch_n, *h, *w, infer_dev),
+            Self::Legacy(enc) => {
+                let (z, sp) = enc.encode_chw_batch_with_spatial(flat_chw, batch_n, infer_dev)?;
+                Ok((z, sp, CANVAS_GRID, CANVAS_GRID))
+            }
         }
     }
 }
@@ -1933,14 +2002,16 @@ fn encode_frames_spatial(
     dim: usize,
     infer_dev: &Device,
 ) -> Result<VecPairBatch, WorkspaceError> {
+    let (in_h, in_w) = vis_enc.input_hw();
     let mut zs = Vec::with_capacity(frames.len());
     let mut sps = Vec::with_capacity(frames.len());
     for chunk in frames.chunks(32) {
-        let mut flat = Vec::with_capacity(chunk.len() * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        let mut flat = Vec::with_capacity(chunk.len() * 3 * in_h * in_w);
         for f in chunk {
-            flat.extend_from_slice(&rgb_frame_to_chw(f));
+            flat.extend_from_slice(&vis_enc.frame_to_chw(f));
         }
-        let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&flat, chunk.len(), infer_dev)?;
+        let (zf, sf, _, _) =
+            vis_enc.encode_chw_batch_with_spatial_native(&flat, chunk.len(), infer_dev)?;
         let sp_stride = sf.len() / chunk.len().max(1);
         for i in 0..chunk.len() {
             zs.push(l2_normalize(&zf[i * dim..(i + 1) * dim]));
@@ -2085,7 +2156,9 @@ pub fn run_vision_bind_bench_with_ckpt_dir(
     let mut core_v3_multi_slot_ok = true;
 
     if let Some(ref vb) = vb_mod {
-        let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
+        let (gh, gw) = vis_enc.grid_hw();
+        let n_cells = gh * gw;
+        let sp_stride = n_cells * SPATIAL_FEAT_DIM;
         for start in (0..n_p1).step_by(32) {
             let end = (start + 32).min(n_p1);
             let cn = end - start;
@@ -2094,10 +2167,10 @@ pub fn run_vision_bind_bench_with_ckpt_dir(
                 sp_flat.extend_from_slice(sp);
             }
             let sp_t = Tensor::<3>::from_data(
-                TensorData::new(sp_flat, [cn, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                TensorData::new(sp_flat, [cn, n_cells, SPATIAL_FEAT_DIM]),
                 &infer_dev,
             );
-            let slot_out = vb.binder.bind_slots(sp_t);
+            let slot_out = vb.binder.bind_slots_grid(sp_t, gh, gw);
 
             // Verify direct M = 8 visual object slot handoff into Core v3's 16 entity slots!
             if start == 0 {
@@ -2531,24 +2604,29 @@ fn eval_sugarcrepe_with_binder(
         return Ok((0.0, 0.0, 0.0));
     }
 
-    // Decode unique images & extract pooled z + [64, 320] spatial maps.
+    // Decode unique images & extract pooled z + native spatial maps.
+    let (in_h, in_w) = vis_enc.input_hw();
+    let (mut gh, mut gw) = vis_enc.grid_hw();
     let mut img_z: Vec<Option<Vec<f32>>> = vec![None; ordered_paths.len()];
     let mut img_sp: Vec<Option<Vec<f32>>> = vec![None; ordered_paths.len()];
-    let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
     for start in (0..ordered_paths.len()).step_by(32) {
         let end = (start + 32).min(ordered_paths.len());
-        let mut chws = Vec::new();
+        let mut chws = Vec::with_capacity((end - start) * 3 * in_h * in_w);
         let mut idxs = Vec::new();
         for (i, p) in ordered_paths[start..end].iter().enumerate() {
             if let Ok(rgb) = RgbImageFrame::from_file(p) {
-                chws.extend_from_slice(&rgb_frame_to_chw(&rgb));
+                chws.extend_from_slice(&vis_enc.frame_to_chw(&rgb));
                 idxs.push(start + i);
             }
         }
         if idxs.is_empty() {
             continue;
         }
-        let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&chws, idxs.len(), infer_dev)?;
+        let (zf, sf, cur_gh, cur_gw) =
+            vis_enc.encode_chw_batch_with_spatial_native(&chws, idxs.len(), infer_dev)?;
+        gh = cur_gh;
+        gw = cur_gw;
+        let sp_stride = gh * gw * SPATIAL_FEAT_DIM;
         for (k, &idx) in idxs.iter().enumerate() {
             img_z[idx] = Some(l2_normalize(&zf[k * dim..(k + 1) * dim]));
             img_sp[idx] = Some(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
@@ -2591,11 +2669,12 @@ fn eval_sugarcrepe_with_binder(
                 continue;
             }
             let cn = valid_i.len();
+            let n_cells = gh * gw;
             let sp_t = Tensor::<3>::from_data(
-                TensorData::new(sp_b, [cn, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                TensorData::new(sp_b, [cn, n_cells, SPATIAL_FEAT_DIM]),
                 infer_dev,
             );
-            let slot_out = vb.binder.bind_slots(sp_t);
+            let slot_out = vb.binder.bind_slots_grid(sp_t, gh, gw);
 
             for (is_neg, dst) in [(0usize, &mut sp_pos), (1usize, &mut sp_neg)] {
                 let mut cf = Vec::with_capacity(cn * dim);
@@ -2687,7 +2766,8 @@ fn eval_coco_r10_guard(
     if n < 10 {
         return Ok(0.0);
     }
-    let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
+    let (in_h, in_w) = vis_enc.input_hw();
+    let use_native_files = (in_h, in_w) != (VISION_INPUT_SIZE, VISION_INPUT_SIZE);
     let mut img_vecs = Vec::with_capacity(n);
     let mut caps = Vec::with_capacity(n);
     for rec in coco.test.iter().take(n) {
@@ -2695,17 +2775,25 @@ fn eval_coco_r10_guard(
     }
     for start in (0..n).step_by(32) {
         let end = (start + 32).min(n);
-        let mut flat = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+        let mut flat = Vec::with_capacity((end - start) * 3 * in_h * in_w);
         for rec in &coco.test[start..end] {
+            if use_native_files {
+                if let Ok(frame) = RgbImageFrame::from_file(&rec.image_path) {
+                    flat.extend_from_slice(&vis_enc.frame_to_chw(&frame));
+                    continue;
+                }
+            }
             flat.extend_from_slice(&rec.chw);
         }
-        let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&flat, end - start, infer_dev)?;
+        let (zf, sf, gh, gw) =
+            vis_enc.encode_chw_batch_with_spatial_native(&flat, end - start, infer_dev)?;
         if let Some(vb) = vb_mod {
+            let n_cells = gh * gw;
             let sp_t = Tensor::<3>::from_data(
-                TensorData::new(sf, [end - start, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+                TensorData::new(sf, [end - start, n_cells, SPATIAL_FEAT_DIM]),
                 infer_dev,
             );
-            let out = vb.binder.bind_slots(sp_t);
+            let out = vb.binder.bind_slots_grid(sp_t, gh, gw);
             let pv = out
                 .pooled_anchor
                 .into_data()
@@ -2719,7 +2807,6 @@ fn eval_coco_r10_guard(
                 }
                 img_vecs.push(l2_normalize(&blend));
             }
-            let _ = sp_stride;
         } else {
             for i in 0..(end - start) {
                 img_vecs.push(l2_normalize(&zf[i * dim..(i + 1) * dim]));
@@ -3053,9 +3140,17 @@ pub fn train_m60_vision_bind(
         };
 
     // 1. Pre-encode synthetic Multi-Object train scenes (strictly train seeds 0..900).
+    let (in_h, in_w) = vis_enc.input_hw();
+    let (grid_h, grid_w) = vis_enc.grid_hw();
+    let n_cells = grid_h * grid_w;
+    let sp_stride = n_cells * SPATIAL_FEAT_DIM;
+    println!(
+        "[train-vision-bind] native backbone grid: {}x{} input -> {}x{} ({} cells)",
+        in_h, in_w, grid_h, grid_w, n_cells
+    );
     struct SlotTrainItem {
         z_ref: Vec<f32>,
-        sp_toks: Vec<f32>,
+        sp_toks: Arc<[f32]>,
         count_idx: i32,
         pos_cap: Vec<f32>,
         pos_h1: Vec<f32>,
@@ -3076,7 +3171,8 @@ pub fn train_m60_vision_bind(
         .map(|i| generate_multi_obj_scene(i as u64, 256))
         .collect();
     let syn_frames: Vec<RgbImageFrame> = syn_scenes.iter().map(|s| s.frame.clone()).collect();
-    let (syn_zs, syn_sps) = encode_frames_spatial(&vis_enc, &syn_frames, dim, &infer_dev)?;
+    let (syn_zs, syn_sps_raw) = encode_frames_spatial(&vis_enc, &syn_frames, dim, &infer_dev)?;
+    let syn_sps: Vec<Arc<[f32]>> = syn_sps_raw.into_iter().map(Arc::from).collect();
 
     let mut syn_caps = Vec::with_capacity(n_syn * 12);
     let mut syn_rds = Vec::with_capacity(n_syn * 4);
@@ -3137,7 +3233,7 @@ pub fn train_m60_vision_bind(
     // 2. Real Flickr30k compositional hard-negative pairs (ZERO COCO / ZERO SugarCrepe!).
     //    Reserve up to 1,000 strictly unseen Flickr30k[24_000..25_000] images for `slot_weight` calibration.
     struct CalibPair {
-        sp_toks: Vec<f32>,
+        sp_toks: Arc<[f32]>,
         pos_cap: Vec<f32>,
         pos_h1: Vec<f32>,
         pos_h2: Vec<f32>,
@@ -3163,7 +3259,6 @@ pub fn train_m60_vision_bind(
         &data_root.join("eval").join("coco2017").join("val2017"),
     );
     if let Ok(pv) = PermissiveVisionDataset::load(&ds_root, &coco_hashes) {
-        let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
         let mut all_records = pv.stage2;
         all_records.extend(pv.stage1);
         // Deterministic internal held-out calibration slice (last 10%, capped at 1,000; 0% COCO/SugarCrepe).
@@ -3183,17 +3278,25 @@ pub fn train_m60_vision_bind(
         let nf = all_records.len();
         if nf >= 8 {
             let mut f_zs = Vec::with_capacity(nf);
-            let mut f_sps = Vec::with_capacity(nf);
+            let mut f_sps: Vec<Arc<[f32]>> = Vec::with_capacity(nf);
             for start in (0..nf).step_by(32) {
                 let end = (start + 32).min(nf);
-                let mut chws = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+                let mut chws = Vec::with_capacity((end - start) * 3 * in_h * in_w);
                 for rec in &all_records[start..end] {
-                    chws.extend_from_slice(&rgb_u8_hwc_to_chw(&rec.rgb_u8));
+                    let frame = RgbImageFrame::from_file(&rec.image_path).unwrap_or_else(|_| {
+                        RgbImageFrame {
+                            width: VISION_INPUT_SIZE as u32,
+                            height: VISION_INPUT_SIZE as u32,
+                            rgb: rec.rgb_u8.clone(),
+                        }
+                    });
+                    chws.extend_from_slice(&vis_enc.frame_to_chw(&frame));
                 }
-                let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&chws, end - start, &infer_dev)?;
+                let (zf, sf, _, _) =
+                    vis_enc.encode_chw_batch_with_spatial_native(&chws, end - start, &infer_dev)?;
                 for k in 0..(end - start) {
                     f_zs.push(l2_normalize(&zf[k * dim..(k + 1) * dim]));
-                    f_sps.push(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
+                    f_sps.push(Arc::from(sf[k * sp_stride..(k + 1) * sp_stride].to_vec()));
                 }
             }
             // Collect up to 512 real permissive foveated glimpses paired with frozen hub vectors
@@ -3295,17 +3398,25 @@ pub fn train_m60_vision_bind(
         let nv = calib_records.len();
         if nv >= 8 {
             let mut v_zs = Vec::with_capacity(nv);
-            let mut v_sps = Vec::with_capacity(nv);
+            let mut v_sps: Vec<Arc<[f32]>> = Vec::with_capacity(nv);
             for start in (0..nv).step_by(32) {
                 let end = (start + 32).min(nv);
-                let mut chws = Vec::with_capacity((end - start) * 3 * VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+                let mut chws = Vec::with_capacity((end - start) * 3 * in_h * in_w);
                 for rec in &calib_records[start..end] {
-                    chws.extend_from_slice(&rgb_u8_hwc_to_chw(&rec.rgb_u8));
+                    let frame = RgbImageFrame::from_file(&rec.image_path).unwrap_or_else(|_| {
+                        RgbImageFrame {
+                            width: VISION_INPUT_SIZE as u32,
+                            height: VISION_INPUT_SIZE as u32,
+                            rgb: rec.rgb_u8.clone(),
+                        }
+                    });
+                    chws.extend_from_slice(&vis_enc.frame_to_chw(&frame));
                 }
-                let (zf, sf) = vis_enc.encode_chw_batch_with_spatial(&chws, end - start, &infer_dev)?;
+                let (zf, sf, _, _) =
+                    vis_enc.encode_chw_batch_with_spatial_native(&chws, end - start, &infer_dev)?;
                 for k in 0..(end - start) {
                     v_zs.push(l2_normalize(&zf[k * dim..(k + 1) * dim]));
-                    v_sps.push(sf[k * sp_stride..(k + 1) * sp_stride].to_vec());
+                    v_sps.push(Arc::from(sf[k * sp_stride..(k + 1) * sp_stride].to_vec()));
                 }
             }
             let mut v_rng = cfg.seed ^ 0xCA11_B001;
@@ -3450,7 +3561,6 @@ pub fn train_m60_vision_bind(
     let mut opt_binder = AdamWConfig::new().with_weight_decay(1e-4).init();
     let mut opt_fc = AdamWConfig::new().with_weight_decay(1e-4).init();
     let bs = cfg.batch_size.clamp(8, 48);
-    let sp_stride = CANVAS_CELLS * SPATIAL_FEAT_DIM;
 
     let mut order_slot: Vec<usize> = (0..slot_items.len()).collect();
     let mut order_fovea: Vec<usize> = (0..n_fovea).collect();
@@ -3530,7 +3640,7 @@ pub fn train_m60_vision_bind(
                 }
             }
 
-            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_f, [cn, CANVAS_CELLS, SPATIAL_FEAT_DIM]), &train_dev);
+            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_f, [cn, n_cells, SPATIAL_FEAT_DIM]), &train_dev);
             let zr_t = Tensor::<2>::from_data(TensorData::new(zr_f, [cn, dim]), &train_dev);
             let pc_t = Tensor::<2>::from_data(TensorData::new(pc_f, [cn, dim]), &train_dev);
             let ph1_t = Tensor::<2>::from_data(TensorData::new(ph1_f, [cn, dim]), &train_dev);
@@ -3546,7 +3656,7 @@ pub fn train_m60_vision_bind(
             let syn_m = Tensor::<1>::from_data(TensorData::new(syn_mask, [cn]), &train_dev);
             let real_m = syn_m.clone().mul_scalar(-1.0).add_scalar(1.0);
 
-            let out = model.binder.bind_slots(sp_t);
+            let out = model.binder.bind_slots_grid(sp_t, grid_h, grid_w);
             let s_pos = model.binder.score_slots_and_caption(&out, pc_t, ph1_t, ph2_t, prd_t);
             let s_neg = model.binder.score_slots_and_caption(&out, nc_t, nh1_t, nh2_t, nrd_t);
             // Synthetic scenes: direct slot ranking loss.
@@ -3768,10 +3878,10 @@ pub fn train_m60_vision_bind(
         sp_chk.extend_from_slice(sp);
     }
     let sp_t = Tensor::<3>::from_data(
-        TensorData::new(sp_chk, [check_n, CANVAS_CELLS, SPATIAL_FEAT_DIM]),
+        TensorData::new(sp_chk, [check_n, n_cells, SPATIAL_FEAT_DIM]),
         &infer_dev,
     );
-    let chk_out = valid_mod.binder.bind_slots(sp_t);
+    let chk_out = valid_mod.binder.bind_slots_grid(sp_t, grid_h, grid_w);
     let pv = chk_out
         .pooled_anchor
         .into_data()
@@ -3813,8 +3923,8 @@ pub fn train_m60_vision_bind(
                 nh2_b.extend_from_slice(&p.neg_h2);
                 nrd_b.extend_from_slice(&p.neg_rd);
             }
-            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_b, [cn, CANVAS_CELLS, SPATIAL_FEAT_DIM]), &infer_dev);
-            let slot_out = valid_mod.binder.bind_slots(sp_t);
+            let sp_t = Tensor::<3>::from_data(TensorData::new(sp_b, [cn, n_cells, SPATIAL_FEAT_DIM]), &infer_dev);
+            let slot_out = valid_mod.binder.bind_slots_grid(sp_t, grid_h, grid_w);
             let sp_sc = valid_mod
                 .binder
                 .score_slots_and_caption(
@@ -4085,6 +4195,32 @@ mod tests {
             .try_to_vec::<f32>()
             .expect("pooled_anchor vec");
         assert!(pv.iter().all(|v| v.is_finite()), "pooled_anchor must be finite");
+
+        // Verify native 256x256 -> 16x16 grid binding path as well.
+        let chw256 = vec![0.1f32; 2 * 3 * 256 * 256];
+        let (z256, sp256, gh, gw) = dual
+            .encode_chw_hw_batch_with_spatial(&chw256, 2, 256, 256, &dev)
+            .expect("dual tower 256x256 spatial encode");
+        assert_eq!(z256.len(), 2 * dim);
+        assert_eq!((gh, gw), (16, 16));
+        assert_eq!(sp256.len(), 2 * gh * gw * SPATIAL_FEAT_DIM);
+        let sp256_t = Tensor::<3>::from_data(
+            TensorData::new(sp256, [2, gh * gw, SPATIAL_FEAT_DIM]),
+            &dev,
+        );
+        let out256 = vb.binder.bind_slots_grid(sp256_t, gh, gw);
+        assert_eq!(out256.slots_512d.dims(), [2, VISION_NUM_SLOTS, dim]);
+        assert_eq!(out256.pooled_anchor.dims(), [2, dim]);
+        let pv256 = out256
+            .pooled_anchor
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("pooled_anchor 256 vec");
+        assert!(
+            pv256.iter().all(|v| v.is_finite()),
+            "pooled_anchor 256 must be finite"
+        );
     }
 
     #[test]

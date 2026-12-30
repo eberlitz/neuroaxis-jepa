@@ -1048,8 +1048,15 @@ if torch is not None:
                 last_sink_mask = sink_mask
                 last_masks_full = attn_full
             w_pool = last_masks / (last_masks.sum(dim=2, keepdim=True) + 1e-5)
-            z_map = d16_tok.clamp(0.04, 20.0).reciprocal()
-            obs_xyz = torch.cat([w_pool @ (rx * z_map), w_pool @ (ry * z_map), w_pool @ z_map], dim=2)
+            e_rx = w_pool @ rx
+            e_ry = w_pool @ ry
+            e_u = e_rx * f_px + cx
+            e_v = e_ry * f_px + cy
+            d16_map = d16_tok.transpose(1, 2).reshape(b, 1, GRID_H, GRID_W)
+            d_bil, _ = sample_scalar_map_bilinear(d16_map, e_u, e_v)
+            d_cent = (d_bil * 0.7 + (w_pool @ d16_tok) * 0.3).clamp(0.04, 20.0)
+            z_cent = d_cent.reciprocal()
+            obs_xyz = torch.cat([e_rx * z_cent, e_ry * z_cent, z_cent], dim=2)
             return slots, obs_xyz, last_masks, last_sink_mask, last_masks_full
 
     class SlotPhysicsBlock(nn.Module):
@@ -1294,7 +1301,9 @@ if torch is not None:
             obs_app = w_pool @ patches_tok
             if prior is not None:
                 rot_d = rodrigues_so3(rot_w)
-                coast_xyz = (prior["xyz"] + prior["vel"] - trans_t.unsqueeze(1)) @ rot_d
+                prev_xyz_in_cur = (prior["xyz"] - trans_t.unsqueeze(1)) @ rot_d
+                prev_vel_in_cur = prior["vel"] @ rot_d
+                coast_xyz = prev_xyz_in_cur + prev_vel_in_cur
                 zc = coast_xyz[:, :, 2:3].clamp(0.05, 25.0)
                 f_px = focal_t.clamp(0.35, 3.0).view(b, 1, 1) * float(GRID_H)
                 u_c = coast_xyz[:, :, 0:1] / zc * f_px + (GRID_W - 1.0) * 0.5
@@ -1322,10 +1331,12 @@ if torch is not None:
                 slots = obs_slots * vis + prior["slots"] * iv
                 slot_app = safe_obs_app * vis + prior["slot_app"] * iv
                 xyz = safe_obs_xyz * vis + coast_xyz * iv
-                vel = (prior["vel"] * 0.35 + (safe_obs_xyz - prior["xyz"]) * 0.65) * vis + (prior["vel"] * 0.95) * iv
+                obs_vel = safe_obs_xyz - prev_xyz_in_cur
+                vel = (prev_vel_in_cur * 0.35 + obs_vel * 0.65) * vis + (prev_vel_in_cur * 0.95) * iv
                 prior_pres = prior["pres"]
             else:
                 slots, slot_app, xyz = obs_slots, obs_app, obs_xyz
+                safe_obs_xyz = obs_xyz
                 vel = torch.zeros_like(obs_xyz)
                 learned_vis = torch.ones_like(obs_mass)
                 occ_s = torch.zeros_like(obs_mass)
@@ -1337,7 +1348,7 @@ if torch is not None:
             rad = F.softplus(self.radius_head(slots)).clamp(0.05, 5.0)
             pres = torch.sigmoid(self.presence_head(torch.cat([slots, obs_mass, learned_vis, occ_s, prior_pres], dim=2)))
             st = {
-                "slots": slots, "obs_slots": obs_slots, "slot_app": slot_app, "xyz": xyz, "obs_xyz": obs_xyz,
+                "slots": slots, "obs_slots": obs_slots, "slot_app": slot_app, "xyz": xyz, "obs_xyz": obs_xyz, "safe_obs_xyz": safe_obs_xyz,
                 "obs_masks": obs_masks, "obs_sink_mask": obs_sink_mask, "obs_masks_full": obs_masks_full, "obs_app": obs_app, "obs_mass": obs_mass,
                 "learned_vis": learned_vis, "prior_pres": prior_pres,
                 "vel": vel, "rad": rad, "pres": pres, "occ": occ_s, "h": h_next, "d16": d16, "s16": s16,
@@ -1543,40 +1554,65 @@ if torch is not None:
         if item is None:
             raise RuntimeError(f"failed to load parity clip: {clip_path}")
         rgb = torch.from_numpy(item["rgb"]).unsqueeze(0).to(dev)
-        with torch.no_grad():
-            s1, s2, s3 = vis.forward_dorsal_pyramid(rgb.view(SEQ_LEN, 3, 256, 256))
-            taps = [(s1[i : i + 1], s2[i : i + 1], s3[i : i + 1]) for i in range(SEQ_LEN)]
-            states, poses, d64s = [], [], []
-            for i in range(SEQ_LEN):
-                st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr=(i > 0))
-                states.append(st)
-                poses.append(pt)
-                d64s.append(d64)
-            sw = torch.cat([states[i]["slots"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
-            xw = torch.cat([states[i]["xyz"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
-            vw = torch.cat([states[i]["vel"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
-            pw = torch.cat([poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
-            ps, px, pp, pm8, vm8 = model.predict_next(
-                sw, xw, vw, pw, poses[8],
-                states[7]["d16"], states[8]["d16"], states[8]["s16"],
-                states[7]["slot_app"], taps[7][2], taps[6][2], taps[5][2],
-            )
-            stats = {
-                "clip": Path(clip_path).name,
-                "s1_mean": float(s1.mean()), "s1_std": float(s1.std(unbiased=False)), "s1_abs_max": float(s1.abs().max()),
-                "s2_mean": float(s2.mean()), "s2_std": float(s2.std(unbiased=False)),
-                "s3_mean": float(s3.mean()), "s3_std": float(s3.std(unbiased=False)), "s3_0_0_0": float(s3[0, 0, 0, 0]),
-                "d64_t8_mean": float(d64s[8].mean()), "d64_t8_std": float(d64s[8].std(unbiased=False)), "d64_t8_0": float(d64s[8][0, 0, 0, 0]),
-                "d16_t8_mean": float(states[8]["d16"].mean()), "s16_t8_mean": float(states[8]["s16"].mean()),
-                "pose_t8": [float(x) for x in poses[8][0].cpu().tolist()],
-                "slot_t8_mean": float(states[8]["slots"].mean()), "xyz_t8_mean": float(states[8]["xyz"].mean()),
-                "pm8_mean": float(pm8.mean()), "pm8_std": float(pm8.std(unbiased=False)), "vm8_sum": float(vm8.sum()),
-                "ps8_mean": float(ps.mean()), "px8_mean": float(px.mean()), "pp8_mean": float(pp.mean()),
-                "l1_t8_frustum": float(
-                    ((pm8 - taps[8][2]).abs().mean(dim=1, keepdim=True) * vm8).sum() / vm8.sum().clamp_min(1.0)
-                ),
-            }
-            print("[parity]", json.dumps(stats, indent=2), flush=True)
+        prev_matmul_tf32 = None
+        prev_cudnn_tf32 = None
+        prev_fp32_prec = None
+        prev_cudnn_bench = None
+        prev_cudnn_det = None
+        if dev.type == "cuda":
+            prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+            prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+            prev_fp32_prec = torch.get_float32_matmul_precision()
+            prev_cudnn_bench = torch.backends.cudnn.benchmark
+            prev_cudnn_det = torch.backends.cudnn.deterministic
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+            torch.set_float32_matmul_precision("highest")
+            torch.backends.cudnn.benchmark = False
+            torch.backends.cudnn.deterministic = True
+        try:
+            with torch.no_grad():
+                s1, s2, s3 = vis.forward_dorsal_pyramid(rgb.view(SEQ_LEN, 3, 256, 256))
+                taps = [(s1[i : i + 1], s2[i : i + 1], s3[i : i + 1]) for i in range(SEQ_LEN)]
+                states, poses, d64s = [], [], []
+                for i in range(SEQ_LEN):
+                    st, pt, d64, _ = model.step_persistent(taps[i], taps[i - 1] if i > 0 else None, states[i - 1] if i > 0 else None, use_hr=(i > 0))
+                    states.append(st)
+                    poses.append(pt)
+                    d64s.append(d64)
+                sw = torch.cat([states[i]["slots"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+                xw = torch.cat([states[i]["xyz"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+                vw = torch.cat([states[i]["vel"].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+                pw = torch.cat([poses[i].unsqueeze(1) for i in range(WINDOW_FRAMES)], 1)
+                ps, px, pp, pm8, vm8 = model.predict_next(
+                    sw, xw, vw, pw, poses[8],
+                    states[7]["d16"], states[8]["d16"], states[8]["s16"],
+                    states[7]["slot_app"], taps[7][2], taps[6][2], taps[5][2],
+                )
+                stats = {
+                    "clip": Path(clip_path).name,
+                    "s1_mean": float(s1.mean()), "s1_std": float(s1.std(unbiased=False)), "s1_abs_max": float(s1.abs().max()),
+                    "s2_mean": float(s2.mean()), "s2_std": float(s2.std(unbiased=False)),
+                    "s3_mean": float(s3.mean()), "s3_std": float(s3.std(unbiased=False)), "s3_0_0_0": float(s3[0, 0, 0, 0]),
+                    "d64_t8_mean": float(d64s[8].mean()), "d64_t8_std": float(d64s[8].std(unbiased=False)), "d64_t8_0": float(d64s[8][0, 0, 0, 0]),
+                    "d16_t8_mean": float(states[8]["d16"].mean()), "s16_t8_mean": float(states[8]["s16"].mean()),
+                    "pose_t8": [float(x) for x in poses[8][0].cpu().tolist()],
+                    "slot_t8_mean": float(states[8]["slots"].mean()), "xyz_t8_mean": float(states[8]["xyz"].mean()),
+                    "pm8_mean": float(pm8.mean()), "pm8_std": float(pm8.std(unbiased=False)), "vm8_sum": float(vm8.sum()),
+                    "ps8_mean": float(ps.mean()), "px8_mean": float(px.mean()), "pp8_mean": float(pp.mean()),
+                    "l1_t8_frustum": float(
+                        ((pm8 - taps[8][2]).abs().mean(dim=1, keepdim=True) * vm8).sum() / vm8.sum().clamp_min(1.0)
+                    ),
+                }
+                print("[parity]", json.dumps(stats, indent=2), flush=True)
+        finally:
+            if dev.type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = bool(prev_matmul_tf32)
+                torch.backends.cudnn.allow_tf32 = bool(prev_cudnn_tf32)
+                if prev_fp32_prec is not None:
+                    torch.set_float32_matmul_precision(prev_fp32_prec)
+                torch.backends.cudnn.benchmark = bool(prev_cudnn_bench)
+                torch.backends.cudnn.deterministic = bool(prev_cudnn_det)
 
 
 def main() -> None:
@@ -1867,13 +1903,17 @@ def main() -> None:
                 w_m = vm_f * states[tt]["s16"].float() * fg_w
                 e_pl = ((pm_f - taps[tt][2]).abs().mean(dim=1, keepdim=True) * w_m).sum(dim=(2, 3)) / (w_m.sum(dim=(2, 3)) + 1e-4)
                 # Acceleration-weighted slot & 3D centroid supervision matching Rust trainer.
-                accel_mag = (states[tt]["vel"].float() - states[tt - 1]["vel"].float()).abs().sum(dim=2, keepdim=True).detach()
+                rot_tt = rodrigues_so3(poses_f[tt][:, 3:6].detach())
+                trans_tt = poses_f[tt][:, 0:3].detach().unsqueeze(1)
+                prev_vel_rot = (states[tt - 1]["vel"].float() @ rot_tt).detach()
+                accel_mag = (states[tt]["vel"].float() - prev_vel_rot).abs().sum(dim=2, keepdim=True).detach()
                 accel_w = accel_mag.clamp(0.0, 1.0) * 4.0 + 1.0
                 unocc_t = 1.0 - states[tt]["occ"].float().detach()
                 unocc_w = unocc_t * accel_w
                 slot_tgt = states[tt]["obs_slots"].float().detach() if args.align_obs_targets else states[tt]["slots"].float().detach()
+                safe_gt_x = states[tt]["safe_obs_xyz"].float().detach()
                 slot_l = (((ps_f - slot_tgt).abs().mean(dim=2, keepdim=True)
-                          + (px_f - states[tt]["obs_xyz"].float().detach()).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
+                          + (px_f - safe_gt_x).abs().mean(dim=2, keepdim=True) * 0.65) * unocc_w).mean()
                 if args.align_obs_targets:
                     obs_mass_tt = states[tt]["obs_mass"].float().detach()
                     active_mass_tt = obs_mass_tt.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
@@ -1885,8 +1925,8 @@ def main() -> None:
                 l_roll = l_roll + (e_pl.mean() + 0.70 * slot_l + 0.25 * pres_l) * sw_k
                 if sk == 0:
                     if args.rebound_weight > 0.0:
-                        gt_x = states[tt]["obs_xyz"].float().detach()
-                        lin_x = (states[tt - 1]["xyz"].float() + states[tt - 1]["vel"].float()).detach()
+                        gt_x = safe_gt_x
+                        lin_x = ((states[tt - 1]["xyz"].float() + states[tt - 1]["vel"].float() - trans_tt) @ rot_tt).detach()
                         if args.slot_discovery:
                             rebound_mass_thr = 0.005 if args.null_sink_bias is not None else 0.02
                             contact_mask = (
@@ -1975,15 +2015,14 @@ def main() -> None:
                         h_patch_map = -(a_cond * a_cond.clamp_min(1e-6).log()).sum(dim=1) / log_num_slots
                         m_act_w = m_act.squeeze(1).detach()
                         h_patch = (h_patch_map * m_act_w).sum() / (m_act_w.sum() + 1e-4)
-                        usage_bg = m_t[:, FG_SLOTS:, :].mean(dim=2)
-                        usage_bg_norm = usage_bg / (usage_bg.sum(dim=1, keepdim=True) + 1e-5)
-                        h_usage_bg = -(usage_bg_norm * usage_bg_norm.clamp_min(1e-6).log()).sum(dim=1).mean() / math.log(float(NUM_SLOTS - FG_SLOTS))
-                        usage_fg = m_t[:, :FG_SLOTS, :].mean(dim=2)
-                        fg_sum = usage_fg.sum(dim=1, keepdim=True)
-                        fg_active = (fg_sum.squeeze(1) > 0.005).float()
+                        usage_bg = m_t[:, FG_SLOTS:, :].mean(dim=(0, 2))
+                        usage_bg_norm = usage_bg / (usage_bg.sum(dim=0, keepdim=True) + 1e-5)
+                        h_usage_bg = -(usage_bg_norm * usage_bg_norm.clamp_min(1e-6).log()).sum(dim=0) / math.log(float(NUM_SLOTS - FG_SLOTS))
+                        usage_fg = m_t[:, :FG_SLOTS, :].mean(dim=(0, 2))
+                        fg_sum = usage_fg.sum(dim=0)
+                        fg_active = (fg_sum.detach() > 1e-3).float()
                         usage_fg_norm = usage_fg / (fg_sum + 1e-5)
-                        h_usage_fg_b = -(usage_fg_norm * usage_fg_norm.clamp_min(1e-6).log()).sum(dim=1) / math.log(float(FG_SLOTS))
-                        h_usage_fg = (h_usage_fg_b * fg_active).sum() / fg_active.sum().clamp_min(1.0)
+                        h_usage_fg = (-(usage_fg_norm * usage_fg_norm.clamp_min(1e-6).log()).sum(dim=0) / math.log(float(FG_SLOTS))) * fg_active
                         h_usage = 0.55 * h_usage_bg + 0.45 * h_usage_fg
                         sink_mass_b = sink_f.mean(dim=(1, 2))
                         l_sink_band = (F.relu(0.20 - sink_mass_b) + F.relu(sink_mass_b - 0.55)).mean()
@@ -2042,6 +2081,8 @@ def main() -> None:
                         obs_mass_det = obs_mass_t.detach()
                         active_mass_t = obs_mass_det.sum(dim=1, keepdim=True).clamp(0.20, 1.0)
                         pres_tgt = (obs_mass_det * (25.0 / active_mass_t)).clamp(0.0, 1.0)
+                    elif args.null_sink_bias is not None:
+                        pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.006) * 250.0)
                     else:
                         pres_tgt = torch.sigmoid((obs_mass_t.detach() - 0.018) * 120.0)
                     unocc_m = (1.0 - st_t["occ"].float().detach())
