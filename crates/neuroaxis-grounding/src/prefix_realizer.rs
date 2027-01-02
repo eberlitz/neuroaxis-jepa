@@ -169,6 +169,10 @@ impl RealizerBpeTokenizer {
         &self.merges
     }
 
+    pub fn token_bytes(&self, id: u16) -> Option<&[u8]> {
+        self.id_to_bytes.get(id as usize).map(Vec::as_slice)
+    }
+
     /// Trains a fresh polyglot text + code byte-level BPE tokenizer from `texts`.
     pub fn train_from_texts(texts: &[&str], target_vocab_size: usize) -> Self {
         let vocab_size = target_vocab_size.max(REALIZER_MERGES_BASE_ID as usize);
@@ -698,7 +702,7 @@ pub fn build_1d_rope_cos_sin_table(
     (cos_v, sin_v)
 }
 
-fn build_1d_rope_tensors(
+pub(crate) fn build_1d_rope_tensors(
     start_pos: usize,
     seq_len: usize,
     head_dim: usize,
@@ -715,7 +719,7 @@ fn build_1d_rope_tensors(
     (cos_t, sin_t)
 }
 
-fn apply_split_half_rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
+pub(crate) fn apply_split_half_rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
     let [b, h, l, d] = x.dims();
     let half = d / 2;
     let x1 = x.clone().slice([0..b, 0..h, 0..l, 0..half]);

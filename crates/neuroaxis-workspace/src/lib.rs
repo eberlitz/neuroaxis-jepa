@@ -13,6 +13,7 @@ pub mod code_sandbox;
 pub mod concept_arc_bench;
 pub mod concept_runtime;
 pub mod list_string_bench;
+pub mod wic_v2;
 pub mod object_graph;
 pub mod object_graph_synth;
 pub mod open_visual_bench;

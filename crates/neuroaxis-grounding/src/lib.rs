@@ -8,6 +8,7 @@ pub mod atomic2020_hydrate;
 pub mod bpe;
 pub mod code_lang_spec;
 pub mod contextual_text;
+pub mod contextual_text_v2;
 pub mod eval;
 pub mod features;
 pub mod hydrate;

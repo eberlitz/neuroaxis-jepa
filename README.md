@@ -55,7 +55,7 @@
   │  3-Plane Sensory Encoders + M119 Fusion Hygiene + Detached Detail Bank │
   │  • Vision: 2D-RoPE Dual-Tower (256×256 multi-scale) + 16×16 Fovea      │
   │  • Audio:  Dual-Stream HTS-AT-Tiny (env) + BC-ResNet (speech)          │
-  │  • Text:   3-Layer ContextualTextEncoder + 64d SenseHead + Trigram RRF │
+  │  • Text:   3-Layer ContextualTextEncoder v1 (6L 21M v2 staged: M146-1) │
   └──────────────────────────────────┬─────────────────────────────────────┘
                                      │ 512d concept latents
                                      ▼
@@ -261,6 +261,6 @@ Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MI
 - [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — `ThoughtIR`-first output & Recursive Concept/Abstraction Invention Loop (`D-132`).
 - [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and active/upcoming tracks.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, and pre-training records (`D-127`–`D-173`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, and pre-training records (`D-127`–`D-184`).
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.
