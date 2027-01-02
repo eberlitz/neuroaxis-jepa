@@ -2809,4 +2809,54 @@ mod tests {
         assert_eq!(parsed.arch_cfg.convnext_repeats, [1, 1, 1]);
         assert_eq!(parsed.rgb_mean, None);
     }
+
+    #[test]
+    fn m146_2_v5b_vision_dual_tower_v2_loads_and_outputs_unit_512d() {
+        let ckpt = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints/vision_dual_tower_v2_512d.bpk");
+        if !ckpt.is_file() {
+            return;
+        }
+        let dev = cpu_device();
+        let cfg = VisionDualTowerConfig::m142_looped_v2();
+        let enc = VisionDualTowerEncoder::new_with_config(512, cfg, &dev)
+            .load_checkpoint(&ckpt)
+            .expect("load M146-2 v5b vision_dual_tower_v2_512d.bpk");
+
+        let mut img_v = vec![0.0_f32; 3 * 256 * 256];
+        for c in 0..3usize {
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    img_v[c * 65_536 + y * 256 + x] =
+                        ((y as f32) * 0.05 + (x as f32) * 0.03 + (c as f32) * 0.9).sin() * 0.5;
+                }
+            }
+        }
+        let img = Tensor::<4>::from_data(TensorData::new(img_v, [1, 3, 256, 256]), &dev);
+        let z = enc
+            .forward(img.clone())
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert_eq!(z.len(), 512);
+        assert!(z.iter().all(|v| v.is_finite()), "non-finite z_hub output");
+        let norm: f32 = z.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-3,
+            "expected unit-norm 512d embedding, got {norm}"
+        );
+
+        let pyr = enc.forward_dorsal_pyramid_with_passes(img, 2, 4);
+        assert_eq!(pyr.spatial_16.dims(), [1, 320, 16, 16]);
+        let sp = pyr
+            .spatial_16
+            .try_into_data()
+            .unwrap()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap();
+        assert!(sp.iter().all(|v| v.is_finite()), "non-finite spatial_16 map");
+    }
 }

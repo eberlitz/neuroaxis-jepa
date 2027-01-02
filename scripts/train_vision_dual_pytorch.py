@@ -529,11 +529,17 @@ if torch is not None:
             h = self.gn(self.dw_conv(x))
             h = F.gelu(self.pw_expand(h))
             if self.use_v2:
-                hf = h.float()
-                gx = (hf * hf).sum(dim=(2, 3), keepdim=True).clamp_min(1e-12).sqrt()
-                nx = gx / (gx.mean(dim=1, keepdim=True) + 1e-6)
-                g_out = self.grn_gamma.float() * (hf * nx) + self.grn_beta.float() + hf
-                proj = self.pw_proj(g_out.to(dtype=h.dtype)) * self.layer_scale.to(dtype=h.dtype)
+                # Only the [B, 4C, 1, 1] spatial norm runs in FP32; keep [B, 4C, H, W] in BF16!
+                gx = torch.linalg.vector_norm(
+                    h, ord=2, dim=(2, 3), keepdim=True, dtype=torch.float32
+                ).clamp_min(1e-6)
+                nx = (gx / (gx.mean(dim=1, keepdim=True) + 1e-6)).to(dtype=h.dtype)
+                g_out = torch.addcmul(
+                    h + self.grn_beta.to(dtype=h.dtype),
+                    h * nx,
+                    self.grn_gamma.to(dtype=h.dtype),
+                )
+                proj = self.pw_proj(g_out) * self.layer_scale.to(dtype=h.dtype)
             else:
                 proj = self.pw_proj(h)
             return x + drop_path_fn(proj, self.drop_path, self.training)
@@ -683,11 +689,14 @@ if torch is not None:
             self._rope_cache: Dict[Tuple[int, int, str], Tuple[torch.Tensor, torch.Tensor]] = {}
 
         def _get_rope(self, gh: int, gw: int, device: torch.device):
-            key = (gh, gw, str(device))
-            if key not in self._rope_cache:
-                coords = build_2d_grid_coords(gh, gw)
-                self._rope_cache[key] = build_2d_rope_for_coords(coords, self.head_dim, device)
-            return self._rope_cache[key]
+            fast_key = (gh, gw, device.index if device.type == "cuda" else -1)
+            hit = self._rope_cache.get(fast_key)
+            if hit is not None:
+                return hit
+            coords = build_2d_grid_coords(gh, gw)
+            val = build_2d_rope_for_coords(coords, self.head_dim, device)
+            self._rope_cache[fast_key] = val
+            return val
 
         def forward_tokens_with_grid(
             self, images: torch.Tensor, use_sdpa: bool = True

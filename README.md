@@ -166,14 +166,14 @@ Full system health & perceptual scores from the permissive `M122`–`M141` stack
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
 | **Core Health** | `eval --session data/sessions/live` (`Composite`) | **`100.0 / 100.0`** (`0` quar/prov leaks, `0` license violations) | `95.9s` (`RSS 2,073.1 MiB`) |
-| **Vision-Text** | `COCO val2017` (`eval`, `n=100` / `m120 n=1,000`, `M142-2c` `Looped ConvNeXt V2` `256×256`) | **`R@10 38.0%` (`R@1 9.0%`, `n=100`, `+5.0 pp` vs `33.0%`)** / `m120 n=1,000`: `R@10 7.8%` (`cos 0.153`, `swap_mean 55.8%`) | `41.1 MiB` (`10.76M`, `d=[2,2,3]×r=[1,2,4]`) |
-| **V-L Compositional** | `SugarCrepe` (`eval`, `n=740` unseen / `m120 n=1,700`, `M142-2c`) | **`52.2%` (`+0.54 pp` vs `51.6%`; `replace_att 62.5%`)** / `m120`: `55.1%` (**`swap_mean 55.8%`**) | `41.1 MiB` |
+| **Vision-Text** | `COCO val2017` (`M146-2 v5b` staged `256×256` / live `M142-2c`) | **`R@10 26.0%` (`n=1,000`, `3.33×` vs `7.8%`) / `66.0%` (`n=100`, `+28.0 pp`)** *(live v1: `38.0% / 7.8%`)* | `41.1 MiB` (`10.76M`, `d=[2,2,3]×r=[1,2,4]`) |
+| **V-L Compositional** | `SugarCrepe` (`M146-2 v5b` staged, `sh=49.0%` zero-shortcut / live `M142-2c`) | **`58.0%` (`sw=57.7–59.0%`, `d=+9.0 pp`, `repl_rel 62.4%`)** *(live v1: `52.2%`)* | `41.1 MiB` |
 | **Env. Audio** | `FSD50K val` (permissive, `n=500`) | **`Top-1 57.4%` / `Top-5 71.2%`** (`cos 0.288`) | `31.0 MiB` (`8.13M`, `HTS-AT-Tiny`) |
-| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | `13.3%` / `34.0%` standalone (**`13.5%` / `30.5%`** dual-stream) | `10s` (`bench m117`) |
-| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`89.3%` / `96.5%`** (`m117`: `87.6%`; overlap dual-active `89.0%`) | `11.3 MiB` (`BC-ResNet`) |
+| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | **`46.0%` (`M146-3 v2` staged, `3.4×` vs `13.5%`)** *(live v1: `13.5%` / `30.5%`)* | `38.9 MiB` (`M146-3 v2`) |
+| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`95.5%` (`M146-3 v2` staged)** *(live v1: `89.3%` / `96.5%`)* | `11.3 MiB` (`BC-ResNet`) |
 | **Intuitive Physics** | `IntPhys 2 Main` (`n=394` pairs, `5 fps`) | **`h=1: 52.0%`** (`copy_last 49.0%`, `inertia 48.5%`) | `10.9 MiB` (`2.86M` `SpatialTemporal`) |
-| **Lexical Similarity** | `SimLex-999 EN / PT` | `ρ = 0.492 / 0.471` | `45.87 MiB` VRAM index |
-| **Context WSD** | `WiC dev` (`n=638`) | **`54.7%`** (`pred_T 52.0%`, multi-sense `55.7%`) | `4.1 MiB` (`64d` `SenseHead`) |
+| **Lexical Similarity** | `SimLex-999 EN / PT` | **`ρ = 0.597 / 0.587` (`M146-1 v2` staged)** *(live v1: `0.492 / 0.471`)* | `80.3 MiB` (`21.0M` `v2`) |
+| **Context WSD** | `WiC dev` (`n=638`) | **`66.1%` (`M146-1 v2` staged)** *(live v1: `54.7%`)* | `80.3 MiB` (`21.0M` `v2`) |
 | **Episodic QA** | `FAIR bAbI All-20` (`n=20,000`) | **`99.71%`** (`Core-4 100.0%`, live `92.5%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LongMemEval` (`n=500`) | **`R@5 79.8%`** (`Ans@5 80.4%`, `KU 76.4%`, `TR 72.4%`, `ABS 53.3%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LoCoMo` (`n=1,982`, LLM-free `R@k`*) | **`R@5 57.0%`** (`R@1 34.6%`, `R@10 66.1%`, `Full@5 46.0%`) | `982 KiB` trigram (`20 µs/q`) |
