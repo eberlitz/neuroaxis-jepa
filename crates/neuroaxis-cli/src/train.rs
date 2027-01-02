@@ -12,7 +12,7 @@ use neuroaxis_core::{
 };
 use neuroaxis_grounding::eval::{encode_concepts_matrix, query_free_text_top_k};
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
+    ConceptualGroundingModel, ContextualTextV2Handle,
     DEFAULT_INTERACTIVE_CONCEPTS, GroundingTrainConfig, SelectedLexicon,
     VISUAL_GROUNDING_IMAGE_BYTES, VisualGroundingSplit,
     encode_raw_glosses_matrix, evaluate_grounding, hydrate_grounded_memory,
@@ -23,7 +23,7 @@ use neuroaxis_memory::seed_english_lexicon;
 use neuroaxis_workspace::{
     ActiveInferencePolicy, AudioClassSample,
     CoAlignConfig, CognitiveEngine,
-    ContextualTextTrainConfig, EncoderTrainConfig,
+    EncoderTrainConfig,
     Esc50Dataset, HostOutputRouterCache, JepaTrainConfig, NUM_SPECIALISTS,
     NeuralAudioEncoder, NeuralVisionEncoder, OutputRouterConfig, OutputRouterModule,
     PolicyConfig, PolicyTrainConfig,
@@ -32,14 +32,12 @@ use neuroaxis_workspace::{
     WorkspaceConfig, WorkspaceModel, WorldEpisode,
     build_narrative_episodes, build_policy_training_dataset,
     build_rim_training_episodes, build_router_training_dataset,
-    calibrate_contextual_text_encoder,
     evaluate_active_inference_policy,
     evaluate_output_router, evaluate_persistence_probe,
     evaluate_router_counterfactual,
     evaluate_world_model, evaluate_zero_shot_generalization,
     load_live_session,
-    train_active_inference_policy, train_contextual_text_encoder,
-    train_contextual_text_long_context, train_jepa_bptt,
+    train_active_inference_policy, train_jepa_bptt,
     train_output_router, train_rim_specialists,
     zero_shot_unseen_test_frames,
 };
@@ -524,17 +522,7 @@ pub(crate) fn run_train_jepa(args: &[String]) -> Result<(), String> {
     }
 
     let (train_episodes, val_episodes) = if core_v3 {
-        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", DEFAULT_CONCEPT_DIM));
-        let frozen_ctx = if ctx_path.is_file() {
-            ContextualTextEncoder::new(
-                &ContextualTextConfig::for_dim(DEFAULT_CONCEPT_DIM),
-                &infer_device,
-            )
-            .load_checkpoint(&ctx_path)
-            .ok()
-        } else {
-            None
-        };
+        let frozen_ctx = ContextualTextV2Handle::load_from_checkpoint_dir(&ckpt_dir, &infer_device).ok();
         let word_lookup = neuroaxis_workspace::build_word_embedding_lookup(&mem);
         neuroaxis_workspace::build_core_v3_episodes(
             &mem,
@@ -2107,185 +2095,12 @@ pub(crate) fn run_train_language(args: &[String]) -> Result<(), String> {
 }
 
 
-pub(crate) fn run_train_text_encoder(args: &[String]) -> Result<(), String> {
-    let mut cfg = ContextualTextTrainConfig::default();
-    let mut long_cfg = neuroaxis_workspace::LongContextTextTrainConfig::default();
-    let mut long_context = false;
-    let mut data_root = default_data_root();
-    let mut out_dir_opt: Option<PathBuf> = None;
-    let mut calibrate_only = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--calibrate-only" => calibrate_only = true,
-            "--long-context" => long_context = true,
-            "--epochs" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    long_cfg.epochs = v.parse().map_err(|_| format!("invalid --epochs '{v}'"))?;
-                }
-            }
-            "--batch-size" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    long_cfg.batch_size = v.parse().map_err(|_| format!("invalid --batch-size '{v}'"))?;
-                }
-            }
-            "--lr" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    long_cfg.lr = v.parse().map_err(|_| format!("invalid --lr '{v}'"))?;
-                }
-            }
-            "--lambda-anchor" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    long_cfg.lambda_anchor =
-                        v.parse().map_err(|_| format!("invalid --lambda-anchor '{v}'"))?;
-                }
-            }
-            "--stage1-epochs" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.stage1_epochs = v.parse().map_err(|_| format!("invalid --stage1-epochs '{v}'"))?;
-                }
-            }
-            "--stage2-epochs" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.stage2_epochs = v.parse().map_err(|_| format!("invalid --stage2-epochs '{v}'"))?;
-                }
-            }
-            "--max-jepa" | "--max-wiki" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.max_wiki_sents = v.parse().map_err(|_| format!("invalid --max-wiki '{v}'"))?;
-                }
-            }
-            "--max-vision-captions" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.max_vision_captions = v
-                        .parse()
-                        .map_err(|_| format!("invalid --max-vision-captions '{v}'"))?;
-                }
-            }
-            "--out-dir" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    out_dir_opt = Some(PathBuf::from(v));
-                }
-            }
-            "--max-gloss" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    cfg.max_glosses = v.parse().map_err(|_| format!("invalid --max-gloss '{v}'"))?;
-                }
-            }
-            "--data-root" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    data_root = PathBuf::from(v);
-                }
-            }
-            other => return Err(format!("unknown option for train-text-encoder: '{other}'")),
-        }
-        i += 1;
-    }
-
-    let device = Device::default();
-    let infer_device = device.clone().without_autodiff();
-    let ckpt_dir = out_dir_opt.unwrap_or_else(|| data_root.join("checkpoints"));
-    fs::create_dir_all(&ckpt_dir)
-        .map_err(|e| format!("failed creating out-dir '{}': {e}", ckpt_dir.display()))?;
-    let datasets_root = neuroaxis_ingest::resolve_train_dir(&data_root);
-    let session_dir = data_root.join("sessions").join("live");
-    let memory = if let Some((mem, _)) = load_live_session(&session_dir)
-        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
-    {
-        println!(
-            "Loaded specialized live session memory ({} concepts) for M41 text training.",
-            mem.concept_count()
-        );
-        mem
-    } else {
-        let grounding_ckpt = ckpt_dir.join(ckpt_name("grounding", cfg.dim));
-        let (mem, _) = load_or_hydrate_cached_memory(
-            &data_root.join("cache"),
-            &grounding_ckpt,
-            DEFAULT_INTERACTIVE_CONCEPTS,
-            &infer_device,
-        )
-        .map_err(|e| format!("failed hydrating cached memory: {e}"))?;
-        mem
-    };
-    if calibrate_only {
-        println!(
-            "=== M41: Calibrating Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
-            cfg.dim, device
-        );
-        let meta = calibrate_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, cfg.dim, &device)
-            .map_err(|e| format!("calibrate-only failed: {e}"))?;
-        println!(
-            "Summary: anchor_cos={:.4} | wic_thr={:.4} | wiki_calib={:.1}% | flickr_val_5way={:.1}% | ground_blend={:.2} | jepa_w={:.2}",
-            meta.anchor_cos,
-            meta.wic_same_threshold,
-            meta.wiki_calib_acc * 100.0,
-            meta.flickr_val_negclip_acc * 100.0,
-            meta.sugarcrepe_ground_blend,
-            meta.sugarcrepe_jepa_weight
-        );
-        return Ok(());
-    }
-    if long_context {
-        println!(
-            "=== M56: Additive Long-Context (128-token) ContextualTextEncoder ({}d) on {:?} ===",
-            long_cfg.dim, device
-        );
-        let report = train_contextual_text_long_context(
-            &memory,
-            &datasets_root,
-            &ckpt_dir,
-            &long_cfg,
-            &device,
-        )
-        .map_err(|e| format!("train-text-encoder --long-context failed: {e}"))?;
-        println!(
-            "\nSummary [M56]: jepa={} (cn_chains={}) | yarowsky={} | anchors={} | loss={:.4} | anchor_cos(sent={:.4}, vis={:.4}, tok={:.4}) | wic_thr={:.4} ({:.1}s)",
-            report.long_jepa_samples,
-            report.cn_chain_samples,
-            report.long_yarowsky_triplets,
-            report.anchor_samples,
-            report.final_loss,
-            report.anchor_sent_cos,
-            report.anchor_vis_cos,
-            report.anchor_tok_cos,
-            report.meta.wic_same_threshold,
-            report.elapsed_secs
-        );
-        return Ok(());
-    }
-    println!(
-        "=== M41: Training Plane-1 ContextualTextEncoder ({}d) on {:?} ===",
-        cfg.dim, device
-    );
-    let report = train_contextual_text_encoder(&memory, &datasets_root, &ckpt_dir, &cfg, &device)
-        .map_err(|e| format!("train-text-encoder failed: {e}"))?;
-    println!(
-        "\nSummary: jepa_samples={} | gloss_samples={} | flickr_images={} | calib_pairs={} | s1_loss={:.4} | s2_loss={:.4} | anchor_cos={:.4} | wic_thr={:.4} ({:.1}s)",
-        report.text_jepa_samples,
-        report.gloss_samples,
-        report.flickr_images,
-        report.calib_pairs,
-        report.final_s1_loss,
-        report.final_s2_loss,
-        report.anchor_cos,
-        report.meta.wic_same_threshold,
-        report.elapsed_secs
-    );
-    Ok(())
+pub(crate) fn run_train_text_encoder(_args: &[String]) -> Result<(), String> {
+    Err(
+        "Legacy v1 hash-bucket text-encoder trainer was deleted in M146-4. Use scripts/train_contextual_text_v2_pytorch.py (ContextualTextEncoderV2, 16k BPE, RoPE)."
+            .to_string(),
+    )
 }
-
 
 pub(crate) fn run_train_robotics(args: &[String]) -> Result<(), String> {
     use neuroaxis_workspace::{RoboticsTrainConfig, train_robotics_world_model};
@@ -2535,114 +2350,6 @@ pub(crate) fn run_train_plausibility(args: &[String]) -> Result<(), String> {
 
 
 /// Milestone 118: `64d` late-interaction text sense head over the frozen contextual encoder.
-pub(crate) fn run_train_sense_head(args: &[String]) -> Result<(), String> {
-    use neuroaxis_ingest::OpenWordNetPt;
-    use neuroaxis_workspace::{SENSE_HEAD_CKPT, SenseHeadTrainConfig, train_sense_head};
-
-    let mut cfg = SenseHeadTrainConfig::default();
-    cfg.epochs = parse_usize_flag(args, "--epochs", cfg.epochs)?;
-    cfg.max_dialogue_pairs =
-        parse_usize_flag(args, "--max-dialogue-pairs", cfg.max_dialogue_pairs)?;
-    cfg.include_pt = !args.iter().any(|a| a == "--no-pt");
-    cfg.joint_backbone = args.iter().any(|a| a == "--joint-backbone");
-    let data_root = parse_string_flag(args, "--data-root")?
-        .map_or_else(default_data_root, PathBuf::from);
-    cfg.data_root = Some(data_root.clone());
-    let session_dir = data_root.join("sessions").join("live");
-    let (memory, _) = load_live_session(&session_dir)
-        .map_err(|e| format!("failed loading live session '{}': {e}", session_dir.display()))?
-        .ok_or_else(|| {
-            format!(
-                "train sense-head reads word vectors from a live session; none at '{}'",
-                session_dir.display()
-            )
-        })?;
-    let wn_dir = data_root.join("cache/wordnet30");
-    let wn = WordNetCorpus::load_from_dir(&wn_dir).map_err(|e| {
-        format!("failed loading WordNet '{}' (fetched by `train grounding`): {e}", wn_dir.display())
-    })?;
-    let own_pt = if cfg.include_pt {
-        let pt_tab = neuroaxis_ingest::resolve_train_dir(&data_root)
-            .join("wordnet_pt/wn-data-por.tab");
-        Some(OpenWordNetPt::load(&pt_tab).map_err(|e| {
-            format!("failed loading verified CC-BY-4.0 '{}' (pass --no-pt to skip): {e}", pt_tab.display())
-        })?)
-    } else {
-        None
-    };
-    let out_dir = parse_string_flag(args, "--out-dir")?
-        .map_or_else(|| data_root.join("checkpoints_m118"), PathBuf::from);
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("failed creating '{}': {e}", out_dir.display()))?;
-    let (device, adapter_desc) = init_gpu_device()?;
-    print_hardware_report(&adapter_desc);
-    println!(
-        "=== M118: training {SENSE_HEAD_CKPT} ({} synsets, include_pt={}, joint_backbone={}) ===",
-        wn.synsets.len(),
-        cfg.include_pt,
-        cfg.joint_backbone
-    );
-    let upstream_ckpt_dir = if out_dir.join("contextual_text_512d.bpk").is_file() {
-        out_dir.clone()
-    } else {
-        data_root.join("checkpoints")
-    };
-    let rep = train_sense_head(&memory, &wn, own_pt.as_ref(), &upstream_ckpt_dir, &out_dir, &cfg, &device)
-        .map_err(|e| format!("train sense-head failed: {e}"))?;
-    println!(
-        "Summary: gloss={} (pt={}) ctx_gloss={} ctx_sent={} dialogue={} val={} | dropped_wic=(exact={}, 5g={}) eval_overlap=({}, {}) | loss={:.4} ({:.1}s)",
-        rep.train_pairs,
-        rep.pt_pairs,
-        rep.ctx_gloss_pairs,
-        rep.ctx_sent_pairs,
-        rep.dialogue_pairs,
-        rep.val_pairs,
-        rep.dropped_wic_exact,
-        rep.dropped_wic_5gram,
-        rep.wic_dev_exact_overlap,
-        rep.wic_dev_5gram_overlap,
-        rep.mean_loss,
-        rep.elapsed_secs
-    );
-    for (name, v) in [
-        ("mean-pooled 512d", rep.val_mean_pooled),
-        ("raw MaxSim 512d", rep.val_raw_maxsim),
-        ("sense head 64d", rep.val_sense_head),
-    ] {
-        println!("  {name:<17} R@1={:.1}% | own sense over sibling={:.1}%", v.r1 * 100.0, v.sibling_acc * 100.0);
-    }
-    println!(
-        "Contextual WSD (val_keys n={}): 512d={:.1}% | 64d={:.1}% | blend={:.1}% (alpha={:.2}) | align=(mean512={:.5}, std512={:.5}, mean64={:.5}, std64={:.5})",
-        rep.ctx_align.val_pairs,
-        rep.ctx_align.wsd_acc_512d * 100.0,
-        rep.ctx_align.wsd_acc_64d * 100.0,
-        rep.ctx_align.wsd_acc_blend * 100.0,
-        rep.ctx_align.best_alpha,
-        rep.ctx_align.mean_512,
-        rep.ctx_align.std_512,
-        rep.ctx_align.mean_64,
-        rep.ctx_align.std_64,
-    );
-    if let Some(rc) = rep.rrf_calib {
-        println!(
-            "RRF Calibration (oasst1 short n={}, long n={}): dense(sR1={:.1}%, sR5={:.1}%, lR5={:.1}%) -> best(w_d={:.2}, w_tri={:.2}, w_ms={:.2} | sR1={:.1}%, sR5={:.1}%, lR5={:.1}%)",
-            rc.short_queries,
-            rc.long_queries,
-            rc.dense_short_r1 * 100.0,
-            rc.dense_short_r5 * 100.0,
-            rc.dense_long_r5 * 100.0,
-            rc.best_w_dense,
-            rc.best_w_trigram,
-            rc.best_w_maxsim,
-            rc.best_short_r1 * 100.0,
-            rc.best_short_r5 * 100.0,
-            rc.best_long_r5 * 100.0,
-        );
-    }
-    println!("Saved {} (opt-in: copy it into data/checkpoints/ to enable)", out_dir.join(SENSE_HEAD_CKPT).display());
-    Ok(())
-}
-
 pub(crate) fn run_train_jepa_geom_cli(args: &[String]) -> Result<(), String> {
     let data_root = parse_optional_path_flag(args, "--data-root")?.unwrap_or_else(default_data_root);
     let epochs = parse_usize_flag(args, "--epochs", 12)?;

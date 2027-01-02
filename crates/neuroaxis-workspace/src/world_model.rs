@@ -1968,7 +1968,7 @@ pub fn build_core_v3_episodes(
     memory: &AssociativeMemory,
     mut train_eps: Vec<WorldEpisode>,
     mut val_eps: Vec<WorldEpisode>,
-    contextual_text: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+    contextual_text: Option<&neuroaxis_grounding::ContextualTextV2Handle>,
     word_lookup: Option<&std::collections::HashMap<String, Vec<f32>>>,
     ckpt_dir: &std::path::Path,
     dim: usize,
@@ -2102,7 +2102,7 @@ pub fn build_core_v3_episodes(
             let pairs_per_ep = (ep_len / 2).max(2);
             if pairs.len() >= pairs_per_ep * 4 {
                 let infer_dev = device.clone().without_autodiff();
-                let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
+                let _lut = word_lookup;
                 let mut p_toks_all = Vec::with_capacity(pairs.len());
                 let mut p_vecs_all = Vec::with_capacity(pairs.len());
                 let mut t_vecs_all = Vec::with_capacity(pairs.len());
@@ -2110,13 +2110,25 @@ pub fn build_core_v3_episodes(
                 for ch in pairs.chunks(128) {
                     let ps: Vec<String> = ch.iter().map(|(p, _)| p.clone()).collect();
                     let ts: Vec<String> = ch.iter().map(|(_, t)| t.clone()).collect();
+                    let mut pt_ok = true;
+                    let mut pt_batch: Vec<Vec<(String, Vec<f32>)>> = Vec::with_capacity(ps.len());
+                    for p_str in &ps {
+                        let words: Vec<String> = p_str.split_whitespace().map(str::to_string).collect();
+                        match ctx_enc.encode_token_embeddings(&words, &infer_dev) {
+                            Ok(tv) => pt_batch.push(tv),
+                            Err(_) => {
+                                pt_ok = false;
+                                break;
+                            }
+                        }
+                    }
                     match (
-                        ctx_enc.encode_token_embeddings_with_lookup(&ps, false, lut, &infer_dev),
-                        ctx_enc.encode_sentences_with_lookup(&ps, lut, &infer_dev),
-                        ctx_enc.encode_sentences_with_lookup(&ts, lut, &infer_dev),
+                        pt_ok,
+                        ctx_enc.encode_sentences_owned(&ps, false, &infer_dev),
+                        ctx_enc.encode_sentences_owned(&ts, false, &infer_dev),
                     ) {
-                        (Ok(pt), Ok(pv), Ok(tv)) => {
-                            p_toks_all.extend(pt);
+                        (true, Ok(pv), Ok(tv)) => {
+                            p_toks_all.extend(pt_batch);
                             p_vecs_all.extend(pv);
                             t_vecs_all.extend(tv);
                         }
@@ -2971,10 +2983,17 @@ mod tests {
         let tgt_t = Tensor::<2>::from_data(TensorData::new(tgt_flat, [b, 32]), &device);
         let mask_t = Tensor::<2>::ones([b, 1], &device);
 
-        for step in 0..160u64 {
+        for step in 0..200u64 {
             let slots = Tensor::<3>::zeros([b, 16, 32], &device);
             let out = model.forward_step_batched_with_action(slots, cue_t.clone(), mem_t.clone(), None);
             let nb = model.num_branches();
+            let noise_a = deterministic_gaussian_noise(
+                4001 + step,
+                b,
+                nb,
+                crate::model::CHANCE_NOISE_DIM,
+                &device,
+            );
             let noise_b = deterministic_gaussian_noise(
                 9001 + step,
                 b,
@@ -2982,9 +3001,11 @@ mod tests {
                 crate::model::CHANCE_NOISE_DIM,
                 &device,
             );
+            let (_, _, b1, _, _, _, _, _) =
+                model.predict_mixture_chance(&out.next_slots, 1.0, Some(&noise_a));
             let (_, _, b2, _, _, _, _, _) =
                 model.predict_mixture_chance(&out.next_slots, 1.0, Some(&noise_b));
-            let samples = Tensor::cat(vec![out.pred_branches, b2], 1);
+            let samples = Tensor::cat(vec![b1, b2], 1);
             let half_pi = out.branch_pi.clone().mul_scalar(0.5);
             let weights = Tensor::cat(vec![half_pi.clone(), half_pi], 1);
             let (loss, _) = compute_mixture_variogram_energy_score_loss(
@@ -2997,7 +3018,8 @@ mod tests {
                 None,
             );
             let gp = GradientsParams::from_grads(loss.backward(), &model);
-            model = opt.step(0.012, model, gp);
+            let lr = 0.012 * (1.0 - 0.8 * (step as f64 / 200.0));
+            model = opt.step(lr, model, gp);
         }
 
         let valid = model.valid();

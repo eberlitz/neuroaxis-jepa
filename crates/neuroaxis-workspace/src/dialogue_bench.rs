@@ -804,12 +804,13 @@ fn evaluate_noisy_dialogue_bench_inner(
     } else {
         None
     };
-    let ctx_path = Path::new("data/checkpoints/contextual_text_512d.bpk");
-    let ctx_enc = if wernicke_opt.is_some() && ctx_path.is_file() {
-        let ec = neuroaxis_grounding::ContextualTextConfig::for_dim(512);
-        neuroaxis_grounding::ContextualTextEncoder::new(&ec, &device)
-            .load_checkpoint(ctx_path)
-            .ok()
+    let ctx_path = Path::new("data/checkpoints/contextual_text_v2_512d.bpk");
+    let bpe_path = Path::new("data/checkpoints/thought_realizer_bpe.json");
+    let ctx_enc = if wernicke_opt.is_some() && ctx_path.is_file() && bpe_path.is_file() {
+        neuroaxis_grounding::ContextualTextV2Handle::load_from_ckpt_and_bpe(
+            ctx_path, bpe_path, &device,
+        )
+        .ok()
     } else {
         None
     };

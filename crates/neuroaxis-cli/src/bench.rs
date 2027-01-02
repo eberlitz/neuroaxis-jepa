@@ -11,7 +11,7 @@ use neuroaxis_core::{
     blend_unit_vecs, cosine_similarity, deterministic_unit_vec, stable_hash,
 };
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder,
+    ConceptualGroundingModel, ContextualTextV2Handle,
     DEFAULT_INTERACTIVE_CONCEPTS, SelectedLexicon, hydrate_grounded_memory,
     load_or_hydrate_cached_memory,
 };
@@ -1248,24 +1248,12 @@ pub(crate) fn run_core_v3_bench(_args: &[String]) -> Result<(), String> {
     }
 
     // [4] Suite J Deliberation Depth Ablation (T=1 vs T=4 vs T=6)
-    let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
-    let ctx_meta_path = ckpt_dir.join(format!("contextual_text_{dim}d.meta.json"));
-    if ctx_path.is_file() && bench_dir.is_dir() {
-        if let Ok(ctx_enc) = ContextualTextEncoder::new(
-            &ContextualTextConfig::for_dim(dim),
-            &infer_dev,
-        )
-        .load_checkpoint(&ctx_path)
-        {
-            let meta = fs::read_to_string(&ctx_meta_path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<neuroaxis_grounding::ContextualTextMeta>(&s).ok())
-                .unwrap_or_default();
-            let ctx_pair = (ctx_enc, meta);
+    if bench_dir.is_dir() {
+        if let Ok(ctx_enc) = ContextualTextV2Handle::load_from_checkpoint_dir(&ckpt_dir, &infer_dev) {
             let wl = build_word_embedding_lookup(&memory);
             let ab = evaluate_mcq_deliberation_depth_ablation(
                 &bench_dir,
-                Some(&ctx_pair),
+                Some(&ctx_enc),
                 Some(&wl),
                 &v3_model,
                 &infer_dev,
@@ -1524,40 +1512,28 @@ fn run_bench_live_inference(
         }
     }
 
-    // 2. ContextualTextEncoder (`B=1` single live chat utterance)
+    // 2. ContextualTextV2Handle (`B=1` single live chat utterance)
     {
-        let ctx_path = ckpt_dir.join(ckpt_name("contextual_text", dim));
-        let ctx_g = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &gpu)
-            .load_checkpoint(&ctx_path)
-            .map_err(|e| format!("ctx gpu load: {e}"))?;
-        let ctx_c = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &cpu)
-            .load_checkpoint(&ctx_path)
-            .map_err(|e| format!("ctx cpu load: {e}"))?;
-        let sent = vec!["What happens when warm moist air rises over a cold mountain?".to_string()];
-        let no_lex = |_w: &str| -> Option<&[f32]> { None };
+        let ctx_g = ContextualTextV2Handle::load_from_checkpoint_dir(&ckpt_dir, &gpu)
+            .map_err(|e| format!("ctx_v2 gpu load: {e}"))?;
+        let ctx_c = ctx_g.to_device(&cpu);
+        let sent = "What happens when warm moist air rises over a cold mountain?";
         let mut times = Vec::with_capacity(n_it);
         let mut last_g = Vec::new();
         for it in 0..(n_warm + n_it) {
             let t0 = std::time::Instant::now();
-            let v = ctx_g
-                .encode_sentences_with_lookup(&sent, no_lex, &gpu)
-                .map_err(|e| e.to_string())?;
+            let v = ctx_g.encode_sentence(sent, &gpu).map_err(|e| e.to_string())?;
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
             if it >= n_warm {
                 times.push(dt);
             }
-            last_g = v.into_iter().next().unwrap_or_default();
+            last_g = v;
         }
-        let c_vec = ctx_c
-            .encode_sentences_with_lookup(&sent, no_lex, &cpu)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let c_vec = ctx_c.encode_sentence(sent, &cpu).map_err(|e| e.to_string())?;
         let (cos, err, fin) = vec_parity(&last_g, &c_vec);
         let (mean, p50, p95) = summarize(&times);
         println!(
-            "  ContextualText B=1:      mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
+            "  ContextualTextV2 B=1:    mean={mean:6.2}ms | p50={p50:6.2} | p95={p95:6.2} | cos={cos:.6} max_err={err:.5} finite={fin}"
         );
     }
 

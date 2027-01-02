@@ -2822,13 +2822,6 @@ pub(crate) fn run_eval(args: &[String]) -> Result<(), String> {
         include_extended: !skip_extended,
         include_frontier: !skip_frontier,
         text_multiview: !args.iter().any(|a| a == "--no-text-multiview"),
-        use_sense_head: if args.iter().any(|a| a == "--sense-head") {
-            true
-        } else if args.iter().any(|a| a == "--no-sense-head") {
-            false
-        } else {
-            EvalConfig::default().use_sense_head
-        },
         plan_steps,
         data_root: data_root.clone(),
         benchmarks_dir,

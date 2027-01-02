@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use burn::module::Param;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig};
@@ -282,7 +283,7 @@ pub fn make_single_mask_span(
     }
 }
 
-fn pad_sequences_u16(seqs: &[Vec<u16>], max_len: usize) -> (Vec<i32>, usize) {
+pub fn pad_sequences_u16(seqs: &[Vec<u16>], max_len: usize) -> (Vec<i32>, usize) {
     let l = seqs
         .iter()
         .map(|s| s.len())
@@ -300,7 +301,7 @@ fn pad_sequences_u16(seqs: &[Vec<u16>], max_len: usize) -> (Vec<i32>, usize) {
     (flat, l)
 }
 
-fn apply_abtt_vec(vec: &mut [f32], mean: &[f32], pcs: &[Vec<f32>]) {
+pub fn apply_abtt_vec(vec: &mut [f32], mean: &[f32], pcs: &[Vec<f32>]) {
     if mean.len() == vec.len() {
         for (x, &m) in vec.iter_mut().zip(mean.iter()) {
             *x -= m;
@@ -409,15 +410,15 @@ pub struct ContextualTextEncoderV2 {
     vis_proj: Linear,
     tok_tap_norm: RealizerRmsNorm,
     tok_proj: Linear,
-    vocab_size: usize,
-    d_model: usize,
-    n_layers: usize,
-    n_heads: usize,
-    head_dim: usize,
-    d_ff: usize,
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub d_ff: usize,
     dim: usize,
     max_seq_len: usize,
-    rope_theta: f32,
+    pub rope_theta: f32,
 }
 
 impl ContextualTextEncoderV2 {
@@ -454,7 +455,7 @@ impl ContextualTextEncoderV2 {
         self.max_seq_len
     }
 
-    fn forward_hidden_all(&self, input_ids: Tensor<2, Int>) -> (Tensor<3>, Tensor<3>, Tensor<2>) {
+    pub fn forward_hidden_all(&self, input_ids: Tensor<2, Int>) -> (Tensor<3>, Tensor<3>, Tensor<2>) {
         let [b, l] = input_ids.dims();
         let device = input_ids.device();
         let pad_valid = input_ids
@@ -493,7 +494,7 @@ impl ContextualTextEncoderV2 {
         (h_final, h_tok, pad_valid)
     }
 
-    fn project_tok(&self, pooled: Tensor<2>) -> Tensor<2> {
+    pub fn project_tok(&self, pooled: Tensor<2>) -> Tensor<2> {
         l2_normalize_rows(self.tok_proj.forward(pooled), self.dim)
     }
 
@@ -892,6 +893,146 @@ impl ContextualTextEncoderV2 {
             )));
         }
         Ok(self)
+    }
+}
+
+/// Clean non-Module runtime handle bundling [`ContextualTextEncoderV2`], its invertible
+/// [`RealizerBpeTokenizer`], and [`ContextualTextV2Meta`] (ABTT + calibrated WiC weights).
+#[derive(Clone, Debug)]
+pub struct ContextualTextV2Handle {
+    pub encoder: ContextualTextEncoderV2,
+    pub tokenizer: Arc<RealizerBpeTokenizer>,
+    pub meta: ContextualTextV2Meta,
+}
+
+impl ContextualTextV2Handle {
+    pub const DEFAULT_CKPT_NAME: &'static str = "contextual_text_v2_512d.bpk";
+    pub const DEFAULT_BPE_NAME: &'static str = "thought_realizer_bpe.json";
+
+    pub fn new(
+        encoder: ContextualTextEncoderV2,
+        tokenizer: Arc<RealizerBpeTokenizer>,
+        meta: ContextualTextV2Meta,
+    ) -> Self {
+        Self {
+            encoder,
+            tokenizer,
+            meta,
+        }
+    }
+
+    pub fn load_from_checkpoint_dir(ckpt_dir: &Path, device: &Device) -> Result<Self, GroundingError> {
+        let ckpt_path = ckpt_dir.join(Self::DEFAULT_CKPT_NAME);
+        Self::load_from_ckpt_and_bpe(&ckpt_path, &ckpt_dir.join(Self::DEFAULT_BPE_NAME), device)
+    }
+
+    pub fn load_from_ckpt_and_bpe(
+        ckpt_path: &Path,
+        bpe_path: &Path,
+        device: &Device,
+    ) -> Result<Self, GroundingError> {
+        let meta_path = contextual_text_v2_meta_path(ckpt_path);
+        let meta = if meta_path.is_file() {
+            ContextualTextV2Meta::load_json(&meta_path)?
+        } else {
+            ContextualTextV2Meta::default()
+        };
+        let tokenizer = Arc::new(RealizerBpeTokenizer::load_json(bpe_path)?);
+        let cfg = ContextualTextV2Config::default();
+        let encoder = ContextualTextEncoderV2::load_checkpoint(&cfg, ckpt_path, device)?;
+        Ok(Self {
+            encoder,
+            tokenizer,
+            meta,
+        })
+    }
+
+    pub fn dim(&self) -> usize {
+        self.encoder.dim()
+    }
+
+    pub fn to_device(&self, device: &Device) -> Self {
+        Self {
+            encoder: self.encoder.clone().valid().to_device(device),
+            tokenizer: Arc::clone(&self.tokenizer),
+            meta: self.meta.clone(),
+        }
+    }
+
+    pub fn abtt_sent(&self) -> Option<(&[f32], &[Vec<f32>])> {
+        if self.meta.abtt_k > 0
+            && self.meta.abtt_sent_mean.len() == self.encoder.dim()
+            && !self.meta.abtt_sent_pcs.is_empty()
+        {
+            Some((&self.meta.abtt_sent_mean, &self.meta.abtt_sent_pcs))
+        } else {
+            None
+        }
+    }
+
+    pub fn abtt_tok(&self) -> Option<(&[f32], &[Vec<f32>])> {
+        if self.meta.abtt_k > 0
+            && self.meta.abtt_tok_mean.len() == self.encoder.dim()
+            && !self.meta.abtt_tok_pcs.is_empty()
+        {
+            Some((&self.meta.abtt_tok_mean, &self.meta.abtt_tok_pcs))
+        } else {
+            None
+        }
+    }
+
+    pub fn encode_sentences(
+        &self,
+        texts: &[&str],
+        device: &Device,
+    ) -> Result<Vec<Vec<f32>>, GroundingError> {
+        let owned: Vec<String> = texts.iter().map(|s| (*s).to_string()).collect();
+        self.encoder
+            .encode_sentences_raw(&self.tokenizer, &owned, false, self.abtt_sent(), device)
+    }
+
+    pub fn encode_sentences_owned(
+        &self,
+        texts: &[String],
+        use_vis_proj: bool,
+        device: &Device,
+    ) -> Result<Vec<Vec<f32>>, GroundingError> {
+        let abtt = self.abtt_sent();
+        self.encoder
+            .encode_sentences_raw(&self.tokenizer, texts, use_vis_proj, abtt, device)
+    }
+
+    pub fn encode_sentence(
+        &self,
+        text: &str,
+        device: &Device,
+    ) -> Result<Vec<f32>, GroundingError> {
+        let mut rows = self.encode_sentences(&[text], device)?;
+        rows.pop()
+            .ok_or_else(|| GroundingError::TensorRead("empty contextual_text_v2 output".into()))
+    }
+
+    pub fn encode_wic_blended(
+        &self,
+        items: &[(Vec<String>, usize)],
+        device: &Device,
+    ) -> Result<Vec<Vec<f32>>, GroundingError> {
+        self.encoder.encode_wic_blended(
+            &self.tokenizer,
+            items,
+            self.meta.wic_mask_blend,
+            self.abtt_tok(),
+            device,
+        )
+    }
+
+    pub fn encode_token_embeddings(
+        &self,
+        words: &[String],
+        device: &Device,
+    ) -> Result<Vec<(String, Vec<f32>)>, GroundingError> {
+        self.encoder
+            .encode_token_embeddings(&self.tokenizer, words, device)
     }
 }
 

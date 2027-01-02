@@ -12,7 +12,7 @@ use neuroaxis_core::{
     encode_dt_features, encode_motor_action_cond, exponential_decay_factor, l2_distance, l2_norm,
     l2_normalize, tokenize_words,
 };
-use neuroaxis_grounding::{ContextualTextEncoder, PlausibilityScorer, SenseHead};
+use neuroaxis_grounding::{ContextualTextV2Handle, PlausibilityScorer};
 use neuroaxis_memory::{
     AssociativeMemory, RelationSource, RelationTriple, SleepConfig, ThoughtOracle,
 };
@@ -313,8 +313,7 @@ pub struct CognitiveEngine {
     last_micro_adapt_epoch: HashMap<ModalityId, u64>,
     pending_micro_adapt_pairs: HashMap<ModalityId, Vec<MicroAdaptSample>>,
     s1_nmi_handled: u64,
-    contextual_text: Option<ContextualTextEncoder>,
-    sense_head: Option<SenseHead>,
+    contextual_text: Option<ContextualTextV2Handle>,
     /// `JEPA-2` dispersion of the previous tick; high values make Plane 2 re-inspect text (`M118`).
     last_epistemic_dispersion: f32,
     stasis_gate: Option<crate::jepa_geom::StasisGateModule>,
@@ -561,7 +560,6 @@ impl CognitiveEngine {
             pending_micro_adapt_pairs: HashMap::new(),
             s1_nmi_handled: 0,
             contextual_text: None,
-            sense_head: None,
             last_epistemic_dispersion: 0.0,
             stasis_gate: None,
             plausibility_scorer: None,
@@ -768,30 +766,23 @@ impl CognitiveEngine {
         self.s1_nmi_handled
     }
 
-    /// Attaches a live Plane-1 [`ContextualTextEncoder`] (`M41`) onto this engine.
-    pub fn with_contextual_text_encoder(mut self, encoder: ContextualTextEncoder) -> Self {
-        let valid_enc = encoder.valid().to_device(&self.device);
-        self.contextual_text = Some(valid_enc);
+    /// Attaches a live Plane-1 [`ContextualTextV2Handle`] (`M146-4`) onto this engine.
+    pub fn with_contextual_text_encoder(mut self, encoder: ContextualTextV2Handle) -> Self {
+        self.contextual_text = Some(encoder.to_device(&self.device));
         self
     }
 
-    /// Installs or replaces the live Plane-1 [`ContextualTextEncoder`] in place (`M41`).
-    pub fn set_contextual_text_encoder(&mut self, encoder: Option<ContextualTextEncoder>) {
-        self.contextual_text = encoder.map(|e| e.valid().to_device(&self.device));
+    /// Installs or replaces the live Plane-1 [`ContextualTextV2Handle`] in place (`M146-4`).
+    pub fn set_contextual_text_encoder(&mut self, encoder: Option<ContextualTextV2Handle>) {
+        self.contextual_text = encoder.map(|e| e.to_device(&self.device));
     }
 
     pub fn has_contextual_text_encoder(&self) -> bool {
         self.contextual_text.is_some()
     }
 
-    pub fn contextual_text_encoder(&self) -> Option<&ContextualTextEncoder> {
+    pub fn contextual_text_encoder(&self) -> Option<&ContextualTextV2Handle> {
         self.contextual_text.as_ref()
-    }
-
-    /// Attaches the `64d` late-interaction [`SenseHead`] (`M118`), used with the contextual encoder.
-    pub fn with_sense_head(mut self, head: SenseHead) -> Self {
-        self.sense_head = Some(head.valid().to_device(&self.device));
-        self
     }
 
     /// Whether the [`neuroaxis_core::SelfModel`] gate would re-check a read, given the previous
@@ -836,16 +827,10 @@ impl CognitiveEngine {
         let scorer = self.plausibility_scorer.as_ref()?;
         let enc = self.contextual_text.as_ref()?;
         let combined = format!("{} {}", premise.trim(), choice.trim());
-        let lang = &self.preferred_lang;
         let vecs = enc
-            .encode_sentences_with_lookup(
+            .encode_sentences_owned(
                 &[premise.to_string(), choice.to_string(), combined],
-                |w| {
-                    self.memory
-                        .resolve_lexeme(lang, w)
-                        .first()
-                        .and_then(|&(c, _)| self.memory.concept_embedding(self.memory.canonical_id(c)))
-                },
+                false,
                 &self.device,
             )
             .ok()?;
@@ -2912,9 +2897,8 @@ impl CognitiveEngine {
         })?;
         let dim = director.dim();
         let z_anchor = if let Some(ref enc) = self.contextual_text {
-            enc.encode_sentences(&[seed_text.to_string()], &self.device)
+            enc.encode_sentence(seed_text, &self.device)
                 .ok()
-                .and_then(|v| v.into_iter().next())
                 .filter(|v| v.len() == dim)
                 .unwrap_or_else(|| {
                     neuroaxis_core::deterministic_unit_vec(
@@ -4072,21 +4056,9 @@ impl CognitiveEngine {
                 let verbatim_qa = if !clarification_handled {
                     if let Some(wanted_kind) = detect_verbatim_query_kind(text) {
                         let q_key = if let Some(ref enc) = self.contextual_text {
-                            enc.encode_sentences_with_lookup(
-                                std::slice::from_ref(text),
-                                |w| {
-                                    self.memory
-                                        .resolve_lexeme(lang, w)
-                                        .first()
-                                        .and_then(|&(c, _)| {
-                                            self.memory.concept_embedding(self.memory.canonical_id(c))
-                                        })
-                                },
-                                &self.device,
-                            )
-                            .ok()
-                            .and_then(|mut v| v.pop())
-                            .unwrap_or_else(|| workspace_summary.clone())
+                            enc.encode_sentence(text, &self.device)
+                                .ok()
+                                .unwrap_or_else(|| workspace_summary.clone())
                         } else {
                             workspace_summary.clone()
                         };
@@ -4099,11 +4071,12 @@ impl CognitiveEngine {
                                     .map(|&(c, _)| self.memory.canonical_id(c))
                             })
                             .collect();
-                        let zoom = (self.contextual_text.is_some() && self.sense_head.is_some())
-                            .then_some(|query: &str, texts: &[&str]| {
+                        let zoom = self
+                            .contextual_text
+                            .as_ref()
+                            .map(|encoder| |query: &str, texts: &[&str]| {
                                 let zoom = TextZoom {
-                                    encoder: self.contextual_text.as_ref()?,
-                                    head: self.sense_head.as_ref()?,
+                                    encoder,
                                     device: &self.device,
                                 };
                                 let lookup = |w: &str| {
@@ -4387,9 +4360,9 @@ impl CognitiveEngine {
                     } else {
                         workspace_summary.clone()
                     };
-                    let sense_zoom = match (&self.contextual_text, &self.sense_head) {
-                        (Some(encoder), Some(head)) if source == RelationSource::HumanDirect => {
-                            Some(TextZoom { encoder, head, device: &self.device })
+                    let sense_zoom = match &self.contextual_text {
+                        Some(encoder) if source == RelationSource::HumanDirect => {
+                            Some(TextZoom { encoder, device: &self.device })
                         }
                         _ => None,
                     };
@@ -4453,20 +4426,7 @@ impl CognitiveEngine {
                     }
                     // Plane 1 (Lossy Contextual Gist), Plane 2 (Selective Focus) & Plane 3 (TextDetailBank) (`M41`).
                     let ctx_gist_opt = self.contextual_text.as_ref().and_then(|enc| {
-                        enc.encode_sentences_with_lookup(
-                            std::slice::from_ref(text),
-                            |w| {
-                                self.memory
-                                    .resolve_lexeme(lang, w)
-                                    .first()
-                                    .and_then(|&(c, _)| {
-                                        self.memory.concept_embedding(self.memory.canonical_id(c))
-                                    })
-                            },
-                            &self.device,
-                        )
-                        .ok()
-                        .and_then(|mut v| v.pop())
+                        enc.encode_sentence(text, &self.device).ok()
                     });
                     if let Some(ref gist) = ctx_gist_opt {
                         if gist.len() == dim && l2_norm(gist) > 1e-4 {
@@ -6674,30 +6634,10 @@ impl CognitiveEngine {
                 &self.preferred_lang,
             );
             if source == RelationSource::HumanDirect {
-                let topic_vec_snap = self.discourse_memory.active_topic_vec();
-                let topic_nbr_snap = self.discourse_memory.active_topic_concepts();
+                let _topic_vec_snap = self.discourse_memory.active_topic_vec();
+                let _topic_nbr_snap = self.discourse_memory.active_topic_concepts();
                 let ctx_emb = self.contextual_text.as_ref().and_then(|enc| {
-                    let lang = &self.preferred_lang;
-                    enc.encode_sentences_with_lookup(
-                        std::slice::from_ref(&input_summary),
-                        |w| {
-                            self.memory
-                                .resolve_lexeme_with_topic(
-                                    lang,
-                                    w,
-                                    None,
-                                    topic_vec_snap,
-                                    topic_nbr_snap,
-                                )
-                                .first()
-                                .and_then(|&(c, _, _)| {
-                                    self.memory.concept_embedding(self.memory.canonical_id(c))
-                                })
-                        },
-                        &self.device,
-                    )
-                    .ok()
-                    .and_then(|mut v| v.pop())
+                    enc.encode_sentence(&input_summary, &self.device).ok()
                 });
                 self.discourse_memory.update_active_topic(
                     &self.memory,

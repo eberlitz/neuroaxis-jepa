@@ -27,7 +27,7 @@ use burn::prelude::*;
 use burn::tensor::{FloatDType, TensorData, activation};
 use neuroaxis_core::{AffectSnapshot, DEFAULT_CONCEPT_DIM, LanguageTag, cosine_similarity, l2_normalize};
 use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, VocoderOptimizerKind, save_module_checkpoint_fp32,
+    ContextualTextV2Handle, VocoderOptimizerKind, save_module_checkpoint_fp32,
 };
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
@@ -864,13 +864,11 @@ pub fn train_streaming_speech_encoder(
     let train_dev = device.clone().autodiff();
     let infer_dev = device.clone().without_autodiff();
 
-    // 1. Load frozen `ContextualTextEncoder` for `512d` semantic concept alignment targets.
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{}d.bpk", cfg.dim));
-    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(cfg.dim), &infer_dev)
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| WorkspaceError::Store(format!("failed loading ContextualTextEncoder: {e}")))?;
+    // 1. Load frozen `ContextualTextV2Handle` for `512d` semantic concept alignment targets.
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev)
+        .map_err(|e| WorkspaceError::Store(format!("failed loading ContextualTextV2Handle: {e}")))?;
     let word_lookup = build_word_embedding_lookup(memory);
-    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let _lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
     let mut rng = cfg.seed ^ 0x59EC_6402;
     let speech_root = datasets_root.join("speech_commands_v2");
@@ -974,7 +972,7 @@ pub fn train_streaming_speech_encoder(
     let mut target_vecs: Vec<Vec<f32>> = Vec::with_capacity(transcripts.len());
     for chunk in transcripts.chunks(256) {
         let enc = ctx_enc
-            .encode_sentences_with_lookup(chunk, lookup_fn, &infer_dev)
+            .encode_sentences_owned(chunk, false, &infer_dev)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         for v in enc {
             target_vecs.push(l2_normalize(&v));

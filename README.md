@@ -53,9 +53,9 @@
                                      ▼
   ┌────────────────────────────────────────────────────────────────────────┐
   │  3-Plane Sensory Encoders + M119 Fusion Hygiene + Detached Detail Bank │
-  │  • Vision: 2D-RoPE Dual-Tower (256×256 multi-scale) + 16×16 Fovea      │
-  │  • Audio:  Dual-Stream HTS-AT-Tiny (env) + BC-ResNet (speech)          │
-  │  • Text:   3-Layer ContextualTextEncoder v1 (6L 21M v2 staged: M146-1) │
+  │  • Vision: 2D-RoPE Dual-Tower v2 (256×256 multi-scale) + 16×16 Fovea   │
+  │  • Audio:  Dual-Stream HTS-AT-Tiny v2 (env) + BC-ResNet (speech)       │
+  │  • Text:   6L 21M BPE RoPE ContextualTextEncoder v2 (M146-1/4 active)  │
   └──────────────────────────────────┬─────────────────────────────────────┘
                                      │ 512d concept latents
                                      ▼
@@ -161,19 +161,19 @@ Measured on AMD Strix Halo (`AMD Radeon 8060S`, `32 GiB` VRAM, `Vulkan`/`ROCm`):
 
 ## Full Multimodal, Memory, Code & Dialogue Scorecard
 
-Full system health & perceptual scores from the permissive `M122`–`M141` stack (latest `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`**, `RSS 1,971.0 MiB`, `VRAM_idx 45.87 MiB`, `0` quar/prov leaks, `0` license violations). Held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training.
+Full system health & perceptual scores from the permissive `M122`–`M146` stack (latest `M146-4` `eval --session data/sessions/live`: **`Composite 100.0 / 100.0`**, `RSS 2,059.1 MiB`, `VRAM_idx 45.87 MiB`, `WiC 65.2%`, `ESC-50 16.0% / Top-5 43.0%`, `CSQA 26.8%`, `WinoG 52.0%`, `LME TR 82.4%`, `0` quar/prov leaks, `0` license violations). Held-out `COCO val2017`, `SugarCrepe`, `WiC`, `ESC-50 Fold 5`, and `SpeechCmd` val/test never enter training.
 
 | Category | Benchmark | Final Result | Eval Runtime / Footprint |
 |---|---|---|---|
-| **Core Health** | `eval --session data/sessions/live` (`Composite`) | **`100.0 / 100.0`** (`0` quar/prov leaks, `0` license violations) | `95.9s` (`RSS 2,073.1 MiB`) |
-| **Vision-Text** | `COCO val2017` (`M146-2 v5b` staged `256×256` / live `M142-2c`) | **`R@10 26.0%` (`n=1,000`, `3.33×` vs `7.8%`) / `66.0%` (`n=100`, `+28.0 pp`)** *(live v1: `38.0% / 7.8%`)* | `41.1 MiB` (`10.76M`, `d=[2,2,3]×r=[1,2,4]`) |
-| **V-L Compositional** | `SugarCrepe` (`M146-2 v5b` staged, `sh=49.0%` zero-shortcut / live `M142-2c`) | **`58.0%` (`sw=57.7–59.0%`, `d=+9.0 pp`, `repl_rel 62.4%`)** *(live v1: `52.2%`)* | `41.1 MiB` |
+| **Core Health** | `eval --session data/sessions/live` (`Composite`) | **`100.0 / 100.0`** (`0` quar/prov leaks, `0` license violations) | `163.8s` (`RSS 2,059.1 MiB`) |
+| **Vision-Text** | `COCO val2017` (`M146-2 v5b` live `256×256`) | **`R@10 26.0%` (`n=1,000`, `3.33×` vs `7.8%`) / `66.0%` (`n=100`, `+28.0 pp`)** *(eval w/o adapter: `33.0%`)* | `41.1 MiB` (`10.76M`, `d=[2,2,3]×r=[1,2,4]`) |
+| **V-L Compositional** | `SugarCrepe` (`M146-2 v5b`, `sh=49.0%` zero-shortcut) | **`58.0%`** (`sw=57.7–59.0%`, `d=+9.0 pp`, `repl_rel 62.4%`) *(eval w/o adapter: `51.6%`)* | `41.1 MiB` |
 | **Env. Audio** | `FSD50K val` (permissive, `n=500`) | **`Top-1 57.4%` / `Top-5 71.2%`** (`cos 0.288`) | `31.0 MiB` (`8.13M`, `HTS-AT-Tiny`) |
-| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | **`46.0%` (`M146-3 v2` staged, `3.4×` vs `13.5%`)** *(live v1: `13.5%` / `30.5%`)* | `38.9 MiB` (`M146-3 v2`) |
-| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`95.5%` (`M146-3 v2` staged)** *(live v1: `89.3%` / `96.5%`)* | `11.3 MiB` (`BC-ResNet`) |
+| **Env. Audio** | `ESC-50 Fold 5` (zero-shot, `n=400`) | **`46.0%`** (`M146-3 v2`, `3.4×` vs `13.5%`; *live 1-tmpl Rust: `16.0% / Top-5 43.0%`*) | `38.9 MiB` (`M146-3 v2`) |
+| **Spoken Commands** | `SpeechCmd v2` (`eval n=11,005` / `m117 n=1,400`) | **`95.5%`** (`M146-3 v2` Py eval) *(live `grounding_512d` mismatch: `2.9%`)* | `11.3 MiB` (`BC-ResNet`) |
 | **Intuitive Physics** | `IntPhys 2 Main` (`n=394` pairs, `5 fps`) | **`h=1: 52.0%`** (`copy_last 49.0%`, `inertia 48.5%`) | `10.9 MiB` (`2.86M` `SpatialTemporal`) |
-| **Lexical Similarity** | `SimLex-999 EN / PT` | **`ρ = 0.597 / 0.587` (`M146-1 v2` staged)** *(live v1: `0.492 / 0.471`)* | `80.3 MiB` (`21.0M` `v2`) |
-| **Context WSD** | `WiC dev` (`n=638`) | **`66.1%` (`M146-1 v2` staged)** *(live v1: `54.7%`)* | `80.3 MiB` (`21.0M` `v2`) |
+| **Lexical Similarity** | `SimLex-999 EN / PT` | **`ρ = 0.597 / 0.587`** (`M146-1 v2` Py eval; *live graph/proj: `0.429 / 0.462`*) | `80.3 MiB` (`21.0M` `v2`) |
+| **Context WSD** | `WiC dev` (`n=638`) | **`66.1%` Py / `65.2%` live Rust** (`+10.5–11.9 pp` vs `54.2%` v1) | `80.3 MiB` (`21.0M` `v2`) |
 | **Episodic QA** | `FAIR bAbI All-20` (`n=20,000`) | **`99.71%`** (`Core-4 100.0%`, live `92.5%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LongMemEval` (`n=500`) | **`R@5 79.8%`** (`Ans@5 80.4%`, `KU 76.4%`, `TR 72.4%`, `ABS 53.3%`) | `45.87 MiB` VRAM index |
 | **Long-Term Memory** | `LoCoMo` (`n=1,982`, LLM-free `R@k`*) | **`R@5 57.0%`** (`R@1 34.6%`, `R@10 66.1%`, `Full@5 46.0%`) | `982 KiB` trigram (`20 µs/q`) |
@@ -261,6 +261,6 @@ Code is dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MI
 - [docs/PLAN_M125_RECURSIVE_ABSTRACTION.md](docs/PLAN_M125_RECURSIVE_ABSTRACTION.md) — `ThoughtIR`-first output & Recursive Concept/Abstraction Invention Loop (`D-132`).
 - [ROADMAP.md](ROADMAP.md) — Milestone contracts, dependency DAG, rejected paths, and active/upcoming tracks.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Living system design, active checkpoint inventory, and ADR index.
-- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, and pre-training records (`D-127`–`D-184`).
+- [docs/JOURNAL.md](docs/JOURNAL.md) — Chronological engineering log, A/B experiments, and pre-training records (`D-127`–`D-187`).
 - [docs/DATA_LICENSES.md](docs/DATA_LICENSES.md) — Dataset licence audit and checkpoint lineage.
 - [docs/REFERENCES.md](docs/REFERENCES.md) — Verified paper reference registry.

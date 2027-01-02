@@ -11,9 +11,7 @@ use neuroaxis_memory::{
 };
 use serde::{Deserialize, Serialize};
 
-use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer, SenseHead,
-};
+use neuroaxis_grounding::{PlausibilityConfig, PlausibilityScorer};
 
 use crate::engine::CognitiveEngine;
 use crate::frame_learner::SyntacticFrameLearner;
@@ -24,7 +22,6 @@ use crate::model::{WorkspaceConfig, WorkspaceError, WorkspaceModel, load_workspa
 use crate::output_router::HostOutputRouterCache;
 use crate::policy::{ActiveInferencePolicy, PolicyConfig};
 use crate::rim::{RimConfig, RimSpecialistBank};
-use crate::sense_head_train::SENSE_HEAD_CKPT;
 use crate::speech_decoder::HostSpeechDecoderCache;
 
 /// Canonical filenames inside a saved live `neuroaxis` session directory.
@@ -378,23 +375,17 @@ pub fn build_configured_engine_from_dir(
             let router = HostOutputRouterCache::load_checkpoint(&router_p, dim, &infer_device)?;
             engine = engine.with_output_router(router);
         }
-        let ctx_text_p = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-        if ctx_text_p.is_file() {
+        let ctx_text_p = ckpt_dir.join(neuroaxis_grounding::ContextualTextV2Handle::DEFAULT_CKPT_NAME);
+        let bpe_p = ckpt_dir.join(neuroaxis_grounding::ContextualTextV2Handle::DEFAULT_BPE_NAME);
+        if ctx_text_p.is_file() && bpe_p.is_file() {
             if let Ok(ctx_enc) =
-                ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_device)
-                    .load_checkpoint(&ctx_text_p)
+                neuroaxis_grounding::ContextualTextV2Handle::load_from_ckpt_and_bpe(
+                    &ctx_text_p,
+                    &bpe_p,
+                    &infer_device,
+                )
             {
                 engine = engine.with_contextual_text_encoder(ctx_enc);
-            }
-        }
-        // M124-3: Keep `SenseHead` auto-loading aligned with `EvalConfig::default().use_sense_head`
-        // (false until `M124-8` clears A/B). Opt in explicitly via `NEUROAXIS_USE_SENSE_HEAD=1`.
-        if std::env::var("NEUROAXIS_USE_SENSE_HEAD").ok().as_deref() == Some("1") {
-            let sense_p = ckpt_dir.join(SENSE_HEAD_CKPT);
-            if sense_p.is_file() {
-                if let Ok(head) = SenseHead::new(dim, &infer_device).load_checkpoint(&sense_p) {
-                    engine = engine.with_sense_head(head);
-                }
             }
         }
         let wernicke_p = ckpt_dir.join(format!("wernicke_{dim}d.bpk"));

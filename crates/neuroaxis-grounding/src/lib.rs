@@ -7,7 +7,6 @@
 pub mod atomic2020_hydrate;
 pub mod bpe;
 pub mod code_lang_spec;
-pub mod contextual_text;
 pub mod contextual_text_v2;
 pub mod eval;
 pub mod features;
@@ -18,7 +17,6 @@ pub mod model;
 pub mod plausibility;
 pub mod prefix_realizer;
 pub mod proposal_validator;
-pub mod sense_head;
 pub mod train;
 pub mod visual_genome_hydrate;
 
@@ -39,13 +37,11 @@ pub use bpe::{
 pub use code_lang_spec::{
     CodeLangRegistry, CodeLangSpec, DiagMatch, ToolchainSpec, extract_diag_line, match_diag_regex,
 };
-pub use contextual_text::{
-    CTX_CLS_ID, CTX_MASK_ID, CTX_MAX_SEQ_LEN, CTX_PAD_ID, CTX_SEQ_WITH_CLS, CTX_VOCAB_BUCKETS,
-    ContextualTextBatch, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
-    build_contextual_text_batch, build_contextual_text_batch_fixed_with_lex,
-    build_contextual_text_batch_trimmed, build_contextual_text_batch_trimmed_with_lex,
-    build_contextual_text_batch_with_lex,
-    contextual_text_meta_path, encode_contextual_tokens, lookup_with_morph,
+pub use contextual_text_v2::{
+    CTX_V2_BOS_ID, CTX_V2_EOS_ID, CTX_V2_MASK_ID, CTX_V2_MAX_SEQ_LEN, CTX_V2_PAD_ID,
+    CTX_V2_TOK_TAP_LAYERS, CTX_V2_VOCAB_SIZE, ContextualTextEncoderV2, ContextualTextV2Config,
+    ContextualTextV2Handle, ContextualTextV2Meta, apply_abtt_vec, contextual_text_v2_meta_path,
+    encode_words_with_spans, make_single_mask_span, pad_sequences_u16,
 };
 pub use eval::{GroundingMetrics, encode_raw_glosses_matrix, evaluate_grounding, top_k_cosine};
 pub use features::{
@@ -85,7 +81,6 @@ pub use proposal_validator::{
     default_proposal_validator, map_invalid_spans_to_hole_positions, merge_invalid_spans,
     set_default_proposal_validator,
 };
-pub use sense_head::{SENSE_DIM, SENSE_LOGIT_SCALE, SenseHead, maxsim, maxsim_matrix};
 pub use train::{
     GroundingEpochReport, GroundingTrainConfig, VISUAL_GROUNDING_IMAGE_BYTES, VisualGroundingSplit,
     train_grounding,

@@ -33,8 +33,7 @@ use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
 use neuroaxis_core::{DEFAULT_CONCEPT_DIM, PartOfSpeech, cosine_similarity, l2_normalize};
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, contextual_text_meta_path,
-    encode_raw_glosses_matrix,
+    ConceptualGroundingModel, ContextualTextV2Handle, encode_raw_glosses_matrix,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1867,19 +1866,15 @@ struct SugarCrepeEntry {
 }
 
 fn encode_captions_with_ctx(
-    ctx: &ContextualTextEncoder,
+    ctx: &ContextualTextV2Handle,
     captions: &[String],
-    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    _word_lookup: Option<&HashMap<String, Vec<f32>>>,
     infer_dev: &Device,
 ) -> Result<Vec<Vec<f32>>, WorkspaceError> {
     let mut out = Vec::with_capacity(captions.len());
     for chunk in captions.chunks(256) {
         let v = ctx
-            .encode_vis_sentences_with_lookup(
-                chunk,
-                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
-                infer_dev,
-            )
+            .encode_sentences_owned(chunk, true, infer_dev)
             .map_err(|e| WorkspaceError::Store(format!("ctx encode failed: {e}")))?;
         out.extend(v.into_iter().map(|r| l2_normalize(&r)));
     }
@@ -2093,18 +2088,9 @@ pub fn run_vision_bind_bench_with_ckpt_dir(
 
     let vis_enc = VisionSpatialBackbone::load_from_dir(ckpt_dir, dim, &infer_dev)?;
     println!("[vision-bind-bench] vision backbone: {} (dir={})", vis_enc.label(), ckpt_dir.display());
-    let ctx_path = {
-        let cand = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-        if cand.is_file() { cand } else { core_ckpt_dir.join(format!("contextual_text_{dim}d.bpk")) }
-    };
-    let ctx_enc = ContextualTextEncoder::new(
-        &neuroaxis_grounding::ContextualTextConfig::for_dim(dim),
-        &infer_dev,
-    )
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| WorkspaceError::Store(format!("ctx load failed: {e}")))?
-        .valid()
-        .to_device(&infer_dev);
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev)
+        .or_else(|_| ContextualTextV2Handle::load_from_checkpoint_dir(&core_ckpt_dir, &infer_dev))
+        .map_err(|e| WorkspaceError::Store(format!("ctx_v2 load failed: {e}")))?;
     let ws_cfg = WorkspaceConfig::core_v3(dim);
     let ws_path = {
         let cand = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
@@ -2555,7 +2541,7 @@ pub fn run_vision_bind_bench_with_ckpt_dir(
 fn eval_sugarcrepe_with_binder(
     data_root: &Path,
     vis_enc: &VisionSpatialBackbone,
-    ctx_enc: &ContextualTextEncoder,
+    ctx_enc: &ContextualTextV2Handle,
     vb_mod: Option<&VisionBindModule>,
     dim: usize,
     infer_dev: &Device,
@@ -2758,7 +2744,7 @@ fn eval_sugarcrepe_with_binder(
 fn eval_coco_r10_guard(
     data_root: &Path,
     vis_enc: &VisionSpatialBackbone,
-    ctx_enc: &ContextualTextEncoder,
+    ctx_enc: &ContextualTextV2Handle,
     vb_mod: Option<&VisionBindModule>,
     dim: usize,
     infer_dev: &Device,
@@ -3029,30 +3015,12 @@ pub fn train_m60_vision_bind(
         vis_enc.label(),
         ckpt_dir.display()
     );
-    let ctx_path = {
-        let cand = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-        if cand.is_file() {
-            cand
-        } else {
-            core_ckpt_dir.join(format!("contextual_text_{dim}d.bpk"))
-        }
-    };
-    let ctx_enc = ContextualTextEncoder::new(
-        &neuroaxis_grounding::ContextualTextConfig::for_dim(dim),
-        &infer_dev,
-    )
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| WorkspaceError::Store(format!("ctx load failed: {e}")))?
-        .valid()
-        .to_device(&infer_dev);
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(&ckpt_dir, &infer_dev)
+        .or_else(|_| ContextualTextV2Handle::load_from_checkpoint_dir(&core_ckpt_dir, &infer_dev))
+        .map_err(|e| WorkspaceError::Store(format!("ctx_v2 load failed: {e}")))?;
 
-    let ctx_meta = ContextualTextEncoder::load_meta(&contextual_text_meta_path(&ctx_path))
-        .unwrap_or_else(|| ContextualTextMeta {
-            dim,
-            ..ContextualTextMeta::default()
-        });
-    let ground_blend = ctx_meta.sugarcrepe_ground_blend.clamp(0.0, 0.8);
-    let jepa_weight = ctx_meta.sugarcrepe_jepa_weight.clamp(0.0, 0.5);
+    let ground_blend = 0.0f32;
+    let jepa_weight = 0.0f32;
     let grounding_opt = if ground_blend > 0.0 {
         let gp = {
             let cand = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
@@ -3101,19 +3069,6 @@ pub fn train_m60_vision_bind(
                         let dn = l2_normalize(dv);
                         bases[gi] =
                             (1.0 - ground_blend) * bases[gi] + ground_blend * cosine_similarity(&z_imgs[gi], &dn);
-                    }
-                }
-            }
-        }
-        if jepa_weight > 0.0 {
-            for (chunk_i, chunk) in full_caps.chunks(256).enumerate() {
-                if let Ok(coh) = ctx_enc.compute_jepa_coherence_batch(
-                    chunk,
-                    |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
-                    &infer_dev,
-                ) {
-                    for (k, c) in coh.into_iter().enumerate() {
-                        bases[chunk_i * 256 + k] += jepa_weight * c;
                     }
                 }
             }

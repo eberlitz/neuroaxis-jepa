@@ -91,7 +91,6 @@ pub mod robotics_train;
 pub mod runtime;
 pub mod scientist;
 pub mod scientist_bench;
-pub mod sense_head_train;
 pub mod session;
 pub mod soak;
 pub mod social_abstract_bench;
@@ -478,9 +477,6 @@ pub use system1::{
     S2Demonstration, S2DemonstrationBuffer, S2ToS1Compiler, SafetyConfig, SafetyLayer,
     SkillCompileReport, System1Handle, System1Runtime, primitive_idx_to_motor_kind,
 };
-pub use sense_head_train::{
-    SENSE_HEAD_CKPT, SenseHeadTrainConfig, SenseHeadTrainReport, train_sense_head,
-};
 pub use text_multiview::{ByteTrigramIndex, TextZoom, rrf_rank};
 pub use text_planes::{
     DEFAULT_TEXT_DETAIL_CAPACITY, PendingClarification, TextDetailBank, TextDetailEntry,
@@ -489,11 +485,8 @@ pub use text_planes::{
     try_parse_clarification_reply,
 };
 pub use text_train::{
-    ContextualTextTrainConfig, ContextualTextTrainReport, LongContextTextTrainConfig,
-    LongContextTextTrainReport, build_clean_sense_profile, build_word_embedding_lookup,
-    build_word_pos_map, calibrate_contextual_text_encoder, score_wic_pair_components,
-    synthesize_negclip_5way_m41, train_contextual_text_encoder,
-    train_contextual_text_long_context,
+    build_clean_sense_profile, build_word_embedding_lookup, build_word_pos_map,
+    synthesize_negclip_5way_m41,
 };
 pub use code_sandbox::{
     CodeLang, CodeRealizerPipeline, CodeRealizerStats, CodeSynthesisOutcome, SandboxedCodeVerifier,

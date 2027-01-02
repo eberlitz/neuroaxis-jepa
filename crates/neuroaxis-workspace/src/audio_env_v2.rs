@@ -519,11 +519,11 @@ mod tests {
             assert!(max_diff < 1e-3, "{name} max_abs_diff={max_diff} >= 1e-3");
         }
         // Persist canonical .bpk + .meta.json when staged
-        let bpk_out = Path::new("/home/eberlitz/projects/neuroaxis/data/checkpoints/audio_env_encoder_v2_512d.bpk");
+        let bpk_out = Path::new("/home/eberlitz/projects/neuroaxis/data/checkpoints/audio_env_encoder_512d.bpk");
         if !bpk_out.is_file() {
             enc.save_checkpoint(bpk_out).expect("save bpk");
             let meta_src = Path::new("/tmp/m146_3_final/audio_env_encoder_v2_512d.meta.json");
-            let meta_dst = Path::new("/home/eberlitz/projects/neuroaxis/data/checkpoints/audio_env_encoder_v2_512d.meta.json");
+            let meta_dst = Path::new("/home/eberlitz/projects/neuroaxis/data/checkpoints/audio_env_encoder_512d.meta.json");
             if meta_src.is_file() {
                 std::fs::copy(meta_src, meta_dst).expect("copy meta");
             }

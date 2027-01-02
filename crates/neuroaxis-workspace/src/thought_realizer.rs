@@ -1849,10 +1849,9 @@ pub fn encode_inner_voice_quarantined_anchor(
     let z_enc = engine
         .contextual_text_encoder()
         .and_then(|enc| {
-            enc.encode_sentences(&[trimmed.to_string()], engine.device())
+            enc.encode_sentence(trimmed, engine.device())
                 .ok()
         })
-        .and_then(|mut vs| vs.pop())
         .filter(|v| v.len() == dim && neuroaxis_core::l2_norm(v) > 1e-6)
         .map(|v| neuroaxis_core::l2_normalize(&v));
     if z_enc.is_some() {

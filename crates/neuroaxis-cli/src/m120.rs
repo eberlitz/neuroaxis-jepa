@@ -11,8 +11,8 @@ use burn::module::Module;
 use burn::tensor::{Device, Tensor, TensorData};
 use neuroaxis_core::{DEFAULT_CONCEPT_DIM, ModalityId, PartOfSpeech, cosine_similarity, l2_norm, l2_normalize};
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, ContextualTextMeta,
-    contextual_text_meta_path, encode_raw_glosses_matrix,
+    ConceptualGroundingModel, ContextualTextV2Handle, ContextualTextV2Meta,
+    encode_raw_glosses_matrix,
 };
 use neuroaxis_workspace::neural_encoders::{
     CocoImageRecord, CocoValDataset, FlickrImageRecord, NeuralVisionEncoder,
@@ -121,23 +121,10 @@ fn load_frozen_text_targets_stack(
     ckpt_dir: &Path,
     dim: usize,
     infer_dev: &Device,
-) -> Result<
-    (
-        ContextualTextEncoder,
-        ContextualTextMeta,
-        ConceptualGroundingModel,
-    ),
-    String,
-> {
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), infer_dev)
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| format!("load contextual_text_512d.bpk: {e}"))?;
-    let meta = ContextualTextEncoder::load_meta(&contextual_text_meta_path(&ctx_path))
-        .unwrap_or_else(|| ContextualTextMeta {
-            dim,
-            ..ContextualTextMeta::default()
-        });
+) -> Result<(ContextualTextV2Handle, ContextualTextV2Meta, ConceptualGroundingModel), String> {
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, infer_dev)
+        .map_err(|e| format!("load contextual_text_v2_512d.bpk: {e}"))?;
+    let meta = ctx_enc.meta.clone();
     let ground_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
     let grounding = ConceptualGroundingModel::new(dim, infer_dev)
         .load_checkpoint(&ground_path)
@@ -149,10 +136,10 @@ fn load_frozen_text_targets_stack(
 /// `l2_normalize((1 - gb) * ContextualTextEncoder(cap) + gb * DefinitionProjector(cap))`.
 fn encode_eval_space_captions(
     caps: &[String],
-    ctx_enc: &ContextualTextEncoder,
+    ctx_enc: &ContextualTextV2Handle,
     grounding: &ConceptualGroundingModel,
     ground_blend: f32,
-    word_lookup: &HashMap<String, Vec<f32>>,
+    _word_lookup: &HashMap<String, Vec<f32>>,
     infer_dev: &Device,
     dim: usize,
 ) -> Result<Vec<Vec<f32>>, String> {
@@ -163,12 +150,8 @@ fn encode_eval_space_captions(
     let mut out = Vec::with_capacity(caps.len());
     for chunk in caps.chunks(256) {
         let cv = ctx_enc
-            .encode_vis_sentences_with_lookup(
-                chunk,
-                |w| word_lookup.get(w).map(Vec::as_slice),
-                infer_dev,
-            )
-            .map_err(|e| format!("encode_vis_sentences failed: {e}"))?;
+            .encode_sentences_owned(chunk, true, infer_dev)
+            .map_err(|e| format!("encode_sentences_owned failed: {e}"))?;
         if gb > 0.0 {
             let flat = encode_raw_glosses_matrix(grounding, chunk, infer_dev)
                 .map_err(|e| format!("encode_raw_glosses_matrix failed: {e}"))?;
@@ -200,10 +183,10 @@ fn load_coco_val_hashes_safe(data_root: &Path) -> HashSet<u64> {
 #[allow(clippy::too_many_arguments)]
 fn build_siglip_samples(
     records: &[FlickrImageRecord],
-    ctx_enc: &ContextualTextEncoder,
+    ctx_enc: &ContextualTextV2Handle,
     grounding: &ConceptualGroundingModel,
     ground_blend: f32,
-    word_lookup: &HashMap<String, Vec<f32>>,
+    _word_lookup: &HashMap<String, Vec<f32>>,
     word_pos: &HashMap<String, PartOfSpeech>,
     infer_dev: &Device,
     dim: usize,
@@ -270,7 +253,7 @@ fn build_siglip_samples(
         ctx_enc,
         grounding,
         ground_blend,
-        word_lookup,
+        _word_lookup,
         infer_dev,
         dim,
     )?;
@@ -279,7 +262,7 @@ fn build_siglip_samples(
         ctx_enc,
         grounding,
         ground_blend,
-        word_lookup,
+        _word_lookup,
         infer_dev,
         dim,
     )?;
@@ -623,7 +606,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         coco_hashes.len()
     );
 
-    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (ctx_enc, _ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
     let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
         .map_err(|e| format!("load_live_session failed: {e}"))?
         .ok_or_else(|| "live session not found".to_string())?;
@@ -735,7 +718,7 @@ pub(crate) fn run_train_vision_dual(args: &[String]) -> Result<(), String> {
         &stage2_records,
         &ctx_enc,
         &grounding,
-        ctx_meta.sugarcrepe_ground_blend,
+        0.0,
         &word_lookup,
         &word_pos,
         &infer_dev,
@@ -874,7 +857,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
     let infer_dev = device.clone().without_autodiff();
     let dim = DEFAULT_CONCEPT_DIM;
 
-    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (ctx_enc, _ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
     let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
         .map_err(|e| format!("load_live_session failed: {e}"))?
         .ok_or_else(|| "live session not found".to_string())?;
@@ -935,7 +918,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         &pos_caps,
         &ctx_enc,
         &grounding,
-        ctx_meta.sugarcrepe_ground_blend,
+        0.0,
         &word_lookup,
         &infer_dev,
         dim,
@@ -944,7 +927,7 @@ pub(crate) fn run_train_vision_dual_merge(args: &[String]) -> Result<(), String>
         &neg_caps,
         &ctx_enc,
         &grounding,
-        ctx_meta.sugarcrepe_ground_blend,
+        0.0,
         &word_lookup,
         &infer_dev,
         dim,
@@ -1197,7 +1180,7 @@ pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
     let infer_dev = device.clone().without_autodiff();
     let dim = DEFAULT_CONCEPT_DIM;
 
-    let (ctx_enc, ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
+    let (ctx_enc, _ctx_meta, grounding) = load_frozen_text_targets_stack(&ckpt_dir, dim, &infer_dev)?;
     let (mem, _) = load_live_session(&data_root.join("sessions").join("live"))
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "live session not found".to_string())?;
@@ -1219,7 +1202,7 @@ pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
         &caps,
         &ctx_enc,
         &grounding,
-        ctx_meta.sugarcrepe_ground_blend,
+        0.0,
         &word_lookup,
         &infer_dev,
         dim,
@@ -1346,7 +1329,7 @@ pub(crate) fn run_bench_m120(args: &[String]) -> Result<(), String> {
             &caps_sc,
             &ctx_enc,
             &grounding,
-            ctx_meta.sugarcrepe_ground_blend,
+            0.0,
             &word_lookup,
             &infer_dev,
             dim,

@@ -30,8 +30,8 @@ use neuroaxis_core::{
     tokenize_words,
 };
 use neuroaxis_grounding::{
-    CTX_MAX_SEQ_LEN, ContextualTextConfig, ContextualTextEncoder,
-    build_contextual_text_batch_trimmed,
+    CTX_V2_MAX_SEQ_LEN, ContextualTextEncoderV2, ContextualTextV2Config, ContextualTextV2Handle,
+    encode_words_with_spans, make_single_mask_span, pad_sequences_u16,
 };
 use neuroaxis_memory::AssociativeMemory;
 
@@ -176,7 +176,7 @@ impl DeepSleepDistiller {
                 if !ready_ids.contains(&b.rule_id) {
                     continue;
                 }
-                if b.role.core_index().is_some() && b.token_index < CTX_MAX_SEQ_LEN {
+                if b.role.core_index().is_some() && b.token_index < CTX_V2_MAX_SEQ_LEN {
                     examples.push(RoleDistillExample {
                         clause: clause.clone(),
                         tokens: toks.clone(),
@@ -194,7 +194,7 @@ impl DeepSleepDistiller {
     /// Evaluates fast single-pass Plane-1 [`ContextualTextEncoder`] accuracy on unseen
     /// `(tokens, noun_pos, expected_role)` probes WITHOUT calling `GrammarRuleStore`.
     pub fn evaluate_plane1_roles(
-        enc: &ContextualTextEncoder,
+        enc: &ContextualTextV2Handle,
         probes: &[(Vec<String>, usize, ThematicRole)],
         device: &Device,
     ) -> Result<f32, WorkspaceError> {
@@ -211,7 +211,8 @@ impl DeepSleepDistiller {
             .map(|(toks, pos, _)| (toks.clone(), *pos))
             .collect();
         let vecs = enc
-            .encode_target_positions(&pairs, true, device)
+            .encoder
+            .encode_wic_blended(&enc.tokenizer, &pairs, 1.0, enc.abtt_tok(), device)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
 
         let mut hits = 0usize;
@@ -282,7 +283,7 @@ impl DeepSleepDistiller {
     /// with `>= 50%` grounded external replay, SDC prototype migration, and automatic rollback.
     #[allow(clippy::too_many_arguments)]
     pub fn run_deep_sleep_cycle(
-        enc: ContextualTextEncoder,
+        enc: ContextualTextV2Handle,
         dec: SpeechDecoderModule,
         store: &mut GrammarRuleStore,
         role_examples: &[RoleDistillExample],
@@ -294,7 +295,7 @@ impl DeepSleepDistiller {
         cfg: &DeepSleepConfig,
         epoch: u64,
         device: &Device,
-    ) -> Result<(ContextualTextEncoder, SpeechDecoderModule, DeepSleepReport), WorkspaceError> {
+    ) -> Result<(ContextualTextV2Handle, SpeechDecoderModule, DeepSleepReport), WorkspaceError> {
         let t0 = Instant::now();
         let infer_dev = device.clone().without_autodiff();
         let train_dev = device.clone().autodiff();
@@ -341,12 +342,12 @@ impl DeepSleepDistiller {
         }
 
         // Snapshot pre-sleep models & anchor vectors for strict retention verification + rollback.
-        let enc_backup = enc.clone().valid().to_device(&infer_dev);
+        let enc_backup = enc.to_device(&infer_dev);
         let dec_backup = dec.clone().valid().to_device(&infer_dev);
 
         let anchor_texts: Vec<String> = grounded_anchors.iter().map(|a| a.text.clone()).collect();
         let pre_anchor_embs = enc_backup
-            .encode_sentences(&anchor_texts, &infer_dev)
+            .encode_sentences_owned(&anchor_texts, false, &infer_dev)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         let pre_dec_preds = predict_speech_intents(&dec_backup, speech_base_replay, &infer_dev)?;
 
@@ -380,10 +381,25 @@ impl DeepSleepDistiller {
             ));
         }
 
-        // --- 1. Plane-1 ContextualTextEncoder Anchored Backprop ---
-        // Re-instantiate on `train_dev` via `load_record` so Burn 0.22.1 enables `require_grad` on all params.
-        let mut train_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &train_dev)
-            .load_record(enc.into_record());
+        // --- 1. Plane-1 ContextualTextEncoderV2 Anchored Backprop ---
+        // Derive config directly from loaded handle so compact test models keep exact shapes.
+        let tok = std::sync::Arc::clone(&enc.tokenizer);
+        let enc_meta = enc.meta.clone();
+        let enc_cfg = ContextualTextV2Config {
+            vocab_size: enc.encoder.vocab_size,
+            d_model: enc.encoder.d_model,
+            n_layers: enc.encoder.n_layers,
+            n_heads: enc.encoder.n_heads,
+            head_dim: enc.encoder.head_dim,
+            d_ff: enc.encoder.d_ff,
+            dim,
+            max_seq_len: enc.encoder.max_seq_len(),
+            rope_theta: enc.encoder.rope_theta,
+            ..ContextualTextV2Config::default()
+        };
+        let mut train_enc =
+            ContextualTextEncoderV2::new(&enc_cfg, &train_dev).load_record(enc.encoder.into_record());
+        let max_len = enc_cfg.max_seq_len;
         let mut opt_enc = AdamWConfig::new()
             .with_weight_decay(1e-4)
             .init()
@@ -396,63 +412,67 @@ impl DeepSleepDistiller {
         }
         let role_protos_t = Tensor::<2>::from_data(TensorData::new(proto_flat, [5, dim]), &train_dev);
 
-        // Pre-build grounded replay batch tensors (trimmed to real max length so short clauses
-        // avoid quadratic 128x128 padding attention with 100% identical outputs).
-        let anc_items: Vec<(Vec<String>, Option<usize>)> = grounded_anchors
+        // Pre-build grounded replay batch tensors on native BPE ids.
+        let anc_seqs: Vec<Vec<u16>> = grounded_anchors
             .iter()
-            .map(|a| (a.tokens.clone(), None))
+            .map(|a| encode_words_with_spans(&tok, &a.tokens, max_len).0)
             .collect();
-        let anc_batch = build_contextual_text_batch_trimmed(&anc_items, &train_dev);
+        let (anc_flat, anc_l) = pad_sequences_u16(&anc_seqs, max_len);
+        let anc_ids_t =
+            Tensor::<2, Int>::from_data(TensorData::new(anc_flat, [anc_seqs.len(), anc_l]), &train_dev);
         let pre_anc_flat: Vec<f32> = pre_anchor_embs.iter().flatten().copied().collect();
         let pre_anc_t = Tensor::<2>::from_data(
             TensorData::new(pre_anc_flat, [grounded_anchors.len(), dim]),
             &train_dev,
         );
 
-        // Build BOTH unmasked and target-masked batches so self-attention MUST learn the
-        // morphosyntactic case markers (`der`/`den`/`dem`/`mit dem`/`zu dem`) instead of
-        // memorizing training noun hashes, generalizing cleanly to 100% unseen nouns!
-        let role_items_unmasked: Vec<(Vec<String>, Option<usize>)> = filtered_roles
-            .iter()
-            .map(|e| (e.tokens.clone(), None))
-            .collect();
-        let role_items_masked: Vec<(Vec<String>, Option<usize>)> = filtered_roles
-            .iter()
-            .map(|e| (e.tokens.clone(), Some(e.target_pos)))
-            .collect();
-        let role_batch_unmasked_opt = (!role_items_unmasked.is_empty())
-            .then(|| build_contextual_text_batch_trimmed(&role_items_unmasked, &train_dev));
-        let role_batch_masked_opt = (!role_items_masked.is_empty())
-            .then(|| build_contextual_text_batch_trimmed(&role_items_masked, &train_dev));
-        let role_tensors_opt =
-            if let (Some(rb_u), Some(rb_m)) = (&role_batch_unmasked_opt, &role_batch_masked_opt) {
-                let b = filtered_roles.len();
-                let seq_u = rb_u.word_ids.dims()[1];
-                let seq_m = rb_m.word_ids.dims()[1];
-                let mut gmask_u = vec![0.0f32; b * seq_u];
-                let mut gmask_m = vec![0.0f32; b * seq_m];
-                let mut role_labels = Vec::with_capacity(b);
-                let mut role_tgt_flat = Vec::with_capacity(b * dim);
-                for (i, e) in filtered_roles.iter().enumerate() {
-                    let pos = e.target_pos.min(CTX_MAX_SEQ_LEN - 1) + 1;
-                    if pos < seq_u {
-                        gmask_u[i * seq_u + pos] = 1.0;
+        let role_tensors_opt = if !filtered_roles.is_empty() {
+            let b = filtered_roles.len();
+            let mut u_seqs = Vec::with_capacity(b);
+            let mut u_spans = Vec::with_capacity(b);
+            let mut m_seqs = Vec::with_capacity(b);
+            let mut m_spans = Vec::with_capacity(b);
+            let mut role_labels = Vec::with_capacity(b);
+            let mut role_tgt_flat = Vec::with_capacity(b * dim);
+            for e in &filtered_roles {
+                let (iu, spu) = encode_words_with_spans(&tok, &e.tokens, max_len);
+                let sp = spu.get(e.target_pos.min(spu.len().saturating_sub(1))).copied().unwrap_or((0, 1));
+                let (im, spm) = make_single_mask_span(&tok, &e.tokens, e.target_pos, max_len);
+                u_seqs.push(iu);
+                u_spans.push(sp);
+                m_seqs.push(im);
+                m_spans.push(spm);
+                role_labels.push(e.role.core_index().unwrap_or(0) as i32);
+                role_tgt_flat.extend_from_slice(&role_prototype_vec(e.role, dim));
+            }
+            let (u_flat, seq_u) = pad_sequences_u16(&u_seqs, max_len);
+            let (m_flat, seq_m) = pad_sequences_u16(&m_seqs, max_len);
+            let build_mask = |spans: &[(usize, usize)], l: usize| -> Tensor<2> {
+                let mut mv = vec![0.0f32; b * l];
+                for (i, &(s, e)) in spans.iter().enumerate() {
+                    let s_c = s.min(l.saturating_sub(1));
+                    let e_c = e.min(l);
+                    let mut any = false;
+                    for p in s_c..e_c {
+                        mv[i * l + p] = 1.0;
+                        any = true;
                     }
-                    if pos < seq_m {
-                        gmask_m[i * seq_m + pos] = 1.0;
+                    if !any && l > 0 {
+                        mv[i * l] = 1.0;
                     }
-                    let ridx = e.role.core_index().unwrap_or(0);
-                    role_labels.push(ridx as i32);
-                    role_tgt_flat.extend_from_slice(&role_prototype_vec(e.role, dim));
                 }
-                let gm_u = Tensor::<3>::from_data(TensorData::new(gmask_u, [b, seq_u, 1]), &train_dev);
-                let gm_m = Tensor::<3>::from_data(TensorData::new(gmask_m, [b, seq_m, 1]), &train_dev);
-                let lbl_t = Tensor::<1, Int>::from_data(TensorData::new(role_labels, [b]), &train_dev);
-                let tgt_t = Tensor::<2>::from_data(TensorData::new(role_tgt_flat, [b, dim]), &train_dev);
-                Some((b, gm_u, gm_m, lbl_t, tgt_t))
-            } else {
-                None
+                Tensor::<2>::from_data(TensorData::new(mv, [b, l]), &train_dev)
             };
+            let u_ids = Tensor::<2, Int>::from_data(TensorData::new(u_flat, [b, seq_u]), &train_dev);
+            let m_ids = Tensor::<2, Int>::from_data(TensorData::new(m_flat, [b, seq_m]), &train_dev);
+            let gm_u = build_mask(&u_spans, seq_u);
+            let gm_m = build_mask(&m_spans, seq_m);
+            let lbl_t = Tensor::<1, Int>::from_data(TensorData::new(role_labels, [b]), &train_dev);
+            let tgt_t = Tensor::<2>::from_data(TensorData::new(role_tgt_flat, [b, dim]), &train_dev);
+            Some((b, u_ids, m_ids, gm_u, gm_m, lbl_t, tgt_t))
+        } else {
+            None
+        };
 
         let rev_tasks: Vec<_> = ready_rev_idxs
             .iter()
@@ -460,11 +480,12 @@ impl DeepSleepDistiller {
             .collect();
         let rev_tensors_opt = if !rev_tasks.is_empty() {
             let br = rev_tasks.len();
-            let rev_items: Vec<(Vec<String>, Option<usize>)> = rev_tasks
+            let rev_seqs: Vec<Vec<u16>> = rev_tasks
                 .iter()
-                .map(|t| (tokenize_words(&t.subject_text), None))
+                .map(|t| encode_words_with_spans(&tok, &tokenize_words(&t.subject_text), max_len).0)
                 .collect();
-            let rev_batch = build_contextual_text_batch_trimmed(&rev_items, &train_dev);
+            let (rev_flat, rev_l) = pad_sequences_u16(&rev_seqs, max_len);
+            let rev_ids = Tensor::<2, Int>::from_data(TensorData::new(rev_flat, [br, rev_l]), &train_dev);
             let mut pos_f = Vec::with_capacity(br * dim);
             let mut neg_f = Vec::with_capacity(br * dim);
             for t in &rev_tasks {
@@ -473,7 +494,7 @@ impl DeepSleepDistiller {
             }
             let pos_t = Tensor::<2>::from_data(TensorData::new(pos_f, [br, dim]), &train_dev);
             let neg_t = Tensor::<2>::from_data(TensorData::new(neg_f, [br, dim]), &train_dev);
-            Some((rev_batch, pos_t, neg_t))
+            Some((rev_ids, pos_t, neg_t))
         } else {
             None
         };
@@ -481,16 +502,15 @@ impl DeepSleepDistiller {
         for _ in 0..cfg.epochs.max(1) {
             let mut total_loss = Tensor::<1>::zeros([1], &train_dev);
 
-            // (a) Role distillation on `tok_proj` at noun positions (masked + unmasked so
-            // self-attention generalizes to unseen nouns purely via case markers & prepositions!).
-            if let (Some(rb_u), Some(rb_m), Some((b, gm_u, gm_m, lbl_t, tgt_t))) = (
-                &role_batch_unmasked_opt,
-                &role_batch_masked_opt,
-                &role_tensors_opt,
-            ) {
+            if let Some((b, u_ids, m_ids, gm_u, gm_m, lbl_t, tgt_t)) = &role_tensors_opt {
                 let b = *b;
-                let (_, _, tok_m, _) = train_enc.forward_full(rb_m);
-                let vec_m = (tok_m * gm_m.clone()).sum_dim(1).reshape([b, dim]);
+                let (_, h_tok_m, _) = train_enc.forward_hidden_all(m_ids.clone());
+                let den_m = gm_m.clone().sum_dim(1).clamp_min(1.0);
+                let pooled_m = (h_tok_m * gm_m.clone().unsqueeze_dim::<3>(2))
+                    .sum_dim(1)
+                    .reshape([b, enc_cfg.d_model])
+                    / den_m;
+                let vec_m = train_enc.project_tok(pooled_m);
                 let logits_m = vec_m
                     .clone()
                     .matmul(role_protos_t.clone().transpose())
@@ -499,8 +519,13 @@ impl DeepSleepDistiller {
                     + (Tensor::<1>::ones([1], &train_dev) - (vec_m * tgt_t.clone()).sum_dim(1).mean())
                         .mul_scalar(0.60);
 
-                let (_, _, tok_u, _) = train_enc.forward_full(rb_u);
-                let vec_u = (tok_u * gm_u.clone()).sum_dim(1).reshape([b, dim]);
+                let (_, h_tok_u, _) = train_enc.forward_hidden_all(u_ids.clone());
+                let den_u = gm_u.clone().sum_dim(1).clamp_min(1.0);
+                let pooled_u = (h_tok_u * gm_u.clone().unsqueeze_dim::<3>(2))
+                    .sum_dim(1)
+                    .reshape([b, enc_cfg.d_model])
+                    / den_u;
+                let vec_u = train_enc.project_tok(pooled_u);
                 let logits_u = vec_u
                     .clone()
                     .matmul(role_protos_t.clone().transpose())
@@ -512,9 +537,8 @@ impl DeepSleepDistiller {
                 total_loss = total_loss + l_m.mul_scalar(1.20) + l_u.mul_scalar(0.80);
             }
 
-            // (b) Belief-revision unlearning on `sent_proj`: pull toward revised, repel retracted!
-            if let Some((rev_batch, pos_t, neg_t)) = &rev_tensors_opt {
-                let (sent_u, _, _, _) = train_enc.forward_full(rev_batch);
+            if let Some((rev_ids, pos_t, neg_t)) = &rev_tensors_opt {
+                let sent_u = train_enc.forward_sent_with_head(rev_ids.clone(), false);
                 let sim_pos = (sent_u.clone() * pos_t.clone()).sum_dim(1);
                 let sim_neg = (sent_u * neg_t.clone()).sum_dim(1);
                 let l_rev_pull = Tensor::<1>::ones([1], &train_dev) - sim_pos.clone().mean();
@@ -522,12 +546,10 @@ impl DeepSleepDistiller {
                 total_loss = total_loss + l_rev_pull.mul_scalar(1.5) + l_rev_repel.mul_scalar(2.0);
             }
 
-            // (c) Mandatory `>= 50%` grounded external anchor preservation loss (`R-075`).
-            let (anc_sent, _, _, _) = train_enc.forward_full(&anc_batch);
+            let anc_sent = train_enc.forward_sent_with_head(anc_ids_t.clone(), false);
             let l_anchor = Tensor::<1>::ones([1], &train_dev)
                 - (anc_sent * pre_anc_t.clone()).sum_dim(1).mean();
             if cfg.inject_synthetic_drift {
-                // Deliberate anti-anchor drift for testing automatic rollback safety!
                 total_loss = total_loss - l_anchor.mul_scalar(25.0);
             } else {
                 total_loss = total_loss + l_anchor.mul_scalar(cfg.anchor_loss_weight);
@@ -538,7 +560,11 @@ impl DeepSleepDistiller {
             train_enc = opt_enc.step(cfg.lr_encoder, train_enc, gp);
         }
 
-        let eval_enc = train_enc.valid().to_device(&infer_dev);
+        let eval_enc = ContextualTextV2Handle::new(
+            train_enc.valid().to_device(&infer_dev),
+            tok,
+            enc_meta,
+        );
 
         // --- 2. Neural SpeechDecoderModule Backprop (`>= 50%` Grounded Base Replay) ---
         let mut train_dec = SpeechDecoderModule::new(&SpeechDecoderConfig::for_dim(dim), &train_dev)
@@ -612,7 +638,7 @@ impl DeepSleepDistiller {
 
         // --- 3. Post-Sleep Anchor Preservation, Decoder Retention & Automatic Rollback ---
         let post_anchor_embs = eval_enc
-            .encode_sentences(&anchor_texts, &infer_dev)
+            .encode_sentences_owned(&anchor_texts, false, &infer_dev)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         let anchor_cos_after = if !pre_anchor_embs.is_empty() {
             pre_anchor_embs
@@ -792,7 +818,7 @@ fn predict_speech_intents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuroaxis_grounding::ContextualTextConfig;
+    use neuroaxis_grounding::{ContextualTextV2Meta, RealizerBpeTokenizer};
     use neuroaxis_memory::seed_english_lexicon;
     use crate::speech_decoder::SpeechDecoderConfig;
 
@@ -862,7 +888,21 @@ mod tests {
         })
         .collect();
 
-        let enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &device);
+        let enc_cfg = ContextualTextV2Config {
+            vocab_size: 256,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            head_dim: 16,
+            d_ff: 128,
+            dim,
+            ..Default::default()
+        };
+        let enc = ContextualTextV2Handle::new(
+            ContextualTextEncoderV2::new(&enc_cfg, &device),
+            std::sync::Arc::new(RealizerBpeTokenizer::from_merges(256, Vec::new())),
+            ContextualTextV2Meta::default(),
+        );
         let dec = SpeechDecoderModule::new(&SpeechDecoderConfig::for_dim(dim), &device);
         let mut mem = seed_english_lexicon(dim);
         let mut bank = TextDetailBank::default();

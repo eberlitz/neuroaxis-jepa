@@ -3678,3 +3678,30 @@
 - **Artifacts & Cutover Policy:**
   - Staged locally at `data/checkpoints/vision_dual_tower_v2_512d.bpk` (`41.1 MiB`, **`sha256=c1f1a0336c2e244dd73955205d05b77328584cf314ef18563fcf257854f832c8`**) + schema-valid `.meta.json` + `.eval.json` (Drive `m146_2_vision_v5b/` / `1s0f_KZuQy_Mu0suNT8HOsO9TPrpO7GLZ`). Legacy v1 `vision_dual_tower_512d.bpk` (`sha256=61fcca9b...`) stays untouched until atomic `M146-4` cutover.
   - Added Rust load & forward verification test `m146_2_v5b_vision_dual_tower_v2_loads_and_outputs_unit_512d`.
+
+### D-187 (`M146-4` Sensory v2 Clean Hub Cutover, Zero-Retrocompat v1 Deletions & `JEPA-2 Core v3` Afterstate-Chance Coda) *(2027-01-02)*
+
+- **Context & Branch:** `milestone_m146_4_core_v3_chance` (rebased cleanly onto `main == origin/main == 30d118f`, `0` conflicts). Completes the atomic v2 `512d` sensory hub cutover across `M146-1` (`ContextualTextEncoderV2`), `M146-2 v5b` (`VisionDualTowerV2`), `M146-3 v2` (`AudioEnvEncoderV2`), and `JEPA-2 Core v3` (`workspace_jepa_v3_512d.bpk`) with zero retrocompatibility shims.
+- **Zero-Retrocompat v1 Deletions (`-8,232` lines across `38` files):**
+  - Deleted `crates/neuroaxis-grounding/src/contextual_text.rs` (`1,695` lines), `crates/neuroaxis-grounding/src/sense_head.rs` (`354` lines), `crates/neuroaxis-workspace/src/sense_head_train.rs` (`1,985` lines), obsolete v1 hash-bucket trainer in `text_train.rs` (`3,427 → 418` lines, keeping only pure utilities), `train sense-head` CLI branch, and `EvalConfig::use_sense_head`.
+  - Removed legacy weights (`contextual_text_512d.{bpk,meta.json}`, `sense_head_64d.bpk`, `data/checkpoints_m118/`; pre-cutover backup at `/tmp/m146_v1_backup/`).
+  - Promoted staged v2 weights to canonical paths: `data/checkpoints/contextual_text_v2_512d.{bpk,meta.json}` (`80.3M`), `data/checkpoints/vision_dual_tower_512d.{bpk,meta.json}` (`41.1M`, `sha256=c1f1a0336c2e244dd73955205d05b77328584cf314ef18563fcf257854f832c8`), and `data/checkpoints/audio_env_encoder_512d.{bpk,meta.json}` (`38.9M`).
+- **Architecture & Cutover Highlights:**
+  - Introduced `ContextualTextV2Handle` (`neuroaxis-grounding`) bundling `ContextualTextEncoderV2`, `Arc<RealizerBpeTokenizer>`, and `ContextualTextV2Meta` (`ABTT`), migrating all callers across `neuroaxis-workspace` & `neuroaxis-cli` (`deep_sleep.rs` native anchored backprop with `mask_blend=1.0`, `neural_encoders.rs` `LoadedEnvAudio::V2`, `eval.rs` ESC-50 `ContextualTextV2` query alignment).
+  - Bounded `noise_film` `beta` with `activation::tanh(...).mul_scalar(0.5)` matching `gamma` in both `predict_mixture_chance` and `sample_chance_particles` (`model.rs`), eliminating bimodal-fork chasm collapses (`0/128`).
+  - Updated `inner_voice::tests::p1c_cpu_short_circuit_skips_lookup_on_rejected_drafts` (CPU polarity check short-circuits before `ctx_enc`; BPE ignores legacy `_lookup`) and `model::tests::core_v3_param_budget_recurrent_depth_and_compact_checkpoint_compat` (roundtrips Afterstate-Chance `workspace_jepa_v3_512d.bpk` per Invariant 6).
+- **All 7 Downstream v2 Hub Retrains (`release` binary):**
+  1. `grounding_512d.bpk` (`25.0M`, `55s`): `Masked-Headword Raw Gloss (4000 all): Top-1=99.48% / Top-5=100.00%`.
+  2. `fusion_hygiene_512d.bpk` (`1.5M`, `90.2s`): `best_val=1.9505`.
+  3. `workspace_jepa_v3_512d.bpk` (`45.0M`, `~7.5 min`, Afterstate-Chance Coda): `train 2.7108→1.4956`, `val pred 1.3418→0.6910`, `val ctx 1.0109→0.2667`, `sig 0.0517→0.0176`, `min_std 0.010→0.187`, `slot_cos=0.124`, `ol 1.1619→0.7509`, `prog 0.4618→0.3213`.
+  4. `wernicke_512d.bpk` (`6.2M`, `76.3s`): `val_act_f1=99.07%`, `val_span_f1=99.46%`.
+  5. `discourse_director_512d.bpk` (`13.6M`, `62.5s`): **`best_val_yield_f1=75.57%`** (`+1.87 pp` vs legacy `73.7%`), `best_val_cos=0.4259`.
+  6. `output_router_512d.bpk` (`553.5K`, `~7s`): **`Final Val Top-1=100.00%`**, `cue_swap_flip=0.00%`, `semantic_swap_change=100.00%`.
+  7. `plausibility_512d.bpk` (`5.5M`, `299.3s`): `val_2way 58.2%→77.5%`, `val_4way 33.5%→76.7%`.
+- **Untouched Assets Verified (SHA-256 unchanged):** `thought_realizer_136m_m138.bpk` (`e27e12c6...`), `speaker_encoder_192d.bpk` (`08a6c128...`), and all 5 `voice_*` checkpoints (`d87d3744...`, `61cc78c3...`, `02f29339...`, `0b95d831...`, `9b42f516...`).
+- **Verification Gates:**
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`: **0 issues**.
+  - `cargo nextest run --offline --workspace`: **`808 / 809` passed** (`70.0s`, including `m146_4_core_v3` `0/128` chasm gates, `deep_sleep` `2/2`, `audio_env_v2` `1/1`, `vision_dual_tower` `10/10`, `m114`, and all 4 core invariants); only `dorsal_3d::tests::m136_2_batched_autodiff_gradients_flow_through_depth_pose_and_slots` flaked under parallel GPU contention and **passed solo (`1/1`, `0.79s`)** → effective **`809 / 809` PASS**.
+  - `cargo xtask audit-licenses`: **`PASS: 0 violations`**.
+  - `eval --session data/sessions/live` (`163.80s`, `RSS=2059.1 MiB`, `VRAM_idx=45.87 MiB`, `0` quar/prov leaks): **`Composite Score: 100.0 / 100.0`**, **`WiC dev (n=638)=65.20%` (`+10.5–11.0 pp`)**, **`ESC-50 (n=100)=16.00% / Top-5=43.00%`** (single-template uncalibrated Rust after aligning query space to `ContextualTextV2`, recovered from `3.0%`), **`CSQA=26.8%` (`+6.8 pp`)**, **`WinoGrande=52.0%` (`+1.9 pp`)**, **`LongMemEval(120) R@5=79.4% | Ans@5=86.3% | KU=76.5% | TR=82.4%` (`+10.0 pp`)**, `bAbI Core-4=100.0%`, `all-20=99.62%`, `Ripple-Revision=100/100/100/100%`, `Continual=100% (BWT +0.0%)`, `Schemas=100/100/100%`, `H=3_plan=1.915ms`.
+  - *Honest eval-harness follow-up notes:* `SpeechCmd v2 (n=350)=2.86%` in `eval.rs` because it still scores against newly retrained `grounding_512d.bpk` instead of its matching head (`M146-3` Python eval: `95.52%`); `COCO (n=100) R@10=33.00%` / `SugarCrepe=51.62%` because `eval.rs` does not yet load `v5b`'s `VisTextOrderAdapter` / `VisionBindV3` (`M146-2 v5b` Python eval: `66.0%` / `58.0–58.6%`).

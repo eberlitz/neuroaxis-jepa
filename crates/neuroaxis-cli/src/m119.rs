@@ -15,7 +15,7 @@ use neuroaxis_core::{
     l2_normalize,
 };
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, encode_raw_glosses_matrix,
+    ConceptualGroundingModel, ContextualTextV2Handle, encode_raw_glosses_matrix,
 };
 use neuroaxis_memory::AssociativeMemory;
 use neuroaxis_workspace::fusion_hygiene::{
@@ -171,9 +171,9 @@ fn encode_mel_batches(
 }
 
 fn encode_text_sentences(
-    ctx_enc: Option<&ContextualTextEncoder>,
+    ctx_enc: Option<&ContextualTextV2Handle>,
     grounding: Option<&ConceptualGroundingModel>,
-    word_lookup: &HashMap<String, Vec<f32>>,
+    _word_lookup: &HashMap<String, Vec<f32>>,
     texts: &[String],
     device: &Device,
 ) -> Result<Vec<Vec<f32>>, String> {
@@ -182,11 +182,7 @@ fn encode_text_sentences(
         for chunk in texts.chunks(128) {
             let v = chunk.to_vec();
             let embs = enc
-                .encode_vis_sentences_with_lookup(
-                    &v,
-                    |w| word_lookup.get(w).map(Vec::as_slice),
-                    device,
-                )
+                .encode_sentences_owned(&v, true, device)
                 .map_err(|e| format!("contextual text encode failed: {e}"))?;
             out.extend(embs);
         }
@@ -244,14 +240,8 @@ fn load_grounding_model(
 fn load_ctx_text(
     ckpt_dir: &Path,
     device: &Device,
-) -> Option<ContextualTextEncoder> {
-    let path = ckpt_dir.join(format!("contextual_text_{DEFAULT_CONCEPT_DIM}d.bpk"));
-    if !path.is_file() {
-        return None;
-    }
-    ContextualTextEncoder::new(&ContextualTextConfig::for_dim(DEFAULT_CONCEPT_DIM), device)
-        .load_checkpoint(&path)
-        .ok()
+) -> Option<ContextualTextV2Handle> {
+    ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, device).ok()
 }
 
 fn build_word_lookup_from_live_session() -> HashMap<String, Vec<f32>> {

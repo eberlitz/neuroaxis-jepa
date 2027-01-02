@@ -693,8 +693,8 @@ impl WorkspaceModel {
         let gamma = activation::tanh(film.clone().slice([0..b, 0..nb, 0..h]))
             .mul_scalar(0.5)
             .reshape([b, nb, 1, h]);
-        let beta = film
-            .slice([0..b, 0..nb, h..(2 * h)])
+        let beta = activation::tanh(film.slice([0..b, 0..nb, h..(2 * h)]))
+            .mul_scalar(0.5)
             .reshape([b, nb, 1, h]);
 
         let h_mod = activation::gelu((h_base + b_emb) * gamma.add_scalar(1.0) + beta);
@@ -793,8 +793,8 @@ impl WorkspaceModel {
         let gamma = activation::tanh(film.clone().slice([0..b, 0..m, 0..h]))
             .mul_scalar(0.5)
             .reshape([b, m, 1, h]);
-        let beta = film
-            .slice([0..b, 0..m, h..(2 * h)])
+        let beta = activation::tanh(film.slice([0..b, 0..m, h..(2 * h)]))
+            .mul_scalar(0.5)
             .reshape([b, m, 1, h]);
 
         let h_mod = activation::gelu((h_base + b_emb) * gamma.add_scalar(1.0) + beta);
@@ -1771,16 +1771,15 @@ mod tests {
         assert_eq!(v3_512.max_entities(), 16);
         assert_eq!(v3_512.profile(), WorkspaceProfile::CoreV3);
 
-        // 2. Verify legacy Core v2 checkpoint (`workspace_jepa_512d.bpk`) still loads into Compact!
-        let legacy_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/checkpoints/workspace_jepa_512d.bpk");
-        if legacy_path.is_file() {
-            let compact_cfg = WorkspaceConfig::compact(512);
-            let loaded = WorkspaceModel::new(&compact_cfg, &device)
-                .load_checkpoint(&legacy_path)
-                .expect("Compact profile must stay 100% compatible with legacy Core v2 .bpk");
-            assert_eq!(loaded.num_slots(), 8);
-            assert_eq!(loaded.profile(), WorkspaceProfile::Compact);
+        // 2. Verify M146-4 Afterstate-Chance Core v3 checkpoint roundtrip (zero retrocompat with legacy v2 .bpk).
+        let v3_ckpt_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/checkpoints/workspace_jepa_v3_512d.bpk");
+        if v3_ckpt_path.is_file() {
+            let loaded = WorkspaceModel::new(&v3_cfg_512, &device)
+                .load_checkpoint(&v3_ckpt_path)
+                .expect("CoreV3 must load the M146-4 Afterstate-Chance workspace_jepa_v3_512d.bpk");
+            assert_eq!(loaded.num_slots(), 16);
+            assert_eq!(loaded.profile(), WorkspaceProfile::CoreV3);
         }
 
         // 3. CoreV3 small-dim recurrent depth T=1..6 stability on [B=2, M=16, D=32] + adaptive think.

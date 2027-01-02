@@ -26,7 +26,7 @@ use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
 use neuroaxis_core::{LanguageTag, normalize_token, stable_hash, tokenize_words};
 use neuroaxis_grounding::{
-    ContextualTextEncoder, load_module_checkpoint_cast, save_module_checkpoint_fp32,
+    ContextualTextV2Handle, load_module_checkpoint_cast, save_module_checkpoint_fp32,
 };
 use serde::{Deserialize, Serialize};
 
@@ -508,7 +508,7 @@ impl WernickeHead {
         lang: &LanguageTag,
         current_text: &str,
         prev_turns: &[String],
-        ctx_enc: Option<&ContextualTextEncoder>,
+        ctx_enc: Option<&ContextualTextV2Handle>,
         device: &Device,
     ) -> Result<WernickePrediction, WorkspaceError> {
         let t0 = Instant::now();
@@ -520,7 +520,7 @@ impl WernickeHead {
             for p in prev_turns.iter().rev().take(WERNICKE_CTX_TURNS - 1) {
                 texts.push(p.clone());
             }
-            if let Ok(vecs) = enc.encode_sentences(&texts, device) {
+            if let Ok(vecs) = enc.encode_sentences_owned(&texts, false, device) {
                 for (slot, v) in vecs.into_iter().enumerate().take(WERNICKE_CTX_TURNS) {
                     if v.len() == self.ctx_dim {
                         let off = slot * self.ctx_dim;
@@ -1217,7 +1217,7 @@ struct PreparedSample {
 fn prepare_samples(
     samples: &[WernickeTrainSample],
     cfg: &WernickeConfig,
-    ctx_enc: Option<&ContextualTextEncoder>,
+    ctx_enc: Option<&ContextualTextV2Handle>,
     device: &Device,
 ) -> Vec<PreparedSample> {
     let mut emb_cache: HashMap<String, Vec<f32>> = HashMap::new();
@@ -1232,7 +1232,7 @@ fn prepare_samples(
             }
         }
         for chunk in unique.chunks(256) {
-            if let Ok(vecs) = enc.encode_sentences(chunk, device) {
+            if let Ok(vecs) = enc.encode_sentences_owned(chunk, false, device) {
                 for (t, v) in chunk.iter().zip(vecs) {
                     if v.len() == cfg.ctx_dim {
                         emb_cache.insert(t.clone(), v);
@@ -1409,10 +1409,9 @@ pub fn train_wernicke(
     let model_cfg = WernickeConfig::default();
     let ctx_enc = ctx_ckpt_path.and_then(|p| {
         if p.is_file() {
-            let ec = neuroaxis_grounding::ContextualTextConfig::for_dim(model_cfg.ctx_dim);
-            ContextualTextEncoder::new(&ec, &infer_dev)
-                .load_checkpoint(p)
-                .ok()
+        let bpe_p = p.parent().unwrap_or_else(|| Path::new("data/checkpoints"))
+            .join(ContextualTextV2Handle::DEFAULT_BPE_NAME);
+        ContextualTextV2Handle::load_from_ckpt_and_bpe(p, &bpe_p, &infer_dev).ok()
         } else {
             None
         }

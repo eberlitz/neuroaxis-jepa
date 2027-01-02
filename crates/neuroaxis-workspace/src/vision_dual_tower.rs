@@ -2813,7 +2813,7 @@ mod tests {
     #[test]
     fn m146_2_v5b_vision_dual_tower_v2_loads_and_outputs_unit_512d() {
         let ckpt = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../data/checkpoints/vision_dual_tower_v2_512d.bpk");
+            .join("../../data/checkpoints/vision_dual_tower_512d.bpk");
         if !ckpt.is_file() {
             return;
         }

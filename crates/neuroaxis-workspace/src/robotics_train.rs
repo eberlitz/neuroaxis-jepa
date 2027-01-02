@@ -23,7 +23,7 @@ use neuroaxis_core::{
     cosine_similarity, l2_norm, l2_normalize,
 };
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextConfig, ContextualTextEncoder, encode_raw_glosses_matrix,
+    ConceptualGroundingModel, ContextualTextV2Handle, encode_raw_glosses_matrix,
 };
 use neuroaxis_ingest::{RoboticsDatasetIndex, RoboticsFrameRecord, RoboticsSplit};
 use neuroaxis_memory::AssociativeMemory;
@@ -248,7 +248,7 @@ fn encode_episodes(
     index: &RoboticsDatasetIndex,
     memory: &AssociativeMemory,
     vis_enc: Option<&RoboticsVisionEncoder>,
-    ctx_text: Option<&ContextualTextEncoder>,
+    ctx_text: Option<&ContextualTextV2Handle>,
     grounding: Option<&ConceptualGroundingModel>,
     word_lookup: &std::collections::HashMap<String, Vec<f32>>,
     dim: usize,
@@ -258,7 +258,7 @@ fn encode_episodes(
     let mut total_frames = 0usize;
     let mut lang_cache: std::collections::HashMap<String, Vec<f32>> =
         std::collections::HashMap::new();
-    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let _lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
 
     for ep_i in 0..index.len() {
         let frames = index
@@ -329,14 +329,9 @@ fn encode_episodes(
                 cached.clone()
             } else {
                 let encoded = if let Some(ce) = ctx_text {
-                    ce.encode_sentences_with_lookup(
-                        std::slice::from_ref(&lang_str),
-                        lookup_fn,
-                        infer_dev,
-                    )
-                    .ok()
-                    .and_then(|mut v| v.pop())
-                    .map(|v| l2_normalize(&v))
+                    ce.encode_sentence(&lang_str, infer_dev)
+                        .ok()
+                        .map(|v| l2_normalize(&v))
                 } else if let Some(gm) = grounding {
                     encode_raw_glosses_matrix(gm, std::slice::from_ref(&lang_str), infer_dev)
                         .ok()
@@ -725,14 +720,7 @@ pub fn train_robotics_world_model(
     }
 
     let vis_enc = RoboticsVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev);
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-    let ctx_text = if ctx_path.is_file() {
-        ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
-            .load_checkpoint(&ctx_path)
-            .ok()
-    } else {
-        None
-    };
+    let ctx_text = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev).ok();
     let gnd_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
     let grounding = if gnd_path.is_file() {
         ConceptualGroundingModel::new(dim, &infer_dev)
@@ -1300,14 +1288,7 @@ pub fn evaluate_robotics_models_ab(
         )));
     }
     let vis_enc = RoboticsVisionEncoder::load_preferred(ckpt_dir, dim, &infer_dev);
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-    let ctx_text = if ctx_path.is_file() {
-        ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
-            .load_checkpoint(&ctx_path)
-            .ok()
-    } else {
-        None
-    };
+    let ctx_text = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev).ok();
     let gnd_path = ckpt_dir.join(format!("grounding_{dim}d.bpk"));
     let grounding = if gnd_path.is_file() {
         ConceptualGroundingModel::new(dim, &infer_dev)

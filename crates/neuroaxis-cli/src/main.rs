@@ -105,7 +105,6 @@ fn dispatch_train(args: &[String]) -> Result<(), String> {
         "neural-voice" => train::run_train_neural_voice_cli(rest),
         "router" => train::run_train_router(rest),
         "plausibility" => train::run_train_plausibility(rest),
-        "sense-head" => train::run_train_sense_head(rest),
         "fusion-hygiene" => m119::run_train_fusion_hygiene(rest),
         "vision-dual" => m120::run_train_vision_dual(rest),
         "vision-dual-merge" => m120::run_train_vision_dual_merge(rest),

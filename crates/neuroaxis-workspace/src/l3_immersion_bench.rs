@@ -27,7 +27,7 @@ use neuroaxis_core::{
     ConceptId, DEFAULT_CONCEPT_DIM, LanguageTag, ModalityId, PartOfSpeech, SemanticCategory,
     SemanticRelationKind, deterministic_unit_vec, l2_normalize, stable_hash, tokenize_words,
 };
-use neuroaxis_grounding::{ContextualTextConfig, ContextualTextEncoder};
+use neuroaxis_grounding::ContextualTextV2Handle;
 use neuroaxis_memory::{AssociativeMemory, RelationSource, seed_english_lexicon};
 use serde::{Deserialize, Serialize};
 
@@ -930,9 +930,25 @@ fn evaluate_single_language(
 
     // --- Evaluate Probe 5: Deep-Sleep Plane-1 Proceduralization (Zero S2 Lookup) ---
     let ds_dim = 64usize;
-    let enc_cfg = ContextualTextConfig::for_dim(ds_dim);
+    let enc_cfg = neuroaxis_grounding::ContextualTextV2Config {
+        vocab_size: 256,
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        head_dim: 16,
+        d_ff: 128,
+        dim: ds_dim,
+        ..Default::default()
+    };
     let dec_cfg = SpeechDecoderConfig::for_dim(ds_dim);
-    let enc0 = ContextualTextEncoder::new(&enc_cfg, device);
+    let enc0 = ContextualTextV2Handle::new(
+        neuroaxis_grounding::ContextualTextEncoderV2::new(&enc_cfg, device),
+        std::sync::Arc::new(neuroaxis_grounding::RealizerBpeTokenizer::from_merges(
+            256,
+            Vec::new(),
+        )),
+        neuroaxis_grounding::ContextualTextV2Meta::default(),
+    );
     let dec0 = SpeechDecoderModule::new(&dec_cfg, device);
     let gate = DeepSleepGateConfig::default();
 

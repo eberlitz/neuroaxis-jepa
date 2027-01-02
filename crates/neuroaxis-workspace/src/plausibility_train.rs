@@ -22,7 +22,7 @@ use burn::prelude::*;
 use burn::tensor::{Int, TensorData, activation};
 use neuroaxis_core::{LanguageTag, l2_normalize};
 use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, PlausibilityConfig, PlausibilityScorer,
+    ContextualTextV2Handle, PlausibilityConfig, PlausibilityScorer,
 };
 use neuroaxis_ingest::{
     EvalLeakIndex, load_coco_val_image_ids, stream_vg_attributes, stream_vg_relationships,
@@ -403,15 +403,7 @@ pub fn train_plausibility_scorer(
     let train_dev = device.clone().autodiff();
     train_dev.seed(cfg.seed);
 
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-    if !ctx_path.is_file() {
-        return Err(WorkspaceError::InvalidConfig(format!(
-            "missing required frozen encoder '{}'; run `train-text-encoder` first",
-            ctx_path.display()
-        )));
-    }
-    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
-        .load_checkpoint(&ctx_path)
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev)
         .map_err(|e| WorkspaceError::Store(e.to_string()))?;
     let word_lookup = build_word_embedding_lookup(memory);
 
@@ -492,11 +484,11 @@ pub fn train_plausibility_scorer(
 
     let unique_texts_encoded = unique_texts.len();
     let mut emb_bank: Vec<Vec<f32>> = Vec::with_capacity(unique_texts_encoded);
-    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let _lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
     for chunk in unique_texts.chunks(256) {
         let chunk_vec = chunk.to_vec();
         let vecs = ctx_enc
-            .encode_sentences_with_lookup(&chunk_vec, lookup_fn, &infer_dev)
+            .encode_sentences_owned(&chunk_vec, false, &infer_dev)
             .map_err(|e| WorkspaceError::Store(e.to_string()))?;
         emb_bank.extend(vecs.into_iter().map(|v| l2_normalize(&v)));
     }

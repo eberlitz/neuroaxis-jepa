@@ -14,7 +14,8 @@ use neuroaxis_core::{
     blend_unit_vecs, cosine_similarity, deterministic_unit_vec, stable_hash,
 };
 use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder,
+    ContextualTextV2Config, ContextualTextV2Handle, ContextualTextV2Meta, ContextualTextEncoderV2,
+    RealizerBpeTokenizer,
     DEFAULT_INTERACTIVE_CONCEPTS,
     load_or_hydrate_cached_memory,
 };
@@ -1525,7 +1526,21 @@ pub(crate) fn run_grammar_sleep_demo() -> Result<(), String> {
         });
     }
 
-    let enc0 = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &device);
+    let enc_cfg = ContextualTextV2Config {
+        vocab_size: 256,
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        head_dim: 16,
+        d_ff: 128,
+        dim,
+        ..Default::default()
+    };
+    let enc0 = ContextualTextV2Handle::new(
+        ContextualTextEncoderV2::new(&enc_cfg, &device),
+        std::sync::Arc::new(RealizerBpeTokenizer::from_merges(256, Vec::new())),
+        ContextualTextV2Meta::default(),
+    );
     let dec0 = SpeechDecoderModule::new(&SpeechDecoderConfig::for_dim(dim), &device);
     let mut mem = seed_english_lexicon(dim);
     // Attach text perceptual prototypes so SDC actually migrates stored prototypes!
@@ -1646,7 +1661,7 @@ pub(crate) fn run_grammar_sleep_demo() -> Result<(), String> {
     .map_err(|e| format!("Act 4 belief-revision sleep failed: {e}"))?;
 
     let pluto_emb = enc_rev
-        .encode_sentences(&["pluto astronomical body".to_string()], &device)
+        .encode_sentences(&["pluto astronomical body"], &device)
         .map_err(|e| format!("Act 4 encode failed: {e}"))?;
     let cos_dwarf = cosine_similarity(&pluto_emb[0], &dwarf_vec);
     let cos_planet = cosine_similarity(&pluto_emb[0], &planet_vec);

@@ -1432,7 +1432,7 @@ impl LeveltSelfMonitor {
         copy_spans: &[String],
         forbidden_terms: &[String],
         preverbal_plan: Option<&[f32]>,
-        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextV2Handle>,
         device: &burn::prelude::Device,
     ) -> LeveltMonitorDecision {
         self.select_best_draft_with_lookup(
@@ -1453,8 +1453,8 @@ impl LeveltSelfMonitor {
         copy_spans: &[String],
         forbidden_terms: &[String],
         preverbal_plan: Option<&[f32]>,
-        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
-        lookup: F,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextV2Handle>,
+        _lookup: F,
         device: &burn::prelude::Device,
     ) -> LeveltMonitorDecision
     where
@@ -1469,7 +1469,7 @@ impl LeveltSelfMonitor {
             &[],
             preverbal_plan,
             ctx_enc,
-            lookup,
+            _lookup,
             device,
         )
     }
@@ -1485,8 +1485,8 @@ impl LeveltSelfMonitor {
         lang: &str,
         prior_clauses: &[String],
         preverbal_plan: Option<&[f32]>,
-        ctx_enc: Option<&neuroaxis_grounding::ContextualTextEncoder>,
-        lookup: F,
+        ctx_enc: Option<&neuroaxis_grounding::ContextualTextV2Handle>,
+        _lookup: F,
         device: &burn::prelude::Device,
     ) -> LeveltMonitorDecision
     where
@@ -1533,7 +1533,7 @@ impl LeveltSelfMonitor {
         // Batch-encode ONLY CPU-surviving candidates when ContextualTextEncoder is available.
         let encoded_survivors: Option<Vec<Vec<f32>>> = match (ctx_enc, preverbal_plan) {
             (Some(enc), Some(plan)) if !survivor_texts.is_empty() && l2_norm(plan) > 1e-6 => enc
-                .encode_sentences_with_lookup(&survivor_texts, lookup, device)
+                .encode_sentences_owned(&survivor_texts, false, device)
                 .ok(),
             _ => None,
         };
@@ -2076,15 +2076,25 @@ mod tests {
         ];
         let copy_spans = vec!["lichen".to_string()];
         let dev = burn::prelude::Device::default().without_autodiff();
-        let cfg = neuroaxis_grounding::ContextualTextConfig {
-            dim: 32,
+        let cfg = neuroaxis_grounding::ContextualTextV2Config {
+            vocab_size: 256,
             d_model: 16,
+            n_layers: 1,
             n_heads: 2,
+            head_dim: 8,
             d_ff: 32,
-            vocab_buckets: 64,
+            dim: 32,
             max_seq_len: 16,
+            ..Default::default()
         };
-        let enc = neuroaxis_grounding::ContextualTextEncoder::new(&cfg, &dev);
+        let enc = neuroaxis_grounding::ContextualTextV2Handle::new(
+            neuroaxis_grounding::ContextualTextEncoderV2::new(&cfg, &dev),
+            std::sync::Arc::new(neuroaxis_grounding::RealizerBpeTokenizer::from_merges(
+                256,
+                Vec::new(),
+            )),
+            neuroaxis_grounding::ContextualTextV2Meta::default(),
+        );
         let plan = vec![0.1f32; 32];
         let calls = std::cell::Cell::new(0usize);
         let decision = monitor.select_best_clause_draft_with_lookup(
@@ -2102,9 +2112,15 @@ mod tests {
             },
             &dev,
         );
-        // Draft 1 fails polarity on CPU; only surviving drafts enter ctx_enc.
+        // Draft 0 and Draft 1 fail polarity on CPU; only surviving drafts enter ctx_enc.
+        assert_eq!(decision.scores[0].rejected_reason, Some("polarity_mismatch"));
         assert_eq!(decision.scores[1].rejected_reason, Some("polarity_mismatch"));
-        assert!(calls.get() > 0, "surviving candidate should still be encoded");
+        // ContextualTextV2Handle uses BPE directly (ignoring the legacy lookup closure), so
+        // short-circuited drafts retain the default unencoded cosine (0.5) while the survivor
+        // is encoded through ctx_enc.
+        assert_eq!(calls.get(), 0, "legacy lookup closure is unused by ContextualTextV2Handle");
+        assert!((decision.scores[0].round_trip_cosine - 0.5).abs() < 1e-6);
+        assert!((decision.scores[1].round_trip_cosine - 0.5).abs() < 1e-6);
         assert!(
             decision.scores[2].rejected_reason.is_none()
                 || decision.scores[2].rejected_reason == Some("low_round_trip_cosine")

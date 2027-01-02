@@ -9,7 +9,28 @@ use std::collections::{BTreeMap, HashMap};
 use burn::prelude::Device;
 use neuroaxis_core::{ConceptId, LanguageTag};
 use neuroaxis_grounding::features::tokenize_ordered_words;
-use neuroaxis_grounding::{ContextualTextEncoder, GroundingError, SenseHead, maxsim};
+use neuroaxis_grounding::{ContextualTextV2Handle, GroundingError};
+
+/// Token-level late-interaction MaxSim (`ColBERT`) over L2-normalized contextual `512d` embeddings.
+pub fn maxsim(query_toks: &[Vec<f32>], doc_toks: &[Vec<f32>]) -> f32 {
+    if query_toks.is_empty() || doc_toks.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    for q in query_toks {
+        let mut best = f32::NEG_INFINITY;
+        for d in doc_toks {
+            let dot: f32 = q.iter().zip(d.iter()).map(|(a, b)| a * b).sum();
+            if dot > best {
+                best = dot;
+            }
+        }
+        if best.is_finite() {
+            sum += best;
+        }
+    }
+    sum / query_toks.len() as f32
+}
 use neuroaxis_memory::AssociativeMemory;
 
 use crate::text_train::build_clean_sense_profile_for_lang;
@@ -118,40 +139,45 @@ impl ByteTrigramIndex {
     }
 }
 
-/// Plane-2 zoom (`M118`): re-reads text token by token through the `64d` sense head when the
-/// mean-pooled gist is not enough to decide.
+/// Plane-2 zoom (`M146-4`): re-reads text token by token through `ContextualTextEncoderV2`'s
+/// native `top4_mean_lin_v4` token head (replacing legacy standalone `SenseHead`).
 #[derive(Clone, Copy)]
 pub struct TextZoom<'a> {
-    pub encoder: &'a ContextualTextEncoder,
-    pub head: &'a SenseHead,
+    pub encoder: &'a ContextualTextV2Handle,
     pub device: &'a Device,
 }
 
 impl TextZoom<'_> {
-    /// MaxSim of `query` (content tokens only, preserving full encoder context) against each doc.
+    /// MaxSim of `query` against each doc using native contextual `512d` token spans.
     pub fn score_texts<'v>(
         &self,
         query: &str,
         docs: &[&str],
-        lookup: impl Fn(&str) -> Option<&'v [f32]>,
+        _lookup: impl Fn(&str) -> Option<&'v [f32]>,
     ) -> Result<Vec<f32>, GroundingError> {
-        let q_item = [(tokenize_ordered_words(query), None)];
-        let d_items: Vec<_> = docs
-            .iter()
-            .map(|t| (tokenize_ordered_words(t), None))
+        let q_words = tokenize_ordered_words(query);
+        let q_tok: Vec<Vec<f32>> = self
+            .encoder
+            .encode_token_embeddings(&q_words, self.device)?
+            .into_iter()
+            .map(|(_, v)| v)
             .collect();
-        let q_tok = self
-            .head
-            .encode_content_tokens(self.encoder, &q_item, &lookup, self.device)?;
-        let d_toks = self
-            .head
-            .encode_tokens(self.encoder, &d_items, &lookup, self.device)?;
-        Ok(d_toks.iter().map(|d| maxsim(&q_tok[0], d)).collect())
+        let mut scores = Vec::with_capacity(docs.len());
+        for d in docs {
+            let d_words = tokenize_ordered_words(d);
+            let d_tok: Vec<Vec<f32>> = self
+                .encoder
+                .encode_token_embeddings(&d_words, self.device)?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect();
+            scores.push(maxsim(&q_tok, &d_tok));
+        }
+        Ok(scores)
     }
 
     /// MaxSim of each `(tokens, masked target)` context (cropped to a local syntactic window around
-    /// the target and filtered to grounded content tokens for MaxSim) against the language-aware
-    /// clean profile of every candidate sense of `surface`: one row per context, one col per sense.
+    /// the target) against the language-aware clean profile of every candidate sense of `surface`.
     pub fn score_senses<'v>(
         &self,
         memory: &AssociativeMemory,
@@ -159,44 +185,50 @@ impl TextZoom<'_> {
         surface: &str,
         contexts: &[(Vec<String>, Option<usize>)],
         senses: &[ConceptId],
-        lookup: impl Fn(&str) -> Option<&'v [f32]>,
+        _lookup: impl Fn(&str) -> Option<&'v [f32]>,
     ) -> Result<Vec<Vec<f32>>, GroundingError> {
         const WINDOW_RADIUS: usize = 6;
-        let ctx_items: Vec<(Vec<String>, Option<usize>)> = contexts
-            .iter()
-            .map(|(raw_toks, mpos)| {
-                let cleaned: Vec<String> = raw_toks
-                    .iter()
-                    .map(|t| {
-                        t.trim_matches(|c: char| !c.is_alphanumeric())
-                            .to_lowercase()
-                    })
-                    .collect();
-                if let Some(pos) = *mpos {
-                    if !cleaned.is_empty() {
-                        let clamped = pos.min(cleaned.len() - 1);
-                        let start = clamped.saturating_sub(WINDOW_RADIUS);
-                        let end = (clamped + WINDOW_RADIUS + 1).min(cleaned.len());
-                        return (cleaned[start..end].to_vec(), Some(clamped - start));
-                    }
+        let mut ctx_toks = Vec::with_capacity(contexts.len());
+        for (raw_toks, mpos) in contexts {
+            let cleaned: Vec<String> = raw_toks
+                .iter()
+                .map(|t| {
+                    t.trim_matches(|c: char| !c.is_alphanumeric())
+                        .to_lowercase()
+                })
+                .collect();
+            let window = if let Some(pos) = *mpos {
+                if !cleaned.is_empty() {
+                    let clamped = pos.min(cleaned.len() - 1);
+                    let start = clamped.saturating_sub(WINDOW_RADIUS);
+                    let end = (clamped + WINDOW_RADIUS + 1).min(cleaned.len());
+                    cleaned[start..end].to_vec()
+                } else {
+                    cleaned
                 }
-                (cleaned, *mpos)
-            })
-            .collect();
-        let profile_items: Vec<(Vec<String>, Option<usize>)> = senses
-            .iter()
-            .map(|&cid| {
-                let profile =
-                    build_clean_sense_profile_for_lang(memory, cid, lang, Some(surface));
-                (tokenize_ordered_words(&profile), None)
-            })
-            .collect();
-        let ctx_toks =
-            self.head
-                .encode_content_tokens(self.encoder, &ctx_items, &lookup, self.device)?;
-        let prof_toks = self
-            .head
-            .encode_tokens(self.encoder, &profile_items, &lookup, self.device)?;
+            } else {
+                cleaned
+            };
+            let toks: Vec<Vec<f32>> = self
+                .encoder
+                .encode_token_embeddings(&window, self.device)?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect();
+            ctx_toks.push(toks);
+        }
+        let mut prof_toks = Vec::with_capacity(senses.len());
+        for &cid in senses {
+            let profile = build_clean_sense_profile_for_lang(memory, cid, lang, Some(surface));
+            let words = tokenize_ordered_words(&profile);
+            let toks: Vec<Vec<f32>> = self
+                .encoder
+                .encode_token_embeddings(&words, self.device)?
+                .into_iter()
+                .map(|(_, v)| v)
+                .collect();
+            prof_toks.push(toks);
+        }
         Ok(ctx_toks
             .iter()
             .map(|c| prof_toks.iter().map(|p| maxsim(c, p)).collect())

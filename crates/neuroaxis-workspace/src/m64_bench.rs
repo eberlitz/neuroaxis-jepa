@@ -25,7 +25,7 @@ use neuroaxis_core::{
     AffectSnapshot, DEFAULT_CONCEPT_DIM, LanguageTag, cosine_similarity, deterministic_unit_vec,
     l2_norm, l2_normalize,
 };
-use neuroaxis_grounding::{ContextualTextConfig, ContextualTextEncoder};
+use neuroaxis_grounding::ContextualTextV2Handle;
 use neuroaxis_memory::AssociativeMemory;
 use serde::{Deserialize, Serialize};
 
@@ -131,10 +131,8 @@ pub fn run_m64_bench(
     let dim = DEFAULT_CONCEPT_DIM;
     let infer_dev = device.clone().without_autodiff();
 
-    let ctx_path = ckpt_dir.join(format!("contextual_text_{dim}d.bpk"));
-    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), &infer_dev)
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| format!("failed loading ContextualTextEncoder: {e}"))?;
+    let ctx_enc = ContextualTextV2Handle::load_from_checkpoint_dir(ckpt_dir, &infer_dev)
+        .map_err(|e| format!("failed loading ContextualTextV2Handle: {e}"))?;
     let ws_v3_path = ckpt_dir.join(format!("workspace_jepa_v3_{dim}d.bpk"));
     let ws_model = if ws_v3_path.is_file() {
         WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), &infer_dev)
@@ -143,8 +141,7 @@ pub fn run_m64_bench(
     } else {
         WorkspaceModel::new(&WorkspaceConfig::compact(dim), &infer_dev)
     };
-    let word_lookup = build_word_embedding_lookup(memory);
-    let lookup_fn = |w: &str| word_lookup.get(w).map(Vec::as_slice);
+    let _word_lookup = build_word_embedding_lookup(memory);
 
     // =========================================================================
     // PROBE 1: Unified 136.5M DedicatedNeuralRealizer Fluency (EN/PT + Verbatim Copy)
@@ -211,7 +208,7 @@ pub fn run_m64_bench(
         let r_en = realizer.realize(&ir_en).map_err(|e| e.to_string())?;
         let r_pt = realizer.realize(&ir_pt).map_err(|e| e.to_string())?;
         let rt = ctx_enc
-            .encode_sentences_with_lookup(&[ref_en, r_en.text.clone()], lookup_fn, &infer_dev)
+            .encode_sentences_owned(&[ref_en, r_en.text.clone()], false, &infer_dev)
             .map_err(|e| e.to_string())?;
         sem_cos_sum += cosine_similarity(&rt[0], &rt[1]).clamp(0.0, 1.0);
         bg_sum += unique_bigram_ratio(&r_en.text);
@@ -330,7 +327,7 @@ pub fn run_m64_bench(
 
     let p2_texts: Vec<String> = probe2_items.iter().map(|(_, t, _)| t.clone()).collect();
     let p2_vecs = ctx_enc
-        .encode_sentences_with_lookup(&p2_texts, lookup_fn, &infer_dev)
+        .encode_sentences_owned(&p2_texts, false, &infer_dev)
         .map_err(|e| e.to_string())?;
     let mut proto_map: HashMap<String, Vec<f32>> = HashMap::new();
     for (t, v) in p2_texts.iter().zip(p2_vecs.iter()) {

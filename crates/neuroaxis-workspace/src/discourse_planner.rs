@@ -1402,11 +1402,9 @@ fn blend_clause_anchor(
     if !spans.is_empty() {
         if let Some(enc) = engine.contextual_text_encoder() {
             let q = spans.join(" ");
-            if let Ok(mut vs) = enc.encode_sentences(&[q], engine.device()) {
-                if let Some(v) = vs.pop() {
-                    if v.len() == dim && l2_norm(&v) > 1e-6 {
-                        return Some(l2_normalize(&v));
-                    }
+            if let Ok(v) = enc.encode_sentence(&q, engine.device()) {
+                if v.len() == dim && l2_norm(&v) > 1e-6 {
+                    return Some(l2_normalize(&v));
                 }
             }
         }

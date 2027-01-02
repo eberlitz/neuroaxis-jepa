@@ -19,7 +19,7 @@ use neuroaxis_core::{
     DEFAULT_CONCEPT_DIM, LanguageTag, SpeakIntent, cosine_similarity, stable_hash,
 };
 use neuroaxis_grounding::{
-    ContextualTextConfig, ContextualTextEncoder, load_module_checkpoint_cast,
+    ContextualTextV2Handle, load_module_checkpoint_cast,
     save_module_checkpoint_fp32,
 };
 use serde::{Deserialize, Serialize};
@@ -633,7 +633,7 @@ pub fn load_oasst1_discourse_trajectories(
 
 fn encode_trajectories_with_core_v3(
     raw: &[DiscourseTrajectoryRaw],
-    ctx_enc: &ContextualTextEncoder,
+    ctx_enc: &ContextualTextV2Handle,
     core_v3: &WorkspaceModel,
     device: &Device,
 ) -> Result<Vec<EncodedTrajectorySample>, WorkspaceError> {
@@ -657,7 +657,7 @@ fn encode_trajectories_with_core_v3(
     let mut all_vecs: Vec<Vec<f32>> = Vec::with_capacity(all_texts.len());
     for chunk in all_texts.chunks(chunk_size) {
         let vecs = ctx_enc
-            .encode_sentences(chunk, device)
+            .encode_sentences_owned(chunk, false, device)
             .map_err(|e| WorkspaceError::Store(format!("ctx encode error: {e}")))?;
         for v in vecs {
             all_vecs.push(l2_norm_vec(v));
@@ -909,14 +909,16 @@ impl XorShift64 {
 fn load_frozen_encoders(
     data_root: &Path,
     infer_dev: &Device,
-) -> Result<(ContextualTextEncoder, WorkspaceModel), WorkspaceError> {
+) -> Result<(ContextualTextV2Handle, WorkspaceModel), WorkspaceError> {
     let dim = DEFAULT_CONCEPT_DIM;
-    let ctx_path = data_root.join("checkpoints/contextual_text_512d.bpk");
-    let v3_path = data_root.join("checkpoints/workspace_jepa_v3_512d.bpk");
-    if !ctx_path.is_file() {
+    let ckpt_dir = data_root.join("checkpoints");
+    let ctx_path = ckpt_dir.join(ContextualTextV2Handle::DEFAULT_CKPT_NAME);
+    let bpe_path = ckpt_dir.join(ContextualTextV2Handle::DEFAULT_BPE_NAME);
+    let v3_path = ckpt_dir.join("workspace_jepa_v3_512d.bpk");
+    if !ctx_path.is_file() || !bpe_path.is_file() {
         return Err(WorkspaceError::Store(format!(
-            "missing frozen contextual text encoder: {}",
-            ctx_path.display()
+            "missing frozen contextual_text_v2 / bpe under {}",
+            ckpt_dir.display()
         )));
     }
     if !v3_path.is_file() {
@@ -925,9 +927,8 @@ fn load_frozen_encoders(
             v3_path.display()
         )));
     }
-    let ctx_enc = ContextualTextEncoder::new(&ContextualTextConfig::for_dim(dim), infer_dev)
-        .load_checkpoint(&ctx_path)
-        .map_err(|e| WorkspaceError::Store(format!("load contextual_text_512d: {e}")))?;
+    let ctx_enc = ContextualTextV2Handle::load_from_ckpt_and_bpe(&ctx_path, &bpe_path, infer_dev)
+        .map_err(|e| WorkspaceError::Store(format!("load contextual_text_v2_512d: {e}")))?;
     let core_v3 = WorkspaceModel::new(&WorkspaceConfig::core_v3(dim), infer_dev)
         .load_checkpoint(&v3_path)?;
     Ok((ctx_enc, core_v3))

@@ -19,8 +19,8 @@ use neuroaxis_core::{
     l2_normalize, singularize_en_lemma,
 };
 use neuroaxis_grounding::{
-    ConceptualGroundingModel, ContextualTextEncoder, ContextualTextMeta, PlausibilityScorer,
-    SenseHead, encode_raw_glosses_matrix, features::tokenize_ordered_words, maxsim,
+    ConceptualGroundingModel, ContextualTextV2Handle, PlausibilityScorer,
+    encode_raw_glosses_matrix, features::tokenize_ordered_words,
 };
 use neuroaxis_memory::{AssociativeMemory, is_non_inducible_function_word};
 use serde::{Deserialize, Serialize};
@@ -150,9 +150,9 @@ pub struct McqItem {
 pub fn run_frontier_benchmarks(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     text_multiview: bool,
-    sense_head: Option<&SenseHead>,
+    _sense_head: Option<()>,
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
@@ -276,7 +276,7 @@ pub fn run_frontier_benchmarks(
         grounding,
         contextual_text,
         text_multiview,
-        sense_head,
+        None,
         word_lookup,
         bench_dir,
         device,
@@ -288,7 +288,7 @@ pub fn run_frontier_benchmarks(
         grounding,
         contextual_text,
         text_multiview,
-        sense_head,
+        None,
         word_lookup,
         bench_dir,
         device,
@@ -1084,52 +1084,38 @@ fn late_interaction_maxsim(
 
 /// Encodes texts into `64d` token matrices for MaxSim (when the sense head is loaded, `M118`).
 fn encode_texts_sense<'t>(
-    texts: impl IntoIterator<Item = &'t str>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
-    sense_head: Option<&SenseHead>,
-    word_lookup: Option<&HashMap<String, Vec<f32>>>,
-    device: &Device,
-) -> Option<Vec<Vec<f32>>> {
-    let (ctx_enc, _) = contextual_text?;
-    let items: Vec<_> = texts.into_iter().map(|t| (tokenize_ordered_words(t), None)).collect();
-    sense_head?
-        .encode_tokens(ctx_enc, &items, |w| word_lookup?.get(w).map(Vec::as_slice), device)
-        .ok()
+    _texts: impl IntoIterator<Item = &'t str>,
+    _contextual_text: Option<&ContextualTextV2Handle>,
+    _sense_head_removed: Option<()>,
+    _word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    _device: &Device,
+) -> Option<Vec<Vec<Vec<f32>>>> {
+    None
 }
 
-/// Encodes queries into grounded content-token `64d` matrices for MaxSim (`M118`), keeping full
-/// encoder context while preventing stopwords/filler tokens from diluting content matching.
 fn encode_queries_sense<'t>(
-    texts: impl IntoIterator<Item = &'t str>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
-    sense_head: Option<&SenseHead>,
-    word_lookup: Option<&HashMap<String, Vec<f32>>>,
-    device: &Device,
-) -> Option<Vec<Vec<f32>>> {
-    let (ctx_enc, _) = contextual_text?;
-    let items: Vec<_> = texts.into_iter().map(|t| (tokenize_ordered_words(t), None)).collect();
-    sense_head?
-        .encode_content_tokens(ctx_enc, &items, |w| word_lookup?.get(w).map(Vec::as_slice), device)
-        .ok()
+    _texts: impl IntoIterator<Item = &'t str>,
+    _contextual_text: Option<&ContextualTextV2Handle>,
+    _sense_head_removed: Option<()>,
+    _word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    _device: &Device,
+) -> Option<Vec<Vec<Vec<f32>>>> {
+    None
 }
 
 /// Encodes a slice of texts in batches of 256 via `ContextualTextEncoder` (when loaded).
 fn encode_texts_contextual(
     texts: &[String],
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
-    word_lookup: Option<&HashMap<String, Vec<f32>>>,
+    contextual_text: Option<&ContextualTextV2Handle>,
+    _word_lookup: Option<&HashMap<String, Vec<f32>>>,
     device: &Device,
 ) -> Option<Vec<Vec<f32>>> {
-    let (ctx_enc, _) = contextual_text?;
+    let ctx_enc = contextual_text?;
     let mut out = Vec::with_capacity(texts.len());
     for chunk in texts.chunks(256) {
         let chunk_vec = chunk.to_vec();
         let vecs = ctx_enc
-            .encode_sentences_with_lookup(
-                &chunk_vec,
-                |w| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice)),
-                device,
-            )
+            .encode_sentences_owned(&chunk_vec, false, device)
             .ok()?;
         out.extend(vecs.into_iter().map(|v| l2_normalize(&v)));
     }
@@ -1159,7 +1145,7 @@ pub fn evaluate_mcq_items(
     items: &[McqItem],
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
@@ -1362,7 +1348,7 @@ fn run_jepa2_deliberation_on_prompts(
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_mcq_deliberation_depth_ablation(
     bench_dir: &Path,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     ws_model: &WorkspaceModel,
     device: &Device,
@@ -1396,11 +1382,15 @@ pub fn evaluate_mcq_deliberation_depth_ablation(
 
     let ctx_prompts = encode_texts_contextual(&prompt_texts, contextual_text, word_lookup, device);
     let ctx_diff = encode_texts_contextual(&diff_choices, contextual_text, word_lookup, device);
-    let tok_prompts = contextual_text.and_then(|(ctx_enc, _)| {
-        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
-        ctx_enc
-            .encode_token_embeddings_with_lookup(&prompt_texts, true, lut, device)
-            .ok()
+    type TokenEmbBatchP = Vec<Vec<(String, Vec<f32>)>>;
+    let tok_prompts: Option<TokenEmbBatchP> = contextual_text.map(|ctx_enc| {
+        prompt_texts
+            .iter()
+            .map(|t| {
+                let words = tokenize_ordered_words(t);
+                ctx_enc.encode_token_embeddings(&words, device).unwrap_or_default()
+            })
+            .collect()
     });
     let Some(ref cd) = ctx_diff else {
         return DeliberationDepthAblation::default();
@@ -1522,7 +1512,7 @@ fn evaluate_mcq_items_with_graph(
     memory: &AssociativeMemory,
     graph_idx: &MemoryGraphIndex,
     grounding: Option<&ConceptualGroundingModel>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     plausibility: Option<&PlausibilityScorer>,
     declarative_index: Option<&DeclarativeMemoryIndex>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
@@ -1549,7 +1539,7 @@ fn evaluate_mcq_items_with_graph(
         };
     }
 
-    let is_fib_bench = items.iter().all(|it| it.is_fill_in_blank);
+    let _is_fib_bench = items.iter().all(|it| it.is_fill_in_blank);
 
     // Build flat text lists for efficient batched GPU encoding
     let mut prompt_texts = Vec::with_capacity(items.len());
@@ -1613,39 +1603,26 @@ fn evaluate_mcq_items_with_graph(
         None
     };
 
-    // Token-level contrastive choice-span Text-JEPA cloze (standard MCQ) or full-sentence
-    // coherence on substituted blanks (fill-in-the-blank, avoiding positional-recency bias).
-    let jepa_cloze: Option<Vec<f32>> = contextual_text.and_then(|(ctx_enc, _)| {
-        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
-        if is_fib_bench {
-            let mut out = Vec::with_capacity(windowed_completed_texts.len());
-            for chunk in windowed_completed_texts.chunks(256) {
-                let chunk_vec = chunk.to_vec();
-                let scores = ctx_enc
-                    .compute_jepa_coherence_batch(&chunk_vec, lut, device)
-                    .ok()?;
-                out.extend(scores);
-            }
-            Some(out)
-        } else {
-            ctx_enc
-                .compute_span_cloze_coherence_batch(&span_cloze_items, lut, device)
-                .ok()
-        }
+    let jepa_cloze: Option<Vec<f32>> = None;
+    type TokenEmbBatchP = Vec<Vec<(String, Vec<f32>)>>;
+    let tok_prompts: Option<TokenEmbBatchP> = contextual_text.map(|ctx_enc| {
+        prompt_texts
+            .iter()
+            .map(|t| {
+                let words = tokenize_ordered_words(t);
+                ctx_enc.encode_token_embeddings(&words, device).unwrap_or_default()
+            })
+            .collect()
     });
-
-    // Late-interaction contextual token matrices (`tok_unit`) for ColBERT-style MaxSim
-    let tok_prompts = contextual_text.and_then(|(ctx_enc, _)| {
-        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
-        ctx_enc
-            .encode_token_embeddings_with_lookup(&prompt_texts, true, lut, device)
-            .ok()
-    });
-    let tok_diff = contextual_text.and_then(|(ctx_enc, _)| {
-        let lut = |w: &str| word_lookup.and_then(|m| m.get(w).map(Vec::as_slice));
-        ctx_enc
-            .encode_token_embeddings_with_lookup(&diff_choice_texts, false, lut, device)
-            .ok()
+    type TokenEmbBatch = Vec<Vec<(String, Vec<f32>)>>;
+    let tok_diff: Option<TokenEmbBatch> = contextual_text.map(|ctx_enc| {
+        diff_choice_texts
+            .iter()
+            .map(|t| {
+                let words = tokenize_ordered_words(t);
+                ctx_enc.encode_token_embeddings(&words, device).unwrap_or_default()
+            })
+            .collect()
     });
 
     let plaus_scores: Option<Vec<f32>> = match (plausibility, &ctx_prompts, &ctx_diff, &ctx_completed)
@@ -2050,9 +2027,9 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub fn evaluate_longmemeval(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     text_multiview: bool,
-    sense_head: Option<&SenseHead>,
+    _sense_head: Option<()>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -2299,7 +2276,7 @@ pub fn evaluate_longmemeval(
         if let Some(scores) = &trigram_scores {
             views.push(shortlist.iter().map(|&(ti, _)| scores[ti]).collect());
         }
-        let active_sense = sense_head.filter(|_| text_multiview);
+        let active_sense: Option<()> = None;
         if let (Some(q_toks), Some(d_toks)) = (
             encode_queries_sense(
                 std::iter::once(item.question.as_str()),
@@ -2316,7 +2293,7 @@ pub fn evaluate_longmemeval(
                 device,
             ),
         ) {
-            views.push(d_toks.iter().map(|t| maxsim(&q_toks[0], t)).collect());
+            views.push(d_toks.iter().map(|t| crate::text_multiview::maxsim(&q_toks[0], t)).collect());
         }
         let rrf_w = crate::text_multiview::longmemeval_rrf_weights(
             temporal_pref != TemporalPreference::None,
@@ -2527,9 +2504,9 @@ fn parse_locomo_evidence(raw: &[String]) -> Vec<String> {
 pub fn evaluate_locomo(
     memory: &AssociativeMemory,
     grounding: Option<&ConceptualGroundingModel>,
-    contextual_text: Option<&(ContextualTextEncoder, ContextualTextMeta)>,
+    contextual_text: Option<&ContextualTextV2Handle>,
     text_multiview: bool,
-    sense_head: Option<&SenseHead>,
+    _sense_head: Option<()>,
     word_lookup: Option<&HashMap<String, Vec<f32>>>,
     bench_dir: &Path,
     device: &Device,
@@ -2719,7 +2696,7 @@ pub fn evaluate_locomo(
         let trigrams = text_multiview
             .then(|| ByteTrigramIndex::build(conv.turns.iter().map(|t| t.full_text.as_str())));
         sparse_bytes = sparse_bytes.max(trigrams.as_ref().map_or(0, ByteTrigramIndex::size_bytes));
-        let active_sense = sense_head.filter(|_| text_multiview);
+        let active_sense: Option<()> = None;
         let turn_toks = encode_texts_sense(
             conv.turns.iter().map(|t| t.full_text.as_str()),
             contextual_text,
@@ -2798,7 +2775,7 @@ pub fn evaluate_locomo(
                 sparse_time += start.elapsed();
             }
             if let (Some(qt), Some(tt)) = (&q_toks, &turn_toks) {
-                views.push(tt.iter().map(|t| maxsim(&qt[q_pos], t)).collect());
+                views.push(tt.iter().map(|t| crate::text_multiview::maxsim(&qt[q_pos], t)).collect());
             }
             let rrf_weights: &[f32] = if views.len() >= 3 {
                 &RRF_WEIGHTS_3VIEW

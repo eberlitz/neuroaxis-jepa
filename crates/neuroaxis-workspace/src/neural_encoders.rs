@@ -1252,6 +1252,12 @@ pub struct MultiCropVisionOutcome {
 
 /// Shared, pre-validated neural vision, audio, and optional temporal-video encoder holder for live pipelines.
 ///
+#[derive(Debug, Clone)]
+enum LoadedEnvAudio {
+    V2(Arc<crate::audio_env_v2::AudioEnvEncoderV2>),
+    Compact(Arc<EnvironmentalAudioEncoder>),
+}
+
 /// Validates and moves loaded encoders onto `device.without_autodiff()` once at construction
 /// so live image, video, and audio encoding executes without repeated `.valid()` copies.
 #[derive(Debug, Clone)]
@@ -1260,7 +1266,7 @@ pub struct NeuralPerceptualEncoders {
     vision_dual: Option<Arc<VisionDualTowerEncoder>>,
     vision_bind: Option<Arc<VisionBindModule>>,
     audio: Option<Arc<NeuralAudioEncoder>>,
-    audio_env: Option<Arc<EnvironmentalAudioEncoder>>,
+    audio_env: Option<LoadedEnvAudio>,
     audio_gate: AudioStreamGate,
     speech_stream: Option<Arc<StreamingSpeechEncoder>>,
     temporal_vision: Option<Arc<SpatialTemporalPredictor>>,
@@ -1456,15 +1462,39 @@ impl NeuralPerceptualEncoders {
         let (audio_env, audio_gate) = if audio_env_path.is_file() {
             let meta = AudioEnvEncoderMeta::load_for_ckpt(&audio_env_path);
             let gate = AudioStreamGate::new(meta.map(|m| m.gate).unwrap_or_default());
-            match EnvironmentalAudioEncoder::new(dim, &infer_device).load_checkpoint(&audio_env_path)
-            {
-                Ok(enc) => (Some(Arc::new(enc.valid().to_device(&infer_device))), gate),
-                Err(err) => {
-                    eprintln!(
-                        "[neural_encoders] warning: failed loading '{}': {err}; skipping EnvironmentalAudioEncoder",
-                        audio_env_path.display()
-                    );
-                    (None, AudioStreamGate::default())
+            if dim == crate::audio_env_v2::AUDIO_V2_OUT_DIM {
+                match crate::audio_env_v2::AudioEnvEncoderV2::new(&infer_device)
+                    .load_checkpoint(&audio_env_path)
+                {
+                    Ok(enc) => (
+                        Some(LoadedEnvAudio::V2(Arc::new(enc.valid().to_device(&infer_device)))),
+                        gate,
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "[neural_encoders] warning: failed loading v2 '{}': {err}; skipping AudioEnvEncoderV2",
+                            audio_env_path.display()
+                        );
+                        (None, AudioStreamGate::default())
+                    }
+                }
+            } else {
+                match EnvironmentalAudioEncoder::new(dim, &infer_device)
+                    .load_checkpoint(&audio_env_path)
+                {
+                    Ok(enc) => (
+                        Some(LoadedEnvAudio::Compact(Arc::new(
+                            enc.valid().to_device(&infer_device),
+                        ))),
+                        gate,
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "[neural_encoders] warning: failed loading '{}': {err}; skipping EnvironmentalAudioEncoder",
+                            audio_env_path.display()
+                        );
+                        (None, AudioStreamGate::default())
+                    }
                 }
             }
         } else {
@@ -1513,7 +1543,17 @@ impl NeuralPerceptualEncoders {
     }
 
     pub fn audio_env_encoder(&self) -> Option<&EnvironmentalAudioEncoder> {
-        self.audio_env.as_deref()
+        match self.audio_env.as_ref() {
+            Some(LoadedEnvAudio::Compact(e)) => Some(e.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn audio_env_v2_encoder(&self) -> Option<&crate::audio_env_v2::AudioEnvEncoderV2> {
+        match self.audio_env.as_ref() {
+            Some(LoadedEnvAudio::V2(e)) => Some(e.as_ref()),
+            _ => None,
+        }
     }
 
     pub fn audio_gate(&self) -> &AudioStreamGate {
@@ -1529,7 +1569,7 @@ impl NeuralPerceptualEncoders {
         let infer_device = self.device.clone();
         self.audio_env = env_enc
             .filter(|e| self.dim > 0 && e.dim() == self.dim)
-            .map(|e| Arc::new(e.valid().to_device(&infer_device)));
+            .map(|e| LoadedEnvAudio::Compact(Arc::new(e.valid().to_device(&infer_device))));
         if let Some(cfg) = gate_cfg {
             self.audio_gate = AudioStreamGate::new(cfg);
         }
@@ -2288,7 +2328,12 @@ impl NeuralPerceptualEncoders {
             None => None,
         };
         let env_flat = match self.audio_env {
-            Some(ref env) => Some(env.forward_mel_valid(&flat, mels.len(), &self.device)?),
+            Some(LoadedEnvAudio::V2(ref env)) => {
+                Some(env.forward_mel_valid(&flat, mels.len(), &self.device)?)
+            }
+            Some(LoadedEnvAudio::Compact(ref env)) => {
+                Some(env.forward_mel_valid(&flat, mels.len(), &self.device)?)
+            }
             None => None,
         };
         let mut outputs = Vec::with_capacity(mels.len());
