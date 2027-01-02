@@ -60,7 +60,7 @@
 | `M86` | Localized remask from parsed proposal (CDC-style) | `CODE-3` | Code |
 | `M87` | Trained expressive prosody in `NeuralVoice` | `AUDIO-3` | Audio |
 | `M88` | Speaker-conditioned synthesis & consented imitation | `AUDIO-4` | Audio |
-| `M89` | *(optional — deferred to end)* LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
+| `M89` | *(folded & superseded by `M149`)* LLM-delegation harness + Lemonade amplification benchmark | coordinator track | Bridges |
 | `M90` | *(optional — deferred to end)* Distributed online learning (filtered discovery sharing) | coordinator track | Deployment |
 | `M91` | IntPhys 2 surprise probe | `DATA-5` | Eval |
 | `M92` | Plane-3 visual detail bypass + reference dropout | `VISION-2` | Vision |
@@ -98,6 +98,7 @@
 | `M146` | **Sensory v2 clean hub break: 6L `16k`-BPE RoPE `ContextualTextEncoder v2` (delete hash v1 & `SenseHead`), `ARO`-hardened `120k–180k` Vision (`R-383`), `T-CLAP`-hardened `HTS-AT-Tiny v2` (`R-384`), clean downstream v2 `512d` hub cutover + `Core v3` 1-NFE Mixture-Engression $z=(k,\xi)$ Coda & aleatoric/epistemic split (`R-388`–`R-393`)** ([`docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md`](docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md)) *(In Progress)* | `DATA-8` | Multimodal / Hub |
 | `M147` | **Hybrid symbolic induction + leave-one-demo-out verified amortized in-context object-file transducer (`R-382` drops 2-demo gradient TTT; delete `134`-op `OgOp`)** ([`docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md`](docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md)) *(Planned)* | `BRAIN-15` | Visual / Reasoning |
 | `M148` | **Context-only `SemanticCategory::Abstract` with `Hyponym`-concreteness veto (`R-385`) + unified `ConceptProgramLibrary` & counterfactual twin-episode `Stitch` admission (`R-386`) + `bench social-abstract`** ([`docs/PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md`](docs/PLAN_M148_ABSTRACT_AND_SOCIAL_CONCEPTS.md)) *(Completed — `D-181`–`D-182`)* | `BRAIN-16` | Language / Social |
+| `M149` | **Dynamic Agent-Harness Plug-In (`T3 Code` `neuroaxis-cli acp` + outbound `McpProgramHost` + OpenAI `tool_calls`), Plane-3 `ToolSchemaBank`, emergent `ConceptExpr` workflows (`M148-2` twin-gated `Stitch` + `M128-3` `v1->v2` self-healing), `realizer_lora_toolcall.bpk` (`Tool-Jabber-Parity == 100%`), and `M146-4`-gated epistemic `search_web`/`delegate_task` with Sleep Unplugging (`>= 70%` delegation decay; subsumes `M89`)** ([`docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md`](docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md)) *(Planned)* | `BRIDGE-1` / `CODE-7` | Bridges / Agents / Code |
 
 Numbering is a dependency order **except** that `M66` (pre-existing number) depends on `M67`, and `M91`/`M92`/`M93` depend on `M66`; see the DAG.
 
@@ -166,7 +167,8 @@ flowchart TD
     M77["M77 Reactive S1-only"]
     M78["M78 S1-S2 transport + split demo"]
     M90["M90 distributed online learning"]
-    M89["M89 LLM delegation + Lemonade benchmark"]
+    M89["M89 LLM delegation (folded into M149)"]
+    M149["M149 Dynamic Harness (ACP/MCP/OpenAI) + Tool Learning + Sleep Unplugging"]
   end
   M76a --> M76b
   M76b --> M76c
@@ -236,10 +238,17 @@ flowchart TD
   M145["M145 Hydra K=4 Blackboard"] --> M147["M147 Hybrid Induction + Transducer"]
   M142d --> M147
   M146 --> M144["M144 3-Way Denoised VIB + CEM"]
+  M134 --> M149
+  M143 --> M149
+  M145 --> M149
+  M148["M148 Abstract + Counterfactual Social"] --> M149
+  M146 -->|"M146-4 epistemic_ignorance"| M149
+  M89 -.->|"subsumed by"| M149
   M146 --> M76c
   M144 --> M76c
   M147 --> M76c
-  M148["M148 Abstract + Counterfactual Social"] --> M76c
+  M148 --> M76c
+  M149 --> M76c
   M70 --> M85
   M70 --> M86
   M85 --> M86
@@ -252,7 +261,6 @@ flowchart TD
   M78 --> M90
   M67 --> M90
   M68 -.->|"optional"| M77
-  M76c -.->|"cheap onboarding"| M89
 ```
 
 ---
@@ -446,12 +454,12 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 
 ## Phase 16: Bridges, Distribution, Eval & Imagination Extensions (`M89`–`M96`)
 
-### Milestone 89 — *(optional — deferred to end)* LLM-Delegation Harness + Lemonade Small-LLM Amplification Benchmark *(decoupled)*
-- **Why:** Measure whether `neuroaxis` can *know when it does not know* and hand a query to a small local LLM, without the core ever depending on one (invariant 2). `SelfModel` already provides calibrated uncertainty (`Type-2 AUROC 0.872`, `ECE 0.058`, M62 Probe 6).
-- **Step 0:** `LlmTalkerBridge` does not exist in code (only the `AgentBridge` output-channel enum, `neuroaxis-core/src/lib.rs:1046`); verify the Lemonade endpoint (`http://localhost:13305`) and its model list; record `neuroaxis` alone vs the small LLM alone on Suite J / frontier MCQ and `LongMemEval`.
-- **Scope:** a decoupled bridge (separate crate/feature, off by default, local endpoint only) routing a query when `SelfModel` confidence `<` a threshold **pre-registered after Step 0**; delegated answers are provenance-tagged, never written to memory without corroboration/quarantine; benchmark arms: `neuroaxis`, LLM, `neuroaxis`+LLM (delegated), always-LLM, random-routing control. No LLM output enters the cognitive loop, JEPA predictor, or specialists.
-- **Verification gate:** reports amplification (accuracy vs cost/latency) per arm with CIs; routing beats random routing at equal delegation rate; `0` writes from delegated answers to concepts/memory; core builds and passes all gates with the feature disabled; eval hygiene (held-out items are never used to tune the threshold).
-- **Depends on:** `M62` `SelfModel` (done); `M76c` helpful. **Cost:** CPU + external server; no VRAM in `neuroaxis`.
+### Milestone 89 — *(Folded & Superseded by `M149` — Invariant 6 Clean Subsumption)* LLM-Delegation Harness + Small-LLM Amplification Benchmark
+- **Status:** **Folded into and superseded by [`M149-4`](docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md)** (Zero-Retrocompatibility Invariant 6: avoids building a dead standalone `LlmTalkerBridge` HTTP feature flag).
+- **How `M149` Subsumes `M89`:** Instead of a hardcoded single-LLM MCQ router, `M149` perceives external local LLMs (`Qwen` via Lemonade / `llama.cpp` / T3 Code) and frontier subagents (`Claude` / `Gemini` via T3 Code `delegate_task` or MCP) alongside `search_web` as **dynamic external epistemic tools** inside `McpProgramHost`. All original `M89` requirements are preserved intact in `M149-4`:
+  1. **5-Arm Controlled Amplification Matrix:** `neuroaxis` solo, external LLM solo, `neuroaxis` + epistemic delegation, `always_delegate`, and `random_routing` at matched delegation rate (with CIs and latency/cost reporting).
+  2. **Strict Invariant-2 & Provenance Isolation:** Gated by `M146-4` `epistemic_ignorance` + `M62` `SelfModel` + anti-laziness tariff (`<= 10%` delegation on local-solvable tasks, `affect_reads == 0`); delegated outputs are quarantined in `BeliefScope::Agent(tool_cid)` + `AgentTrustProfile` + `RelationSource::ThoughtHypothesis` (`0` raw witnessed `EpisodicTrace` writes, `0` LLM tokens entering `JEPA-2` or specialists).
+  3. **Added Brain-Thesis Gate (Sleep Unplugging):** After 1 Sleep cycle distilling oracle-verified / `>= 2`-source corroborated answers into `AssociativeMemory` and `ConceptProgramLibrary`, **Phase-2 external delegation rate on that domain must drop by `>= 70.0%`** while maintaining or lifting accuracy.
 
 ### Milestone 90 — *(optional — deferred to end)* Distributed Online Learning (shared filtered discoveries)
 - **Why:** Multiple agents/devices learn different things; sharing only *filtered discoveries* (nameless concepts, lexical bindings, grammar rules, schemas) via a coordinator and merging in sleep scales learning without sharing raw data or weights.
@@ -709,6 +717,23 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
   - **Retirement Deferred (`M136b`):** Because `49.0%`/`46.7%` did not beat `M133b` (`55.8%`/`53.6%`) or `temporal_vision` (`52.0%`/`52.5%`), both remain preserved and `dorsal_3d_physics_512d.bpk` stays staged in `data/checkpoints_m136_dorsal3d/` pending `M136b` (`>= 70%` photorealistic `Kubric`/`TartanAir`/`PointOdyssey` + multi-epoch 2-step rollout training).
 - **Depends on:** `M120` *(done)*, `M135` *(done, `70b9209`)*. **Cost:** Host `Vulkan/SPIR-V` (`gpu-dev`).
 
+### Milestone 149 — Dynamic Agent-Harness Plug-In (`T3 Code` / `ACP` / `MCP` / OpenAI `tool_calls`), Emergent `ConceptExpr` Workflows & Epistemic Sleep Unplugging *(Planned — Subsumes `M89` — [docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md](docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md))*
+- **Why:** Plug `neuroaxis` directly into real developer and personal-agent harnesses (**T3 Code**, **Hermes**, **OpenCode**, and arbitrary MCP ecosystems) without hardcoding tools or workflows in Rust. Tools are perceived dynamically as `512d` `ConceptId` affordances + detached Plane-3 JSON schemas; multi-step coding/research workflows emerge as `ConceptExpr` programs that self-heal across breaking `v1 -> v2` tool changes; and external search/subagents (`search_web`, `delegate_task` to `Qwen`/`Claude`/`Gemini`) act as training-wheels epistemic tools whose invocation decays automatically as Sleep consolidates verified knowledge (`--offline`, `100%` pure Rust, `0` new Cargo crates).
+- **Step 0 (`M149-0`):** Verify `R-395`–`R-399` (including cognitive-offloading, Fluency-Illusion, and FFN API-memorization counterpoints) in `docs/REFERENCES.md`; remove legacy `affect_pain`/`affect_overload` reads from `ActiveInferenceToolSelector` (`reasoning.rs:3689`, `engine.rs:978`) so tool/subagent selection is compile-time `affect_reads == 0` (Invariant 4, keeping overload pauses at `M68` daemon NMIs); add additive `ThoughtNode::ToolCall` / `SpeakAct::EmitToolCall` (`#[serde(default)]`); freeze Step-0 `bench dynamic-harness` (`data/baselines/m149_step0_dynamic_harness.json`).
+- **Scope (`M149-1` .. `M149-5`, progressive & independently 4-Column Charter gated):**
+  - **`M149-1` (Dynamic Tool Perception & Pure-Rust `McpProgramHost`, `100%` CPU):** Plane-3 `ToolSchemaBank` (`neuroaxis-memory`, `0` `burn` deps, CBOR v4, `512d` parameter-role `ConceptId` bindings) + pure-Rust JSON-RPC 2.0 `McpClient` / `McpProgramHost` (`tools/list`, `tools/call`, `notifications/tools/list_changed` over shell-free stdio subprocesses & Unix sockets), feeding `ModalityId("tool_obs")` `SensoryFrame`s into `AssociativeMemory` / `HopfieldStepBank` (`M67`-quarantined during `JEPA-2` lookahead).
+  - **`M149-2` (Emergent `ConceptExpr` Workflows, 4-Stage Developmental Curriculum & `v1 -> v2` Self-Healing, `100%` CPU):** Bootstrap general tool-composition competence (`Seq`, `Compose`, `If`, `RepeatUntil`, `Fallback`) via a 4-stage nonce-tool sandbox curriculum + `M145` Hydra $K=4$ `CognitiveBlackboard`; vet `Stitch` MDL abstractions through `M148-2` `passes_counterfactual_twin_gate` (1-condition error/staleness twin flips); repair breaking `v1 -> v2` tool renames/splits in Sleep via `M128-3` 5-layer self-healing + Minton utility pruning.
+  - **`M149-3` (Process-6 `realizer_lora_toolcall.bpk` & `Tool-Jabber-Parity`, `< 30 min` local Strix Halo LoRA):** Train domain-disjoint hot-swapped `realizer_lora_toolcall.bpk` (`r=8..16`, `3.9–7.9 MiB`, `CpuQ8` `0.0 MiB` VRAM, `>= 40%` Jabberwocky nonce tools/nested keys) on frozen `thought_realizer_136m_m138.bpk` (`0.00` prose/code trunk drift) paired with Plane-3 `VerbatimCopyTarget` and `< 1 ms` JSON-Schema `ToolCycleMonitor`.
+  - **`M149-4` (Epistemic `search_web` / `delegate_task` Gating, Anti-Laziness & Sleep Unplugging — Post-`M146-4`, Subsumes `M89`):** Gate external epistemic tools via `M146-4` `epistemic_ignorance` + `M62` Jøsang trust-discounted `EIG` minus convex external delegation tariff $\tau_{\text{ext}}$ + subgoal-scoped `EpistemicGap` query sanitization; quarantine outputs in `BeliefScope::Agent(tool_cid)` + `AgentTrustProfile` + `RelationSource::ThoughtHypothesis` (`0` raw `EpisodicTrace` writes); graduate oracle-verified / `>= 2`-source corroborated discoveries in Sleep.
+  - **`M149-5` (Inbound OpenAI `tool_calls` + `neuroaxis-cli acp` T3 Code Bridge):** Upgrade `POST /v1/chat/completions` (`web_cockpit.rs`) for multi-turn `tools` / `tool_calls` / `role: "tool"` round-trips and ship zero-GPU `neuroaxis-cli acp` JSON-RPC 2.0 stdio bridge streaming unfolded `ThoughtIR` (`agent_thought_chunk`), tool updates, and realized outputs for **T3 Code**, Zed, Hermes, and OpenCode.
+- **Verification gate:**
+  - `M149-1`: `>= 95.0%` dynamic discovery/execution on real + unseen nonce MCP tools (`>= +20 pp` over BM25 on cross-lingual/paraphrased tools, `0` `M67` rollout leaks).
+  - `M149-2`: `>= 88.0%` held-out multi-step workflow completion (`>= +25 pp` & `>= 35%` step cut vs `flat_zero_sleep`), `>= 90.0%` `v1 -> v2` Sleep self-healing recovery, `>= 2` Clever-Hans twin-gate rejections, `0` noise junk mints.
+  - `M149-3`: `>= 98.0%` schema-valid JSON realization, **`Tool-Jabber-Parity == 100.0%` (`32/32` nonce tools/keys)**, **`0.00` diff** on `dialogue-fluid` (`39/39`) & `brain-code --strict-gates` (`24/24`), `< 60 ms`/call @ `0.0 MiB` VRAM.
+  - `M149-4`: **`<= 10.0%`** delegation on locally solvable tasks, **`0.0%`** hallucinated answers on unknown trivia/APIs, 5-arm `M89` routing beats `random_routing` by **`>= +20.0 pp`** at matched budget, **`>= 70.0%` Phase-2 delegation-rate decay after 1 Sleep cycle** with accuracy `>= 90.0%`, **`0` raw `EpisodicTrace` leaks**, `100%` poisoned-peer rejection.
+  - `M149-5`: `>= 90.0%` end-to-end multi-turn ACP (T3 Code) & OpenAI `/v1/chat/completions` certification (`>= 30%` Session-2 round-trip reduction), `affect_reads == 0`, `eval --session data/sessions/live` `Composite 100.0 / 100.0`, `audit-licenses 0`, `clippy -D warnings 0`, `nextest 100%` PASS.
+- **Depends on:** `M128` *(done)*, `M134` *(done)*, `M138`/`M143` *(done)*, `M145` *(done)*, `M148` *(done)* for `M149-0..3`; **`M146-4`** (`epistemic_ignorance` vs `aleatoric_spread` split) for `M149-4..5`. Feeds `M76c`. **Cost:** `M149-0..2, 4..5` `100%` CPU (`$0` GPU); `M149-3` `< 30 min` local Strix Halo `r=8..16` LoRA (`3.9–7.9 MiB`).
+
 ---
 
 ## Rejected / Deferred (with reasons)
@@ -751,33 +776,41 @@ Permissive-first (`D-067`): the publishable pack is the primary track.
 2. **Track B — Visual Mind, Associative-Memory `ConceptExpr` Search & Dorsal-3D Physics (`D-156`, `D-162` — `M129k` & `M136b` Active/Planned):**
    - **`M129j` (`D-156`, Completed — Honest Charter Partial) → `M129k` (Planned Pure-CPU Associative Search Closure):** Connect `AssociativeMemory` (`512d` `SharedQuantizedSlab` effect deltas + Modern Hopfield 1-shot step exemplars `R-363`/`R-364` + CSLS anti-hubness `R-366` + Hebbian `prev_op → next_op` spreading activation `R-365`, populating slots `396..512` of `task_graph_delta_512d` and scaling `M67`-quarantined Dream/Play to `4,000+` dreams) directly into `visual_micro_kernel.rs` and `object_graph_synth.rs` to clear `ConceptARC stratified-50-50 >= 45.0% / 50.0%` and `WS > flat` across all 3 splits inside `eval_max_nodes = 250` ([`docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md`](docs/PLAN_M129K_ASSOCIATIVE_MEMORY_SEARCH.md)).
    - **`M136` (`D-162`) → `M139` (`D-167`/`D-170`) → `M142` (`D-174`–`D-176`, COMPLETED — `M142-1` & `M142-2c` Promoted; `M142-3` Closed Honest Negative; 2D Sunset Deferred → `M143`–`M146`):** Promoted `gl16` `SoundImagination` on frozen `HTS-AT-Tiny` (`esc50_single_k1=0.8034`, `k2=0.8571`), `Looped ConvNeXt V2` (`s2v3`, `10.76M`, `41.1 MiB`, `eval COCO n=100 R@10=38.0% [+5.0 pp]`, `SugarCrepe=52.2% [+0.54 pp]`), `VisionBind 256×256` (`anchor_cos=0.9563`), retrained `ImaginationRenderer` (`coco_k1=0.9520`, `simworld_k1=0.9936`) + `motion_lora` (`453 KiB`, `best_val=0.0622`), and `Dorsal-3D` `photoreal_ep1` (`8.53M`, `NullSink=5.75`/`τ=20`, **`m139_voe_dev=87.8%`**, `Mov=81.8%`, `dFM=10.1 pp`, single-shot blind **`IntPhys 2 Main fps=3 = 53.6%`** [`Fixed=59.0% +8.3 pp`, `Medium=57.3% +10.1 pp`, `perm=56.5% +5.9 pp` from top-down vs BU `52.3%`]). `temporal_vision_512d.bpk` & `slot_physics_256_512d.bpk` stay preserved below `>= 60.0%` sunset bar. Next tracks: `M143`–`M145` ([`docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md)) + `Phase 3A+` / `Phase 3C Stage 2` Dorsal-3D (`ee983959` audit: `80×` pres fix, `g_mass` gating, `d64` ray z-buffer, multi-stride `Δt`, `85/15` photoreal/primitive+bar curriculum). ([`docs/PLAN_M142_PERMISSIVE_SENSORY_SCALEUP.md`](docs/PLAN_M142_PERMISSIVE_SENSORY_SCALEUP.md))
-3. **Merged & Counterpoint-Hardened Master Gap-Closure Plan (`M142-2d` → `M148` + `M76c`, Zero Retrocompatibility, `R-376`–`R-386`):**
+3. **Merged & Counterpoint-Hardened Master Gap-Closure Plan (`M142-2d` → `M149` + `M76c`, Zero Retrocompatibility, `R-376`–`R-399`):**
 
 ```mermaid
 flowchart LR
-  subgraph PA["Phase A — Parallel Now (1 GPU + 3 Pure-CPU Tracks)"]
+  subgraph PA["Phase A — Parallel Foundation (1 GPU + Pure-CPU Tracks)"]
     T1["M142-2d: Dorsal-3D P3A+/3C2 + CWM Probes + Delete 2D Vision"]
-    T2["M143: Same-Modality Procrustes + KnOTS LoRA + MouthCycle + Anchored FTPO"]
-    T3["M148: Zero-Clue Abstract Words + Counterfactual-Verified Social Stitch"]
-    T4["M145: Hydra K=4 Typed Blackboard + Shared Grid-Hash Dedup"]
+    T2["M143: Same-Modality Procrustes + KnOTS LoRA + MouthCycle + Anchored FTPO (DONE)"]
+    T3["M148: Zero-Clue Abstract Words + Counterfactual-Verified Social Stitch (DONE)"]
+    T4["M145: Hydra K=4 Typed Blackboard + Shared State-Hash Dedup (DONE)"]
+    T9a["M149-0..3: ToolSchemaBank + McpProgramHost + v1->v2 Healing + ToolCall LoRA"]
   end
-  subgraph PB["Phase B — Sensory v2 Hub Break, Clutter Action & Visual Intuition"]
-    T5["M146: Sensory v2 Clean Hub Break — Text v2 + ARO Vision + T-CLAP Audio"]
-    T6["M144: 3-Way Denoised VIB + NullSink + Geodesic Batched CEM"]
+  subgraph PB["Phase B — Sensory v2 Hub Break, Clutter Action, Visual Intuition & Harness Unplugging"]
+    T5["M146: Sensory v2 Clean Hub Break — Text v2 + ARO Vision + T-CLAP + Core v3 Coda"]
+    T6["M144: 3-Way Denoised VIB + NullSink + CVaR Geodesic Batched CEM"]
     T7["M147: Ellis Hybrid Induction + Amortized Visual Transducer (Delete OgOp)"]
+    T9b["M149-4..5: Epistemic Delegation + Sleep Unplugging + OpenAI/ACP T3 Code Bridge"]
   end
   subgraph PC["Phase C — Lean Q8_0 Release Pack"]
-    T8["M76c: Q8_0 Realizer Pack v2 (~550-650 MiB) + Final Legacy Purge"]
+    T8["M76c: Q8_0 Realizer Pack v2 (~550-650 MiB) + ToolCall LoRA + Final Legacy Purge"]
   end
   T1 --> T5
   T2 --> T5
+  T2 --> T9a
+  T3 --> T9a
+  T4 --> T9a
   T4 --> T7
   T1 --> T7
   T5 --> T6
+  T9a --> T9b
+  T5 -->|"M146-4 epistemic_ignorance"| T9b
   T5 --> T8
   T6 --> T8
   T7 --> T8
   T3 --> T8
+  T9b --> T8
 ```
 
    - **`M142-2d` (Active, `milestone_m142_dorsal3d_p3a_p3c2`):** Close blind `IntPhys 2 Main >= 60.0%` (`|Fix - Mov| <= 5.0 pp`, `>= +8.0 pp` vs warped `copy_last`; `R-379` CWM 1-slot counterfactual masking contingency if `Moving < 60.0%`). **Zero-retrocompat deletions on gate pass (`~97 MiB` reclaimed):** `temporal_vision_512d.{bpk,meta.json}`, `vision_encoder_512d.bpk`, `data/checkpoints_m133_physics/`, `data/checkpoints_m136_dorsal3d/`, legacy v1 `workspace_jepa_512d.bpk`, `SpatialResSeVisionTower`, `SpatialTemporalPredictor`, `SlotPhysicsWorldModel`.
@@ -787,6 +820,7 @@ flowchart LR
    - **`M146` ([`PLAN_M146`](docs/PLAN_M146_SENSORY_V2_CLEAN_BREAK.md), `R-383`–`R-384`, `R-388`–`R-394`, Colab BF16):** **`M146-1` DONE (`D-184`, staged `contextual_text_v2_512d.bpk`, `alpha=0.90` WiSE-FT: `WiC dev [full]=66.14%`, `SimLex EN=0.5968`, `SimLex PT=0.5870`, `0` `CC BY-SA` Wiki; v1 deletion atomic in `M146-4`).** Next: `M146-2` `ARO`-hardened `120k–180k` permissive Vision + `VisionBind` with mandatory in-batch counterfactual swap hard negatives; `M146-3` `T-CLAP`-hardened `HTS-AT-Tiny v2` with sequence-preserving temporal pooling, chronological 2-clip concatenations, and per-clip `CC0`/`CC-BY` filtering (`0` `ESC-50` ID overlap); `M146-4` clean downstream v2 `512d` hub cutover including **`JEPA-2 Core v3` 1-NFE encoder-free Mixture-Engression $z_t = (k_t, \xi_t)$ Coda**, strictly proper Inter-Slot Variogram Energy Score, committed Hopfield-snapped particle rollouts, and orthogonal **`aleatoric_spread` vs. `epistemic_ignorance`** split (excluding hot same-`document_seq` / un-slept wake traces from `CSLS_top1_sim` to block fluency illusions), leaving `ThoughtRealizer 136.5M`, `NeuralVoice`, and `SpeakerEncoder` untouched.
    - **`M144` ([`PLAN_M143`](docs/PLAN_M143_MOUTH_AND_GEOMETRY_UPGRADE.md), `R-380`, `R-387`–`R-393`, local GPU):** Zero-overlap 3-way transition partition (`0..8` Controllable Afterstate + `LAOM`-guarded `ORIGIN-0` `0..8` RAW Latent-Action IDM, `8..16` Hazard-Relevant Exogenous Chance $z_t = (k_t, \xi_t)$ exempt from VIB KL, and online amortized VIB only on `NullSinkPatchAdapter` clutter) with counterfactual contact-step $\beta$ calibration, `GoalPost` snapping, `lambda_sigreg = 0.0` during control fine-tuning, Hopfield-snapped **risk-averse CVaR** batched `H=3..8` geodesic CEM (`>= 10×` faster, `>= 50%` distractor-drop cut, `0` erased small hazards, `>= 85%` stochastic fork completion, `0` `LAOM` IDM leakage), and `M145` $K=4$ `CognitiveBlackboard` `ConceptExpr::Fallback` contingency trees; **delete** `+ 0.25 * mean_cos` in `jepa_geom.rs`, standalone `StasisGateModule`, `stasis_gate_512d.bpk`, and legacy unbatched `H=3` planning.
    - **`M147` ([`PLAN_M147`](docs/PLAN_M147_NEURAL_VISUAL_TRANSDUCER.md), `R-382`):** Drop 2-demo gradient weight-TTT; pair demo-verified `ConceptExpr` induction (`25`-atom micro-kernel on `M145` $K=4$) with leave-one-demo-out verified amortized in-context object-file transduction trained strictly on `M67`-quarantined Dream/Play + 2D/3D `SlotTrack3D` episodes (`0` `ConceptARC` overlap); **delete** the `134`-op `OgOp` table once beaten (`stratified-50-50 >= 55%/60%`, `cross-group >= 60%`, zero-accel `>= 45%`, `open-visual >= 95%`, `WS > flat`).
+   - **`M149` ([`PLAN_M149`](docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md), `R-395`–`R-399`, `100%` pure Rust `--offline`, subsumes `M89`):** Dynamic tool discovery (`McpProgramHost` + Plane-3 `ToolSchemaBank` with `512d` parameter-role `ConceptId`s, `0` hardcoded tools/flows), 4-stage developmental nonce-tool curriculum + `M145` $K=4$ `ConceptExpr` workflow induction (`M148-2` twin-gated `Stitch` + `M128-3` `v1 -> v2` schema self-healing), hot-swapped `realizer_lora_toolcall.bpk` (`CpuQ8` `0.0 MiB` VRAM, `Tool-Jabber-Parity == 100.0%`, `0.00` trunk drift), Invariant-4-clean `EpistemicToolSelector` (`affect_reads == 0`, consuming `M146-4` `epistemic_ignorance` + anti-laziness tariff `<= 10%` local delegation + `BeliefScope::Agent`/`ThoughtHypothesis` quarantine + **`>= 70%` Phase-2 Sleep Unplugging delegation decay**), and dual inbound harness surfaces (`POST /v1/chat/completions` `tool_calls` + zero-GPU `neuroaxis-cli acp` stdio bridge for **T3 Code**, Hermes, and OpenCode). *(Note: `M149-0..3` can execute in parallel with `M146-2..4`; `M149-4..5` lands right after `M146-4` and ships in `M76c` Pack v2.)*
    - **`M76c` — Lean `Q8_0` Release Pack v2 (`~550–650 MiB`):** Export `thought_realizer_136m` directly in quantized **`Q8_0`** (`~147 MiB` vs `520.6 MiB` FP32 — **`-373 MiB` saved**), purge staged/backup directories (`data/checkpoints_m118/`, `data/backup_pre_m122/`, `data/checkpoints/backups/`), obsolete CBOR v1–v3 decoders, and superseded CLI flags; bump `PackManifest` (`crates/neuroaxis-cli/src/pack.rs`) to **`format_version = 2`** with per-file `audit-licenses` provenance + `neuroaxis-cli pack verify`. Certify clean-checkout `pack unpack → pack verify → doctor → eval (Composite 100.0) → chat`.
    - *(Recent completed milestones: **`M140` `D-171`** [`docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md`](docs/PLAN_M140_RUNTIME_AND_ABSTRACTION_CLOSURE.md) polyglot `CodeRealizerPipeline` + lazy `CodeEye` + LoRA auto-attach + gated `verify_thought_with_code`, metadata-driven `AudioMonitorEncoder` (`M93` `BcResNet` default pending `M142-1`), emergent `z_pred` line-of-thought + mid-turn re-entrant `InnerVoice`, grounded cross-domain analogies + `M62` epistemic abstractions + OOD-gated `JEPA-1` reflex & NMI `Fallback`, `enable_inner_voice: true` with `corpus_study_mode` guard, `eval 100.0/100.0`, `769/769` nextest; **`M129k` `D-168`/`D-169`** pure-delta Hopfield keys + Wake-only `R-342` confidence; `M138b` `D-164` conversational live-chat polish & audit hardening (`ThoughtIrRoutedDecoder` `SpeakIntent` v2 parity, ordinary-concept lemma recall, real `SurfaceLexicon` gibberish check, deduped `rep_penalty`, soft sentence-stop budget, exact-lemma disambiguation), `M138` `D-163` [`docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md`](docs/PLAN_M138_CONVERSATIONAL_SPEAK_ACTIONS.md) conversational `SpeakIntent` v2, Pointer-Copy Gate & promoted `thought_realizer_136m_m138.bpk` (`100.0%` `dialogue-fluid`, `100.0%` `CF/Jabber`, `24/24` polyglot code), `M129h` `D-149` [`docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md`](docs/PLAN_M129H_HYBRID_MICRO_KERNEL.md), `M133`/`M133b` `D-150`/`D-152` [`docs/PLAN_M133_INTUITIVE_PHYSICS.md`](docs/PLAN_M133_INTUITIVE_PHYSICS.md), `M129i` `D-153`, `M135` `D-154` [`docs/HANDOVER_VISUAL_MIND.md`](docs/HANDOVER_VISUAL_MIND.md), `M126` `D-159`, `M134` `D-160`, and `M137` `D-161` zero-dictionary abstract induction, cross-domain analogy, sleep unification remapping & live `JEPA-1` reflex auto-dispatch; prior `M124-1..7`, `M125-1..6`, `M126` Step 0, `M127` Step 0 `D-134`, `M128-0..5` `D-135`/`D-136`, `M129`–`M129g` `D-137`/`D-138`/`D-144`–`D-148`, `M130`/`M130b` `D-139`/`D-143`, `M131` `D-140`, `M132`–`M132c` `D-141`–`D-143`.)*
 
@@ -805,4 +839,4 @@ flowchart LR
 - **Research Audit Queue — Atlas World Model, Camera Encoding, 3D Recon & Rollout Forcing *(Completed — `D-054`, `R-106`–`R-113`)*:** 24 papers audited; actionable mechanisms folded into `M64` and `M66`.
 - **Research Audit Queue — M60 Active Vision & Efficient-ViT Reading List *(Completed — `D-052`, `D-054`, `R-100`–`R-105`)*:** 13 papers audited against `vision_bind.rs`; 3 optional `M60b` polish items logged.
 - **Research Audit — `docs/tmp` notes *(Completed — `D-062`, `R-151`–`R-204`)*:** feeds `M67`–`M96` above.
-- **Optional External Bridges (Deferred):** external open-weights non-AR masked-diffusion renderers (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) strictly behind a decoupled bridge; the small-LLM amplification study is now `M89`. `neuroaxis`'s core stays 100% LLM-free.
+- **Optional External Bridges (Deferred):** external open-weights non-AR masked-diffusion renderers (`DiffuCoder-7B` `R-092` / `LLaDA-8B` `R-093`) strictly behind a decoupled bridge; the small-LLM / subagent amplification & Sleep-unplugging study is folded into `M149` ([`docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md`](docs/PLAN_M149_DYNAMIC_HARNESS_AND_TOOL_LEARNING.md)). `neuroaxis`'s core stays 100% LLM-free.
