@@ -2,6 +2,7 @@
 //! competitive RIM specialists, and VRAM associative index.
 
 pub mod audio_dual_stream;
+pub mod audio_env_v2;
 pub mod audio_spatial;
 pub mod blackboard;
 pub mod blackboard_bench;
