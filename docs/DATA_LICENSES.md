@@ -15,6 +15,14 @@
 - **Non-commercial / Research-only / Unclear:** Excluded from the permissive pack. Allowed in the local research tier (`D-066`) only after a documented wall (`M76b`).
 - **Evaluation:** Evaluating on non-commercial benchmarks (e.g., `ESC-50` Fold 5, `COCO val2017`) is permitted for the permissive pack; only *training* sources determine the tier.
 
+### 1.1 Online Tool / Subagent Distillation & `LicenseProvenanceTier` Runtime Firewall (`M149` / `M150`)
+
+Online learning from external tool or subagent outputs (`M149` `search_web`, `delegate_task`) into persistent `.bpk` weights, `RealizerLoraPack`s, `ConceptProgramLibrary` skills, or exported sessions constitutes **synthetic distillation** under §1. Runtime taint propagates transitively via the `LicenseProvenanceTier` join-semilattice (`Permissive` $\sqsubset$ `SyntheticDistillable { model_id, spdx }` $\sqsubset$ `RestrictedEphemeral { provider, reason }`), assigning `RestrictedEphemeral` **fail-closed by default** to unverified `ToolEffectClass::EpistemicExternal` mounts:
+
+1. **`RestrictedEphemeral` (`Claude`, `OpenAI`, `Gemini`, non-permissive `Llama`, `CC BY-SA`, `NC`, or unverified web pages):** Hard-blocked from `.bpk` gradients, LoRA SFT/FTPO, `Stitch` skill graduation, `BeliefScope::World` commits, and `neuroaxis-cli pack create` / `cargo xtask audit-licenses`. Allowed only in ephemeral turn RAM or as unverified pointers re-derived independently from primary `Permissive` docs/compilers with `0` retained teacher spans.
+2. **`SyntheticDistillable` (`Apache-2.0` `Qwen3` / `OLMo` / `Mixtral`, `ODC-By-1.0` `StarCoder2`):** Allowed in `M149` open-world learning with automatic `<ckpt>.meta.json` & `ATTRIBUTION.json` disclosure (`D-066`) and 13-gram eval dedup.
+3. **`M150` Self-Hosting & Guarded RSI (`allow_external_delegation = false`, `delegated_calls == 0`):** All external LLM/web delegation mounts are disabled across every `M150` rung ([`docs/PLAN_M150_GUARDED_SELF_IMPROVEMENT.md`](PLAN_M150_GUARDED_SELF_IMPROVEMENT.md)), guaranteeing `100%` self-generated pure `Permissive` (`MIT` / `Apache-2.0`) lineage.
+
 ---
 
 ## 2. Dataset Licence Table
